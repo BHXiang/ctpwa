@@ -70,5 +70,32 @@ int main() {
     fw.clear();
     assert(!fw.d_P_vec && !fw.d_phsp_r && !fw.d_phsp_i);
 
+    ctpwa::NLLPersistentWorkspace persistent;
+    auto alloc_one = []() {
+        return static_cast<ctComplex*>(ctpwa::alloc(sizeof(ctComplex)));
+    };
+    persistent.d_P_peer = alloc_one();
+    persistent.d_grad_global = alloc_one();
+    persistent.d_grad_buf = alloc_one();
+    persistent.d_grad_res = static_cast<double*>(ctpwa::alloc(sizeof(double)));
+    persistent.d_P_part = {alloc_one()};
+    persistent.d_S_bufs = {alloc_one()};
+    persistent.d_grad_per_gpu = {alloc_one()};
+    persistent.d_w_bufs = {alloc_one()};
+    persistent.d_w_bkg_bufs = {alloc_one()};
+    persistent.d_P_part_sz = {1};
+    persistent.dS_alloc_sz = {1};
+    persistent.w_buf_sizes = {1};
+    persistent.w_bkg_buf_sizes = {1};
+    persistent.alloc_n = 1;
+    persistent.grad_res_sz = 1;
+    persistent.release();
+    assert(!persistent.d_P_peer && !persistent.d_grad_global && !persistent.d_grad_buf);
+    assert(!persistent.d_grad_res && persistent.grad_res_sz == 0);
+    assert(persistent.d_P_part.empty() && persistent.d_S_bufs.empty());
+    assert(persistent.d_grad_per_gpu.empty() && persistent.d_w_bufs.empty());
+    assert(persistent.d_w_bkg_bufs.empty() && persistent.alloc_n == 0);
+    persistent.release();  // 重复释放应为空操作
+
     return 0;
 }

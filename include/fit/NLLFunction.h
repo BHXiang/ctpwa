@@ -10,6 +10,14 @@
 class NLLFunction : public torch::autograd::Function<NLLFunction>
 {
 public:
+    static ctpwa::NLLPersistentWorkspace& persistentWorkspace()
+    {
+        static ctpwa::NLLPersistentWorkspace ws;
+        return ws;
+    }
+
+    static void releaseWorkspace() { persistentWorkspace().release(); }
+
     // 多 GPU 前向传播：输入统一 params = [real(v_0..n-1), imag(v_0..n-1), θ_0..P-1] float64
     static torch::Tensor forward(
         torch::autograd::AutogradContext* ctx,
@@ -32,14 +40,14 @@ public:
         TORCH_CHECK(params_mgr && params_mgr->initialized(), "Parameters not initialized");
         bool tprof = getenv("CTPWA_PROF") != nullptr;
         auto tF0 = std::chrono::high_resolution_clock::now();
-        // phsp 梯度段的持久化缓冲（懒分配，避免每次 forward 的 cublasCreate/cudaMalloc）
-        static std::vector<cublasHandle_t> s_phsp_handle;   // phsp CGEMV（θ 段 S 也用）
-        static std::vector<ctComplex*> s_d_S_bufs;          // θ 段 S = A^T·v
-        static std::vector<int> s_dS_alloc_sz;
-        static std::vector<ctComplex*> s_d_P_part;          // free-θ: 每 GPU 局部 d_P_vec
-        static std::vector<int> s_d_P_part_sz;
-        static ctComplex* s_d_P_peer = nullptr;             // free-θ: 主 GPU 规约临时
-        static int s_d_P_peer_sz = 0;
+        auto& persistent = persistentWorkspace();
+        auto& s_phsp_handle = persistent.phsp_handles;
+        auto& s_d_S_bufs = persistent.d_S_bufs;
+        auto& s_dS_alloc_sz = persistent.dS_alloc_sz;
+        auto& s_d_P_part = persistent.d_P_part;
+        auto& s_d_P_part_sz = persistent.d_P_part_sz;
+        auto& s_d_P_peer = persistent.d_P_peer;
+        auto& s_d_P_peer_sz = persistent.d_P_peer_sz;
 
         // 0. 拆分 params → vector + theta
         torch::Tensor vector, theta;
@@ -300,14 +308,14 @@ public:
         double bkg_integral = bkg_integral_;
 
         // 预分配持久化buffer（首次分配，之后复用）
-        static ctComplex* s_d_grad_global = nullptr;
-        static ctComplex* s_d_grad_buf = nullptr;
-        static std::vector<ctComplex*> s_d_grad_per_gpu;
-        static std::vector<ctComplex*> s_d_w_bufs;       // per-GPU data w buffer
-        static std::vector<ctComplex*> s_d_w_bkg_bufs;   // per-GPU bkg  w buffer
-        static std::vector<int> s_w_buf_sizes;            // data
-        static std::vector<int> s_w_bkg_buf_sizes;        // bkg
-        static int s_alloc_n = 0;
+        auto& s_d_grad_global = persistent.d_grad_global;
+        auto& s_d_grad_buf = persistent.d_grad_buf;
+        auto& s_d_grad_per_gpu = persistent.d_grad_per_gpu;
+        auto& s_d_w_bufs = persistent.d_w_bufs;
+        auto& s_d_w_bkg_bufs = persistent.d_w_bkg_bufs;
+        auto& s_w_buf_sizes = persistent.w_buf_sizes;
+        auto& s_w_bkg_buf_sizes = persistent.w_bkg_buf_sizes;
+        auto& s_alloc_n = persistent.alloc_n;
 
         if (s_alloc_n < extended_n_gls || s_d_grad_per_gpu.size() < (size_t)num_gpus) {
             // 释放后必须置空 + sizes 归零，否则 resize 不重置已有元素，
@@ -495,8 +503,8 @@ public:
         if (amp_calc && n_free_res > 0 && theta.numel() > 0) {
             ctpwa::ensure_device(primary_dev);
             // 持久化懒分配（n_free_res 固定，避免每次 forward 的 malloc/free）
-            static double* s_d_grad_res = nullptr;
-            static int s_grad_res_sz = 0;
+            auto& s_d_grad_res = persistent.d_grad_res;
+            auto& s_grad_res_sz = persistent.grad_res_sz;
             if (s_grad_res_sz < n_free_res) {
                 if (s_d_grad_res) cudaFree(s_d_grad_res);
                 ctpwa::ensure_device(primary_dev);
