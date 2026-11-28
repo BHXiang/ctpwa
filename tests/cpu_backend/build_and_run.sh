@@ -54,6 +54,15 @@ echo "[build] ${CXX} -> ${OUT}/test_dev_buffer"
 echo "[run] test_dev_buffer"
 "${OUT}/test_dev_buffer"
 
+echo "[build] ${CXX} -> ${OUT}/test_memory_layout"
+"${CXX}" -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I"${ROOT}/include/device" \
+    "${ROOT}/tests/cpu_backend/test_memory_layout.cpp" \
+    -o "${OUT}/test_memory_layout"
+
+echo "[run] test_memory_layout"
+"${OUT}/test_memory_layout"
+
 # ---- 衰变描述类型（P3）：纯 host 单测，不链接 Backend.cpp、不需要 torch ----
 # 用 -x c++ 让 g++ 认 .cu 扩展名（与 setup.py 的 CPU 影子源文件同一手法）。
 echo "[build] ${CXX} -> ${OUT}/test_decay_desc"

@@ -206,6 +206,13 @@ void analysis::initialize(std::string config_file)
             // 此时构造期峰值 = max(此前自由 JP 的保留表 + 当前 JP 表)，而不是全表求和。
             const bool early_sl_release = earlyStaticSLReleaseEnabled();
             const auto& config_res = config_parser_.getResonances();
+            memory_layout_ = ctpwa::MemoryLayout{};
+            memory_layout_.n_amplitudes = n_amplitudes_;
+            memory_layout_.n_polar = n_polar_;
+            memory_layout_.n_particles = static_cast<int>(particles_.size());
+            memory_layout_.amplitude_element_bytes = device_mgr_.amplitudeBytes();
+            memory_layout_.complex_element_bytes = device_mgr_.complexSize();
+            memory_layout_.resident_events = resident_events;
             int n_slcombs_total = 0;
             int n_slcombs_retained = 0;
             for (const auto& chain_info : chains_info_) {
@@ -213,6 +220,8 @@ void analysis::initialize(std::string config_file)
                     "ChainInfo ", chain_info.name, " 的 SL 计数与 JP 组合数不一致");
                 for (size_t ci = 0; ci < chain_info.intermediate_combs.size(); ++ci) {
                     const int nsl = chain_info.slcombs_per_jp[ci];
+                    memory_layout_.slcombs_per_jp.push_back(nsl);
+                    memory_layout_.nsigma_per_jp.push_back(1);  // 现有预检尚未展开 σ；精确分配仍由 AmpGen 检查
                     if (!early_sl_release) {
                         n_slcombs_total += nsl;
                         continue;
@@ -235,9 +244,9 @@ void analysis::initialize(std::string config_file)
                     if (keep_cas) n_slcombs_retained += nsl;
                 }
             }
+            memory_layout_.sl_peak_count = n_slcombs_total;
             auto cap = device_mgr_.checkCapacity(
-                resident_events, n_amplitudes_, n_polar_, n_slcombs_total, particles_.size(),
-                has_bkg, params_.nFreeTheta());
+                memory_layout_, has_bkg, params_.nFreeTheta());
             // 预检后打印设备列表（含每 GPU 预计占用）
             device_mgr_.print();
             if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
