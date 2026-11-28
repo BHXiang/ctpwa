@@ -5,6 +5,8 @@
 // 只是被 getNLL 调用。单独成头之后 Analysis.h 少 ~770 行。
 #pragma once
 
+#include <FitWorkspace.h>
+
 class NLLFunction : public torch::autograd::Function<NLLFunction>
 {
 public:
@@ -131,9 +133,11 @@ public:
         //            phsp_factor 与 d_P_vec 由一次融合扫描直接给出
         //            d_P_vec = Σ_ev,p (w/W)·A·conj(S) ≡ B̄·v̄
         bool free_theta = (amp_calc && n_free_res > 0 && theta.numel() > 0);
+        ctpwa::FitWorkspace workspace;
         ctpwa::ensure_device(primary_dev);
-        ctComplex* d_P_vec;
-        cudaMalloc(&d_P_vec, n_amplitudes_ * sizeof(ctComplex));
+        workspace.d_P_vec.allocate(primary_dev, n_amplitudes_);
+        ctComplex* d_P_vec = workspace.d_P_vec.data();
+        TORCH_CHECK(d_P_vec, "NLL d_P_vec 分配失败");
         double phsp_sum = 0.0;
         // phsp 归一化分母: Σ w（无权重 = 事件数）。与 d_phsp_matrix_ 的
         // 1/W_total 以及梯度 d_P_vec 的 w/W_total 必须用同一个 W_total。
@@ -164,17 +168,17 @@ public:
                                             n_amplitudes_);
             phsp_stream_normalized = true;
             // fixed-θ（n_free_res==0 必成立）: 构造期预建 B̄ → matvec
-            ctPhspReal* d_phsp_r, * d_phsp_i;
-            cudaMalloc(&d_phsp_r, sizeof(ctPhspReal));
-            cudaMalloc(&d_phsp_i, sizeof(ctPhspReal));
+            workspace.d_phsp_r.allocate(primary_dev, 1);
+            workspace.d_phsp_i.allocate(primary_dev, 1);
+            ctPhspReal* d_phsp_r = workspace.d_phsp_r.data();
+            ctPhspReal* d_phsp_i = workspace.d_phsp_i.data();
+            TORCH_CHECK(d_phsp_r && d_phsp_i, "NLL 二次型标量分配失败");
             {
                 torch::Tensor extended_vector_conj = extended_vector.conj();
                 const ctComplex* d_vec_conj = reinterpret_cast<const ctComplex*>(extended_vector_conj.data_ptr());
                 computeQuadraticForm(d_phsp_matrix_, d_vec_conj, d_P_vec,
                     d_phsp_r, d_phsp_i, n_amplitudes_);
             }
-            cudaFree(d_phsp_r);
-            cudaFree(d_phsp_i);
         } else if (free_theta) {
             // free-θ 常驻: phsp_factor 与 d_P_vec 一次融合扫描（免 B̄ 重建）
             //（phsp_factor 语义与 computePhspMeanSum 一致: Σ w|S|²，下面除 W_total）
@@ -237,17 +241,17 @@ public:
             // d_phsp_matrix_ 与 d_P_vec 都在主卡，必须先切回主卡再做二次型；
             // 否则副卡 kernel 会直接读主卡指针（compute-sanitizer 已定位）。
             ctpwa::ensure_device(primary_dev);
-            ctPhspReal* d_phsp_r, * d_phsp_i;
-            cudaMalloc(&d_phsp_r, sizeof(ctPhspReal));
-            cudaMalloc(&d_phsp_i, sizeof(ctPhspReal));
+            workspace.d_phsp_r.allocate(primary_dev, 1);
+            workspace.d_phsp_i.allocate(primary_dev, 1);
+            ctPhspReal* d_phsp_r = workspace.d_phsp_r.data();
+            ctPhspReal* d_phsp_i = workspace.d_phsp_i.data();
+            TORCH_CHECK(d_phsp_r && d_phsp_i, "NLL 二次型标量分配失败");
             {
                 torch::Tensor extended_vector_conj = extended_vector.conj();
                 const ctComplex* d_vec_conj = reinterpret_cast<const ctComplex*>(extended_vector_conj.data_ptr());
                 computeQuadraticForm(d_phsp_matrix_, d_vec_conj, d_P_vec,
                     d_phsp_r, d_phsp_i, n_amplitudes_);
             }
-            cudaFree(d_phsp_r);
-            cudaFree(d_phsp_i);
             // phsp_factor = Σ w f / Σ w：Σ w f 用 double 累加（float32 phsp 矩阵
             // 求和在 50 万事件上有 ~1e-4 相对系统偏差）
             for (int gpu = 0; gpu < num_gpus; ++gpu) {
@@ -670,7 +674,6 @@ public:
                 static_cast<float>(totalDataWeight - bkg_integral_) / static_cast<float>(phsp_factor), 0.0f);
             axpyComplex(d_grad_global, d_P_vec, scale_phsp, extended_n_gls);
         }
-        cudaFree(d_P_vec);
 
         // gauss_constr 罚项梯度 (x-μ)/σ² 累加到 grad_theta
         // （loss_reset 时 grad_theta 已清零，跳过以免注入 NaN）

@@ -46,6 +46,7 @@ echo "[build] ${CXX} -> ${OUT}/test_dev_buffer"
     -DCTPWA_DOUBLE_COMPLEX \
     -I"${ROOT}/include" \
     -I"${ROOT}/include/device" \
+    -I"${ROOT}/include/fit" \
     -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
     "${ROOT}/src/device/Backend.cpp" \
     "${ROOT}/tests/cpu_backend/test_dev_buffer.cpp" \
