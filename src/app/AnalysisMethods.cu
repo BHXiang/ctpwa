@@ -33,6 +33,9 @@ void analysis::release()
 
         // 这些表也按 primary_dev_ 分配，先切到主卡再释放。
         params_.freeCouplingData();
+        // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
+        // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
+        NLLFunction::releaseWorkspace();
         // 释放各 ResBlock、d_dF/static/JIT、slot 及 cas_list_ 的持久化资源。
         // AmpCalc::release 内部会保存并恢复 current device。
         amp_calc_.release();
