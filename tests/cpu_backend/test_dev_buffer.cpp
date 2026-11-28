@@ -1,5 +1,6 @@
 #include <DevBuffer.h>
 #include <MultiGpuStorage.h>
+#include <FitWorkspace.h>
 
 #include <cassert>
 #include <cstddef>
@@ -58,6 +59,16 @@ int main() {
     moved.clear();
     assert(moved.empty());
     assert(moved.data().empty());
+
+    ctpwa::FitWorkspace fw;
+    fw.d_P_vec.allocate(0, 4);
+    fw.d_phsp_r.allocate(0, 1);
+    fw.d_phsp_i.allocate(0, 1);
+    assert(fw.d_P_vec.bytes() == 4 * sizeof(ctComplex));
+    assert(fw.d_phsp_r.bytes() == sizeof(ctPhspReal));
+    assert(fw.d_phsp_i.bytes() == sizeof(ctPhspReal));
+    fw.clear();
+    assert(!fw.d_P_vec && !fw.d_phsp_r && !fw.d_phsp_i);
 
     return 0;
 }
