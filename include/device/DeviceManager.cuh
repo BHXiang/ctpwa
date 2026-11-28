@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <MemoryLayout.h>
 #include <string>
 #include <vector>
 #include <utility>
@@ -123,6 +124,10 @@ public:
                          int n_polar, int n_slcombs, int n_particles,
                          bool has_bkg, int n_theta = 0) const;
 
+    // 新入口：布局由 MemoryLayout 统一提供；旧签名保留用于兼容与对照。
+    MemEstimate estimate(const ctpwa::MemoryLayout& layout, int gpu,
+                         bool has_bkg, int n_theta = 0) const;
+
     enum class CapacityStatus { OK = 0, WARN = 1, FAIL = 2 };
 
     struct CapacityResult {
@@ -143,6 +148,9 @@ public:
                                   int n_amplitudes, int n_polar, int n_slcombs,
                                   int n_particles, bool has_bkg, int n_theta = 0,
                                   double warn_fraction = 0.8) const;
+
+    CapacityResult checkCapacity(const ctpwa::MemoryLayout& layout, bool has_bkg,
+                                  int n_theta = 0, double warn_fraction = 0.8) const;
 
 private:
     std::vector<DeviceInfo> devices_;

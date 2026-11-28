@@ -50,6 +50,7 @@
 #include <BackendHelpers.h>   // ctpwa_dev / ctpwa_is_cuda_like / makeScopeExit / CUDA_CHECK
 #include <DevBuffer.h>        // phsp Gram 矩阵的设备所有权
 #include <MultiGpuStorage.h>  // 每卡一份的振幅表及裸指针视图
+#include <MemoryLayout.h>     // 事件分布与 A/SL 显存布局
 
 #include <unordered_set>
 #include <vector>
@@ -1200,6 +1201,7 @@ private:
 
     // 设备管理（GPU 枚举、内存预检；预留 CPU/双精度扩展）
     DeviceManager device_mgr_;
+    ctpwa::MemoryLayout memory_layout_;
 
     // 事件数量、振幅偏移等信息
     int n_gpus_ = 0;
