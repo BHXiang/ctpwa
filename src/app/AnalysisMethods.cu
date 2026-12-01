@@ -35,7 +35,8 @@ void analysis::release()
         params_.freeCouplingData();
         // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
         // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
-        NLLFunction::releaseWorkspace();
+        NLLFunction::releaseWorkspace();   // 兼容路径（未传 workspace 的一次性调用）
+        if (nll_ws_) { nll_ws_->release(); nll_ws_.reset(); }
         // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
         hess_ws_.reset();
         out_ws_.clear();
@@ -208,7 +209,8 @@ torch::Tensor analysis::getNLL(torch::Tensor params)
 
         return NLLFunction::apply(params, &params_, d_all_amplitudes_.data(), &amp_calc_,
             d_phsp_matrix_.data(), d_phsp_matrix_double_.data(), events_, events_offsets_, amp_offsets_,
-            data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, n_amplitudes_, n_polar_);
+            data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, n_amplitudes_, n_polar_,
+            &nllWorkspace());
     
 }
 
