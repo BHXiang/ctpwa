@@ -34,11 +34,18 @@ struct FitResult {
     // 这样 output/ 完全不需要设备动量或 analysis 状态。
     struct FitPlot {
         std::string name;              // 目录名（= PlotConfig.name）
-        int nbins = 0;
-        double lo = 0.0, hi = 0.0;
+        bool is2d = false;
+        int nbins = 0, nbins_y = 0;    // is2d 时才有 nbins_y
+        double lo = 0.0, hi = 0.0;     // x 轴
+        double lo_y = 0.0, hi_y = 0.0; // y 轴（is2d）
+        // 1D: 长度 nbins；2D: 长度 nbins_x×nbins_y，行主序（y 变化最快）
         std::vector<double> data;      // hdata
         std::vector<double> bkg;       // hbkg
         std::vector<double> fit;       // hfit（已含 normFactor）
+        std::size_t nCells() const
+        {
+            return is2d ? (std::size_t)nbins * (std::size_t)nbins_y : (std::size_t)nbins;
+        }
         std::vector<std::string> partial_names;               // 分波名（sanitize 后）
         std::vector<std::vector<double>> partials;            // [p][bin]，已 Scale
     };

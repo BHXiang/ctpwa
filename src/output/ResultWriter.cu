@@ -395,103 +395,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         }
 
         auto plotconfig = config_parser_.getPlotConfigs();
-        std::vector<MassHistConfig> masshist;
-        std::vector<AngleHistConfig> anglehist;
-        std::vector<DalitzHistConfig> dalitzhist;
-        int mass_hist_count = 0;
-        int angle_hist_count = 0;
-        int dalitz_hist_count = 0;
-        for (const auto& histConfig : plotconfig)
-        {
-            // 输出histConfig内容以进行调试
-            // std::cout << "PlotConfig type: " << histConfig.type << std::endl;
-            if (histConfig.type == "mass")
-            {
-                std::vector<std::string> particles = histConfig.particles[0];
-                int bins = histConfig.bins[0];
-                std::vector<double> range = histConfig.ranges[0];
-                std::vector<std::string> display = histConfig.display;
-
-                std::string hist_name =
-                    "mass" + std::to_string(mass_hist_count++);
-                for (const auto& p : particles)
-                {
-                    hist_name += "_" + p;
-                }
-                std::cout << "Creating mass histogram: " << hist_name << std::endl;
-                masshist.emplace_back(hist_name, "", particles, bins, range, display);
-            }
-            else if (histConfig.type == "cosbeta")
-            {
-                // 处理角度直方图配置
-                std::vector<std::vector<std::string>> particles = histConfig.particles;
-                int bins = histConfig.bins[0];
-                std::vector<double> range = histConfig.ranges[0];
-                std::vector<std::string> display = histConfig.display;
-                std::string hist_name = "cosbeta" + std::to_string(angle_hist_count++);
-                for (const auto& pvec : particles)
-                {
-                    hist_name += "_";
-                    for (const auto& p : pvec)
-                    {
-                        hist_name += p;
-                    }
-                }
-                std::cout << "Creating angle histogram: " << hist_name << std::endl;
-                anglehist.emplace_back(hist_name, "", particles, bins, range, display);
-            }
-            else if (histConfig.type == "dalitz")
-            {
-                std::vector<std::vector<std::string>> particles = histConfig.particles;
-                std::vector<int> bins = histConfig.bins;
-                std::vector<std::vector<double>> ranges = histConfig.ranges;
-                std::vector<std::string> display = histConfig.display;
-                std::string hist_name = "dalitz" + std::to_string(dalitz_hist_count++);
-                for (const auto& pvec : particles)
-                {
-                    hist_name += "_";
-                    for (const auto& p : pvec)
-                    {
-                        hist_name += p;
-                    }
-                }
-                std::cout << "Creating dalitz histogram: " << hist_name << std::endl;
-                dalitzhist.emplace_back(hist_name, "", particles, bins, ranges, display);
-            }
-        }
-
-        for (const auto& histConfig : masshist)
-        {
-            TDirectory* histDir = rootFile->mkdir(histConfig.name.c_str());
-            histDir->cd();
-
-            TObjString xlabel_obj(histConfig.tex[0].c_str());
-            TObjString ylabel_obj(histConfig.tex[1].c_str());
-            xlabel_obj.Write("xlabel", TObject::kOverwrite);
-            ylabel_obj.Write("ylabel", TObject::kOverwrite);
-        }
-
-        for (const auto& histConfig : anglehist)
-        {
-            TDirectory* histDir = rootFile->mkdir(histConfig.name.c_str());
-            histDir->cd();
-
-            TObjString xlabel_obj(histConfig.tex[0].c_str());
-            TObjString ylabel_obj(histConfig.tex[1].c_str());
-            xlabel_obj.Write("xlabel", TObject::kOverwrite);
-            ylabel_obj.Write("ylabel", TObject::kOverwrite);
-        }
-
-        for (const auto& histConfig : dalitzhist)
-        {
-            TDirectory* histDir = rootFile->mkdir(histConfig.name.c_str());
-            histDir->cd();
-
-            TObjString xlabel_obj(histConfig.tex[0].c_str());
-            TObjString ylabel_obj(histConfig.tex[1].c_str());
-            xlabel_obj.Write("xlabel", TObject::kOverwrite);
-            ylabel_obj.Write("ylabel", TObject::kOverwrite);
-        }
 
         // 四动量index
         std::map<std::string, int> particleToIndex;
@@ -508,521 +411,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         auto data_weights_for_gpu = [this](size_t gpu) -> double* {
             return gpu < data_weights_.size() ? data_weights_[gpu] : nullptr;
         };
-        if (N_data > 0)
-        {
-            std::vector<TH1F*> masshist_data;
-            for (const auto& histConfig : masshist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_data").c_str(), histConfig.title.c_str(), histConfig.bins, histConfig.range[0], histConfig.range[1]);
-                masshist_data.emplace_back(hist);
-            }
-
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_hists[i];
-                for (const auto& histConfig : masshist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(), histConfig.title.c_str(), histConfig.bins, histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateMassHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, masshist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < masshist.size(); ++j)
-                {
-                    masshist_data[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < masshist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(masshist[i].name.c_str());
-                histDir->cd();
-                masshist_data[i]->Write("hdata", TObject::kOverwrite);
-                delete masshist_data[i];
-            }
-
-            std::vector<TH1F*> anglehist_data;
-            for (const auto& histConfig : anglehist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_data").c_str(), histConfig.title.c_str(), histConfig.bins, histConfig.range[0], histConfig.range[1]);
-                anglehist_data.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_angle_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_angle_hists[i];
-                for (const auto& histConfig : anglehist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(), histConfig.title.c_str(), histConfig.bins, histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateAngleHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, anglehist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < anglehist.size(); ++j)
-                {
-                    anglehist_data[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < anglehist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(anglehist[i].name.c_str());
-                histDir->cd();
-                anglehist_data[i]->Write("hdata", TObject::kOverwrite);
-                delete anglehist_data[i];
-            }
-
-            std::vector<TH2F*> dalitzhist_data;
-            for (const auto& histConfig : dalitzhist)
-            {
-                TH2F* hist = new TH2F((histConfig.name + "_data").c_str(), histConfig.title.c_str(),
-                    histConfig.bins[0], histConfig.range[0][0], histConfig.range[0][1],
-                    histConfig.bins[1], histConfig.range[1][0], histConfig.range[1][1]);
-                dalitzhist_data.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH2F*>> temp_dalitz_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH2F*>& temp = temp_dalitz_hists[i];
-                for (const auto& histConfig : dalitzhist)
-                {
-                    TH2F* hist = new TH2F((histConfig.name + "_temp").c_str(), histConfig.title.c_str(),
-                        histConfig.bins[0], histConfig.range[0][0], histConfig.range[0][1],
-                        histConfig.bins[1], histConfig.range[1][0], histConfig.range[1][1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateDalitzHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, dalitzhist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < dalitzhist.size(); ++j)
-                {
-                    dalitzhist_data[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < dalitzhist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(dalitzhist[i].name.c_str());
-                histDir->cd();
-                dalitzhist_data[i]->Write("hdata", TObject::kOverwrite);
-                delete dalitzhist_data[i];
-            }
-
-            // if (device_momenta != nullptr)
-            // cudaFree(device_momenta); // device_momenta not allocated
-        }
-
-        // 计算并保存拟合结果直方图
-        if (N_phsp > 0)
-        {
-            std::vector<TH1F*> masshist_fit;
-            for (const auto& histConfig : masshist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_fit").c_str(),
-                    histConfig.title.c_str(), histConfig.bins,
-                    histConfig.range[0], histConfig.range[1]);
-                masshist_fit.emplace_back(hist);
-            }
-
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_mass_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_mass_hists[i];
-                for (const auto& histConfig : masshist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图（phsp偏移量为0）
-                CalculateMassHist(device_momenta_list[i], particleToIndex, masshist,
-                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < masshist.size(); ++j)
-                {
-                    masshist_fit[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < masshist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(masshist[i].name.c_str());
-                histDir->cd();
-
-                TH1F* hist = masshist_fit[i];
-                hist->Scale(normFactor);
-                hist->Write("hfit", TObject::kOverwrite);
-                delete masshist_fit[i];
-            }
-
-            std::vector<TH1F*> anglehist_fit;
-            for (const auto& histConfig : anglehist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_fit").c_str(),
-                    histConfig.title.c_str(), histConfig.bins,
-                    histConfig.range[0], histConfig.range[1]);
-                anglehist_fit.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_angle_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_angle_hists[i];
-                for (const auto& histConfig : anglehist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateAngleHist(device_momenta_list[i], particleToIndex, anglehist,
-                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < anglehist.size(); ++j)
-                {
-                    anglehist_fit[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < anglehist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(anglehist[i].name.c_str());
-                histDir->cd();
-                TH1F* hist = anglehist_fit[i];
-                hist->Scale(normFactor);
-                hist->Write("hfit", TObject::kOverwrite);
-                delete anglehist_fit[i];
-            }
-
-            std::vector<TH2F*> dalitzhist_fit;
-            for (const auto& histConfig : dalitzhist)
-            {
-                TH2F* hist = new TH2F((histConfig.name + "_fit").c_str(), histConfig.title.c_str(),
-                    histConfig.bins[0], histConfig.range[0][0],
-                    histConfig.range[0][1], histConfig.bins[1],
-                    histConfig.range[1][0], histConfig.range[1][1]);
-                dalitzhist_fit.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH2F*>> temp_dalitz_hists(device_momenta_list.size());
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH2F*>& temp = temp_dalitz_hists[i];
-                for (const auto& histConfig : dalitzhist)
-                {
-                    TH2F* hist = new TH2F((histConfig.name + "_temp").c_str(), histConfig.title.c_str(),
-                        histConfig.bins[0], histConfig.range[0][0],
-                        histConfig.range[0][1], histConfig.bins[1],
-                        histConfig.range[1][0], histConfig.range[1][1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateDalitzHist(device_momenta_list[i], particleToIndex, dalitzhist,
-                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < dalitzhist.size(); ++j)
-                {
-                    dalitzhist_fit[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-            }
-            for (size_t i = 0; i < dalitzhist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(dalitzhist[i].name.c_str());
-                histDir->cd();
-                TH2F* hist = dalitzhist_fit[i];
-                hist->Scale(normFactor);
-                hist->Write("hfit", TObject::kOverwrite);
-                delete dalitzhist_fit[i];
-            }
-        }
-
-        // if (N_bkg > 0 && !bkg_weights_.empty() && bkg_weights_[0] != nullptr)
-        if (N_bkg > 0)
-        {
-            std::vector<TH1F*> masshist_bkg;
-            for (const auto& histConfig : masshist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_bkg").c_str(),
-                    histConfig.title.c_str(), histConfig.bins,
-                    histConfig.range[0], histConfig.range[1]);
-                masshist_bkg.emplace_back(hist);
-            }
-
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_mass_hists(device_momenta_list.size());
-            // 计算权重偏移量
-            int bkg_weight_offset = 0;
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                if (event_layout_.events[i][2] == 0) continue;  // 该GPU无bkg事件
-
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_mass_hists[i];
-                for (const auto& histConfig : masshist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                CalculateMassHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
-                    particleToIndex, masshist,
-                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < masshist.size(); ++j)
-                {
-                    masshist_bkg[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-
-                // 更新权重偏移量
-                bkg_weight_offset += event_layout_.events[i][2];
-            }
-            for (size_t i = 0; i < masshist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(masshist[i].name.c_str());
-                histDir->cd();
-                masshist_bkg[i]->Write("hbkg", TObject::kOverwrite);
-                delete masshist_bkg[i];
-            }
-
-            std::vector<TH1F*> anglehist_bkg;
-            for (const auto& histConfig : anglehist)
-            {
-                TH1F* hist = new TH1F((histConfig.name + "_bkg").c_str(),
-                    histConfig.title.c_str(), histConfig.bins,
-                    histConfig.range[0], histConfig.range[1]);
-                anglehist_bkg.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH1F*>> temp_angle_hists(device_momenta_list.size());
-            bkg_weight_offset = 0;
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                if (event_layout_.events[i][2] == 0) continue;
-
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH1F*>& temp = temp_angle_hists[i];
-                for (const auto& histConfig : anglehist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                CalculateAngleHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
-                    particleToIndex, anglehist,
-                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < anglehist.size(); ++j)
-                {
-                    anglehist_bkg[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-
-                bkg_weight_offset += event_layout_.events[i][2];
-            }
-            for (size_t i = 0; i < anglehist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(anglehist[i].name.c_str());
-                histDir->cd();
-                anglehist_bkg[i]->Write("hbkg", TObject::kOverwrite);
-                delete anglehist_bkg[i];
-            }
-
-            std::vector<TH2F*> dalitzhist_bkg;
-            for (const auto& histConfig : dalitzhist)
-            {
-                TH2F* hist = new TH2F((histConfig.name + "_bkg").c_str(), histConfig.title.c_str(),
-                    histConfig.bins[0], histConfig.range[0][0],
-                    histConfig.range[0][1], histConfig.bins[1],
-                    histConfig.range[1][0], histConfig.range[1][1]);
-                dalitzhist_bkg.emplace_back(hist);
-            }
-            // 临时直方图向量，用于每个GPU
-            std::vector<std::vector<TH2F*>> temp_dalitz_hists(device_momenta_list.size());
-            bkg_weight_offset = 0;
-            for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            {
-                if (event_layout_.events[i][2] == 0) continue;
-
-                ctpwa::ensure_device(i);
-                // 为当前GPU创建临时直方图
-                std::vector<TH2F*>& temp = temp_dalitz_hists[i];
-                for (const auto& histConfig : dalitzhist)
-                {
-                    TH2F* hist = new TH2F((histConfig.name + "_temp").c_str(), histConfig.title.c_str(),
-                        histConfig.bins[0], histConfig.range[0][0],
-                        histConfig.range[0][1], histConfig.bins[1],
-                        histConfig.range[1][0], histConfig.range[1][1]);
-                    temp.emplace_back(hist);
-                }
-                // 计算当前GPU的直方图
-                // double* bkg_weight_ptr = nullptr;//bkg_weights_[i] + bkg_weight_offset;
-                CalculateDalitzHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
-                    particleToIndex, dalitzhist,
-                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
-                // 累加到总直方图
-                for (size_t j = 0; j < dalitzhist.size(); ++j)
-                {
-                    dalitzhist_bkg[j]->Add(temp[j]);
-                }
-                // 清理临时直方图
-                for (auto* hist : temp) delete hist;
-
-                bkg_weight_offset += event_layout_.events[i][2];
-            }
-            for (size_t i = 0; i < dalitzhist.size(); ++i)
-            {
-                TDirectory* histDir = rootFile->GetDirectory(dalitzhist[i].name.c_str());
-                histDir->cd();
-                dalitzhist_bkg[i]->Write("hbkg", TObject::kOverwrite);
-                delete dalitzhist_bkg[i];
-            }
-        }
-
-        // 计算并保存部分波直方图（多GPU版本）
-        if (N_phsp > 0)
-        {
-            int npartials = amplitudes_.nSLvectors.size();
-            for (int partial_idx = 0; partial_idx < npartials; ++partial_idx)
-            {
-                // 为当前部分波创建质量直方图
-                std::vector<TH1F*> masshist_partial;
-                for (const auto& histConfig : masshist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_partial").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    masshist_partial.push_back(hist);
-                }
-
-                // 临时直方图向量，用于每个GPU
-                std::vector<std::vector<TH1F*>> temp_mass_hists(device_momenta_list.size());
-                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu)
-                {
-                    if (event_layout_.events[gpu][0] == 0) continue;  // 该GPU无phsp事件
-
-                    ctpwa::ensure_device(gpu);
-                    // 为当前GPU创建临时直方图
-                    std::vector<TH1F*>& temp = temp_mass_hists[gpu];
-                    for (const auto& histConfig : masshist)
-                    {
-                        TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                            histConfig.title.c_str(), histConfig.bins,
-                            histConfig.range[0], histConfig.range[1]);
-                        temp.emplace_back(hist);
-                    }
-                    // 计算当前GPU的部分波直方图
-                    // 权重指针：d_partial_result_vec[gpu][partial_idx * event_layout_.events[gpu][0]]
-                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * event_layout_.events[gpu][0];
-                    CalculateMassHist(device_momenta_list[gpu], particleToIndex, masshist,
-                        partial_weight_ptr, temp, event_layout_.events[gpu][0], n_particles);
-                    // 累加到总直方图
-                    for (size_t j = 0; j < masshist.size(); ++j)
-                    {
-                        masshist_partial[j]->Add(temp[j]);
-                    }
-                    // 清理临时直方图
-                    for (auto* hist : temp) delete hist;
-                }
-
-                for (size_t j = 0; j < masshist_partial.size(); ++j)
-                {
-                    TDirectory* histDir = rootFile->GetDirectory(masshist[j].name.c_str());
-                    histDir->cd();
-
-                    std::string partial_dir_name = "h_" + sanitizeROOTName (resonance_names_[partial_idx]);
-
-                    TH1F* hist = masshist_partial[j];
-                    hist->Scale(normFactor);
-                    hist->Write(partial_dir_name.c_str(), TObject::kOverwrite);
-                    delete hist;
-                }
-
-                // 角度直方图
-                std::vector<TH1F*> anglehist_partial;
-                for (const auto& histConfig : anglehist)
-                {
-                    TH1F* hist = new TH1F((histConfig.name + "_partial").c_str(),
-                        histConfig.title.c_str(), histConfig.bins,
-                        histConfig.range[0], histConfig.range[1]);
-                    anglehist_partial.push_back(hist);
-                }
-
-                // 临时直方图向量，用于每个GPU
-                std::vector<std::vector<TH1F*>> temp_angle_hists(device_momenta_list.size());
-                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu)
-                {
-                    if (event_layout_.events[gpu][0] == 0) continue;
-
-                    ctpwa::ensure_device(gpu);
-                    std::vector<TH1F*>& temp = temp_angle_hists[gpu];
-                    for (const auto& histConfig : anglehist)
-                    {
-                        TH1F* hist = new TH1F((histConfig.name + "_temp").c_str(),
-                            histConfig.title.c_str(), histConfig.bins,
-                            histConfig.range[0], histConfig.range[1]);
-                        temp.emplace_back(hist);
-                    }
-                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * event_layout_.events[gpu][0];
-                    CalculateAngleHist(device_momenta_list[gpu], particleToIndex, anglehist,
-                        partial_weight_ptr, temp, event_layout_.events[gpu][0], n_particles);
-                    for (size_t j = 0; j < anglehist.size(); ++j)
-                    {
-                        anglehist_partial[j]->Add(temp[j]);
-                    }
-                    for (auto* hist : temp) delete hist;
-                }
-
-                for (size_t j = 0; j < anglehist_partial.size(); ++j)
-                {
-                    TDirectory* histDir = rootFile->GetDirectory(anglehist[j].name.c_str());
-                    histDir->cd();
-
-                    std::string partial_dir_name = "h_" + sanitizeROOTName(resonance_names_[partial_idx]);
-
-                    TH1F* hist = anglehist_partial[j];
-                    hist->Scale(normFactor);
-                    hist->Write(partial_dir_name.c_str(), TObject::kOverwrite);
-                    delete anglehist_partial[j];
-                }
-            }
-        }
-
         // =====================================================================
         // 统一观测直方图 (Plot 序列 form, type=="obs"): 1d/2d 自动区分
         //   数据 hdata: data_weights_（无权重时按 1）;  模型 hfit: phsp 权重
@@ -1040,19 +428,32 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             for (size_t j = 0; j < obshists.size(); ++j) {
                 auto& fp = fit_result.plots[j];
                 fp.name = obshists[j].name;
-                if (obshists[j].obs.size() != 1) continue;   // 2D 走老路径
+                fp.is2d = (obshists[j].obs.size() == 2);
                 fp.nbins = obshists[j].bins[0];
                 fp.lo = obshists[j].ranges[0][0];
                 fp.hi = obshists[j].ranges[0][1];
-                fp.data.assign((size_t)fp.nbins, 0.0);
-                fp.bkg.assign((size_t)fp.nbins, 0.0);
-                fp.fit.assign((size_t)fp.nbins, 0.0);
+                if (fp.is2d) {
+                    fp.nbins_y = obshists[j].bins[1];
+                    fp.lo_y = obshists[j].ranges[1][0];
+                    fp.hi_y = obshists[j].ranges[1][1];
+                }
+                const size_t ncell = fp.nCells();
+                fp.data.assign(ncell, 0.0);
+                fp.bkg.assign(ncell, 0.0);
+                fp.fit.assign(ncell, 0.0);
             }
-            // 从临时 TH1F 把 bin 内容累加进向量（计算仍走原设备路径）
+            // 从临时 TH1F/TH2F 把 bin 内容累加进向量（计算仍走原设备路径）
             auto acc1d = [](std::vector<double>& dst, TH1F* src) {
                 if (!src) return;
                 for (int b = 0; b < (int)dst.size(); ++b)
                     dst[(size_t)b] += src->GetBinContent(b + 1);
+            };
+            auto acc2d = [](std::vector<double>& dst, TH2F* src, int nb_y) {
+                if (!src) return;
+                const int nb_x = nb_y > 0 ? (int)(dst.size() / (size_t)nb_y) : 0;
+                for (int bx = 0; bx < nb_x; ++bx)
+                    for (int by = 0; by < nb_y; ++by)
+                        dst[(size_t)bx * (size_t)nb_y + (size_t)by] += src->GetBinContent(bx + 1, by + 1);
             };
             if (!obshists.empty()) {
                 // 防御: 过滤 bins/ranges 维度不足的项(正常解析不会发生; 兜底手写/旧 .so)
@@ -1125,15 +526,17 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         if (obs1d_data[j] && obs1d_data[j] != nullptr && obshists[j].obs.size() == 1) {
                             // 1D 已改走 bin 数组；这里保留仅为兼容 2D 分支的累加器
                         }
-                        if (obs2d_data[j]) obs2d_data[j]->Add(t2[j]);
+                        if (fit_result.plots[j].is2d && t2[j])
+                            acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
+                        else if (obs2d_data[j]) obs2d_data[j]->Add(t2[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
                     if (fit_result.plots[j].nbins > 0) {
-                        // 1D：writer 只吃 bin 数组
-                        root_writer.writePlot1DData(fit_result.plots[j]);
+                        // 1D/2D：writer 只吃 bin 数组
+                        root_writer.writePlotData(fit_result.plots[j]);
                         continue;
                     }
                     TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
@@ -1182,14 +585,16 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         for (size_t j = 0; j < obshists.size(); ++j) {
                             if (fit_result.plots[j].nbins > 0)
                                 acc1d(fit_result.plots[j].bkg, t1[j]);
-                            if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
+                            if (fit_result.plots[j].is2d && t2[j])
+                                acc2d(fit_result.plots[j].bkg, t2[j], fit_result.plots[j].nbins_y);
+                            else if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
                         }
                         for (auto* h : t1) if (h) delete h;
                         for (auto* h : t2) if (h) delete h;
                     }
                     for (size_t j = 0; j < obshists.size(); ++j) {
                         if (fit_result.plots[j].nbins > 0) {
-                            root_writer.writePlot1DBkg(fit_result.plots[j]);
+                            root_writer.writePlotBkg(fit_result.plots[j]);
                             continue;
                         }
                         TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
@@ -1237,16 +642,18 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     for (size_t j = 0; j < obshists.size(); ++j) {
                         if (fit_result.plots[j].nbins > 0)
                             acc1d(fit_result.plots[j].fit, t1[j]);
-                        if (obs2d_fit[j]) obs2d_fit[j]->Add(t2[j]);
+                        if (fit_result.plots[j].is2d && t2[j])
+                            acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
+                        else if (obs2d_fit[j]) obs2d_fit[j]->Add(t2[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
                     if (fit_result.plots[j].nbins > 0) {
-                        // 1D：先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
+                        // 1D/2D：先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
                         for (double& v : fit_result.plots[j].fit) v *= normFactor;
-                        root_writer.writePlot1DFit(fit_result.plots[j]);
+                        root_writer.writePlotFit(fit_result.plots[j]);
                         if (obs1d_fit[j]) { delete obs1d_fit[j]; obs1d_fit[j] = nullptr; }
                         continue;
                     }
