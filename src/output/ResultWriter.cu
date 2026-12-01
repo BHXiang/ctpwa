@@ -1032,6 +1032,28 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             std::vector<PlotConfig> obshists;
             for (const auto& pc : plotconfig)
                 if (pc.type == "obs") obshists.push_back(pc);
+
+            // 阶段 4.4b：1D 观测直方图改成"计算侧填 bin 数组，writer 建 TH1F"。
+            // 2D 暂留原路径（下一轮再改）。
+            fit_result.plots.clear();
+            fit_result.plots.resize(obshists.size());
+            for (size_t j = 0; j < obshists.size(); ++j) {
+                auto& fp = fit_result.plots[j];
+                fp.name = obshists[j].name;
+                if (obshists[j].obs.size() != 1) continue;   // 2D 走老路径
+                fp.nbins = obshists[j].bins[0];
+                fp.lo = obshists[j].ranges[0][0];
+                fp.hi = obshists[j].ranges[0][1];
+                fp.data.assign((size_t)fp.nbins, 0.0);
+                fp.bkg.assign((size_t)fp.nbins, 0.0);
+                fp.fit.assign((size_t)fp.nbins, 0.0);
+            }
+            // 从临时 TH1F 把 bin 内容累加进向量（计算仍走原设备路径）
+            auto acc1d = [](std::vector<double>& dst, TH1F* src) {
+                if (!src) return;
+                for (int b = 0; b < (int)dst.size(); ++b)
+                    dst[(size_t)b] += src->GetBinContent(b + 1);
+            };
             if (!obshists.empty()) {
                 // 防御: 过滤 bins/ranges 维度不足的项(正常解析不会发生; 兜底手写/旧 .so)
                 std::vector<PlotConfig> valid;
@@ -1098,22 +1120,29 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
                         event_layout_.events[gpu][1], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (obs1d_data[j]) obs1d_data[j]->Add(t1[j]);
+                        if (fit_result.plots[j].nbins > 0)
+                            acc1d(fit_result.plots[j].data, t1[j]);
+                        if (obs1d_data[j] && obs1d_data[j] != nullptr && obshists[j].obs.size() == 1) {
+                            // 1D 已改走 bin 数组；这里保留仅为兼容 2D 分支的累加器
+                        }
                         if (obs2d_data[j]) obs2d_data[j]->Add(t2[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
+                    if (fit_result.plots[j].nbins > 0) {
+                        // 1D：writer 只吃 bin 数组
+                        root_writer.writePlot1DData(fit_result.plots[j]);
+                        continue;
+                    }
                     TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
                     dir->cd();
-                    if (obs1d_data[j]) {
-                        obs1d_data[j]->Write("hdata", TObject::kOverwrite);
-                        delete obs1d_data[j];
-                    }
+                    if (obs1d_data[j]) { delete obs1d_data[j]; obs1d_data[j] = nullptr; }
                     if (obs2d_data[j]) {
                         obs2d_data[j]->Write("hdata", TObject::kOverwrite);
                         delete obs2d_data[j];
+                        obs2d_data[j] = nullptr;
                     }
                 }
 
@@ -1151,22 +1180,25 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             particleToIndex, obshists, bkg_weights_[gpu], t1, t2,
                             event_layout_.events[gpu][2], n_particles, motherIdx);
                         for (size_t j = 0; j < obshists.size(); ++j) {
-                            if (obs1d_bkg[j]) obs1d_bkg[j]->Add(t1[j]);
+                            if (fit_result.plots[j].nbins > 0)
+                                acc1d(fit_result.plots[j].bkg, t1[j]);
                             if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
                         }
                         for (auto* h : t1) if (h) delete h;
                         for (auto* h : t2) if (h) delete h;
                     }
                     for (size_t j = 0; j < obshists.size(); ++j) {
+                        if (fit_result.plots[j].nbins > 0) {
+                            root_writer.writePlot1DBkg(fit_result.plots[j]);
+                            continue;
+                        }
                         TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
                         dir->cd();
-                        if (obs1d_bkg[j]) {
-                            obs1d_bkg[j]->Write("hbkg", TObject::kOverwrite);
-                            delete obs1d_bkg[j];
-                        }
+                        if (obs1d_bkg[j]) { delete obs1d_bkg[j]; obs1d_bkg[j] = nullptr; }
                         if (obs2d_bkg[j]) {
                             obs2d_bkg[j]->Write("hbkg", TObject::kOverwrite);
                             delete obs2d_bkg[j];
+                            obs2d_bkg[j] = nullptr;
                         }
                     }
                 }
@@ -1203,24 +1235,28 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         obshists, d_final_result_vec[gpu], t1, t2,
                         event_layout_.events[gpu][0], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (obs1d_fit[j]) obs1d_fit[j]->Add(t1[j]);
+                        if (fit_result.plots[j].nbins > 0)
+                            acc1d(fit_result.plots[j].fit, t1[j]);
                         if (obs2d_fit[j]) obs2d_fit[j]->Add(t2[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
+                    if (fit_result.plots[j].nbins > 0) {
+                        // 1D：先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
+                        for (double& v : fit_result.plots[j].fit) v *= normFactor;
+                        root_writer.writePlot1DFit(fit_result.plots[j]);
+                        if (obs1d_fit[j]) { delete obs1d_fit[j]; obs1d_fit[j] = nullptr; }
+                        continue;
+                    }
                     TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
                     dir->cd();
-                    if (obs1d_fit[j]) {
-                        obs1d_fit[j]->Scale(normFactor);
-                        obs1d_fit[j]->Write("hfit", TObject::kOverwrite);
-                        delete obs1d_fit[j];
-                    }
                     if (obs2d_fit[j]) {
                         obs2d_fit[j]->Scale(normFactor);
                         obs2d_fit[j]->Write("hfit", TObject::kOverwrite);
                         delete obs2d_fit[j];
+                        obs2d_fit[j] = nullptr;
                     }
                 }
 
