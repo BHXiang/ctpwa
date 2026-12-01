@@ -83,6 +83,7 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 
 | `9cfeede` | 写出分块缓冲 → `OutputWorkspace`；窗口按空闲显存定 | ✅ | — | — | ✅（GPU write_result 20 passed） |
 | `a6ec199` | 窗口算术 host 单测 + 修 test_dev_buffer | ✅ | — | — | — |
+| `dd6d306` | `HessianWorkspace` 提升为 analysis 成员（复用 + 隔离） | ✅ | ×1.02/1.13 | 0.91/0.80/**0.91** | ✅ |
 
 `d4f7270` 在 GPU 上 NLL 从 4.03 → **1.7~2.3 ms**（多次重复 1.69/1.76/2.29）。
 原因不是"加了缓存"，而是**原来那套 `w_buf_sizes` / `alloc_sz` 判断在某些路径上与
@@ -177,3 +178,18 @@ conjugate_broadcast_ / var_equal_ghosts_ / float_amps_ / float_out_`）、启动
 4. 之后才是 UH 的模块搬迁，或按需做 vv 矩阵化
 
 先把优化做在"该在的位置"上，再搬，避免同一段 607 行代码改两遍。
+
+## 7. 阶段 3 的所有权判据（小结）
+
+每一处"裸指针 → 所有权对象"都按同一条判据做：
+
+1. **谁分配、谁释放**：`DevBuffer` 记住分配时的设备，析构在**同一张卡**上释放，
+   不再依赖"调用方先把 current device 切回去"。
+2. **复用判据用 `size()`，不用旁边的大小变量**。实测 `d4f7270` 之所以让 GPU NLL
+   从 4.03 → 1.7 ms，就是因为原来的 `w_buf_sizes` / `alloc_sz` 与实际缓冲不同步，
+   导致每轮 forward 重新 `cudaMalloc`。**"大小变量与指针分离"本身是 bug 温床**。
+3. **作用域即生命周期**：调用内的临时缓冲（`HessianWorkspace` 的 vv/θ 段）随调用结束
+   释放；跨调用要复用的（NLL 持久缓冲、Hessian 复用缓冲）挂在 `analysis` 上，
+   `release()` 统一回收 → 多 analysis 交替调用互不影响。
+4. **窗口类缓冲按空闲显存定尺寸并可通过 `CTPWA_PROF` 诊断**（`writeResultWindowEvents`）。
+5. **异常安全**：任何提前 return / 抛异常都不再漏缓冲（原来靠"在后面某处 free"）。
