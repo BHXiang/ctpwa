@@ -61,4 +61,16 @@ std::vector<double*> absentWeights(std::size_t n_gpus)
     return std::vector<double*>(n_gpus, nullptr);
 }
 
+std::vector<int> residentEventsPerGpu(const std::vector<std::vector<int>>& events,
+                                      bool phsp_streamed)
+{
+    std::vector<int> out(events.size(), 0);
+    for (std::size_t gpu = 0; gpu < events.size(); ++gpu) {
+        // 流式模式跳过 events[gpu][0]（= phsp 数），其余三类（data/bkg/...）都常驻
+        for (std::size_t j = phsp_streamed ? 1 : 0; j < events[gpu].size(); ++j)
+            out[gpu] += events[gpu][j];
+    }
+    return out;
+}
+
 }  // namespace ctpwa
