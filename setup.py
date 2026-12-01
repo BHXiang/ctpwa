@@ -163,6 +163,7 @@ SOURCES_CORE = [
     # P1：原 main.cu 内联的 6 个 host 侧文件，现各自成 TU
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
+    "src/io/RejectionSampler.cu",
     "src/io/PhaseSpace.cu",
     "src/config/Info.cu",
     "src/model/ResModel.cu",
