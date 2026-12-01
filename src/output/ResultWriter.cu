@@ -1030,67 +1030,45 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         double normFactor = h_phsp_integral > 0
             ? dataIntegral / h_phsp_integral : 1.0;
 
-        TFile* rootFile = new TFile(filename.c_str(), "RECREATE");
-        auto wi_root_guard = makeScopeExit([&]() {
-            if (rootFile) { rootFile->Close(); delete rootFile; rootFile = nullptr; }
-        });
-        TTree* tree = new TTree("saved_weight", "interference shapes per event");
-        double total_weight = 0.0;
-        tree->Branch("totalweight", &total_weight);
-        std::vector<double> partial_weights(npartials, 0.0);
-        for (int i = 0; i < npartials; ++i)
-            tree->Branch(("weight_" + resonance_names_[i]).c_str(), &partial_weights[i]);
-        std::vector<double> interf_vals(npairs, 0.0);
-        for (int q = 0; q < npairs; ++q) {
-            std::string bn = "interf_" + std::to_string(pair_named[q].first)
-                + "_" + std::to_string(pair_named[q].second);
-            tree->Branch(bn.c_str(), &interf_vals[q]);
-        }
-        // 末态四动量
-        std::vector<std::string> mom_names;
-        if (!Vp4_all_.empty())
-            for (const auto& kv : Vp4_all_[0]) mom_names.push_back(kv.first);
-        const int n_mom = (int)mom_names.size();
-        std::vector<LorentzVector> mom_host((size_t)N_phsp * std::max(1, n_mom));
+        // 阶段 4.4b：树的写出交给 RootResultWriter（只吃 FitResult + 动量 + 干涉对）
         {
-            int off = 0;
-            for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                int ne = event_layout_.events[gpu][0];
-                for (int m = 0; m < n_mom; ++m) {
-                    const auto& vec = Vp4_all_[gpu].at(mom_names[m]);
-                    for (int e = 0; e < ne; ++e)
-                        mom_host[(size_t)(off + e) * n_mom + m] = vec[e];
+            ctpwa::FitResult wr;
+            wr.resize(N_phsp, npartials);
+            wr.total.assign(h_total, h_total + N_phsp);
+            wr.partials.assign(h_partial, h_partial + (size_t)N_phsp * npartials);
+            wr.norm_factor = normFactor;
+            wr.data_integral = dataIntegral;
+            wr.phsp_integral = h_phsp_integral;
+
+            ctpwa::SavedWeightInputs sw;
+            if (!Vp4_all_.empty())
+                for (const auto& kv : Vp4_all_[0]) sw.mom_names.push_back(kv.first);
+            sw.n_mom = (int)sw.mom_names.size();
+            sw.mom_host.assign((size_t)N_phsp * (size_t)std::max(1, sw.n_mom),
+                               LorentzVector{0, 0, 0, 0});
+            {
+                int off = 0;
+                for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
+                    const int ne = event_layout_.events[gpu][0];
+                    for (int m = 0; m < sw.n_mom; ++m) {
+                        const auto& vec = Vp4_all_[gpu].at(sw.mom_names[(size_t)m]);
+                        for (int e = 0; e < ne; ++e)
+                            sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[e];
+                    }
+                    off += ne;
                 }
-                off += ne;
             }
-        }
-        std::vector<double> mom_vals(std::max(1, n_mom) * 4, 0.0);
-        for (int m = 0; m < n_mom; ++m) {
-            const std::string& nm = mom_names[m];
-            tree->Branch((nm + "_px").c_str(), &mom_vals[m * 4 + 0]);
-            tree->Branch((nm + "_py").c_str(), &mom_vals[m * 4 + 1]);
-            tree->Branch((nm + "_pz").c_str(), &mom_vals[m * 4 + 2]);
-            tree->Branch((nm + "_E").c_str(),  &mom_vals[m * 4 + 3]);
-        }
-        for (int i = 0; i < N_phsp; ++i) {
-            total_weight = h_total[i] * normFactor;
-            for (int j = 0; j < npartials; ++j)
-                partial_weights[j] = h_partial[(size_t)j * N_phsp + i] * normFactor;
+            std::vector<std::string> pnames;
+            for (int i = 0; i < npartials; ++i) pnames.push_back(resonance_names_[i]);
+            std::vector<std::string> pairnames;
             for (int q = 0; q < npairs; ++q)
-                interf_vals[q] = h_interf[(size_t)q * N_phsp + i] * normFactor;
-            for (int m = 0; m < n_mom; ++m) {
-                const LorentzVector& mv = mom_host[(size_t)i * n_mom + m];
-                mom_vals[m * 4 + 0] = mv.Px;
-                mom_vals[m * 4 + 1] = mv.Py;
-                mom_vals[m * 4 + 2] = mv.Pz;
-                mom_vals[m * 4 + 3] = mv.E;
-            }
-            tree->Fill();
+                pairnames.push_back("interf_" + std::to_string(pair_named[q].first)
+                                    + "_" + std::to_string(pair_named[q].second));
+            std::vector<double> interf(h_interf, h_interf + (size_t)npairs * N_phsp);
+
+            ctpwa::RootResultWriter writer(filename);
+            writer.writeInterfWeights(wr, sw, pnames, pairnames, interf);
         }
-        tree->Write();
-        rootFile->Close();
-        delete rootFile;
-        rootFile = nullptr;
         // h_* 由 h_guard 统一释放（含异常路径）。
         std::cout << "writeInterfResult: " << filename
                   << " (pairs=" << npairs << ", events=" << N_phsp << ")" << std::endl;

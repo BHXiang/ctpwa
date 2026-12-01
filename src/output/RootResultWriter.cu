@@ -153,6 +153,61 @@ void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
 
 }  // namespace
 
+void RootResultWriter::writeInterfWeights(const FitResult& result,
+                                          const SavedWeightInputs& in,
+                                          const std::vector<std::string>& partial_names,
+                                          const std::vector<std::string>& pair_names,
+                                          const std::vector<double>& interf)
+{
+    if (file_ == nullptr) return;
+    const long n_ev = result.n_phsp;
+    const int n_partials = result.n_partials;
+    const int npairs = (int)pair_names.size();
+    const int n_mom = in.n_mom;
+
+    file_->cd();
+    TTree* tree = new TTree("saved_weight", "interference shapes per event");
+    double total_weight = 0.0;
+    tree->Branch("totalweight", &total_weight);
+    std::vector<double> partial_weights((size_t)std::max(1, n_partials), 0.0);
+    for (int i = 0; i < n_partials; ++i)
+        tree->Branch(("weight_" + partial_names[(size_t)i]).c_str(),
+                     &partial_weights[(size_t)i]);
+    std::vector<double> interf_vals((size_t)std::max(1, npairs), 0.0);
+    for (int q = 0; q < npairs; ++q)
+        tree->Branch(pair_names[(size_t)q].c_str(), &interf_vals[(size_t)q]);
+
+    std::vector<double> mom_vals((size_t)std::max(1, n_mom) * 4, 0.0);
+    for (int m = 0; m < n_mom; ++m) {
+        const std::string& nm = in.mom_names[(size_t)m];
+        tree->Branch((nm + "_px").c_str(), &mom_vals[m * 4 + 0]);
+        tree->Branch((nm + "_py").c_str(), &mom_vals[m * 4 + 1]);
+        tree->Branch((nm + "_pz").c_str(), &mom_vals[m * 4 + 2]);
+        tree->Branch((nm + "_E").c_str(),  &mom_vals[m * 4 + 3]);
+    }
+
+    for (long i = 0; i < n_ev; ++i) {
+        total_weight = result.total[(size_t)i] * result.norm_factor;
+        for (int j = 0; j < n_partials; ++j)
+            partial_weights[(size_t)j] =
+                result.partials[(size_t)j * (size_t)n_ev + (size_t)i] * result.norm_factor;
+        for (int q = 0; q < npairs; ++q)
+            interf_vals[(size_t)q] =
+                interf[(size_t)q * (size_t)n_ev + (size_t)i] * result.norm_factor;
+        for (int m = 0; m < n_mom; ++m) {
+            const LorentzVector& mv =
+                in.mom_host[(size_t)i * (size_t)n_mom + (size_t)m];
+            mom_vals[m * 4 + 0] = mv.Px;
+            mom_vals[m * 4 + 1] = mv.Py;
+            mom_vals[m * 4 + 2] = mv.Pz;
+            mom_vals[m * 4 + 3] = mv.E;
+        }
+        tree->Fill();
+    }
+    tree->Write();
+    delete tree;
+}
+
 void RootResultWriter::writePlotTitles(const std::string& dir_name,
                                        const std::vector<std::string>& display)
 {
