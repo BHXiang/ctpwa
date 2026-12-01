@@ -44,6 +44,22 @@ public:
     // 逐事件的 total/partial 权重（saved_weight 树）
     void writeSavedWeight(const FitResult& result, const SavedWeightInputs& in);
 
+    // 干涉矩阵（对称）：元素 = 矩阵块 / 相干总额。
+    //   diag[i]      = M_ii
+    //   off[i*n+j]   = M_ij (i<j)，对称写两侧
+    void writeInterferenceMatrix(const std::string& name,
+                                 const std::vector<double>& diag,
+                                 const std::vector<double>& off,
+                                 int npartials, double scale);
+
+    // integrals 树：样本量（Σw）与相干总额
+    struct IntegralsSummary {
+        double N_rec = 0.0, W_rec = 0.0;
+        double N_gen = 0.0, W_gen = 0.0;
+        int npartials = 0;
+    };
+    void writeIntegrals(const IntegralsSummary& s);
+
     // 显式关闭（幂等）：正常路径在析构里调用；需要"写完立刻落盘"时也可主动调
     void close();
 
