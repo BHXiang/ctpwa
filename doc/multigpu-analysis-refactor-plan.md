@@ -702,9 +702,24 @@ A/B 与 bench 均不变。
 ——每卡 cublas 句柄、逐批上转+GEMM、跨卡 P2P 归并，逻辑逐行照搬。流式版本还会临时改写
 `EventLayout` 的 offsets 来驱动 `calculateAmplitudes`（函数内保存/恢复）。
 
-四条判据（门禁 265/0/63、bench 不退化、CPU A/B 逐位一致、host 单测）在每一批都验过。
-**多卡语义仍未验证**——本机只有 1 张卡；P2P 归并分支（`gpu != primary`）在单卡上根本
-跑不到，代码里已逐处标注 ⚠。
+**阶段 4 的最终验收（2026-12）**：
+
+| 项 | 结果 |
+|---|---|
+| CPU 门禁 | **265 passed / 0 failed / 63 skipped** |
+| GPU 全套（`scripts/run_tests_gpu.sh`，6 批） | **263 passed / 9 skipped / 1 xfail** |
+| CPU A/B vs v0.3.27 | **全部一致**（`doc/parity/fingerprint-refactor-stage4-cpu.json`） |
+| GPU A/B vs GPU 基线 | **全部一致**（`…-stage4-gpu.json`） |
+| bench（GPU） | nll —／grad ×0.80／**hess ×0.61（50.6 ms）** |
+| bench（CPU） | grad ×1.04／hess ×1.14（阈值 1.25× 内；本机 load1 高时会抖） |
+| host 单测 | 5 个可执行文件全过 |
+| `cudaSetDevice` 棘轮 `--strict` | 通过（违规 0） |
+| 裸分配棘轮 | 350/350 通过 |
+| `output/` 纯度 | 通过（无 `analysis`） |
+
+**唯一实质遗留：多卡语义未验证。** 本机只有 1 张 RTX 5060，P2P 归并分支
+（`gpu != primary`）与每卡缓冲的交互在单卡上根本跑不到；代码里已逐处标注 ⚠，
+`doc/fitloop-performance.md` 与本节都记了这一限制。
 
 ### 阶段 5：`FitResult` 与 `RootResultWriter`
 
