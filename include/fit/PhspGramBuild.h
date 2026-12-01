@@ -9,7 +9,9 @@
 // ⚠ **仅单卡验证**：本机只有 1 张卡，P2P 归并（gpu != primary 的分支）在这里跑不到。
 #pragma once
 
+#include <Amplitude.cuh>   // LorentzVector
 #include <ComplexType.h>
+#include <EventLayout.h>
 #include <DevBuffer.h>
 #include <MultiGpuStorage.h>
 
@@ -43,5 +45,28 @@ struct PhspGramBuildCtx {
 
 // 常驻模式：从 d_all_amplitudes 的 phsp 段按块重建 B̄。
 void buildPhspGramResident(const PhspGramBuildCtx& ctx);
+
+// 流式模式（phsp 振幅不驻留）：每批现算振幅 → 同时累加 ctComplex 版与 double 版 B̄。
+//   * 分块靠临时改写 layout 的 offsets 驱动 calculateAmplitudes，末尾恢复；
+//   * double 版 B̄ 供 phsp_sum 使用（与 ctComplex 版同一归一化）。
+struct PhspGramStreamCtx {
+    ctpwa::EventLayout* layout = nullptr;                 // 会被临时改写 offsets（函数内保存/恢复）
+    const std::vector<std::map<std::string, std::vector<LorentzVector>>>* Vp4_all = nullptr;
+    int n_amplitudes = 0;
+    int n_polar = 0;
+    int primary_dev = 0;
+    bool float_amps = false;
+    double W_total = 1.0;
+    const std::vector<double*>* phsp_weights = nullptr;
+    DevBuffer<ctComplex>* d_phsp_matrix = nullptr;
+    DevBuffer<cuDoubleComplex>* d_phsp_matrix_double = nullptr;
+
+    // 一批事件的振幅表（由 analysis 提供，内部走 MultiGpuStorage）
+    std::function<MultiGpuStorage<ctComplex>(
+        const std::vector<std::map<std::string, std::vector<LorentzVector>>>&)> calculate_amplitudes;
+};
+
+void buildPhspGramStreaming(const PhspGramStreamCtx& ctx,
+                            int batch_cap, const std::vector<double*>& phsp_weights_vec);
 
 }  // namespace ctpwa
