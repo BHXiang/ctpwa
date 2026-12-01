@@ -75,6 +75,10 @@ jobs:
       - name: Device-call gate (strict)
         run: bash scripts/check_device_calls.sh --strict
 
+      # 阶段 4.2：裸 cudaMalloc/cudaFree 的棘轮（预算只许降，见 scripts/alloc_call_budget.txt）
+      - name: Allocation-call ratchet
+        run: bash scripts/check_alloc_calls.sh
+
       - name: Full pytest (CPU)
         run: |
           export PATH=/opt/conda/envs/ci/bin:$PATH

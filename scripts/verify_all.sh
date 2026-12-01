@@ -38,6 +38,14 @@ else
     cat /tmp/ctpwa_dev.log; rc_total=1
 fi
 
+# ---------- 2b. 分配出口棘轮 ----------
+step "分配出口（scripts/check_alloc_calls.sh）"
+if bash scripts/check_alloc_calls.sh > /tmp/ctpwa_alloc.log 2>&1; then
+    grep -E "违规|通过" /tmp/ctpwa_alloc.log | tail -2
+else
+    cat /tmp/ctpwa_alloc.log; rc_total=1
+fi
+
 # ---------- 3. CPU 门禁 ----------
 step "CPU 测试门禁"
 if bash scripts/run_tests_parallel.sh > /tmp/ctpwa_cpu_tests.log 2>&1; then
