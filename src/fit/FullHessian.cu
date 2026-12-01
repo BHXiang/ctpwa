@@ -68,14 +68,24 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         // std::cout << "Hessian elements " << __LINE__ << ": \n" << hessian << std::endl;
 
         // ---- 2. recompute amplitudes + rebuild phsp matrix ----
+        // 分开计时：这两步各占 Hessian 的一大块，混在一起无法判断该优化谁。
+        bool hprof = getenv("CTPWA_PROF") != nullptr;
+        auto hRe0 = std::chrono::high_resolution_clock::now();
         if (nt > 0 && theta.numel() > 0) {
             ctx.amp_calc->reComputeAmps((*ctx.d_all_amplitudes),
                 reinterpret_cast<const double*>(theta.data_ptr()),
                 ctx.n_amplitudes, (*ctx.events_offsets), (*ctx.amp_offsets), ctx.n_polar,
                 dev.index());
+            if (hprof) {
+                cudaDeviceSynchronize();   // reComputeAmps 是异步的，不同步会少记时间
+                auto hRe1 = std::chrono::high_resolution_clock::now();
+                printf("[PROF] H.reComputeAmps: %.2f ms\n",
+                    std::chrono::duration<double, std::milli>(hRe1 - hRe0).count());
+                fflush(stdout);
+                hRe0 = hRe1;
+            }
         }
 
-        bool hprof = getenv("CTPWA_PROF") != nullptr;
         auto hT0 = std::chrono::high_resolution_clock::now();  // reComputeAmps 完成
         // ---- Hessian 分段显存快照（CTPWA_PROF 下打印; 主卡视角）----
         size_t hmem[5] = {0, 0, 0, 0, 0};
@@ -93,11 +103,19 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         // Update ctx.d_phsp_matrix to reflect current amplitudes
         // phsp 流式模式下不重建：质量/宽度固定 → 矩阵在构造期已就绪且不变
         //（常驻表不含 phsp，重建会读错数据）
+        auto hPm0 = std::chrono::high_resolution_clock::now();
         if (!ctx.phsp_freed)
             ctpwa::rebuildPhspGram((*ctx.d_all_amplitudes), (*ctx.events),
                                    (*ctx.phsp_weights), ctx.float_amps, ctx.n_amplitudes,
                                    ctx.n_polar, ctx.primary_dev, ctx.d_phsp_matrix,
                                    [] { return 150000; });
+        if (hprof) {
+            cudaDeviceSynchronize();
+            auto hPm1 = std::chrono::high_resolution_clock::now();
+            printf("[PROF] H.rebuildPhspGram: %.2f ms\n",
+                std::chrono::duration<double, std::milli>(hPm1 - hPm0).count());
+            fflush(stdout);
+        }
         // （原内联重建代码已抽成 rebuildPhspGram()）
 
         // std::cout << "Hessian elements in line." << __LINE__ << ": \n" << hessian << std::endl;
