@@ -52,6 +52,10 @@ public:
                                  const std::vector<double>& off,
                                  int npartials, double scale);
 
+    // 目录 + 轴标签（xlabel/ylabel）。创建目录是写入职责，不属于计算侧。
+    void writePlotTitles(const std::string& dir_name,
+                         const std::vector<std::string>& display);
+
     // 观测直方图：三个来源分别写进同名目录（hdata / hbkg / hfit）。
     // 1D/2D 由 plot.is2d 决定，调用方不用分支。
     void writePlotData(const FitResult::FitPlot& p);

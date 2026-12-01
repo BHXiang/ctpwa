@@ -477,16 +477,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         if (it != particleToIndex.end()) motherIdx = it->second;
                     }
                 }
-                for (const auto& cfg : obshists) {
-                    TDirectory* dir = rootFile->mkdir(cfg.name.c_str());
-                    dir->cd();
-                    if (cfg.display.size() >= 2) {
-                        TObjString xl(cfg.display[0].c_str());
-                        TObjString yl(cfg.display[1].c_str());
-                        xl.Write("xlabel", TObject::kOverwrite);
-                        yl.Write("ylabel", TObject::kOverwrite);
-                    }
-                }
+                for (const auto& cfg : obshists)
+                    root_writer.writePlotTitles(cfg.name, cfg.display);
 
                 // ---- 数据直方图（1D/2D 都直接累加进 FitPlot 的 bin 数组）----
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
@@ -561,20 +553,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         for (auto* h : t1) if (h) delete h;
                         for (auto* h : t2) if (h) delete h;
                     }
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].nbins > 0) {
-                            root_writer.writePlotBkg(fit_result.plots[j]);
-                            continue;
-                        }
-                        TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
-                        dir->cd();
-                        if (obs1d_bkg[j]) { delete obs1d_bkg[j]; obs1d_bkg[j] = nullptr; }
-                        if (obs2d_bkg[j]) {
-                            obs2d_bkg[j]->Write("hbkg", TObject::kOverwrite);
-                            delete obs2d_bkg[j];
-                            obs2d_bkg[j] = nullptr;
-                        }
-                    }
+                    for (size_t j = 0; j < obshists.size(); ++j)
+                        root_writer.writePlotBkg(fit_result.plots[j]);
                 }
 
                 // ---- 模型直方图（同样直接累加进 FitPlot）----
