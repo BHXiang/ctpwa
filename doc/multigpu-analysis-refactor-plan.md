@@ -506,6 +506,31 @@ struct FitResult {
 
 验收：多个 analysis 交替调用不互相影响；大样本 NLL/Hessian 不再因无预算窗口失败。
 
+### 阶段 3b（性能，已排期）：phsp 单遍融合（Step 2b）
+
+> 记在这里防遗忘。完整测量与方法见 `doc/fitloop-performance.md`。
+
+**问题**：同一次 Hessian 里 phsp 振幅被算两遍——
+
+| 谁 | 干什么 | 实测（flatte，RTX 5060） |
+|---|---|---|
+| `rebuildPhspGram` | 流式重算 phsp 振幅，累加 B̄ = Σ A A† | 28.7 ms |
+| `computeUnifiedHessian` 的 phsp 段 | 再算一遍同样事件的振幅与导数 | 21.0 ms |
+
+**做法**（两步，先结构后优化）：
+
+1. **2a（结构化）**：抽出"按 chunk 产出 phsp 振幅"的接口。`rebuildPhspGram` 与
+   Hessian 的 phsp 段都从它取数，而不是各自再驱动一遍振幅计算。
+2. **2b（优化）**：合成**一次**遍历——每个 chunk 算一次振幅，同时累加 B̄ 与 Hessian
+   的 phsp 项。预计 −20 ms（Hessian 77.7 → ~57 ms）。
+
+**硬约束**：
+
+- **必须保持分块流式**，禁止把 phsp 振幅常驻成表——大统计量下那是显存峰值的主要来源
+  （用户在 `freeParams` 的 d_F 表上已经遇到过这个问题）；
+- 融合后 chunk 大小仍由当前空闲显存决定，并在 `CTPWA_PROF` 下可诊断；
+- 判据：`scripts/bench_fitloop.py --compare` 不超 1.25×；CPU/GPU 的 A/B 指纹一致。
+
 ### 阶段 4：`analysis` 薄编排化
 
 - 将方法改成参数检查 + 委派；
