@@ -7,6 +7,7 @@
 // 这也是 P4 之后所有方法迁出的通用手法（比"改成自由函数 + ctx"省事得多，
 // 只在真要把方法变成模块接口时才需要那一步）。
 #include <Analysis.h>
+#include <FitResult.h>
 #include <OutputWorkspace.h>
 
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
@@ -123,14 +124,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         }
 
         double h_phsp_integral = 0.0;
-        double* h_total_results = new double[N_phsp];
-        double* h_partial_results = new double[N_phsp * npartials];
-        // 中途抛异常（Hessian 维度/ROOT 写入失败等）时也不能漏掉这两块 host
-        // 缓冲：大样本下 N_phsp×npartials×8B 可达 GB 级。
-        auto h_guard = makeScopeExit([&]() {
-            delete[] h_total_results;
-            delete[] h_partial_results;
-        });
+        // 阶段 4.4：逐事件结果收进 FitResult（std::vector 自动释放，
+        // 不再需要 h_guard 手工 delete[]；大样本下 N_phsp×npartials×8B 可达 GB 级）
+        ctpwa::FitResult fit_result;
+        fit_result.resize(N_phsp, npartials);
+        fit_result.legends = legends_;
         int ev_cumulative = 0;  // 多GPU累加偏移
         for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             ctpwa::ensure_device(gpu);
@@ -295,12 +293,14 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     sizeof(double), cudaMemcpyDeviceToHost);
             }
             h_phsp_integral += h_total_integral_gpu;
+            fit_result.phsp_integral = h_phsp_integral;
             double* h_total_results_gpu = new double[event_layout_.events[gpu][0]];
             cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            std::copy(h_total_results_gpu, h_total_results_gpu + event_layout_.events[gpu][0], h_total_results + ev_cumulative);
+            std::copy(h_total_results_gpu, h_total_results_gpu + event_layout_.events[gpu][0],
+                      fit_result.total.begin() + ev_cumulative);
             // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
             for (int p = 0; p < npartials; ++p)
-                cudaMemcpy(h_partial_results + (size_t)p * N_phsp + ev_cumulative,
+                cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
                     d_partial_result_vec[gpu] + (size_t)p * event_layout_.events[gpu][0],
                     event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
             ev_cumulative += event_layout_.events[gpu][0];
@@ -355,6 +355,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         // scale 成 inf。没有 phsp 就没有可画的拟合分布，保持 1.0 即可。
         double normFactor = (h_phsp_integral > 0.0)
             ? static_cast<double>(dataIntegral) / h_phsp_integral : 1.0;
+
+        // 阶段 4.4：归一化量也进 FitResult（writer 只吃它，不再读局部变量）
+        fit_result.phsp_integral = h_phsp_integral;
+        fit_result.data_integral = static_cast<double>(dataIntegral);
+        fit_result.norm_factor = normFactor;
 
         TFile* rootFile = new TFile(filename.c_str(), "RECREATE");
         // 中途抛异常（Hessian 形状/维度、积分扫描失败等）时也必须关闭 ROOT
@@ -421,12 +426,12 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             for (int i = 0; i < N_phsp; ++i)
             {
                 // 设置权重
-                total_weight = h_total_results[i] / h_phsp_integral * static_cast<double>(dataIntegral);
+                total_weight = fit_result.total[i] / fit_result.phsp_integral * fit_result.data_integral;
                 // std::cout << "Event " << i << ": Total Weight = " <<
                 // total_weight << std::endl;
                 for (int j = 0; j < npartials; ++j)
                 {
-                    partial_weights[j] = h_partial_results[(size_t)j * N_phsp + i] * normFactor;
+                    partial_weights[j] = fit_result.partials[(size_t)j * N_phsp + i] * fit_result.norm_factor;
                     // std::cout << "  Partial Weight " << j << " = " <<
                     // partial_weights[j] << std::endl;
                 }
@@ -1541,7 +1546,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             }
         }
         ctpwa::ensure_device(target_dev);
-        // h_total_results / h_partial_results 由 h_guard 统一释放（含异常路径）。
     
 }
 
