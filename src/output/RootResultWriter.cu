@@ -2,6 +2,8 @@
 #include <RootResultWriter.h>
 
 #include <TFile.h>
+#include <TMatrixD.h>
+#include <TTree.h>
 #include <TTree.h>
 
 #include <stdexcept>
@@ -96,6 +98,43 @@ void RootResultWriter::writeSavedWeight(const FitResult& result, const SavedWeig
 
     phspTree->Write();
     delete phspTree;
+}
+
+void RootResultWriter::writeInterferenceMatrix(const std::string& name,
+                                              const std::vector<double>& diag,
+                                              const std::vector<double>& off,
+                                              int npartials, double scale)
+{
+    if (file_ == nullptr || npartials <= 0 || scale <= 0.0) return;
+    file_->cd();
+    TMatrixD m(npartials, npartials);
+    for (int i = 0; i < npartials; ++i) m[i][i] = diag[(size_t)i] / scale;
+    for (int i = 0; i < npartials; ++i) {
+        for (int j = i + 1; j < npartials; ++j) {
+            const double v = off[(size_t)i * npartials + j] / scale;
+            m[i][j] = v;
+            m[j][i] = v;
+        }
+    }
+    m.Write(name.c_str());
+}
+
+void RootResultWriter::writeIntegrals(const IntegralsSummary& s)
+{
+    if (file_ == nullptr) return;
+    file_->cd();
+    TTree* t = new TTree("integrals",
+        "sum of weights and coherent totals of the interference matrices");
+    double n_rec = s.N_rec, w_rec = s.W_rec, n_gen = s.N_gen, w_gen = s.W_gen;
+    int npartials = s.npartials;
+    t->Branch("N_rec", &n_rec, "N_rec/D");
+    t->Branch("W_rec", &w_rec, "W_rec/D");
+    t->Branch("N_gen", &n_gen, "N_gen/D");
+    t->Branch("W_gen", &w_gen, "W_gen/D");
+    t->Branch("npartials", &npartials, "npartials/I");
+    t->Fill();
+    t->Write();
+    delete t;
 }
 
 }  // namespace ctpwa

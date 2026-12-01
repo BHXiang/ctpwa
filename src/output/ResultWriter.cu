@@ -1385,27 +1385,13 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
         // 创建 ROOT 文件
 
-        // 对称矩阵写出（对角用 partial，非对角用 2Re；两三角都填）
-        auto writeSymmetric = [&](const char* name, const std::vector<double>& diag,
-                                  const std::vector<double>& off, double scale) {
-            if ((int)diag.size() != npartials) return;
-            rootFile->cd();
-            TMatrixD m(npartials, npartials);
-            for (int i = 0; i < npartials; ++i) {
-                m[i][i] = diag[i] / scale;
-                for (int j = i + 1; j < npartials; ++j) {
-                    double v = off[(size_t)i * npartials + j] / scale;
-                    m[i][j] = v;
-                    m[j][i] = v;
-                }
-            }
-            m.Write(name);
-        };
-
+        // 对称矩阵写出交给 RootResultWriter（只吃 host 数组）
         if (!P_diag.empty() && W_rec_raw > 0.0)
-            writeSymmetric("interference_rec", P_diag, P_off, W_rec_raw);
+            root_writer.writeInterferenceMatrix("interference_rec", P_diag, P_off,
+                                                npartials, W_rec_raw);
         if (have_truth && W_gen_raw > 0.0)
-            writeSymmetric("interference_gen", T_diag, T_off, W_gen_raw);
+            root_writer.writeInterferenceMatrix("interference_gen", T_diag, T_off,
+                                                npartials, W_gen_raw);
 
         // ---- 参数误差矩阵（线性化传播；MC 统计误差不在这里，属系统项）----
         // 需要统一参数 [Re p, Im p, θ]（legacy complex 模式没有 θ 布局，跳过）。
@@ -1448,17 +1434,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
         // 归一化/换算要用的样本量（Σw）与相干总额（乘回去就是原始积分）
         if (!P_diag.empty() || have_truth) {
-            rootFile->cd();
-            TTree* t = new TTree("integrals",
-                "sum of weights and coherent totals of the interference matrices");
-            t->Branch("N_rec", &N_rec_w, "N_rec/D");
-            t->Branch("W_rec", &W_rec_raw, "W_rec/D");
-            t->Branch("N_gen", &N_gen_w, "N_gen/D");
-            t->Branch("W_gen", &W_gen_raw, "W_gen/D");
-            t->Branch("npartials", &npartials, "npartials/I");
-            t->Fill();
-            t->Write();
-            delete t;
+            ctpwa::RootResultWriter::IntegralsSummary is;
+            is.N_rec = N_rec_w; is.W_rec = W_rec_raw;
+            is.N_gen = N_gen_w; is.W_gen = W_gen_raw;
+            is.npartials = npartials;
+            root_writer.writeIntegrals(is);
         }
         // 阶段 4.4b：ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
         // 这里**不能**再手动 Close+delete —— 双重关闭会让析构拿到已释放的 TFile。
