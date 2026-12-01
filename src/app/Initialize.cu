@@ -3,6 +3,7 @@
 // 零风险迁出：只把"类内定义"改成"类内声明 + 这里的 analysis:: 定义"，
 // 方法体一字未改，接口未动。
 #include <Analysis.h>
+#include <EventCounts.h>
 
 void analysis::initialize(std::string config_file)
 {
@@ -507,18 +508,8 @@ void analysis::initialize(std::string config_file)
 
         // phsp*phsp^T矩阵: A^H diag(w) A / (Σ w)，加权或均匀
         // Pre-compute total phsp weight for correct global normalization
-        double W_total = 0.0;
-        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-            int nP = event_layout_.events[gpu][0];
-            if (nP == 0) continue;
-            if (gpu < phsp_weights_.size() && phsp_weights_[gpu] != nullptr) {
-                ctpwa::ensure_device(gpu);
-                thrust::device_ptr<double> dp(phsp_weights_[gpu]);
-                W_total += thrust::reduce(dp, dp + nP);
-            } else {
-                W_total += (double)nP;
-            }
-        }
+        // 阶段 4.3：跨卡 Σw 归约下沉到 ctpwa::totalPhspWeight
+        double W_total = ctpwa::totalPhspWeight(event_layout_.events, phsp_weights_);
         if (W_total <= 0.0) W_total = 1.0;
 
         amplitudes_.d_phsp_matrix.allocate_bytes(primary_dev_,

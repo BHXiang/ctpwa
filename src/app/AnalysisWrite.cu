@@ -7,6 +7,7 @@
 // 这也是 P4 之后所有方法迁出的通用手法（比"改成自由函数 + ctx"省事得多，
 // 只在真要把方法变成模块接口时才需要那一步）。
 #include <Analysis.h>
+#include <EventCounts.h>
 #include <FitResult.h>
 #include <RootResultWriter.h>
 #include <OutputWorkspace.h>
@@ -111,18 +112,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         // 干涉矩阵不再由 computeResults 累加（改由 computeFileBatchIntegrals 出
         // interference_rec/gen），这里传 nullptr 省掉每事例 n² 次原子操作。
 
-        int N_phsp = 0;
-        int N_data = 0;
-        int N_bkg = 0;
-        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-            ctpwa::ensure_device(gpu);
-            int phsp_events = event_layout_.events[gpu][0];
-            N_phsp += static_cast<int>(phsp_events);
-            int data_events = event_layout_.events[gpu][1];
-            N_data += static_cast<int>(data_events);
-            int bkg_events = (event_layout_.events[gpu].size() > 2) ? event_layout_.events[gpu][2] : 0;
-            N_bkg += static_cast<int>(bkg_events);
-        }
+        // 阶段 4.3：跨卡计数走 ctpwa::countEvents（纯 host，不再在 app 层写 per-GPU 循环）
+        const ctpwa::EventCounts counts = ctpwa::countEvents(event_layout_.events);
+        const int N_phsp = counts.phsp;
+        const int N_data = counts.data;
+        const int N_bkg = counts.bkg;
 
         double h_phsp_integral = 0.0;
         // 阶段 4.4：逐事件结果收进 FitResult（std::vector 自动释放，

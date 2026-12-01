@@ -84,6 +84,17 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
     "${ROOT}/tests/cpu_backend/test_decay_desc.cpp" \
     -o "${OUT}/test_decay_desc"
 
+echo "[build] ${CXX} -> ${OUT}/test_event_counts"
+"${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
+    -I"${ROOT}/include" -I"${ROOT}/include/fit" -I"${ROOT}/include/device" \
+    -I"${ROOT}/include/cpu_shims" ${TORCH_INC} ${PY_INC} \
+    "${ROOT}/tests/cpu_backend/test_event_counts.cpp" \
+    -x c++ "${ROOT}/src/fit/EventCounts.cu" -x none \
+    "${ROOT}/src/device/Backend.cpp" \
+    -o "${OUT}/test_event_counts"
+echo "[run] test_event_counts"
+"${OUT}/test_event_counts"
+
 echo "[build] ${CXX} -> ${OUT}/test_phsp_chunk"
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
     -I"${ROOT}/include/fit" \
