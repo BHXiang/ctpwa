@@ -70,14 +70,14 @@ double analysis::computeFileBatchIntegrals(
         ctx.data_files = &config_parser_.getDataFiles();
         ctx.data_order = &config_parser_.getDataOrder();
         ctx.particles = &particles_;
-        ctx.events_offsets = &events_offsets_;
-        ctx.amp_offsets = &amp_offsets_;
+        ctx.events_offsets = &event_layout_.events_offsets;
+        ctx.amp_offsets = &event_layout_.amp_offsets;
         ctx.n_slvectors = &nSLvectors_;
         ctx.n_amplitudes = n_amplitudes_;
         ctx.n_polar = n_polar_;
         ctx.float_amps = float_amps_;
         ctx.n_polar = n_polar_;
-        ctx.n_gpus = n_gpus_;
+        ctx.n_gpus = event_layout_.n_gpus;
         ctx.primary_dev = primary_dev_;
         ctx.float_amps = float_amps_;
         ctx.current_theta_host = [this]() { return currentThetaHost(); };
@@ -100,7 +100,7 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
         // P4：计算在 ctpwa::computeMatrixErrors（include/MatrixErrors.h）。
         // 状态走 ctx 字段，算法走回调——本类只做装配。
         ctpwa::MatrixErrorCtx ctx;
-        ctx.events = &events_;
+        ctx.events = &event_layout_.events;
         ctx.phsp_weights = &phsp_weights_;
         ctx.n_slvectors = &nSLvectors_;
         ctx.d_phsp_matrix = d_phsp_matrix_.data();
@@ -132,24 +132,24 @@ void analysis::initializeMultiGPUs(std::vector<int> init_events)
 {
 
         // 根据GPU个数分配evets给events_，每个元素都均匀分配
-        if (n_gpus_ != 0)
+        if (event_layout_.n_gpus != 0)
         {
-            events_.clear();                         // 清空旧数据
-            events_.resize(n_gpus_);                 // 为每个 GPU 预留一行
+            event_layout_.events.clear();                         // 清空旧数据
+            event_layout_.events.resize(event_layout_.n_gpus);                 // 为每个 GPU 预留一行
 
             // 为每个 GPU 的每一列（事件类型）预先分配空间
-            for (int gpu = 0; gpu < n_gpus_; ++gpu) {
-                events_[gpu].resize(init_events.size());
+            for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
+                event_layout_.events[gpu].resize(init_events.size());
             }
 
             // 对每一种事件类型进行分配
             for (size_t j = 0; j < init_events.size(); ++j) {
                 int val = init_events[j];            // 该类事件的总数
-                int base = val / n_gpus_;            // 每个 GPU 至少获得的数量
-                int remainder = val % n_gpus_;       // 余数，前 remainder 个 GPU 各多得 1
+                int base = val / event_layout_.n_gpus;            // 每个 GPU 至少获得的数量
+                int remainder = val % event_layout_.n_gpus;       // 余数，前 remainder 个 GPU 各多得 1
 
-                for (int gpu = 0; gpu < n_gpus_; ++gpu) {
-                    events_[gpu][j] = base + (gpu < remainder ? 1 : 0);
+                for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
+                    event_layout_.events[gpu][j] = base + (gpu < remainder ? 1 : 0);
                 }
             }
         }
@@ -167,9 +167,9 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
         // 十二轮的"先搬底层"到这里收口：它曾经的 12 个依赖只剩 1 个还需要回调。
         ctpwa::FullHessianCtx ctx;
         ctx.d_all_amplitudes = &d_all_amplitudes_.data();
-        ctx.events = &events_;
-        ctx.events_offsets = &events_offsets_;
-        ctx.amp_offsets = &amp_offsets_;
+        ctx.events = &event_layout_.events;
+        ctx.events_offsets = &event_layout_.events_offsets;
+        ctx.amp_offsets = &event_layout_.amp_offsets;
         ctx.data_weights = &data_weights_;
         ctx.bkg_weights = &bkg_weights_;
         ctx.phsp_weights = &phsp_weights_;
@@ -208,7 +208,7 @@ torch::Tensor analysis::getNLL(torch::Tensor params)
         }
 
         return NLLFunction::apply(params, &params_, d_all_amplitudes_.data(), &amp_calc_,
-            d_phsp_matrix_.data(), d_phsp_matrix_double_.data(), events_, events_offsets_, amp_offsets_,
+            d_phsp_matrix_.data(), d_phsp_matrix_double_.data(), event_layout_.events, event_layout_.events_offsets, event_layout_.amp_offsets,
             data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, n_amplitudes_, n_polar_,
             &nllWorkspace());
     
@@ -220,8 +220,8 @@ torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
         // P4：实现已搬到 ctpwa::computeCouplingHessian（include/CouplingHessian.h）
         ctpwa::CouplingHessianCtx ctx;
         ctx.d_all_amplitudes = &d_all_amplitudes_.data();
-        ctx.events = &events_;
-        ctx.amp_offsets = &amp_offsets_;
+        ctx.events = &event_layout_.events;
+        ctx.amp_offsets = &event_layout_.amp_offsets;
         ctx.data_weights = &data_weights_;
         ctx.bkg_weights = &bkg_weights_;
         ctx.d_phsp_matrix = d_phsp_matrix_.data();
@@ -251,7 +251,7 @@ void analysis::reCalcAmp(torch::Tensor params)
         theta_cur_ = params.detach().clone();
         amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
             reinterpret_cast<const double*>(params.data_ptr()),
-            n_amplitudes_, events_offsets_, amp_offsets_, n_polar_,
+            n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
             params.device().index());
         // θ 变了就要把 phsp 的 Gram 一起更新，否则常驻 B̄ 还是旧 θ 的
         //（此前只有 getHessian 会更新，reCalcAmp 之后矩阵/份额会拿到过期值）。

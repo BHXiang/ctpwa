@@ -47,7 +47,7 @@ void analysis::initialize(std::string config_file)
         {
             particles_names.push_back(particle.name);
         }
-        // events_.clear();
+        // event_layout_.events.clear();
         std::vector<int> init_events;
         init_events.clear();
 
@@ -79,7 +79,7 @@ void analysis::initialize(std::string config_file)
 
         // 设备检测：枚举 GPU 属性/显存，替换散落的 cudaGetDeviceCount
         device_mgr_.detect();
-        n_gpus_ = device_mgr_.numDevices();
+        event_layout_.n_gpus = device_mgr_.numDevices();
 
         // 精度解析（运行期档位; .so 编译 double 为默认产物）:
         //   precision:double → PrecMode::Double 全 double（16B 全表 + double 计算）
@@ -148,7 +148,7 @@ void analysis::initialize(std::string config_file)
             // 实际是 float2(8B)，不能再按 sizeof(ctComplex)=16B 高估一倍。
             device_mgr_.setAmplitudeBytes(float_amps_ ? sizeof(float2) : sizeof(ctComplex));
         }
-        if (n_gpus_ == 0) {
+        if (event_layout_.n_gpus == 0) {
             std::cerr << "ERROR: 无可用 CUDA 设备。ctpwa 当前仅支持 GPU 计算"
                          "（CPU 后端尚未实现），无法继续。" << std::endl;
             throw std::runtime_error("no CUDA devices available");
@@ -196,10 +196,10 @@ void analysis::initialize(std::string config_file)
             // 常驻振幅表按该 GPU 的 phsp+data+bkg 总事件数分配，不能用单个
             // 样本的最大值估；其他临时 buffer 用它作上界是可接受的保守估计。
             // phsp 流式模式下 phsp 不驻留，只统计 data/bkg。
-            std::vector<int> resident_events(n_gpus_, 0);
-            for (int gpu = 0; gpu < n_gpus_; ++gpu)
-                for (size_t j = (phsp_streamed ? 1 : 0); j < events_[gpu].size(); ++j)
-                    resident_events[gpu] += events_[gpu][j];
+            std::vector<int> resident_events(event_layout_.n_gpus, 0);
+            for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu)
+                for (size_t j = (phsp_streamed ? 1 : 0); j < event_layout_.events[gpu].size(); ++j)
+                    resident_events[gpu] += event_layout_.events[gpu][j];
             bool has_bkg = (init_events.size() > 2 && init_events[2] > 0);
             // SL 表按独立的 chain×JP 级联组合分配，同一 JP 下的全部共振态组合
             // 共享一张表。无 trans/var_equal 时，固定 JP 的表在 A 物化后立即释放；
@@ -275,10 +275,10 @@ void analysis::initialize(std::string config_file)
         }
 
         std::cout << "Calculating amplitudes..." << std::endl;
-        Vp4_all_ = mergeMaps(Vp4_to_merge, events_);
-        events_offsets_.clear();
-        amp_offsets_.clear();
-        for (size_t i = 0; i < events_.size(); ++i)
+        Vp4_all_ = mergeMaps(Vp4_to_merge, event_layout_.events);
+        event_layout_.events_offsets.clear();
+        event_layout_.amp_offsets.clear();
+        for (size_t i = 0; i < event_layout_.events.size(); ++i)
         {
             std::vector<int> ev_offsets;
             std::vector<int> amp_offsets;
@@ -286,37 +286,37 @@ void analysis::initialize(std::string config_file)
             int amp_sum = 0;
             ev_offsets.push_back(ev_sum);
             amp_offsets.push_back(amp_sum);
-            for (size_t j = 0; j < events_[i].size(); ++j)
+            for (size_t j = 0; j < event_layout_.events[i].size(); ++j)
             {
-                // std::cout << "Events in dataset " << i << ", type " << j << ": " << events_[i][j] << std::endl;
-                ev_sum += events_[i][j];
-                amp_sum += events_[i][j] * n_polar_ * n_amplitudes_;
+                // std::cout << "Events in dataset " << i << ", type " << j << ": " << event_layout_.events[i][j] << std::endl;
+                ev_sum += event_layout_.events[i][j];
+                amp_sum += event_layout_.events[i][j] * n_polar_ * n_amplitudes_;
                 ev_offsets.push_back(ev_sum);
                 amp_offsets.push_back(amp_sum);
                 // std::cout << "  Cumulative events: " << ev_sum << ", Cumulative amplitudes: " << amp_sum << std::endl;
             }
-            events_offsets_.push_back(ev_offsets);
-            amp_offsets_.push_back(amp_offsets);
+            event_layout_.events_offsets.push_back(ev_offsets);
+            event_layout_.amp_offsets.push_back(amp_offsets);
         }
 
         if (phsp_streamed) {
             // ---- phsp 流式模式：常驻表只含 data+bkg ----
-            // 常驻表布局 [data | bkg]：data 在偏移 0，bkg 在 events_[gpu][1]·PA。
-            // 消费端统一用 amp_offsets_[gpu][1]/[2] 取 data/bkg 基址：
-            //   freed:  amp_offsets_ = {0, 0, N_data·PA, (N_data+N_bkg)·PA} → data=0, bkg=N_data·PA
-            //   非 freed: amp_offsets_ = {0, N_phsp·PA, (N_phsp+N_data)·PA, ...}（虚拟，含 phsp）
-            // 因此下面把成员 amp_offsets_ 改写为主表相对约定（data=0）。
-            std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_db(n_gpus_);
-            for (size_t g = 0; g < (size_t)n_gpus_; ++g) {
-                int nP = events_[g][0];
-                int nD = events_[g][1];
-                int nB = (events_[g].size() > 2) ? events_[g][2] : 0;
+            // 常驻表布局 [data | bkg]：data 在偏移 0，bkg 在 event_layout_.events[gpu][1]·PA。
+            // 消费端统一用 event_layout_.amp_offsets[gpu][1]/[2] 取 data/bkg 基址：
+            //   freed:  event_layout_.amp_offsets = {0, 0, N_data·PA, (N_data+N_bkg)·PA} → data=0, bkg=N_data·PA
+            //   非 freed: event_layout_.amp_offsets = {0, N_phsp·PA, (N_phsp+N_data)·PA, ...}（虚拟，含 phsp）
+            // 因此下面把成员 event_layout_.amp_offsets 改写为主表相对约定（data=0）。
+            std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_db(event_layout_.n_gpus);
+            for (size_t g = 0; g < (size_t)event_layout_.n_gpus; ++g) {
+                int nP = event_layout_.events[g][0];
+                int nD = event_layout_.events[g][1];
+                int nB = (event_layout_.events[g].size() > 2) ? event_layout_.events[g][2] : 0;
                 for (const auto& [k, v] : Vp4_all_[g]) {
                     auto& dst = Vp4_db[g][k];
                     dst.assign(v.begin() + nP, v.begin() + nP + nD + nB);
                 }
-                events_offsets_[g] = {0, nD, nD + nB};
-                amp_offsets_[g] = {0, nD * n_polar_ * n_amplitudes_,
+                event_layout_.events_offsets[g] = {0, nD, nD + nB};
+                event_layout_.amp_offsets[g] = {0, nD * n_polar_ * n_amplitudes_,
                                    (nD + nB) * n_polar_ * n_amplitudes_};
             }
             d_all_amplitudes_ = calculateAmplitudes(Vp4_db, &amp_calc_);
@@ -327,21 +327,21 @@ void analysis::initialize(std::string config_file)
                     "（不应发生：free 参数只来自 Resonances.free）");
             }
             // 恢复事件偏移（虚拟布局，四动量索引用）；振幅偏移改写为主表相对约定
-            for (size_t g = 0; g < (size_t)n_gpus_; ++g) {
+            for (size_t g = 0; g < (size_t)event_layout_.n_gpus; ++g) {
                 std::vector<int> ev_off = {0};
                 int cum = 0;
-                for (size_t j = 0; j < events_[g].size(); ++j) {
-                    cum += events_[g][j];
+                for (size_t j = 0; j < event_layout_.events[g].size(); ++j) {
+                    cum += event_layout_.events[g][j];
                     ev_off.push_back(cum);
                 }
-                events_offsets_[g] = ev_off;
+                event_layout_.events_offsets[g] = ev_off;
                 std::vector<int> amp_off = {0, 0};
                 int amp_cum = 0;
-                for (size_t j = 1; j < events_[g].size(); ++j) {
-                    amp_cum += events_[g][j] * n_polar_ * n_amplitudes_;
+                for (size_t j = 1; j < event_layout_.events[g].size(); ++j) {
+                    amp_cum += event_layout_.events[g][j] * n_polar_ * n_amplitudes_;
                     amp_off.push_back(amp_cum);
                 }
-                amp_offsets_[g] = amp_off;   // {0, 0, N_data·PA, (N_data+N_bkg)·PA}
+                event_layout_.amp_offsets[g] = amp_off;   // {0, 0, N_data·PA, (N_data+N_bkg)·PA}
             }
             phsp_freed_ = true;
         } else {
@@ -352,7 +352,7 @@ void analysis::initialize(std::string config_file)
         // 诊断：CPU 后端振幅表填充检查（CTPWA_CPU_DEBUG=1）
         if (getenv("CTPWA_CPU_DEBUG") && !d_all_amplitudes_.empty()) {
             for (size_t g = 0; g < d_all_amplitudes_.size(); ++g) {
-                const long long n = (long long)amp_offsets_[g].back();
+                const long long n = (long long)event_layout_.amp_offsets[g].back();
                 if (n <= 0 || d_all_amplitudes_[g] == nullptr) continue;
                 std::vector<ctComplex> h((size_t)n);
                 cudaMemcpy(h.data(), d_all_amplitudes_[g],
@@ -411,9 +411,9 @@ void analysis::initialize(std::string config_file)
 
         // 输出d_all_amplitudes_[0]所有内容:
         // int Ntotal = 0;
-        // for (size_t j = 0; j < events_[0].size(); ++j)
+        // for (size_t j = 0; j < event_layout_.events[0].size(); ++j)
         // {
-        //     Ntotal += events_[0][j];
+        //     Ntotal += event_layout_.events[0][j];
         // }
         // ctComplex* h_amp = new ctComplex[Ntotal * n_polar_ * n_amplitudes_];
         // cudaMemcpy(h_amp, d_all_amplitudes_[0], Ntotal * n_polar_ * n_amplitudes_ * sizeof(ctComplex), cudaMemcpyDeviceToHost);
@@ -428,27 +428,27 @@ void analysis::initialize(std::string config_file)
         if (data_files.count("data_weights") > 0)
         {
             std::vector<int> data_events_per_gpu;
-            for (size_t i = 0; i < events_.size(); ++i)
-                data_events_per_gpu.push_back(events_[i][1]);
+            for (size_t i = 0; i < event_layout_.events.size(); ++i)
+                data_events_per_gpu.push_back(event_layout_.events[i][1]);
             data_weights_ = readWeightsFromFile(data_files.at("data_weights"), data_events_per_gpu);
             // Σ data 权重（phsp 归一化 N_eff 用；无权重 GPU 按事件数计）
             for (size_t gpu = 0; gpu < data_weights_.size(); ++gpu) {
-                if (data_weights_[gpu] != nullptr && events_[gpu].size() > 1 && events_[gpu][1] > 0) {
+                if (data_weights_[gpu] != nullptr && event_layout_.events[gpu].size() > 1 && event_layout_.events[gpu][1] > 0) {
                     ctpwa::ensure_device(gpu);
                     thrust::device_ptr<double> dp(data_weights_[gpu]);
-                    data_total_weight_ += thrust::reduce(dp, dp + events_[gpu][1]);
+                    data_total_weight_ += thrust::reduce(dp, dp + event_layout_.events[gpu][1]);
                 }
-                else if (events_[gpu].size() > 1) {
-                    data_total_weight_ += events_[gpu][1];
+                else if (event_layout_.events[gpu].size() > 1) {
+                    data_total_weight_ += event_layout_.events[gpu][1];
                 }
             }
         }
         else
         {
-            for (size_t i = 0; i < events_.size(); ++i) {
+            for (size_t i = 0; i < event_layout_.events.size(); ++i) {
                 data_weights_.push_back(nullptr);
-                if (events_[i].size() > 1)
-                    data_total_weight_ += events_[i][1];
+                if (event_layout_.events[i].size() > 1)
+                    data_total_weight_ += event_layout_.events[i][1];
             }
         }
 
@@ -456,13 +456,13 @@ void analysis::initialize(std::string config_file)
         if (data_files.count("phsp_weights") > 0)
         {
             std::vector<int> phsp_events_per_gpu;
-            for (size_t i = 0; i < events_.size(); ++i)
-                phsp_events_per_gpu.push_back(events_[i][0]);
+            for (size_t i = 0; i < event_layout_.events.size(); ++i)
+                phsp_events_per_gpu.push_back(event_layout_.events[i][0]);
             phsp_weights_ = readWeightsFromFile(data_files.at("phsp_weights"), phsp_events_per_gpu);
         }
         else
         {
-            for (size_t i = 0; i < events_.size(); ++i)
+            for (size_t i = 0; i < event_layout_.events.size(); ++i)
                 phsp_weights_.push_back(nullptr);
         }
 
@@ -470,28 +470,28 @@ void analysis::initialize(std::string config_file)
         if (data_files.count("bkg_weights") > 0 && data_files.count("bkg") > 0)
         {
             std::vector<int> bkg_events_per_gpu;
-            for (size_t i = 0; i < events_.size(); ++i)
-                bkg_events_per_gpu.push_back(events_[i][2]);
+            for (size_t i = 0; i < event_layout_.events.size(); ++i)
+                bkg_events_per_gpu.push_back(event_layout_.events[i][2]);
             bkg_weights_ = readWeightsFromFile(data_files.at("bkg_weights"), bkg_events_per_gpu);
 
             // bkg_weigths_求和
             double h_bkg_integral = 0.0;
             for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
                 ctpwa::ensure_device(gpu);
-                if (events_[gpu][2] > 0) {
+                if (event_layout_.events[gpu][2] > 0) {
                     thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
-                    h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + events_[gpu][2]);
+                    h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + event_layout_.events[gpu][2]);
                 }
             }
             bkg_integral_ = h_bkg_integral;
         }
         else
         {
-            for (size_t i = 0; i < events_.size(); ++i)
+            for (size_t i = 0; i < event_layout_.events.size(); ++i)
             {
                 bkg_weights_.push_back(nullptr);
-                if (events_[i].size() > 2)
-                    bkg_integral_ += events_[i][2];
+                if (event_layout_.events[i].size() > 2)
+                    bkg_integral_ += event_layout_.events[i][2];
             }
         }
 
@@ -509,7 +509,7 @@ void analysis::initialize(std::string config_file)
         // Pre-compute total phsp weight for correct global normalization
         double W_total = 0.0;
         for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
-            int nP = events_[gpu][0];
+            int nP = event_layout_.events[gpu][0];
             if (nP == 0) continue;
             if (gpu < phsp_weights_.size() && phsp_weights_[gpu] != nullptr) {
                 ctpwa::ensure_device(gpu);
@@ -547,9 +547,9 @@ void analysis::initialize(std::string config_file)
             }
             std::cout << "[ctpwa] phsp 流式模式: 分块构建 phsp 矩阵 (batch="
                       << batch_cap << " 事件/批)..." << std::endl;
-            auto saved_ev = events_offsets_, saved_amp = amp_offsets_;
-            for (int gpu = 0; gpu < n_gpus_; ++gpu) {
-                int nPhsp = events_[gpu][0];
+            auto saved_ev = event_layout_.events_offsets, saved_amp = event_layout_.amp_offsets;
+            for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
+                int nPhsp = event_layout_.events[gpu][0];
                 if (nPhsp == 0) continue;
                 ctpwa::ensure_device(gpu);
                 cublasHandle_t h;
@@ -557,18 +557,18 @@ void analysis::initialize(std::string config_file)
                 for (int c0 = 0; c0 < nPhsp; c0 += batch_cap) {
                     int nch = std::min(batch_cap, nPhsp - c0);
                     // 批四动量（本 GPU 取 [c0, c0+nch)，其他 GPU 放 1 事件占位防空 map）
-                    std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_batch(n_gpus_);
-                    for (int g = 0; g < n_gpus_; ++g) {
+                    std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_batch(event_layout_.n_gpus);
+                    for (int g = 0; g < event_layout_.n_gpus; ++g) {
                         if (g == gpu) {
                             for (const auto& [k, v] : Vp4_all_[gpu])
                                 Vp4_batch[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
-                            events_offsets_[g] = {0, nch};
-                            amp_offsets_[g] = {0, nch * n_polar_ * n_amplitudes_};
+                            event_layout_.events_offsets[g] = {0, nch};
+                            event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
                         } else {
                             for (const auto& [k, v] : Vp4_all_[g])
                                 Vp4_batch[g][k].assign(v.begin(), v.begin() + 1);
-                            events_offsets_[g] = {0, 1};
-                            amp_offsets_[g] = {0, n_polar_ * n_amplitudes_};
+                            event_layout_.events_offsets[g] = {0, 1};
+                            event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
                         }
                     }
                     ctpwa::MultiGpuStorage<ctComplex> d_batch = calculateAmplitudes(Vp4_batch);
@@ -680,15 +680,15 @@ void analysis::initialize(std::string config_file)
                 }
                 cublasDestroy(h);
             }
-            events_offsets_ = saved_ev;
-            amp_offsets_ = saved_amp;
+            event_layout_.events_offsets = saved_ev;
+            event_layout_.amp_offsets = saved_amp;
             ctpwa::ensure_device(primary_dev_);
             std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
                       << std::endl;
         } else {
             for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu)
             {
-                int nPhsp = events_[gpu][0];
+                int nPhsp = event_layout_.events[gpu][0];
                 if (nPhsp == 0) continue;
                 ctpwa::ensure_device(gpu);
 
@@ -771,7 +771,7 @@ void analysis::initialize(std::string config_file)
         // 逃生阀 CTPWA_KEEP_SLAMP=1 可关闭。
         if (!amp_calc_.empty()) amp_calc_.releaseStaticCasData();
 
-        std::cout << "Number of GPUs available: " << n_gpus_ << std::endl;
+        std::cout << "Number of GPUs available: " << event_layout_.n_gpus << std::endl;
         // n_gls_ 是 SL 振幅条数（= 进入 cublas 的列数），不是分波数：多 SL 的链上
         // 两者差别很大（如 51 个分波 → 105 条 SL 振幅），而 writeResult 的模板桶/
         // 局部内存是按**分波数** nSLvectors_.size() 选的，所以两个都打出来。
@@ -989,7 +989,7 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
 
         // N < n_gpus 时只启用前 N 个 GPU；每个启用 GPU 至少 1 个事例。
         const int n_gpu = static_cast<int>(
-            std::min<int64_t>(static_cast<int64_t>(n_gpus_), N));
+            std::min<int64_t>(static_cast<int64_t>(event_layout_.n_gpus), N));
         std::vector<int> counts(static_cast<size_t>(n_gpu), 0);
         const int base = static_cast<int>(N / n_gpu);
         const int rem = static_cast<int>(N % n_gpu);
@@ -1012,8 +1012,8 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
             ev_off += ng;
         }
 
-        auto saved_ev = events_offsets_;
-        auto saved_amp = amp_offsets_;
+        auto saved_ev = event_layout_.events_offsets;
+        auto saved_amp = event_layout_.amp_offsets;
 
         AmpCalc tmp;
         ctpwa::MultiGpuStorage<ctComplex> amps;
@@ -1036,19 +1036,19 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
                 tmp.release();
                 released = true;
             }
-            events_offsets_ = saved_ev;
-            amp_offsets_ = saved_amp;
+            event_layout_.events_offsets = saved_ev;
+            event_layout_.amp_offsets = saved_amp;
             ctpwa::ensure_device(primary_dev_);
         };
 
         try {
-            events_offsets_.assign(static_cast<size_t>(n_gpu),
+            event_layout_.events_offsets.assign(static_cast<size_t>(n_gpu),
                 std::vector<int>{});
-            amp_offsets_.assign(static_cast<size_t>(n_gpu),
+            event_layout_.amp_offsets.assign(static_cast<size_t>(n_gpu),
                 std::vector<int>{});
             for (int g = 0; g < n_gpu; ++g) {
-                events_offsets_[g] = { 0, counts[g] };
-                amp_offsets_[g] = { 0, counts[g] * n_polar_ * n_amplitudes_ };
+                event_layout_.events_offsets[g] = { 0, counts[g] };
+                event_layout_.amp_offsets[g] = { 0, counts[g] * n_polar_ * n_amplitudes_ };
             }
 
             // 临时 AmpCalc 必须与 analysis 的存储档位一致：calculateAmplitudes
@@ -1073,7 +1073,7 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
                 " != free resonance params ", tmp.nFreeResParams());
             if (tmp.nFreeResParams() > 0) {
                 tmp.reComputeAmps(amps.data(), theta.data_ptr<double>(),
-                    n_amplitudes_, events_offsets_, amp_offsets_, n_polar_,
+                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
                     primary_dev_);
             }
 
