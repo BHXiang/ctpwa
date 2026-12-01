@@ -27,29 +27,40 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 | `flatte` | 1 | 3 | 4.03 ms | 2.83 ms | **82.6 ms** |
 | `simple`（CPU） | 1 | 2 | 1.33 ms | 1.26 ms | 15.7 ms |
 
+**使用模式（用户确认）**：BFGS 拟合用假 Hessian（只走 NLL+grad，几十~几百次迭代），
+收敛后再用**真 Hessian polish ~100 次**。所以：
+
+* 每次迭代的成本 = NLL+grad（1–3 ms）→ BFGS 阶段总成本很低；
+* polish 阶段 = 100 × Hessian（~87 ms）= **~9 s**，这才是 Hessian 优化的目标；
+* 而且 polish 每次 θ 都变 → **"缓存上次结果"没有收益**，必须降低单次 Hessian 成本。
+
 **结论一：拟合内循环（NLL+grad）很薄**，1–3 ms/次；Hessian 是 NLL 的 **25–40 倍**。
 
-## 3. Hessian 的 84 ms 花在哪（`flatte`，稳态，`CTPWA_PROF=1`）
+## 3. Hessian 的 ~87 ms 花在哪（`flatte`，稳态，`CTPWA_PROF=1`）
+
+> 记一笔方法论教训：原来的 `CTPWA_PROF` 检查点标错了——`H.reAmp` 实际测的是
+> `rebuildPhspGram`，`H.phspM` 其实是 θ 段准备。我第一次读到的 27.7 / 14.0 就是被
+> 这个错标签误导的。现在已经把 `reComputeAmps` 与 `rebuildPhspGram` **各自单独计时**
+> （都带 `cudaDeviceSynchronize`，否则异步 kernel 会漏记）。
 
 | 阶段 | 耗时 | 占比 | 说明 |
 |---|---|---|---|
-| `H.reAmp` | 27.7 ms | **33%** | `reComputeAmps`：按当前 θ 重算全部振幅 + d_F 表 |
-| `H.phspM` | 14.0 ms | **17%** | `rebuildPhspGram`：重建 B̄（Σ A A† 的 phsp 加权矩阵） |
-| `H.vv` | 39.0 ms | 46% | 统一 Hessian 的 vv 块：data 10.3 + bkg 6.6 + phsp 20.4 |
-| `H.vth+θθ+cpl` | 3.5 ms | 4% | 混合块与耦合块 |
+| **`rebuildPhspGram`** | **28.7 ms** | **33%** | 流式重算 phsp 振幅并累加 B̄ = Σ A A† |
+| `UH vv` | 39.8 ms | 46% | data 11.2 + bkg 6.7（仅 100 事件！）+ **phsp 21.0** |
+| θ 段准备 | 15.1 ms | 17% | 混合块/θθ 的前置 |
+| `reComputeAmps` | **0.83 ms** | 1% | 比原以为的小 30 倍 |
+| 合计 | ~87 ms | | |
 
-同一份 profile 里 NLL 前向的分解（稳态）：
+**关键发现：phsp 振幅被算了两遍。**
 
-```
-f.reAmp+T 0.97 | f.phspFactor+dPvec 0.32 | f.nll 0.65 | f.gradRes 0.37   (合计 ~1.3 ms)
-```
+* `rebuildPhspGram` 扫一遍 phsp（10k 事件）算出 B̄ —— 28.7 ms；
+* `computeUnifiedHessian` 的 phsp 段又扫一遍同样的 phsp 事件 —— 21.0 ms。
 
-### 一个立刻可见的异常
+两者用的是同一批 phsp 事件、同一份 θ，中间量（每事件的振幅向量）完全可以共用。
 
-`H.vv-bkg` 只用 **100 个事件**却花了 **6.6 ms**，而 `H.vv-data` 用 1000 个事件花 10.3 ms
-（每事件 10.3 µs）。bkg 的每事件成本是 data 的 **6.5 倍** → 说明这块不是算法成本，
-而是**每次 `computeUnifiedHessian` 调用的固定开销**（每块的临时 buffer 分配 + 多次 kernel 启动）。
-`computeUnifiedHessian` 目前被调 3 次（data / bkg / phsp），固定开销 ×3。
+**另一个异常**：`UH bkg` 只有 100 个事件却要 6.7 ms，而 data 1000 事件 11.2 ms。
+按事件数线性拟合，每次 `computeUnifiedHessian` 调用的固定开销约 **6 ms**（临时 buffer
+分配 + kernel 启动），而现在被调了 3 次。
 
 ## 4. 优化清单（按 收益/风险 排序）
 
@@ -59,9 +70,17 @@ data / bkg / phsp 三段共用同一套 block 临时缓冲。现在每段都重�
 同一组 kernel。改成一次调用传入三段（不同 `default_weight` 与事件偏移），固定开销从 3 份变 1 份。
 **判据**：`H.vv-bkg` 的每事件成本应回落到与 data 同量级。
 
-### B. Hessian 复用 NLL 刚算过的中间量（中风险，预计 −42 ms，仅当 Hessian 被重复调用）
+### B. phsp 单遍融合（中高风险，**预计 −20 ms，收益不依赖调用模式**）
 
-`H.reAmp + H.phspM = 42 ms`（占 50%）在"同一 θ 下连续算 Hessian"时是纯重复：
+把 `rebuildPhspGram` 与 `computeUnifiedHessian` 的 phsp 段合成**一次**遍历：
+每个 phsp chunk 算一次振幅，同时累加 B̄ 和 Hessian 的 phsp 项。省掉重复的 21 ms。
+注意：不能改成"把 phsp 振幅常驻"——那正是用户指出的显存压力来源，必须保持分块流式。
+
+### B'. Hessian 复用 NLL 刚算过的中间量（中风险，仅当 Hessian 被重复调用）
+
+用户的实际流程是 BFGS 拟合 + 收敛后用真 Hessian polish ~100 次，**每次 θ 都变**，
+所以"版本戳复用"收益为零；这条只对 Minuit Hesse 这类同 θ 多次求导的场景有用。
+原本设想的那 42 ms 重复（
 NLL 前向刚刚做过同样的事。做法是给 `analysis` 加一个**θ 版本戳**：
 
 ```text
