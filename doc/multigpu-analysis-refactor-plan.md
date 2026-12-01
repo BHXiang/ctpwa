@@ -617,11 +617,14 @@ struct FitState      { theta_cur_, fit_mode_, initialized_, ... };
 验收：构造/释放顺序不变（`test_ownership` + `test_workspace_isolation` 全过），
 A/B 与 bench 均不变。
 
-**4.2 裸分配棘轮（可测：脚本退出码）**
+**4.2 裸分配棘轮（可测：脚本退出码）— ✅ 已完成**
 
-新增 `scripts/check_alloc_calls.sh`：统计 `src/`+`include/` 里的 `cudaMalloc/cudaFree`
-（排除 `DevBuffer`/workspace/`device/` 后端与注释），预算 = 当前值，**只许降**。
-这是把 §5.3 第 1 条从"理想"变成"不会退化的现状"。
+`scripts/check_alloc_calls.sh`：统计 `src/`+`include/` 里的 `cudaMalloc/cudaFree`
+（跳过注释；允许清单 = `DevBuffer.h`、`Backend.h`、`BackendHelpers.h`、`Backend.cpp`、
+`DeviceManager.cu`、`cpu_shims/`），预算写在 `scripts/alloc_call_budget.txt`，**只许降**。
+
+当前基线：**350 处**（全量 356，允许清单内 6）。已接进 CI 的 `gate-cpu` 与
+`scripts/verify_all.sh`，新代码再加裸分配就红。
 
 **4.3 多卡循环下沉（§5.3 第 7 条，风险最高，放最后）**
 
