@@ -38,6 +38,7 @@ void analysis::release()
         NLLFunction::releaseWorkspace();
         // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
         hess_ws_.reset();
+        out_ws_.clear();
         // 释放各 ResBlock、d_dF/static/JIT、slot 及 cas_list_ 的持久化资源。
         // AmpCalc::release 内部会保存并恢复 current device。
         amp_calc_.release();

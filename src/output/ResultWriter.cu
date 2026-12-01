@@ -156,7 +156,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             /////////////////////////
             /////////////////////////
             // 分块临时缓冲（两分支共用；按"够用就复用"分配）
-            ctpwa::OutputWorkspace outWs((int)gpu);
+            // 每卡一份、按 analysis 持有：跨调用复用（批大小不变时零分配）
+            ctpwa::OutputWorkspace& outWs = outputWorkspace((int)gpu);
 
             if (!phsp_freed_) {
                 // phsp 驻留模式: 逐批上转 + computeResults 累加。原实现整表
@@ -250,18 +251,15 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         }
                         ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
                         ctpwa::ensure_device(gpu);
-                        double* d_ct;
-                        cudaMalloc(&d_ct, nch * sizeof(double));
-                        double* d_cp;
-                        cudaMalloc(&d_cp, (size_t)nch * npartials * sizeof(double));
+                        double* d_ct = outWs.chunkTotal((size_t)nch);
+                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
                         cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
                         {
                         const ctComplex* d_chunk_res = d_chunk[gpu];
-                        ctComplex* d_chunk_dbl = nullptr;
                         if (float_amps_ && !ctIsFloatComplex) {
                             size_t nElem = (size_t)nch * n_polar_ * n_amplitudes_;
-                            d_chunk_dbl = upcastAmpSegToDouble(d_chunk_res, nElem);
-                            d_chunk_res = d_chunk_dbl;
+                            d_chunk_res = upcastAmpSegToDouble(
+                                d_chunk_res, nElem, outWs.ampUpcast(nElem));
                         }
                         computeResults(d_chunk_res,
                             reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[gpu].data_ptr()),
@@ -271,7 +269,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             d_ct,
                             nullptr, 0,
                             d_nSLvectors, npartials, nch, n_amplitudes_, n_polar_);
-                        if (d_chunk_dbl) cudaFree(d_chunk_dbl);
                         }
                         // 拷贝进全尺寸结果缓冲（chunk 结果 → 偏移 c0）
                         cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
@@ -280,8 +277,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             cudaMemcpy(d_partial_result_vec[gpu] + (size_t)p * ne + c0,
                                        d_cp + (size_t)p * nch, nch * sizeof(double),
                                        cudaMemcpyDeviceToDevice);
-                        cudaFree(d_ct);
-                        cudaFree(d_cp);
                         d_chunk.clear();
                         ctpwa::ensure_device(gpu);
                     }

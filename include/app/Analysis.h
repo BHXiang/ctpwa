@@ -42,6 +42,8 @@
 #include <HessianContrib.h> // hessianSegmentContrib（P4 抽出）
 #include <CouplingHessian.h> // computeCouplingHessian（P4 抽出）
 #include <FullHessian.h>    // getHessian（P4 抽出）
+#include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
+#include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
 
 // ---------------------------------------------------------------------------
 // 后端无关的设备 helper：CPU 后端下所有张量都在 CPU 上，CUDA 后端保持原语义。
@@ -1234,6 +1236,16 @@ private:
     {
         if (!hess_ws_) hess_ws_ = std::make_unique<ctpwa::HessianWorkspace>(dev);
         return *hess_ws_;
+    }
+
+    // 写出路径的分块缓冲：**每张卡一份**（writeResult 在多卡上逐卡写），
+    // 按 analysis 持有 → 跨调用复用 + 多对象互不影响。
+    std::vector<std::unique_ptr<ctpwa::OutputWorkspace>> out_ws_;
+    ctpwa::OutputWorkspace& outputWorkspace(int dev)
+    {
+        if ((int)out_ws_.size() <= dev) out_ws_.resize((size_t)dev + 1);
+        if (!out_ws_[dev]) out_ws_[dev] = std::make_unique<ctpwa::OutputWorkspace>(dev);
+        return *out_ws_[dev];
     }
 
     bool initialized_ = false;
