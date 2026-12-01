@@ -135,10 +135,13 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         hmem_snap();
 
         // ---- 3. vv block [0:n2, 0:n2] ----
+        // 这一段（H.phspM ≈ 15 ms）之前没有任何分段计时，先量出来再决定动不动。
+        auto hv0 = std::chrono::high_resolution_clock::now();
         if (n2 > 0) {
             torch::Tensor extended_vector = is_coupling ? vector : (*ctx.params).extendVector(vector, dev);
             const ctComplex* d_vec = reinterpret_cast<const ctComplex*>(extended_vector.data_ptr());
             const int n_ext = extended_vector.numel();
+            auto hv1 = std::chrono::high_resolution_clock::now();
 
             // phsp factor
             ctpwa::ensure_device(dev.index());
@@ -151,9 +154,16 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             cudaMemcpy(&phi, d_pi, sizeof(ctPhspReal), cudaMemcpyDeviceToHost);
             double phsp_factor = (double)phr;
 
+            auto hv2 = std::chrono::high_resolution_clock::now();
             // Extended Hessian (2·n_ext × 2·n_ext)
             torch::Tensor hess_ext = torch::zeros({2 * n_ext, 2 * n_ext}, torch::kDouble).to(dev);
             double* d_hess_ext = hess_ext.data_ptr<double>();
+            if (hprof) {
+                std::printf("[PROF] H.prep(vv 块前段) extend %.2f ms | quadForm %.2f ms\n",
+                    std::chrono::duration<double, std::milli>(hv1 - hv0).count(),
+                    std::chrono::duration<double, std::milli>(hv2 - hv1).count());
+                std::fflush(stdout);
+            }
             int hess_sz = (2 * n_ext) * (2 * n_ext);
             int totalDataEvents = 0;
 
