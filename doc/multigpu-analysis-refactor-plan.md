@@ -544,8 +544,21 @@ nA=8 同 K 0.66 ms）。
 | `rebuildPhspGram` | 28.4 ms | **3.0 ms** |
 | **Hessian（GPU bench）** | **82.6 ms** | **52.9 ms（×0.64）** |
 
+**分块窗口**（目标的硬约束之一）：调用方给的只是上限，内部再按
+`空闲显存/4 ÷ (2×nPolar×nA×16B)` 收窄（下限 2000 事件），并在 `CTPWA_PROF` 下打印
+`[PROF] phspGram chunk: <n> events (caller cap|free-mem bound)`。
+
 **未做**：nA>1 仍走 cuBLAS（布局假设不成立，实测 with_trans 的 Hessian 会差 1e-1）；
 以及原 2a（"phsp 振幅 chunk 源"接口）——前提证伪后它没有性能收益，**不再实施**。
+
+**四条判据的最终状态**：
+
+| 判据 | 结果 |
+|---|---|
+| CPU 门禁 | 262 passed / 0 failed / 63 skipped |
+| bench（GPU） | nll ×0.89 / grad ×1.14 / **hess ×0.64**（52.9 ms，目标 ~56） |
+| CPU + GPU A/B | 均一致 |
+| CTPWA_PROF 分段 | `rebuildPhspGram` 28.4 → **3.0 ms**；copy/scale 归零 |
 
 ### 阶段 4：`analysis` 薄编排化
 
