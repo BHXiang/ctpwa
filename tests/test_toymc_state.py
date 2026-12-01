@@ -10,7 +10,11 @@
 import torch
 import pytest
 
-from conftest import make_params
+from conftest import cpu_only, make_params
+
+# 这些用例固定用 CPU 张量（与后端无关的"状态不被污染"检查）。
+# CUDA 构建下 getNLL 要求设备张量，故整体 skip；对应检查由 CPU 门禁覆盖。
+pytestmark = cpu_only
 
 # 这些用例测的是"生成不污染状态"，与后端无关：CPU 构建下同样要跑。
 CPU = torch.device("cpu")
