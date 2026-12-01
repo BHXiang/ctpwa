@@ -36,6 +36,9 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             "params 必须位于主设备 (primary=" + std::to_string(ctx.primary_dev) +
             ")，当前在 " + params.device().str());
 
+        // 本次调用的临时设备缓冲（耦合分支与 θ 分支共用；析构即释放）
+        ctpwa::HessianWorkspace ws(ctx.primary_dev);
+
         // ---- 1. Setup: determine nv, vector, theta ----
         bool is_coupling = (*ctx.params).hasCouplingMatrix();
         int ncf = 0;
@@ -254,15 +257,18 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         h_re.push_back((double)g.real_ratios[c]);
                         h_im.push_back((double)g.imag_ratios[c]);
                     }
-                int *d_oids, *d_eids;
-                double *d_re, *d_im;
-                cudaMalloc(&d_oids, ncons*sizeof(int)); cudaMemcpy(d_oids, h_oids.data(), ncons*sizeof(int), cudaMemcpyHostToDevice);
-                cudaMalloc(&d_eids, ncons*sizeof(int)); cudaMemcpy(d_eids, h_eids.data(), ncons*sizeof(int), cudaMemcpyHostToDevice);
-                cudaMalloc(&d_re, ncons*sizeof(double)); cudaMemcpy(d_re, h_re.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
-                cudaMalloc(&d_im, ncons*sizeof(double)); cudaMemcpy(d_im, h_im.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
+                // 约束投影向量同样交给 workspace（它们原来是裸 cudaMalloc，
+                // reduceHessianWithConstraints 之后立刻 cudaFree）
+                int* d_oids = ws.consOids((size_t)ncons);
+                int* d_eids = ws.consEids((size_t)ncons);
+                double* d_re = ws.consRe((size_t)ncons);
+                double* d_im = ws.consIm((size_t)ncons);
+                cudaMemcpy(d_oids, h_oids.data(), ncons*sizeof(int), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_eids, h_eids.data(), ncons*sizeof(int), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_re, h_re.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_im, h_im.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
                 torch::Tensor hess_reduced = torch::zeros({n2, n2}, torch::kDouble).to(dev);
                 reduceHessianWithConstraints(d_hess_ext, hess_reduced.data_ptr<double>(), d_oids, d_eids, d_re, d_im, ncons, nv, n_ext);
-                cudaFree(d_oids); cudaFree(d_eids); cudaFree(d_re); cudaFree(d_im);
                 hessian.slice(0, 0, n2).slice(1, 0, n2).copy_(hess_reduced);
             }
         }
@@ -308,8 +314,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             }
             ctpwa::ensure_device(primary_dev);
 
-            // 临时缓冲统一由 HessianWorkspace 持有（析构即释放，早退不漏）
-            ctpwa::HessianWorkspace ws(primary_dev);
             double* d_hess = ws.hessian((size_t)P * P);
             cudaMemset(d_hess, 0, P * P * sizeof(double));
             double* d_mixed = ws.mixed((size_t)2 * ctx.n_amplitudes * P);
@@ -384,8 +388,9 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             // Phsp
             double phsp_pf = 1.0, phsp_A = 0.0; int phsp_np = 1; double* phsp_h_pg = nullptr;
             {
-                double *d_pI, *d_pg, *d_phA;
-                cudaMalloc(&d_pI, sizeof(double)); cudaMalloc(&d_pg, P*sizeof(double)); cudaMalloc(&d_phA, P*P*sizeof(double));
+                double* d_pI = ws.phspI();
+                double* d_pg = ws.phspGrad((size_t)P);
+                double* d_phA = ws.phspHess((size_t)P * P);
                 cudaMemset(d_pI, 0, sizeof(double)); cudaMemset(d_pg, 0, P*sizeof(double)); cudaMemset(d_phA, 0, P*P*sizeof(double));
                 std::vector<int> n_phsp_ev(n_gpu,0), phsp_off(n_gpu,0);
                 for (int g=0; g<n_gpu; ++g) { n_phsp_ev[g]=(*ctx.events)[g][0]; phsp_off[g]=0; }
@@ -405,7 +410,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 std::vector<double> h_ph(P*P), h_dh(P*P);
                 cudaMemcpy(h_ph.data(), d_phA, P*P*sizeof(double), cudaMemcpyDeviceToHost);
                 cudaMemcpy(h_dh.data(), d_hess, P*P*sizeof(double), cudaMemcpyDeviceToHost);
-                cudaFree(d_pI); cudaFree(d_pg); cudaFree(d_phA);
                 double A = ctx.data_total_weight - ctx.bkg_integral;
                 int npt=0; for(int g=0;g<n_gpu;++g) npt+=(*ctx.events)[g][0];
                 // 所有块被跳过时（无自由参数块）h_pI=0 → pf=0 → c1/c2=inf，
