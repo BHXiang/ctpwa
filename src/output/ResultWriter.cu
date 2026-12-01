@@ -8,6 +8,7 @@
 // 只在真要把方法变成模块接口时才需要那一步）。
 #include <Analysis.h>
 #include <FitResult.h>
+#include <RootResultWriter.h>
 #include <OutputWorkspace.h>
 
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
@@ -361,94 +362,36 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         fit_result.data_integral = static_cast<double>(dataIntegral);
         fit_result.norm_factor = normFactor;
 
-        TFile* rootFile = new TFile(filename.c_str(), "RECREATE");
-        // 中途抛异常（Hessian 形状/维度、积分扫描失败等）时也必须关闭 ROOT
-        // 文件，否则 TFile 缓冲区不落盘，后续再写同名文件会拿到半成品。
-        auto root_guard = makeScopeExit([&]() {
-            if (rootFile) { rootFile->Close(); delete rootFile; rootFile = nullptr; }
-        });
-
-        TTree* legend = new TTree("legends", "Amplitude Legends");
-        legend->Branch("legend", &legends_);
-        legend->Fill();
-        legend->Write();
-        delete legend;
+        // 阶段 4.4b：ROOT 文件与 legends 树交给 RootResultWriter（析构保证关闭，
+        // 异常路径也不留半成品文件）
+        ctpwa::RootResultWriter root_writer(filename);
+        TFile* rootFile = root_writer.file();
+        root_writer.writeLegends(fit_result.legends);
 
 
         if (is_saved_weight == 1)
         {
-            TTree* phspTree = new TTree("saved_weight", "fitting result weights");
-
-            // 添加权重分支
-            double total_weight;
-            phspTree->Branch("totalweight", &total_weight);
-
-            // 为每个部分波创建分支
-            std::vector<double> partial_weights(npartials);
-            for (int i = 0; i < npartials; ++i)
-            {
-                std::string branch_name = "weight_" + resonance_names_[i];
-                phspTree->Branch(branch_name.c_str(), &partial_weights[i]);
-            }
-
-            // 末态粒子四动量分支（任意分布按需现算: M/θ/φ/cosβ/... 全部可由它导出）
-            std::vector<std::string> mom_names;
+            // 动量表按 phsp 事件展开（writer 只吃数据，不碰 analysis 状态）
+            ctpwa::SavedWeightInputs sw;
             if (!Vp4_all_.empty())
-                for (const auto& kv : Vp4_all_[0])
-                    mom_names.push_back(kv.first);
-            const int n_mom = (int)mom_names.size();
-            std::vector<LorentzVector> mom_host((size_t)N_phsp * (size_t)std::max(1, n_mom));
+                for (const auto& kv : Vp4_all_[0]) sw.mom_names.push_back(kv.first);
+            sw.n_mom = static_cast<int>(sw.mom_names.size());
+            sw.mom_host.assign((size_t)fit_result.n_phsp * (size_t)std::max(1, sw.n_mom),
+                               LorentzVector{0, 0, 0, 0});
             {
                 int off = 0;
                 for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                    int ne = event_layout_.events[gpu][0];
-                    for (int m = 0; m < n_mom; ++m) {
-                        const auto& vec = Vp4_all_[gpu].at(mom_names[m]);
+                    const int ne = event_layout_.events[gpu][0];
+                    for (int m = 0; m < sw.n_mom; ++m) {
+                        const auto& vec = Vp4_all_[gpu].at(sw.mom_names[(size_t)m]);
+                        // 目标布局是 [事件][粒子]（stride = n_mom），不能整段 copy
                         for (int e = 0; e < ne; ++e)
-                            mom_host[(size_t)(off + e) * n_mom + m] = vec[e];
+                            sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[e];
                     }
                     off += ne;
                 }
             }
-            std::vector<double> mom_vals((size_t)std::max(1, n_mom) * 4, 0.0);
-            for (int m = 0; m < n_mom; ++m)
-            {
-                const std::string& nm = mom_names[m];
-                phspTree->Branch((nm + "_px").c_str(), &mom_vals[m * 4 + 0]);
-                phspTree->Branch((nm + "_py").c_str(), &mom_vals[m * 4 + 1]);
-                phspTree->Branch((nm + "_pz").c_str(), &mom_vals[m * 4 + 2]);
-                phspTree->Branch((nm + "_E").c_str(),  &mom_vals[m * 4 + 3]);
-            }
-
-            // 填充 phsp tree
-            // ⚠️ kernel 缓冲是 [分量][事件]（p-major: p*N+ev）, 读取必须同布局——
-            // 旧代码按事件主序读 = 转置错位（weight_<i> 分支一直是错配的）
-            for (int i = 0; i < N_phsp; ++i)
-            {
-                // 设置权重
-                total_weight = fit_result.total[i] / fit_result.phsp_integral * fit_result.data_integral;
-                // std::cout << "Event " << i << ": Total Weight = " <<
-                // total_weight << std::endl;
-                for (int j = 0; j < npartials; ++j)
-                {
-                    partial_weights[j] = fit_result.partials[(size_t)j * N_phsp + i] * fit_result.norm_factor;
-                    // std::cout << "  Partial Weight " << j << " = " <<
-                    // partial_weights[j] << std::endl;
-                }
-                for (int m = 0; m < n_mom; ++m)
-                {
-                    const LorentzVector& mv = mom_host[(size_t)i * n_mom + m];
-                    mom_vals[m * 4 + 0] = mv.Px;
-                    mom_vals[m * 4 + 1] = mv.Py;
-                    mom_vals[m * 4 + 2] = mv.Pz;
-                    mom_vals[m * 4 + 3] = mv.E;
-                }
-
-                phspTree->Fill();
-            }
-
-            phspTree->Write();
-            delete phspTree;
+            root_writer.writeSavedWeight(fit_result, sw);
         }
 
         auto plotconfig = config_parser_.getPlotConfigs();
@@ -1517,10 +1460,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             t->Write();
             delete t;
         }
-        // 关闭 ROOT 文件（root_guard 兜底异常路径）
-        rootFile->Close();
-        delete rootFile;
-        rootFile = nullptr;
+        // 阶段 4.4b：ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
+        // 这里**不能**再手动 Close+delete —— 双重关闭会让析构拿到已释放的 TFile。
 
         // std::cout << "Data written to ROOT file: " << filename << std::endl;
 
