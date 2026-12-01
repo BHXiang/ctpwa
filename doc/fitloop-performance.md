@@ -78,7 +78,13 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 | `e209e3e` | 新增 `HessianWorkspace`；θ 分支 4 缓冲 | ✅ | ×0.93/1.01/1.04 | — | ✅ |
 | `6e5e60c` | 约束投影 + phsp 归一化缓冲 | ✅ | ×0.92/1.10/1.07 | — | ✅ |
 | `119c742` | 二次型 matvec + 合并权重 | ✅ | ×1.01/1.04/1.09 | — | ✅ |
-| `6f7ea66` | 耦合分支梯度缓冲（整文件裸分配归零） | ✅ | ×0.89/1.04/1.18 | 0.79/1.02/**0.90** | ✅ |
+| `6f7ea66` | 耦合分支梯度缓冲（`FullHessian.cu` 裸分配归零） | ✅ | ×0.89/1.04/1.18 | 0.79/1.02/**0.90** | ✅ |
+| `d4f7270` | NLL 持久工作区 → DevBuffer（保住"够用不重分配"） | ✅ | ×0.97/1.05/1.02 | **0.42**/0.79/0.92 | ✅ |
+
+`d4f7270` 在 GPU 上 NLL 从 4.03 → **1.7~2.3 ms**（多次重复 1.69/1.76/2.29）。
+原因不是"加了缓存"，而是**原来那套 `w_buf_sizes` / `alloc_sz` 判断在某些路径上与
+实际缓冲对不上**，导致每次 forward 重新 cudaMalloc；改成读 `DevBuffer::size()` 后
+判断恒正确。这类"大小变量与指针分离"的 bug 正是这次所有权改造顺带消灭的。
 
 `src/fit/FullHessian.cu` 里 `cudaMalloc(&` / `cudaFree(` 的 grep 计数已经为 **0**。
 
