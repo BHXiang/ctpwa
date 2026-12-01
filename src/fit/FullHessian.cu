@@ -4,6 +4,7 @@
 #include "BackendHelpers.h"
 #include "CouplingHessian.h"
 #include "DeviceGuard.h"
+#include <DevBuffer.h>   // 每卡 Hessian 累加缓冲的所有权
 #include "HessianContrib.h"
 
 #include <PhspGram.h>
@@ -156,8 +157,12 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 torch::Tensor vec_gpu = extended_vector.to(ctpwa_dev(gpu));
                 const ctComplex* d_v_gpu = reinterpret_cast<const ctComplex*>(vec_gpu.data_ptr());
 
-                double* d_hess_gpu;
-                ctpwaCheckedMalloc((void**)&d_hess_gpu, (size_t)hess_sz * sizeof(double), "d_hess_gpu");
+                // 每卡的累加缓冲：用 DevBuffer 管所有权（构造函数分配在 gpu 上，
+                // 析构在**它自己的** gpu 上释放）。之前是裸 ctpwaCheckedMalloc +
+                // 循环末尾 cudaFree，中间任何一处提前 return 都会漏。
+                ctpwa::DevBuffer<double> hess_gpu_buf((int)gpu, (size_t)hess_sz);
+                TORCH_CHECK(hess_gpu_buf.data() != nullptr, "d_hess_gpu 分配失败");
+                double* d_hess_gpu = hess_gpu_buf.data();
                 cudaMemset(d_hess_gpu, 0, hess_sz * sizeof(double));
 
                 int nData = (*ctx.events)[gpu][1];
@@ -199,17 +204,16 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     cublasDaxpy(h, hess_sz, &one, d_hess_gpu, 1, d_hess_ext, 1);
                     cublasDestroy(h);
                 } else {
-                    double* d_hess_buf;
-                    ctpwa::ensure_device(dev.index());
-                    ctpwaCheckedMalloc((void**)&d_hess_buf, (size_t)hess_sz * sizeof(double), "d_hess_buf");
+                    // 对端缓冲同样交给 DevBuffer：分配在主卡，作用域结束即释放
+                    ctpwa::DevBuffer<double> hess_peer_buf(dev.index(), (size_t)hess_sz);
+                    double* d_hess_buf = hess_peer_buf.data();
+                    TORCH_CHECK(d_hess_buf != nullptr, "d_hess_buf 分配失败");
                     cudaMemcpyPeer(d_hess_buf, dev.index(), d_hess_gpu, gpu, hess_sz * sizeof(double));
                     double one = 1.0;
                     cublasHandle_t h; cublasCreate(&h);
                     cublasDaxpy(h, hess_sz, &one, d_hess_buf, 1, d_hess_ext, 1);
                     cublasDestroy(h);
-                    cudaFree(d_hess_buf);
                 }
-                cudaFree(d_hess_gpu);
             }
             ctpwa::ensure_device(dev.index());
 
