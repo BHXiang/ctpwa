@@ -85,7 +85,7 @@ def run(out_path, configs):
     print(f"[ab] wrote {out_path}", file=sys.stderr)
 
 
-def compare(a_path, b_path, rel_tol, atol_scale):
+def compare(a_path, b_path, rel_tol, atol_scale, abs_floor):
     """逐元素判定：|a-b| <= atol_eff + rel_tol·max(|a|,|b|)，atol_eff = atol_scale·‖v‖∞。
 
     判据的两次修正都来自实测（见 doc/refactor-progress.md）：
@@ -116,7 +116,10 @@ def compare(a_path, b_path, rel_tol, atol_scale):
             max_abs = 0.0
             max_rel = 0.0
             vscale = max((abs(v) for v in va), default=0.0)
-            atol_eff = atol_scale * vscale
+            # 绝对下限：`interp` 的 Hessian 整个矩阵解析上为 0（实测 ‖H‖∞=1.8e-12，
+            # 全是舍入噪声），此时"相对向量尺度"的容差也趋近 0，任何抖动都会被判不一致。
+            # 1e-10 相对物理量级（1e2~1e4）低 12 个数量级，不会掩盖真实差异。
+            atol_eff = max(atol_scale * vscale, abs_floor)
             for p, q in zip(va, vb):
                 d = abs(p - q)
                 scale = max(abs(p), abs(q))
@@ -127,7 +130,7 @@ def compare(a_path, b_path, rel_tol, atol_scale):
                     bad += 1
             bad_total += bad
             print(f"{name:12s} {field:6s} {max_abs:11.3e} {max_rel:11.3e} {bad:7d}  {'ok' if bad==0 else 'MISMATCH'}")
-    print(f"\n判据: 逐元素 |Δ| <= {atol_scale:g}·‖v‖∞ + {rel_tol:g}·max(|a|,|b|)")
+    print(f"\n判据: 逐元素 |Δ| <= max({atol_scale:g}·‖v‖∞, {abs_floor:g}) + {rel_tol:g}·max(|a|,|b|)")
     print("结论:", "全部一致" if bad_total == 0 else f"{bad_total} 个元素不一致")
     return 1 if bad_total else 0
 
@@ -142,9 +145,10 @@ def main():
     # 真·物理变化远大于此（份额/参数差通常在 1e-2 量级）。
     ap.add_argument("--rel-tol", type=float, default=1e-7)
     ap.add_argument("--atol-scale", type=float, default=1e-8, dest="atol_scale")
+    ap.add_argument("--abs-floor", type=float, default=1e-10, dest="abs_floor")
     args = ap.parse_args()
     if args.compare:
-        return compare(args.compare[0], args.compare[1], args.rel_tol, args.atol_scale)
+        return compare(args.compare[0], args.compare[1], args.rel_tol, args.atol_scale, args.abs_floor)
     if not args.out:
         ap.error("需要 --out 或 --compare")
     run(args.out, args.configs)
