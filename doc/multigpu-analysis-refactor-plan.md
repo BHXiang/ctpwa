@@ -689,6 +689,21 @@ A/B 与 bench 均不变。
 门禁：`scripts/check_output_purity.sh`（已接 CI 与 `verify_all.sh`）——output/ 的代码行
 里出现 `analysis` 就红。`mass/angle/dalitz` 三套遗留直方图已按用户确认删除（被 1D/2D obs 覆盖）。
 
+### 阶段 5 / 6 最终验收（2026-12）
+
+| 项 | 结果 |
+|---|---|
+| CPU 门禁 | **269 passed / 0 failed / 63 skipped** |
+| GPU 全套（`scripts/run_tests_gpu.sh`，6 批） | **263 passed / 9 skipped / 1 xfail** |
+| CPU A/B vs v0.3.27 | **全部一致**（`doc/parity/fingerprint-refactor-stage56-cpu.json`） |
+| GPU A/B vs GPU 基线 | **全部一致**（`…-stage56-gpu.json`） |
+| bench（GPU，flatte） | grad ×1.00 / **hess ×0.62（50.8 ms）** |
+| bench（CPU，simple） | hess ×1.08（阈值 1.25× 内） |
+| host 单测 | **7 个可执行文件**全过（新增 `test_result_writer` / `test_rejection_sampler` / `test_event_counts`） |
+
+**仍然只有单卡验证**：本机 1 张 RTX 5060。P2P 归并、每卡缓冲、多卡 offsets 这些路径
+在单卡上跑不到，需到集群验证。
+
 ### 阶段 4 小结（2026-12）
 
 | 子步骤 | 状态 | 证据 |
