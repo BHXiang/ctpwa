@@ -650,11 +650,23 @@ A/B 与 bench 均不变。
 `app/Initialize.cu`、`output/ResultWriter.cu` 里的 per-GPU 循环收进 storage 层。
 **单卡无法验证多卡语义**（同 P0-B 的处境），实施时只做"不改变语义的搬移 + 单卡验证"。
 
-**4.4 `writeResult` 拆成编排 + 写入器（= 阶段 5 的前半）**
+**4.4 `writeResult` 拆成编排 + 写入器（= 阶段 5 的前半）— ✅ 已完成**
 
-`src/output/ResultWriter.cu` 现在 1850 行、`writeResult` 单函数 1500 行。拆成
-`buildFitResult(...) -> FitResult` + `RootResultWriter::write(const FitResult&)`
-之后，`output/` 里就不再出现 `analysis`（§7.3 的硬判据）。**建议与阶段 5 合并做一次。**
+实施结果（`ResultWriter.cu` 1829 → 1078 行，且已搬到 `src/app/AnalysisWrite.cu`）：
+
+| 迁入 `output/RootResultWriter` 的部分 | 输入 |
+|---|---|
+| ROOT 文件生命周期 + `legends` 树 | `std::vector<std::string>` |
+| `saved_weight` 树（权重 + 动量） | `FitResult` + `SavedWeightInputs` |
+| `saved_weight` 树（权重 + 干涉对 + 动量） | `FitResult` + 干涉对 |
+| 干涉矩阵 `interference_rec/gen` | host 数组 + 缩放因子 |
+| `integrals` 树 | `IntegralsSummary` |
+| obs 1D/2D 直方图 hdata/hbkg/hfit + 分波形状 | `FitResult::FitPlot`（bin 数组） |
+| 参数误差矩阵 | host 数组（行主序） |
+| 观测目录 + xlabel/ylabel | 目录名 + display |
+
+门禁：`scripts/check_output_purity.sh`（已接 CI 与 `verify_all.sh`）——output/ 的代码行
+里出现 `analysis` 就红。`mass/angle/dalitz` 三套遗留直方图已按用户确认删除（被 1D/2D obs 覆盖）。
 
 ### 阶段 5：`FitResult` 与 `RootResultWriter`
 
