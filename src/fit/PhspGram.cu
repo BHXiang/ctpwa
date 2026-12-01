@@ -119,19 +119,13 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                 // 保证"大统计量下不会因为一块太大而 OOM"（方案 §4.4 的窗口要求）。
                 int kPhspBatch = batch_events();
                 {
-                    int free_ev = kPhspBatch;
                     size_t free_b = 0, tot_b = 0;
-                    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > 0) {
-                        // 一块要两份：scratch（16B/元素）+ 可能的 float2 上转
-                        const long long per_ev =
-                            (long long)n_polar * n_amplitudes * (long long)sizeof(ctComplex) * 2;
-                        if (per_ev > 0) {
-                            const long long budget = (long long)(free_b / 4);
-                            long long n = budget / per_ev;
-                            if (n < 2000) n = 2000;
-                            if (n < free_ev) free_ev = (int)n;
-                        }
-                    }
+                    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) free_b = 0;
+                    // 一块要两份：scratch（16B/元素）+ 可能的 float2 上转
+                    const long long per_ev =
+                        (long long)n_polar * n_amplitudes * (long long)sizeof(ctComplex) * 2;
+                    const int free_ev = phspGramChunkEvents(kPhspBatch, per_ev,
+                                                            (unsigned long long)free_b);
                     if (free_ev != kPhspBatch) {
                         if (getenv("CTPWA_PROF"))
                             std::printf("[PROF] phspGram chunk: %d → %d events (free-mem bound)\n",

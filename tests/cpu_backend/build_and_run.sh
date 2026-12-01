@@ -14,6 +14,7 @@ OUT="${ROOT}/build/cpu_backend"
 
 # torch 头文件路径（ComplexType.h 用 torch::kComplexDouble 等常量）
 TORCH_INC="$(python3 -c 'import torch.utils.cpp_extension as c; print(" ".join("-I"+p for p in c.include_paths()))' 2>/dev/null)"
+PY_INC="-I$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["include"])')"
 
 mkdir -p "${OUT}"
 
@@ -82,6 +83,14 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
     -x c++ "${ROOT}/src/config/DecayDesc.cu" -x none \
     "${ROOT}/tests/cpu_backend/test_decay_desc.cpp" \
     -o "${OUT}/test_decay_desc"
+
+echo "[build] ${CXX} -> ${OUT}/test_phsp_chunk"
+"${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
+    -I"${ROOT}/include/fit" \
+    "${ROOT}/tests/cpu_backend/test_phsp_chunk.cpp" \
+    -o "${OUT}/test_phsp_chunk"
+echo "[run] test_phsp_chunk"
+"${OUT}/test_phsp_chunk"
 
 echo "[build] ${CXX} -> ${OUT}/test_output_window"
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \

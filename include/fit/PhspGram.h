@@ -8,6 +8,8 @@
 // 逐个字段告诉调用方漏了什么。
 #pragma once
 
+#include <PhspChunk.h>
+
 #include "ComplexType.h"
 
 #include <torch/extension.h>
