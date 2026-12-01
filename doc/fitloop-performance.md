@@ -81,6 +81,9 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 | `6f7ea66` | 耦合分支梯度缓冲（`FullHessian.cu` 裸分配归零） | ✅ | ×0.89/1.04/1.18 | 0.79/1.02/**0.90** | ✅ |
 | `d4f7270` | NLL 持久工作区 → DevBuffer（保住"够用不重分配"） | ✅ | ×0.97/1.05/1.02 | **0.42**/0.79/0.92 | ✅ |
 
+| `9cfeede` | 写出分块缓冲 → `OutputWorkspace`；窗口按空闲显存定 | ✅ | — | — | ✅（GPU write_result 20 passed） |
+| `a6ec199` | 窗口算术 host 单测 + 修 test_dev_buffer | ✅ | — | — | — |
+
 `d4f7270` 在 GPU 上 NLL 从 4.03 → **1.7~2.3 ms**（多次重复 1.69/1.76/2.29）。
 原因不是"加了缓存"，而是**原来那套 `w_buf_sizes` / `alloc_sz` 判断在某些路径上与
 实际缓冲对不上**，导致每次 forward 重新 cudaMalloc；改成读 `DevBuffer::size()` 后
