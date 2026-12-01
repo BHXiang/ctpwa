@@ -43,11 +43,8 @@ public:
         auto& persistent = persistentWorkspace();
         auto& s_phsp_handle = persistent.phsp_handles;
         auto& s_d_S_bufs = persistent.d_S_bufs;
-        auto& s_dS_alloc_sz = persistent.dS_alloc_sz;
-        auto& s_d_P_part = persistent.d_P_part;
-        auto& s_d_P_part_sz = persistent.d_P_part_sz;
+        auto& s_d_P_part = persistent.d_P_part;   // vector<DevBuffer>：按 size() 判复用
         auto& s_d_P_peer = persistent.d_P_peer;
-        auto& s_d_P_peer_sz = persistent.d_P_peer_sz;
 
         // 0. 拆分 params → vector + theta
         torch::Tensor vector, theta;
@@ -191,26 +188,18 @@ public:
             // free-θ 常驻: phsp_factor 与 d_P_vec 一次融合扫描（免 B̄ 重建）
             //（phsp_factor 语义与 computePhspMeanSum 一致: Σ w|S|²，下面除 W_total）
             ctpwa::ensure_device(primary_dev);
-            if ((int)s_d_P_part.size() < num_gpus) {
-                s_d_P_part.resize(num_gpus, nullptr);
-                s_d_P_part_sz.assign(num_gpus, 0);
-            }
-            if (s_d_P_peer_sz < n_amplitudes_) {
-                if (s_d_P_peer) cudaFree(s_d_P_peer);
-                cudaMalloc(&s_d_P_peer, n_amplitudes_ * sizeof(ctComplex));
-                s_d_P_peer_sz = n_amplitudes_;
-            }
+            if ((int)s_d_P_part.size() < num_gpus) s_d_P_part.resize(num_gpus);
+            if ((int)s_d_P_peer.size() < n_amplitudes_)
+                s_d_P_peer.allocate(primary_dev, (size_t)n_amplitudes_);
             for (int gpu = 0; gpu < num_gpus; ++gpu) {
                 int nP = events_list[gpu][0];
                 if (nP == 0) continue;
                 ctpwa::ensure_device(gpu);
                 if ((int)s_phsp_handle.size() < num_gpus) s_phsp_handle.resize(num_gpus, nullptr);
                 if (!s_phsp_handle[gpu]) cublasCreate(&s_phsp_handle[gpu]);   // θ 段 S CGEMV 共用
-                if (s_d_P_part_sz[gpu] < n_amplitudes_) {
-                    if (s_d_P_part[gpu]) cudaFree(s_d_P_part[gpu]);
-                    cudaMalloc(&s_d_P_part[gpu], n_amplitudes_ * sizeof(ctComplex));
-                    s_d_P_part_sz[gpu] = n_amplitudes_;
-                }
+                // 够用就不重新分配（拟合内循环每次都分配会直接拖慢）
+                if ((int)s_d_P_part[gpu].size() < n_amplitudes_)
+                    s_d_P_part[gpu].allocate(gpu, (size_t)n_amplitudes_);
                 const ctComplex* d_v_gpu = reinterpret_cast<const ctComplex*>(
                     extended_vec_per_gpu[gpu].data_ptr());
                 const double* d_w = (gpu < (int)d_phsp_weights_list.size())
@@ -219,10 +208,10 @@ public:
                 if (fA) {
                     const float2* d_ampF = reinterpret_cast<const float2*>(d_all_amplitudes_list[gpu]);
                     phsp_sum += computePhspMeanSumAndGradPF(d_ampF, d_v_gpu,
-                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu]);
+                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu].data());
                 } else {
                     phsp_sum += computePhspMeanSumAndGradP(d_all_amplitudes_list[gpu], d_v_gpu,
-                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu]);
+                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu].data());
                 }
             }
             // 跨 GPU 规约局部 d_P_vec → 主 GPU d_P_vec
@@ -234,12 +223,12 @@ public:
                     int nP = events_list[gpu][0];
                     if (nP == 0) continue;
                     if (gpu == primary_dev) {
-                        axpyComplex(d_P_vec, s_d_P_part[gpu], one, n_amplitudes_);
+                        axpyComplex(d_P_vec, s_d_P_part[gpu].data(), one, n_amplitudes_);
                     } else {
-                        cudaMemcpyPeer(s_d_P_peer, primary_dev, s_d_P_part[gpu], gpu,
+                        cudaMemcpyPeer(s_d_P_peer.data(), primary_dev, s_d_P_part[gpu].data(), gpu,
                             n_amplitudes_ * sizeof(ctComplex));
                         ctpwa::ensure_device(primary_dev);
-                        axpyComplex(d_P_vec, s_d_P_peer, one, n_amplitudes_);
+                        axpyComplex(d_P_vec, s_d_P_peer.data(), one, n_amplitudes_);
                     }
                 }
             }
@@ -313,36 +302,27 @@ public:
         auto& s_d_grad_per_gpu = persistent.d_grad_per_gpu;
         auto& s_d_w_bufs = persistent.d_w_bufs;
         auto& s_d_w_bkg_bufs = persistent.d_w_bkg_bufs;
-        auto& s_w_buf_sizes = persistent.w_buf_sizes;
-        auto& s_w_bkg_buf_sizes = persistent.w_bkg_buf_sizes;
         auto& s_alloc_n = persistent.alloc_n;
 
+        // 只在"变大"时重新分配（persistent 复用是拟合内循环的性能前提）
         if (s_alloc_n < extended_n_gls || s_d_grad_per_gpu.size() < (size_t)num_gpus) {
-            // 释放后必须置空 + sizes 归零，否则 resize 不重置已有元素，
-            // 悬空指针会被复用（cudaMemcpy invalid argument 的根因）
-            if (s_d_grad_global) { cudaFree(s_d_grad_global); s_d_grad_global = nullptr; }
-            if (s_d_grad_buf) { cudaFree(s_d_grad_buf); s_d_grad_buf = nullptr; }
-            for (auto& p : s_d_grad_per_gpu) if (p) { cudaFree(p); p = nullptr; }
-            for (auto& p : s_d_w_bufs) if (p) { cudaFree(p); p = nullptr; }
-            for (auto& p : s_d_w_bkg_bufs) if (p) { cudaFree(p); p = nullptr; }
-
-            ctpwa::ensure_device(primary_dev);
-            cudaMalloc(&s_d_grad_global, extended_n_gls * sizeof(ctComplex));
-            cudaMalloc(&s_d_grad_buf, extended_n_gls * sizeof(ctComplex));
-            s_d_grad_per_gpu.resize(num_gpus, nullptr);
-            s_d_w_bufs.resize(num_gpus, nullptr);
-            s_d_w_bkg_bufs.resize(num_gpus, nullptr);
-            s_w_buf_sizes.assign(num_gpus, 0);
-            s_w_bkg_buf_sizes.assign(num_gpus, 0);
+            s_d_grad_per_gpu.clear();
+            s_d_w_bufs.clear();
+            s_d_w_bkg_bufs.clear();
+            s_d_grad_global.allocate(primary_dev, (size_t)extended_n_gls);
+            s_d_grad_buf.allocate(primary_dev, (size_t)extended_n_gls);
+            s_d_grad_per_gpu.resize(num_gpus);
+            s_d_w_bufs.resize(num_gpus);
+            s_d_w_bkg_bufs.resize(num_gpus);
             for (int g = 0; g < num_gpus; ++g) {
                 ctpwa::ensure_device(g);
-                cudaMalloc(&s_d_grad_per_gpu[g], extended_n_gls * sizeof(ctComplex));
+                s_d_grad_per_gpu[g].allocate(g, (size_t)extended_n_gls);
             }
             s_alloc_n = extended_n_gls;
         }
 
-        ctComplex* d_grad_global = s_d_grad_global;
-        ctComplex* d_grad_buf = s_d_grad_buf;
+        ctComplex* d_grad_global = s_d_grad_global.data();
+        ctComplex* d_grad_buf = s_d_grad_buf.data();
         ctpwa::ensure_device(primary_dev);
         cudaMemset(d_grad_global, 0, extended_n_gls * sizeof(ctComplex));
 
@@ -350,7 +330,7 @@ public:
             ctpwa::ensure_device(gpu);
             const ctComplex* d_vec_gpu = reinterpret_cast<const ctComplex*>(
                 extended_vec_per_gpu[gpu].data_ptr());
-            ctComplex* d_grad = s_d_grad_per_gpu[gpu];
+            ctComplex* d_grad = s_d_grad_per_gpu[gpu].data();
 
             // --- data ---
             int nData_gpu = events_list[gpu][1];
@@ -363,12 +343,9 @@ public:
                 ctComplex* d_w_out = nullptr;
                 if (amp_calc && n_free_res > 0 && theta.numel() > 0) {
                     int nTotal = nData_gpu * n_polar_;
-                    if (s_w_buf_sizes[gpu] < nTotal) {
-                        if (s_d_w_bufs[gpu]) cudaFree(s_d_w_bufs[gpu]);
-                        cudaMalloc(&s_d_w_bufs[gpu], nTotal * sizeof(ctComplex));
-                        s_w_buf_sizes[gpu] = nTotal;
-                    }
-                    d_w_out = s_d_w_bufs[gpu];
+                    if ((int)s_d_w_bufs[gpu].size() < nTotal)
+                        s_d_w_bufs[gpu].allocate(gpu, (size_t)nTotal);
+                    d_w_out = s_d_w_bufs[gpu].data();
                 }
 
                 auto t0_nll = std::chrono::high_resolution_clock::now();
@@ -444,12 +421,9 @@ public:
                 ctComplex* d_w_bkg_out = nullptr;
                 if (amp_calc && n_free_res > 0 && theta.numel() > 0) {
                     int nTotal = nBkg_gpu * n_polar_;
-                    if (s_w_bkg_buf_sizes[gpu] < nTotal) {
-                        if (s_d_w_bkg_bufs[gpu]) cudaFree(s_d_w_bkg_bufs[gpu]);
-                        cudaMalloc(&s_d_w_bkg_bufs[gpu], nTotal * sizeof(ctComplex));
-                        s_w_bkg_buf_sizes[gpu] = nTotal;
-                    }
-                    d_w_bkg_out = s_d_w_bkg_bufs[gpu];
+                    if ((int)s_d_w_bkg_bufs[gpu].size() < nTotal)
+                        s_d_w_bkg_bufs[gpu].allocate(gpu, (size_t)nTotal);
+                    d_w_bkg_out = s_d_w_bkg_bufs[gpu].data();
                 }
 
                 auto t0_nllb = std::chrono::high_resolution_clock::now();
@@ -504,14 +478,11 @@ public:
             ctpwa::ensure_device(primary_dev);
             // 持久化懒分配（n_free_res 固定，避免每次 forward 的 malloc/free）
             auto& s_d_grad_res = persistent.d_grad_res;
-            auto& s_grad_res_sz = persistent.grad_res_sz;
-            if (s_grad_res_sz < n_free_res) {
-                if (s_d_grad_res) cudaFree(s_d_grad_res);
+            if ((int)s_d_grad_res.size() < n_free_res) {
                 ctpwa::ensure_device(primary_dev);
-                cudaMalloc(&s_d_grad_res, n_free_res * sizeof(double));
-                s_grad_res_sz = n_free_res;
+                s_d_grad_res.allocate(primary_dev, (size_t)n_free_res);
             }
-            double* d_grad_res = s_d_grad_res;
+            double* d_grad_res = s_d_grad_res.data();
             ctpwa::ensure_device(primary_dev);
             cudaMemset(d_grad_res, 0, n_free_res * sizeof(double));
 
@@ -526,8 +497,11 @@ public:
                     d_v_ptrs[g] = const_cast<ctComplex*>(
                         reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[g].data_ptr()));
                 }
+                std::vector<ctComplex*> w_ptrs(num_gpus, nullptr);
+                for (int g = 0; g < num_gpus; ++g)
+                    w_ptrs[g] = s_d_w_bufs[g].data();
                 auto t0_rg = std::chrono::high_resolution_clock::now();
-                amp_calc->computeResonanceGradient(primary_dev, s_d_w_bufs, n_data_events, d_grad_res,
+                amp_calc->computeResonanceGradient(primary_dev, w_ptrs, n_data_events, d_grad_res,
                     +1.0, phsp_offsets, d_v_ptrs);
                 auto t1_rg = std::chrono::high_resolution_clock::now();
                 if (getenv("CTPWA_PROF")) printf("[PROF] resonanceGradient(data): %.2f ms\n",
@@ -545,8 +519,11 @@ public:
                     d_v_ptrs[g] = const_cast<ctComplex*>(
                         reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[g].data_ptr()));
                 }
+                std::vector<ctComplex*> wb_ptrs(num_gpus, nullptr);
+                for (int g = 0; g < num_gpus; ++g)
+                    wb_ptrs[g] = s_d_w_bkg_bufs[g].data();
                 auto t0_rgb = std::chrono::high_resolution_clock::now();
-                amp_calc->computeResonanceGradient(primary_dev, s_d_w_bkg_bufs, n_bkg_events, d_grad_res,
+                amp_calc->computeResonanceGradient(primary_dev, wb_ptrs, n_bkg_events, d_grad_res,
                     -1.0, bkg_offsets, d_v_ptrs);
                 auto t1_rgb = std::chrono::high_resolution_clock::now();
                 if (getenv("CTPWA_PROF")) printf("[PROF] resonanceGradient(bkg): %.2f ms\n",
@@ -565,22 +542,16 @@ public:
 
                     std::vector<ctComplex*> d_S_bufs(num_gpus, nullptr);
                     std::vector<int> n_phsp_evts(num_gpus);
-                    if ((int)s_d_S_bufs.size() < num_gpus) {
-                        s_d_S_bufs.resize(num_gpus, nullptr);
-                        s_dS_alloc_sz.assign(num_gpus, 0);
-                    }
+                    if ((int)s_d_S_bufs.size() < num_gpus) s_d_S_bufs.resize(num_gpus);
                     for (int g = 0; g < num_gpus; ++g) {
                         ctpwa::ensure_device(g);
                         int nP = events_list[g][0];
                         n_phsp_evts[g] = nP;
                         if (nP == 0) continue;
                         int nTot = nP * n_polar_;
-                        if (s_dS_alloc_sz[g] < nTot) {
-                            if (s_d_S_bufs[g]) cudaFree(s_d_S_bufs[g]);
-                            cudaMalloc(&s_d_S_bufs[g], nTot * sizeof(ctComplex));
-                            s_dS_alloc_sz[g] = nTot;
-                        }
-                        d_S_bufs[g] = s_d_S_bufs[g];
+                        if ((int)s_d_S_bufs[g].size() < nTot)
+                            s_d_S_bufs[g].allocate(g, (size_t)nTot);
+                        d_S_bufs[g] = s_d_S_bufs[g].data();
                         const ctComplex* d_vg = reinterpret_cast<const ctComplex*>(
                             extended_vec_per_gpu[g].data_ptr());
                         bool fA = amp_calc && amp_calc->floatOutput();
@@ -589,7 +560,7 @@ public:
                             const float2* d_ampF = reinterpret_cast<const float2*>(d_all_amplitudes_list[g]);
                             int gS = (nP + 255) / 256;
                             CTPWA_LAUNCH(computeSFromFloatAmpsKernel, gS, 256, 0, 
-                                s_d_S_bufs[g], d_ampF, d_vg, nP, n_polar_, n_amplitudes_);
+                                s_d_S_bufs[g].data(), d_ampF, d_vg, nP, n_polar_, n_amplitudes_);
                         } else {
                             ctComplex* d_amp = d_all_amplitudes_list[g];
                             ctComplex a = ctMake(1.0f, 0.0f);

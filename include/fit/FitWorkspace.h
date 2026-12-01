@@ -29,44 +29,22 @@ struct FitWorkspace {
 // NLLFunction::releaseWorkspace() 显式结束，避免进程退出时 CUDA runtime 已销毁。
 struct NLLPersistentWorkspace {
     std::vector<cublasHandle_t> phsp_handles;
-    std::vector<ctComplex*> d_S_bufs;
-    std::vector<int> dS_alloc_sz;
-    std::vector<ctComplex*> d_P_part;
-    std::vector<int> d_P_part_sz;
-    ctComplex* d_P_peer = nullptr;
-    int d_P_peer_sz = 0;
 
-    ctComplex* d_grad_global = nullptr;
-    ctComplex* d_grad_buf = nullptr;
-    double* d_grad_res = nullptr;
-    int grad_res_sz = 0;
-    std::vector<ctComplex*> d_grad_per_gpu;
-    std::vector<ctComplex*> d_w_bufs;
-    std::vector<ctComplex*> d_w_bkg_bufs;
-    std::vector<int> w_buf_sizes;
-    std::vector<int> w_bkg_buf_sizes;
+    // 持久缓冲（跨 forward/backward 复用 —— 拟合内循环里**不能**每次重新分配）。
+    // DevBuffer 的 allocate() 是"重置 + 新分配"，所以复用判断要用 size()：
+    //   if (buf.size() < n) buf.allocate(dev, n);   // 只在变大时分配
+    // 这保住了原来 dX_alloc_sz 的"够用就不动"语义。
+    std::vector<DevBuffer<ctComplex>> d_S_bufs;    // 每卡 S 缓冲（θ 段 CGEMV）
+    std::vector<DevBuffer<ctComplex>> d_P_part;    // 每卡 phsp P 部分和
+    DevBuffer<ctComplex> d_P_peer;                 // 对端归并缓冲
+
+    DevBuffer<ctComplex> d_grad_global;
+    DevBuffer<ctComplex> d_grad_buf;
+    DevBuffer<double> d_grad_res;
+    std::vector<DevBuffer<ctComplex>> d_grad_per_gpu;
+    std::vector<DevBuffer<ctComplex>> d_w_bufs;
+    std::vector<DevBuffer<ctComplex>> d_w_bkg_bufs;
     int alloc_n = 0;
-
-    static void freePtr(ctComplex*& p)
-    {
-        if (p) ctpwa::dealloc(p);
-        p = nullptr;
-    }
-
-    static void freeDoublePtr(double*& p)
-    {
-        if (p) ctpwa::dealloc(p);
-        p = nullptr;
-    }
-
-    static void freePerGpu(std::vector<ctComplex*>& ptrs)
-    {
-        for (std::size_t g = 0; g < ptrs.size(); ++g) {
-            ctpwa::ensure_device(static_cast<int>(g));
-            freePtr(ptrs[g]);
-        }
-        ptrs.clear();
-    }
 
     void release()
     {
@@ -78,23 +56,19 @@ struct NLLPersistentWorkspace {
         }
         phsp_handles.clear();
 
-        freePerGpu(d_S_bufs);
-        dS_alloc_sz.clear();
-        freePerGpu(d_P_part);
-        d_P_part_sz.clear();
-        freePerGpu(d_grad_per_gpu);
-        freePerGpu(d_w_bufs);
-        freePerGpu(d_w_bkg_bufs);
-        w_buf_sizes.clear();
-        w_bkg_buf_sizes.clear();
+        // DevBuffer 在自己的设备上释放，不需要调用方切设备
+        d_S_bufs.clear();
+        d_P_part.clear();
+        d_P_peer.reset();
+
+        d_grad_per_gpu.clear();
+        d_w_bufs.clear();
+        d_w_bkg_bufs.clear();
 
         ctpwa::ensure_device(0);
-        freePtr(d_P_peer);
-        d_P_peer_sz = 0;
-        freePtr(d_grad_global);
-        freePtr(d_grad_buf);
-        freeDoublePtr(d_grad_res);
-        grad_res_sz = 0;
+        d_grad_global.reset();
+        d_grad_buf.reset();
+        d_grad_res.reset();
         alloc_n = 0;
         ctpwa::ensure_device(saved_dev);
     }
