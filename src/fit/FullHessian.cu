@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -36,8 +37,13 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             "params 必须位于主设备 (primary=" + std::to_string(ctx.primary_dev) +
             ")，当前在 " + params.device().str());
 
-        // 本次调用的临时设备缓冲（耦合分支与 θ 分支共用；析构即释放）
-        ctpwa::HessianWorkspace ws(ctx.primary_dev);
+        // 临时设备缓冲：优先用 analysis 持有的 workspace（跨调用复用、按对象隔离），
+        // 没有则本次调用新建（一次性调用/单测路径）。
+        std::unique_ptr<ctpwa::HessianWorkspace> ws_local;
+        if (ctx.hess_ws == nullptr) {
+            ws_local = std::make_unique<ctpwa::HessianWorkspace>(ctx.primary_dev);
+        }
+        ctpwa::HessianWorkspace& ws = (ctx.hess_ws != nullptr) ? *ctx.hess_ws : *ws_local;
 
         // ---- 1. Setup: determine nv, vector, theta ----
         bool is_coupling = (*ctx.params).hasCouplingMatrix();
