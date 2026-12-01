@@ -60,7 +60,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             // Recompute amplitudes if theta params present
             if (nt > 0) {
                 auto theta = params.slice(0, 2 * ncf, params.size(0));
-                theta_cur_ = theta.detach().clone();
+                fit_state_.theta = theta.detach().clone();
                 amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
                     amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
@@ -1589,7 +1589,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 ext.slice(0, na, 2 * na).to(TORCH_FLOAT));
             if (nt > 0) {
                 auto theta = params.slice(0, 2 * ncf, params.size(0));
-                theta_cur_ = theta.detach().clone();
+                fit_state_.theta = theta.detach().clone();
                 amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
                     amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,

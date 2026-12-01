@@ -11,7 +11,7 @@ void analysis::release()
         if (cudaGetDevice(&saved_dev) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
             (void)cudaGetLastError();
             amplitudes_.d_all_amplitudes.clear();
-            initialized_ = false;
+            fit_state_.initialized = false;
             return;
         }
 
@@ -43,7 +43,7 @@ void analysis::release()
         // 释放各 ResBlock、d_dF/static/JIT、slot 及 cas_list_ 的持久化资源。
         // AmpCalc::release 内部会保存并恢复 current device。
         amp_calc_.release();
-        initialized_ = false;
+        fit_state_.initialized = false;
         // 析构/释放不能成为新的 current-device 污染源：恢复进入前的设备。
         ctpwa::ensure_device(saved_dev);
     
@@ -113,8 +113,8 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& cpl) { return freeParamsToAmplitudes(cpl); };
         ctx.hessian = [this](const torch::Tensor& p) { return getHessian(p); };
-        ctx.set_theta = [this](const torch::Tensor& t) { theta_cur_ = t; };
-        ctx.get_theta = [this]() { return theta_cur_; };
+        ctx.set_theta = [this](const torch::Tensor& t) { fit_state_.theta = t; };
+        ctx.get_theta = [this]() { return fit_state_.theta; };
         ctx.batch_integrals_full =
             [this](const std::string& sample, const torch::Tensor& ev,
                    const std::vector<torch::Tensor>& ev_p,
@@ -192,7 +192,7 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
 torch::Tensor analysis::getNLL(torch::Tensor params)
 {
 
-        TORCH_CHECK(initialized_, "analysis not initialized: invalid or missing config file");
+        TORCH_CHECK(fit_state_.initialized, "analysis not initialized: invalid or missing config file");
 
         TORCH_CHECK(params.dtype() == torch::kFloat64, "params must be float64");
         TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
@@ -204,7 +204,7 @@ torch::Tensor analysis::getNLL(torch::Tensor params)
         if (params_.nFreeTheta() > 0) {
             const int n_cpl = getNVector();
             if (params.numel() == 2 * n_cpl + params_.nFreeTheta())
-                theta_cur_ = params.slice(0, 2 * n_cpl, params.size(0)).detach().clone();
+                fit_state_.theta = params.slice(0, 2 * n_cpl, params.size(0)).detach().clone();
         }
 
         return NLLFunction::apply(params, &params_, amplitudes_.d_all_amplitudes.data(), &amp_calc_,
@@ -248,7 +248,7 @@ void analysis::reCalcAmp(torch::Tensor params)
             "params size mismatch: got ", params.numel(),
             ", expected ", amp_calc_.nFreeResParams());
 
-        theta_cur_ = params.detach().clone();
+        fit_state_.theta = params.detach().clone();
         amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
             reinterpret_cast<const double*>(params.data_ptr()),
             amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
