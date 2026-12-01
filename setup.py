@@ -180,6 +180,7 @@ SOURCES_CORE = [
     "src/fit/HessianContrib.cu", # P4：单段 Hessian 贡献
     "src/fit/CouplingHessian.cu", # P4：耦合方向 Hessian
     "src/fit/FullHessian.cu",    # P4：统一 Hessian（685 行）
+    "src/output/OutputWorkspace.cu",
     "src/output/ResultWriter.cu",   # P4：writeResult / writeInterfResult（1836 行）
     "src/app/Initialize.cu",     # P4：initialize / initializeDecayChains / getIntensity
     "src/app/AnalysisMethods.cu", # P4：剩余成员实现（装配层）

@@ -1,0 +1,76 @@
+// include/output/OutputWorkspace.h — 结果写出时的分块临时缓冲
+//
+// writeResult 要在 phsp 驻留表上逐批跑 computeResults。每批需要三块临时内存：
+//   amp_dbl  float2 振幅段上转成 double（仅混合精度档）
+//   chunk_t  本批的 total 结果（nch）
+//   chunk_p  本批的 partial 结果（nch × npartials）
+//
+// 原来是"每批 malloc 三块 → 用完 free 三块"。两个问题：
+//   1. 批很多时反复 malloc/free（分配器抖动，峰值附近还会失败）；
+//   2. 分配失败的分支里抛异常，已分配的那几块就漏了。
+//
+// 这里改成按"够用就复用、不够才扩"的 workspace：批大小在一轮内恒定，所以实际只会
+// 分配一次；异常路径由析构兜底。
+//
+// 尺寸预算：批大小本身由 writeResult 按**当前空闲显存**决定（见 windowEvents()），
+// 本类只负责缓冲生命周期。
+#pragma once
+
+#include <DevBuffer.h>
+#include <ComplexType.h>
+
+#include <cstddef>
+
+namespace ctpwa {
+
+class OutputWorkspace {
+public:
+    explicit OutputWorkspace(int dev = 0) : dev_(dev) {}
+
+    OutputWorkspace(const OutputWorkspace&) = delete;
+    OutputWorkspace& operator=(const OutputWorkspace&) = delete;
+
+    int device() const { return dev_; }
+
+    // 上转缓冲（ctComplex 个元素；float2 段按 2×float 解释，仍是 8B/元素）
+    ctComplex* ampUpcast(std::size_t n)
+    {
+        if (amp_dbl_.size() < n) amp_dbl_.allocate(dev_, n);
+        return amp_dbl_.data();
+    }
+
+    double* chunkTotal(std::size_t n)
+    {
+        if (chunk_t_.size() < n) chunk_t_.allocate(dev_, n);
+        return chunk_t_.data();
+    }
+
+    double* chunkPartial(std::size_t n)
+    {
+        if (chunk_p_.size() < n) chunk_p_.allocate(dev_, n);
+        return chunk_p_.data();
+    }
+
+    std::size_t bytes() const
+    {
+        return amp_dbl_.bytes() + chunk_t_.bytes() + chunk_p_.bytes();
+    }
+
+private:
+    int dev_ = 0;
+    DevBuffer<ctComplex> amp_dbl_;
+    DevBuffer<double> chunk_t_;
+    DevBuffer<double> chunk_p_;
+};
+
+// 一次写出批次的窗口大小（事件数）。
+//
+// 判据（与 doc/multigpu-analysis-refactor-plan.md §4.4 一致）：
+//   * 预算 = min(静态上限, 空闲显存 / 4) —— 留 3/4 给常驻表与 kernel 临时；
+//   * 每事件字节 = nPolar × nAmp × 8（上转后的 double 振幅）；
+//   * 下限 2000 事件（太小会让 kernel 启动开销占主导）。
+// 返回值的来源（静态上限 / 空闲显存 / 环境变量覆盖）在 CTPWA_PROF 下打印。
+int writeResultWindowEvents(int dev, long long per_ev_bytes, int npartials,
+                            long long static_cap_bytes = 200LL * 1024 * 1024);
+
+}  // namespace ctpwa

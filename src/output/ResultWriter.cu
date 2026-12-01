@@ -7,6 +7,7 @@
 // 这也是 P4 之后所有方法迁出的通用手法（比"改成自由函数 + ctx"省事得多，
 // 只在真要把方法变成模块接口时才需要那一步）。
 #include <Analysis.h>
+#include <OutputWorkspace.h>
 
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
                            const int is_saved_weight,
@@ -154,6 +155,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
             /////////////////////////
             /////////////////////////
+            // 分块临时缓冲（两分支共用；按"够用就复用"分配）
+            ctpwa::OutputWorkspace outWs((int)gpu);
+
             if (!phsp_freed_) {
                 // phsp 驻留模式: 逐批上转 + computeResults 累加。原实现整表
                 // upcast(double 副本) + computeResults 内部整段临时, 大 phsp 下
@@ -161,21 +165,15 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 // 改按批（峰值 ~批内 2×PA×16B, 默认 100k 事件 ≈ 0.3GB）。
                 int ne = events_[gpu][0];
                 if (ne > 0) {
+                    // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
+                    //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
                     long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
-                    int batch_cap = 100000;
-                    if (const char* e = getenv("CTPWA_WR_BATCH")) {
-                        int v = atoi(e);
-                        if (v > 0) batch_cap = v;   // 显式覆盖（回归测试/调优用）
-                    } else if (per_ev_bytes > 0) {
-                        long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
-                        if (cap < 2000) cap = 2000;
-                        if (cap < batch_cap) batch_cap = (int)cap;
-                    }
+                    int batch_cap = ctpwa::writeResultWindowEvents(
+                        (int)gpu, per_ev_bytes, npartials);
                     const ctComplex* d_amp_base = d_all_amplitudes_[gpu];
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                         int nch = std::min(batch_cap, ne - c0);
                         const ctComplex* d_amp_seg = d_amp_base;
-                        ctComplex* d_amp_dbl = nullptr;
                         if (float_amps_ && !ctIsFloatComplex) {
                             // 注意: A 表为 float2(8B) 存储而 d_amp_base 是
                             // ctComplex*(16B 语义) —— 段偏移必须按 float2 算术,
@@ -183,27 +181,19 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             const float2* f2 =
                                 reinterpret_cast<const float2*>(d_amp_base)
                                 + (size_t)c0 * n_polar_ * n_amplitudes_;
-                            d_amp_dbl = upcastAmpSegToDouble(
-                                reinterpret_cast<const ctComplex*>(f2),
-                                (size_t)nch * n_polar_ * n_amplitudes_);
-                            d_amp_seg = d_amp_dbl;
+                            const std::size_t nElem =
+                                (size_t)nch * n_polar_ * n_amplitudes_;
+                            d_amp_seg = upcastAmpSegToDouble(
+                                reinterpret_cast<const ctComplex*>(f2), nElem,
+                                outWs.ampUpcast(nElem));
                         } else {
                             d_amp_seg =
                                 d_amp_base + (size_t)c0 * n_polar_ * n_amplitudes_;
                         }
-                        double* d_ct = nullptr;
-                        double* d_cp = nullptr;
-                        if (cudaMalloc(&d_ct, (size_t)nch * sizeof(double))
-                                != cudaSuccess
-                            || cudaMalloc(&d_cp, (size_t)nch * npartials
-                                                     * sizeof(double))
-                                   != cudaSuccess) {
-                            char buf[256];
-                            snprintf(buf, sizeof(buf),
-                                     "writeResult: 批缓冲分配失败 (nch=%d)",
-                                     nch);
-                            throw std::runtime_error(buf);
-                        }
+                        // 批缓冲由 OutputWorkspace 复用：批大小在一轮内恒定，
+                        // 因此只会在第一批真正分配（原来是每批 malloc 三块）。
+                        double* d_ct = outWs.chunkTotal((size_t)nch);
+                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
                         cudaMemset(d_cp, 0,
                                    (size_t)nch * npartials * sizeof(double));
                         computeResults(d_amp_seg,
@@ -227,9 +217,6 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                        d_cp + (size_t)p * nch,
                                        (size_t)nch * sizeof(double),
                                        cudaMemcpyDeviceToDevice);
-                        cudaFree(d_ct);
-                        cudaFree(d_cp);
-                        if (d_amp_dbl) cudaFree(d_amp_dbl);
                     }
                 }
             } else {
