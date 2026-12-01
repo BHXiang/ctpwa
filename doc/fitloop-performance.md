@@ -114,3 +114,33 @@ getHessian → 版本戳一致则跳过 reAmp/phspM
 （一次？每轮？Minuit Hesse 期间？），而这一点我在本机无法代表真实 workload。
 先把测量工具和分解留下来，下一步按 A → B → C 的顺序做，每步都用
 `scripts/bench_fitloop.py --compare` 卡住 1.25× 的减速阈值。
+
+## 6. 结构化 vs 优化：先做哪个
+
+问题：`computeUnifiedHessian` 现在住在 `src/amplitude/AmpGen.cu`（AmpCalc 的成员），
+但语义上属于 `fit/`。要不要先把它搬过去再优化？
+
+**实测它现在的依赖**：607 行、引用 10 个 AmpCalc 成员
+（`blocks_ / slots_ / cas_list_ / res_dF_count_ / d_param_map_ / h_templates_ /
+conjugate_broadcast_ / var_equal_ghosts_ / float_amps_ / float_out_`）、启动 7 个 kernel。
+
+这 10 个成员里，`blocks_ / slots_ / cas_list_ / h_templates_` 就是"振幅怎么拼"的
+内部状态——也就是说 **UH 现在是"拿着 SL 表在算导数"，不是一个干净的 fit 层函数**。
+直接搬 = 给 AmpCalc 造一个几乎等于它自己的 ctx，属于"搬了个空壳"。
+
+**结论：分两类处理。**
+
+| 步骤 | 该不该先结构化 | 理由 |
+|---|---|---|
+| Step 1 合并三次 `computeUnifiedHessian` 调用 | **不需要**，可以直接做 | 只动 `FullHessian.cu` 的调用点和 UH 的入参，与模块归属无关 |
+| Step 2 phsp 单遍融合 | **需要**，但只抽一条缝 | 融合的前提是"按 chunk 产出 phsp 振幅"这个接口独立出来；抽这条缝本身就是结构化，且它同时是优化的前提 |
+| UH 整体搬进 `fit/` | **先别做** | 要先把 SL 表/共振导数的访问变成显式接口（P4 里同款 ctx 手法），那是独立的一步，和速度无关 |
+
+所以顺序是：
+
+1. **Step 1**（合并调用，纯优化，独立）
+2. **Step 2a**（抽出"phsp 振幅 chunk 源"接口 → 结构化）
+3. **Step 2b**（用 2a 做单遍融合 → 优化）
+4. 之后才是 UH 的模块搬迁，或按需做 vv 矩阵化
+
+先把优化做在"该在的位置"上，再搬，避免同一段 607 行代码改两遍。
