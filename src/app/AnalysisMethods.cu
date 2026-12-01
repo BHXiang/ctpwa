@@ -36,6 +36,8 @@ void analysis::release()
         // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
         // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
         NLLFunction::releaseWorkspace();
+        // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
+        hess_ws_.reset();
         // 释放各 ResBlock、d_dF/static/JIT、slot 及 cas_list_ 的持久化资源。
         // AmpCalc::release 内部会保存并恢复 current device。
         amp_calc_.release();

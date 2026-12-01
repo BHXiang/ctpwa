@@ -1227,6 +1227,15 @@ private:
     int n_amplitudes_ = 0;
     std::vector<ChainInfo> chains_info_;
     AmpCalc amp_calc_;
+    // Hessian 的临时设备缓冲：按 analysis 持有 → 跨调用复用 + 多对象互不影响。
+    // 惰性构造（构造 analysis 时可能还没探到设备）；release() 里 reset。
+    std::unique_ptr<ctpwa::HessianWorkspace> hess_ws_;
+    ctpwa::HessianWorkspace& hessWorkspace(int dev)
+    {
+        if (!hess_ws_) hess_ws_ = std::make_unique<ctpwa::HessianWorkspace>(dev);
+        return *hess_ws_;
+    }
+
     bool initialized_ = false;
     int primary_dev_ = 0;  // 主 GPU：构造时 torch 当前设备；d_phsp_matrix_ 等跨 GPU 缓冲所在
 
