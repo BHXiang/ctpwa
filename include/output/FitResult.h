@@ -29,6 +29,21 @@ struct FitResult {
     double data_integral = 0.0;   // 数据侧总量（saved_weight 的 total_weight 用它）
     double norm_factor = 1.0;     // partial → 份额的换算因子
 
+    // ---- 观测直方图（1D）----
+    // 计算侧填 bin 内容（host 数组），writer 只负责建 TH1F 并写文件——
+    // 这样 output/ 完全不需要设备动量或 analysis 状态。
+    struct FitPlot {
+        std::string name;              // 目录名（= PlotConfig.name）
+        int nbins = 0;
+        double lo = 0.0, hi = 0.0;
+        std::vector<double> data;      // hdata
+        std::vector<double> bkg;       // hbkg
+        std::vector<double> fit;       // hfit（已含 normFactor）
+        std::vector<std::string> partial_names;               // 分波名（sanitize 后）
+        std::vector<std::vector<double>> partials;            // [p][bin]，已 Scale
+    };
+    std::vector<FitPlot> plots;
+
     // ---- 元信息 ----
     std::vector<std::string> legends;   // 分波名（写 legnds 树）
 
