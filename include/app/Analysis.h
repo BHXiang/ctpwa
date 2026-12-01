@@ -42,6 +42,7 @@
 #include <HessianContrib.h> // hessianSegmentContrib（P4 抽出）
 #include <CouplingHessian.h> // computeCouplingHessian（P4 抽出）
 #include <FullHessian.h>    // getHessian（P4 抽出）
+#include <AmplitudeStore.h>  // 阶段4.1：振幅表分组
 #include <EventLayout.h>   // 阶段4.1：事件布局分组
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
@@ -429,7 +430,7 @@ class analysis
 {
 public:
     analysis(const std::string& config_file = "config.yml", int fit_mode = 0)
-        : config_parser_(config_file), n_amplitudes_(0), n_polar_(0), d_all_amplitudes_(), initialized_(false)
+        : config_parser_(config_file), initialized_(false)
     {
         // fit mode 必须在 initialize()（→ initializeDecayChains）之前定好：
         // params_ 的耦合映射在那里一次性构建，构造后再 setFitMode 改不动参数化。
@@ -488,7 +489,7 @@ public:
             if (params_.hasCouplingMatrix()) {
                 const auto& cm = params_.couplingMatrix();
                 std::map<int, std::string> free_idx_to_name;
-                for (int ai = 0; ai < n_amplitudes_; ++ai) {
+                for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
                     if (std::abs(cm.amp_chain_ratio[ai] - 1.0) < 1e-10) {
                         free_idx_to_name[cm.amp_chain[ai]] = amplitude_names_[ai];
                     }
@@ -513,7 +514,7 @@ public:
     {
         torch::Device dev = ctpwa_dev(0);
         torch::TensorOptions options = torch::TensorOptions().dtype(torch::kInt).device(dev);
-        return torch::tensor(nSLvectors_, options);
+        return torch::tensor(amplitudes_.nSLvectors, options);
     }
 
     // waves: 可选, 只画选中分波子集 |Σ_{i∈S} A_i·v_i|² 的分布（空=全部=现状）。
@@ -548,9 +549,9 @@ public:
                                int n_amp, bool fast)
     {
         // P4：实现已搬到 ctpwa::hessianSegmentContrib（include/HessianContrib.h）
-        ctpwa::hessianSegmentContrib(d_all_amplitudes_.data(), event_layout_.events, event_layout_.amp_offsets,
+        ctpwa::hessianSegmentContrib(amplitudes_.d_all_amplitudes.data(), event_layout_.events, event_layout_.amp_offsets,
                                      data_weights_, bkg_weights_,
-                                     float_amps_, n_amplitudes_, n_polar_,
+                                     amplitudes_.float_amps, amplitudes_.n_amplitudes, amplitudes_.n_polar,
                                      gpu, seg, d_v, d_hess, n_amp, fast);
     }
 
@@ -608,7 +609,7 @@ public:
         ctpwa::computeTruthIntegrals(extended_vector, d_amps, ev_per_gpu,
                                      out_partial, out_scattering, out_square, npartials,
                                      ws_complex, ws_matrix, ws_upcast, d_weights_per_gpu,
-                                     nSLvectors_, float_amps_, n_polar_, n_amplitudes_, primary_dev_);
+                                     amplitudes_.nSLvectors, amplitudes_.float_amps, amplitudes_.n_polar, amplitudes_.n_amplitudes, primary_dev_);
     }
 
     // =====================================================================
@@ -684,7 +685,7 @@ public:
     {
         ctpwa::FitFractionCtx ctx;
         ctx.data_files = &config_parser_.getDataFiles();
-        ctx.n_slvectors = &nSLvectors_;
+        ctx.n_slvectors = &amplitudes_.nSLvectors;
         ctx.primary_dev = primary_dev_;
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& cpl) { return freeParamsToAmplitudes(cpl); };
@@ -742,10 +743,10 @@ public:
         ctpwa::PhspGramInputs in;
         in.events = &event_layout_.events;
         in.phsp_weights = &phsp_weights_;
-        in.nSLvectors = &nSLvectors_;
-        in.d_matrix = d_phsp_matrix_.data();
-        in.d_matrix_double = d_phsp_matrix_double_.data();
-        in.n_amplitudes = n_amplitudes_;
+        in.nSLvectors = &amplitudes_.nSLvectors;
+        in.d_matrix = amplitudes_.d_phsp_matrix.data();
+        in.d_matrix_double = amplitudes_.d_phsp_matrix_double.data();
+        in.n_amplitudes = amplitudes_.n_amplitudes;
         in.primary_dev = primary_dev_;
         return ctpwa::phspMatrixFromGram(in, vector, W_out, Wtotal_out);
     }
@@ -814,7 +815,7 @@ public:
         int64_t nEl, int gpu = 0) const
     {
         // P4：实现已搬到 ctpwa::ampSegmentToTensor（include/SLAmpsIO.h）
-        return ctpwa::ampSegmentToTensor(base, offset_el, nEl, gpu, float_amps_);
+        return ctpwa::ampSegmentToTensor(base, offset_el, nEl, gpu, amplitudes_.float_amps);
     }
 
     // ---------------------------------------------------------------------
@@ -823,11 +824,11 @@ public:
     // ---------------------------------------------------------------------
     torch::Tensor getDataTensor() const
     {
-        return ampSegmentToTensor(d_all_amplitudes_[0], event_layout_.amp_offsets[0][1],
-            (int64_t)event_layout_.events[0][1] * n_polar_ * n_amplitudes_);
+        return ampSegmentToTensor(amplitudes_.d_all_amplitudes[0], event_layout_.amp_offsets[0][1],
+            (int64_t)event_layout_.events[0][1] * amplitudes_.n_polar * amplitudes_.n_amplitudes);
     }
 
-    int getNDevices() const { return static_cast<int>(d_all_amplitudes_.size()); }
+    int getNDevices() const { return static_cast<int>(amplitudes_.d_all_amplitudes.size()); }
 
     torch::Tensor getPhspTensor() const { return getPhspTensor(0); }
 
@@ -835,13 +836,13 @@ public:
     // 多卡独立重建必须由调用方遍历 [0,getNDevices()) 后拼接。
     torch::Tensor getPhspTensor(int gpu) const
     {
-        TORCH_CHECK(!phsp_freed_,
+        TORCH_CHECK(!amplitudes_.phsp_freed,
             "Constraints.free_phsp_amplitudes=true 模式下 phsp 振幅不驻留（流式），"
             "getPhspTensor 不可用；请关闭该开关，或用 analysis.getNLL（C++ 路径）拟合");
-        TORCH_CHECK(gpu >= 0 && gpu < static_cast<int>(d_all_amplitudes_.size()),
-            "getPhspTensor: gpu=", gpu, " 超出设备数 ", d_all_amplitudes_.size());
-        return ampSegmentToTensor(d_all_amplitudes_[gpu], 0,
-            (int64_t)event_layout_.events[gpu][0] * n_polar_ * n_amplitudes_, gpu);
+        TORCH_CHECK(gpu >= 0 && gpu < static_cast<int>(amplitudes_.d_all_amplitudes.size()),
+            "getPhspTensor: gpu=", gpu, " 超出设备数 ", amplitudes_.d_all_amplitudes.size());
+        return ampSegmentToTensor(amplitudes_.d_all_amplitudes[gpu], 0,
+            (int64_t)event_layout_.events[gpu][0] * amplitudes_.n_polar * amplitudes_.n_amplitudes, gpu);
     }
 
     // ---------------------------------------------------------------------
@@ -851,8 +852,8 @@ public:
     {
         if (event_layout_.events[0].size() <= 2 || event_layout_.events[0][2] == 0)
             return torch::empty({ 0 }, torch::TensorOptions().dtype(TORCH_COMPLEX).device(ctpwa_dev(0)));
-        return ampSegmentToTensor(d_all_amplitudes_[0], event_layout_.amp_offsets[0][2],
-            (int64_t)event_layout_.events[0][2] * n_polar_ * n_amplitudes_);
+        return ampSegmentToTensor(amplitudes_.d_all_amplitudes[0], event_layout_.amp_offsets[0][2],
+            (int64_t)event_layout_.events[0][2] * amplitudes_.n_polar * amplitudes_.n_amplitudes);
     }
 
     // ---------------------------------------------------------------------
@@ -878,7 +879,7 @@ public:
     void saveSLAmps(const std::string& filename) const
     {
         // P4：实现已搬到 ctpwa::saveSLAmpsToFile（include/SLAmpsIO.h）
-        ctpwa::saveSLAmpsToFile(amp_calc_, filename, phsp_freed_);
+        ctpwa::saveSLAmpsToFile(amp_calc_, filename, amplitudes_.phsp_freed);
     }
 
     // 返回所有链拼接的 SLAmps tensor，shape [totalSL, nEv, nPol]
@@ -888,7 +889,7 @@ public:
     torch::Tensor getSLAmpsTensor() const
     {
         // P4：实现已搬到 ctpwa::slAmpsTensor（include/SLAmpsIO.h）
-        return ctpwa::slAmpsTensor(amp_calc_, phsp_freed_);
+        return ctpwa::slAmpsTensor(amp_calc_, amplitudes_.phsp_freed);
     }
     /////////////////////////////
 
@@ -912,7 +913,7 @@ public:
         return output;
     }
 
-    int getNPolarizations() const { return n_polar_; }
+    int getNPolarizations() const { return amplitudes_.n_polar; }
 
     // 当前 θ 的 host 副本（空 = 无自由参数或尚未设置 → 用配置初值）
     std::vector<double> currentThetaHost() const
@@ -930,7 +931,7 @@ public:
     // 1/8。大 nPolar×nAmp 模型若仍按固定 150k 事件分批，单块可达数 GB。
     int phspGramBatchEvents() const
     {
-        const size_t per_event = (size_t)n_polar_ * n_amplitudes_ * sizeof(ctComplex);
+        const size_t per_event = (size_t)amplitudes_.n_polar * amplitudes_.n_amplitudes * sizeof(ctComplex);
         size_t free_b = 0, total_b = 0;
         cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
         TORCH_CHECK(err == cudaSuccess,
@@ -948,9 +949,9 @@ public:
     void rebuildPhspGram()
     {
         // P4：实现已搬到 ctpwa::rebuildPhspGram（include/PhspGram.h）
-        ctpwa::rebuildPhspGram(d_all_amplitudes_.data(), event_layout_.events, phsp_weights_,
-                               float_amps_, n_amplitudes_, n_polar_, primary_dev_,
-                               d_phsp_matrix_.data(),
+        ctpwa::rebuildPhspGram(amplitudes_.d_all_amplitudes.data(), event_layout_.events, phsp_weights_,
+                               amplitudes_.float_amps, amplitudes_.n_amplitudes, amplitudes_.n_polar, primary_dev_,
+                               amplitudes_.d_phsp_matrix.data(),
                                [this]() { return phspGramBatchEvents(); });
     }
 
@@ -1176,11 +1177,7 @@ public:
 
 private:
     int n_gls_;
-    int n_polar_ = 1;
     int n_coupling_names_ = 0;   // 耦合参数名段长度（fix_var/var_equal 后 theta 名重建用）
-    int n_polar_total_ = 1;               // total tensor polarizations (before mask)
-    std::vector<int> polarization_map_;    // output_idx -> tensor_idx for polarization mask
-    std::vector<int> nSLvectors_;
     // 当前自由共振态参数（设备张量，最后调用者给的值）。真值积分
     // （getFitFractions/getEfficiency/矩阵/ writeResult 原始矩阵）从这里取 θ —— 那条
     // 路径重建振幅用的是配置粒子对象，不读驻留振幅，必须显式带上 θ。
@@ -1189,16 +1186,14 @@ private:
     // 阶段 4.1：事件划分与每卡偏移分组
     ctpwa::EventLayout event_layout_;
 
+    // 阶段 4.1：常驻振幅表与维度分组
+    ctpwa::AmplitudeStore amplitudes_;
+
     // 振幅数据，设备端
-    ctpwa::MultiGpuStorage<ctComplex> d_all_amplitudes_;
-    ctpwa::DevBuffer<ctComplex> d_phsp_matrix_;
     // 双精度 phsp 矩阵（Constraints.free_phsp_amplitudes 流式模式用，主 GPU）：
     // phsp_sum = Re(v^H M_double v)，替代对原始 phsp 振幅的逐 forward 扫描
-    ctpwa::DevBuffer<cuDoubleComplex> d_phsp_matrix_double_;
-    bool phsp_freed_ = false;   // true = phsp 振幅不驻留（流式模式）
-    bool float_amps_ = false;   // true = 混合精度: 驻留振幅矩阵存 float（double .so 上 precision:float 或 auto 默认）
     PrecMode prec_mode_ = PrecMode::Double;  // 运行期档位（config precision）: Float=全 float;
-                                             // Double=全 double（hybrid/auto 记 Double + float_amps_）
+                                             // Double=全 double（hybrid/auto 记 Double + amplitudes_.float_amps）
     std::vector<double*> data_weights_;
     std::vector<double*> phsp_weights_;
     std::vector<double*> bkg_weights_;
@@ -1226,7 +1221,6 @@ private:
     ConfigParser config_parser_;
     std::vector<Particle> particles_;
     std::unordered_map<std::string, Resonance> resonances_;
-    int n_amplitudes_ = 0;
     std::vector<ChainInfo> chains_info_;
     AmpCalc amp_calc_;
     // Hessian 的临时设备缓冲：按 analysis 持有 → 跨调用复用 + 多对象互不影响。
@@ -1259,7 +1253,7 @@ private:
     }
 
     bool initialized_ = false;
-    int primary_dev_ = 0;  // 主 GPU：构造时 torch 当前设备；d_phsp_matrix_ 等跨 GPU 缓冲所在
+    int primary_dev_ = 0;  // 主 GPU：构造时 torch 当前设备；amplitudes_.d_phsp_matrix 等跨 GPU 缓冲所在
 
     // fit mode: 0 = FREEPARAMS (chain×step, default), 1 = VSPACE (direct amplitudes)
     int fit_mode_ = 0;
@@ -1283,10 +1277,10 @@ private:
     {
         // P4：组合数学在 ctpwa::initializePolarization（include/Polarization.h）
         ctpwa::PolarizationInit pol = ctpwa::initializePolarization(particles_);
-        n_polar_total_ = pol.n_polar_total;
-        n_polar_ = pol.n_polar;
-        polarization_map_ = std::move(pol.map);
-        std::cout << "polarization: " << n_polar_ << std::endl;
+        amplitudes_.n_polar_total = pol.n_polar_total;
+        amplitudes_.n_polar = pol.n_polar;
+        amplitudes_.polarization_map = std::move(pol.map);
+        std::cout << "polarization: " << amplitudes_.n_polar << std::endl;
     }
 
     void initializeDecayChains();
@@ -1330,9 +1324,9 @@ private:
         //     }
         // }
 
-        // 为每个GPU分配设备内存（float_amps_: A 存 float2 → 字节减半；元素偏移
+        // 为每个GPU分配设备内存（amplitudes_.float_amps: A 存 float2 → 字节减半；元素偏移
         // amp_offsets 语义不变，消费端按 float2* reinterpret 读取）
-        size_t amp_elem_bytes = float_amps_ ? sizeof(float2) : sizeof(ctComplex);
+        size_t amp_elem_bytes = amplitudes_.float_amps ? sizeof(float2) : sizeof(ctComplex);
         for (int gpu = 0; gpu < n_gpu_eff; ++gpu) {
             if (event_layout_.amp_offsets[gpu].back() > 0) {
                 d_all_amplitudes_vec.at(gpu).allocate_bytes(gpu,
@@ -1421,9 +1415,9 @@ private:
             {
                 auto cas = std::make_shared<AmpCasDecay>(particles_);
                 cas->setChainName(chain.name);
-                cas->setNPolarizations(n_polar_);
-                cas->setNPolarizationsTotal(n_polar_total_);
-                cas->setPolarizationMap(polarization_map_);
+                cas->setNPolarizations(amplitudes_.n_polar);
+                cas->setNPolarizationsTotal(amplitudes_.n_polar_total);
+                cas->setPolarizationMap(amplitudes_.polarization_map);
                 cas->setIdenticalGroups(identical_groups);
                 for (const auto& step : chain.decay_steps)
                 {
@@ -1581,7 +1575,7 @@ private:
                 // 调用多GPU版本的getAmps函数
                 for (const auto resonance : resonance_combinations)
                 {
-                    cas->getAmps(d_all_amplitudes_vec.data(), resonance, gls_index, n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, float_amps_);
+                    cas->getAmps(d_all_amplitudes_vec.data(), resonance, gls_index, amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.float_amps);
 
                     // 如果有 scan 配置且 amp_calc 非空，注册到 AmpCalc
                     if (amp_calc)

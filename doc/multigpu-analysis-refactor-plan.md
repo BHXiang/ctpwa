@@ -617,11 +617,20 @@ struct FitState      { theta_cur_, fit_mode_, initialized_, ... };
 验收：构造/释放顺序不变（`test_ownership` + `test_workspace_isolation` 全过），
 A/B 与 bench 均不变。
 
-**进度**：`EventLayout` 已完成（`events_`/`events_offsets_`/`amp_offsets_`/`n_gpus_`
-四个成员 → 一个 `event_layout_`，42 → 39）；顺带把 writeResult/Initialize 里手写的
-`saved_ev/saved_amp` 换成 `EventLayout::save()/restore()`。下一步 `AmplitudeStore`
-（`d_all_amplitudes_` / `n_amplitudes_` / `n_polar_` / `d_phsp_matrix*_` / `nSLvectors_`
-/ `float_amps_` 等），最后 `FitState`。
+**进度**：
+
+| 结构体 | 收纳的成员 | 成员数 |
+|---|---|---|
+| `EventLayout` | `events_` / `events_offsets_` / `amp_offsets_` / `n_gpus_` | 42 → 39 |
+| `AmplitudeStore` | `d_all_amplitudes_` / `d_phsp_matrix_` / `d_phsp_matrix_double_` / `nSLvectors_` / `n_amplitudes_` / `n_polar_` / `n_polar_total_` / `polarization_map_` / `float_amps_` / `phsp_freed_` | 39 → **30** |
+| `FitState` | 待做（`theta_cur_` / `fit_mode_` / `frozen_fit_mode_` / `initialized_` / `prec_mode_`） | 30 → 26 |
+
+顺带把 writeResult/Initialize 里手写的 `saved_ev/saved_amp` 换成 `EventLayout::save()/restore()`。
+
+**改名踩坑（两次）**：① 必须长名优先（`d_phsp_matrix_double_` 先于 `d_phsp_matrix_`，
+`events_offsets_` 先于 `events_`），否则前缀被拆；② 声明行会被正则误伤成
+`ctpwa::DevBuffer<...> amplitudes_.d_phsp_matrix;` 这种半改状态——**先改声明、再改引用**，
+或改完后 grep `^\s*\w.*\.\w+;` 找残留。
 
 **4.2 裸分配棘轮（可测：脚本退出码）— ✅ 已完成**
 

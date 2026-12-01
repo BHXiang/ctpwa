@@ -10,16 +10,16 @@ void analysis::release()
         int saved_dev = 0;
         if (cudaGetDevice(&saved_dev) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
             (void)cudaGetLastError();
-            d_all_amplitudes_.clear();
+            amplitudes_.d_all_amplitudes.clear();
             initialized_ = false;
             return;
         }
 
-        d_all_amplitudes_.clear();
+        amplitudes_.d_all_amplitudes.clear();
 
         ctpwa::ensure_device(primary_dev_);
-        d_phsp_matrix_.reset();
-        d_phsp_matrix_double_.reset();
+        amplitudes_.d_phsp_matrix.reset();
+        amplitudes_.d_phsp_matrix_double.reset();
         auto free_weights = [](std::vector<double*>& weights) {
             for (size_t g = 0; g < weights.size(); ++g) {
                 ctpwa::ensure_device(static_cast<int>(g));
@@ -72,14 +72,14 @@ double analysis::computeFileBatchIntegrals(
         ctx.particles = &particles_;
         ctx.events_offsets = &event_layout_.events_offsets;
         ctx.amp_offsets = &event_layout_.amp_offsets;
-        ctx.n_slvectors = &nSLvectors_;
-        ctx.n_amplitudes = n_amplitudes_;
-        ctx.n_polar = n_polar_;
-        ctx.float_amps = float_amps_;
-        ctx.n_polar = n_polar_;
+        ctx.n_slvectors = &amplitudes_.nSLvectors;
+        ctx.n_amplitudes = amplitudes_.n_amplitudes;
+        ctx.n_polar = amplitudes_.n_polar;
+        ctx.float_amps = amplitudes_.float_amps;
+        ctx.n_polar = amplitudes_.n_polar;
         ctx.n_gpus = event_layout_.n_gpus;
         ctx.primary_dev = primary_dev_;
-        ctx.float_amps = float_amps_;
+        ctx.float_amps = amplitudes_.float_amps;
         ctx.current_theta_host = [this]() { return currentThetaHost(); };
         ctx.calculate_amplitudes = [this](
             const std::vector<std::map<std::string, std::vector<LorentzVector>>>& Vp4,
@@ -102,10 +102,10 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
         ctpwa::MatrixErrorCtx ctx;
         ctx.events = &event_layout_.events;
         ctx.phsp_weights = &phsp_weights_;
-        ctx.n_slvectors = &nSLvectors_;
-        ctx.d_phsp_matrix = d_phsp_matrix_.data();
-        ctx.d_phsp_matrix_double = d_phsp_matrix_double_.data();
-        ctx.n_amplitudes = n_amplitudes_;
+        ctx.n_slvectors = &amplitudes_.nSLvectors;
+        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
+        ctx.d_phsp_matrix_double = amplitudes_.d_phsp_matrix_double.data();
+        ctx.n_amplitudes = amplitudes_.n_amplitudes;
         ctx.n_theta = params_.nFreeTheta();
         ctx.primary_dev = primary_dev_;
         ctx.has_gen = config_parser_.getDataFiles().count("phsp_truth") > 0;
@@ -166,21 +166,21 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
         // P4：实现已搬到 ctpwa::getHessian（include/FullHessian.h）。
         // 十二轮的"先搬底层"到这里收口：它曾经的 12 个依赖只剩 1 个还需要回调。
         ctpwa::FullHessianCtx ctx;
-        ctx.d_all_amplitudes = &d_all_amplitudes_.data();
+        ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes.data();
         ctx.events = &event_layout_.events;
         ctx.events_offsets = &event_layout_.events_offsets;
         ctx.amp_offsets = &event_layout_.amp_offsets;
         ctx.data_weights = &data_weights_;
         ctx.bkg_weights = &bkg_weights_;
         ctx.phsp_weights = &phsp_weights_;
-        ctx.d_phsp_matrix = d_phsp_matrix_.data();
+        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
         ctx.params = &params_;
         ctx.amp_calc = &amp_calc_;
-        ctx.n_amplitudes = n_amplitudes_;
-        ctx.n_polar = n_polar_;
+        ctx.n_amplitudes = amplitudes_.n_amplitudes;
+        ctx.n_polar = amplitudes_.n_polar;
         ctx.primary_dev = primary_dev_;
-        ctx.float_amps = float_amps_;
-        ctx.phsp_freed = phsp_freed_;
+        ctx.float_amps = amplitudes_.float_amps;
+        ctx.phsp_freed = amplitudes_.phsp_freed;
         ctx.data_total_weight = data_total_weight_;
         ctx.bkg_integral = bkg_integral_;
         ctx.free_params_to_amplitudes =
@@ -207,9 +207,9 @@ torch::Tensor analysis::getNLL(torch::Tensor params)
                 theta_cur_ = params.slice(0, 2 * n_cpl, params.size(0)).detach().clone();
         }
 
-        return NLLFunction::apply(params, &params_, d_all_amplitudes_.data(), &amp_calc_,
-            d_phsp_matrix_.data(), d_phsp_matrix_double_.data(), event_layout_.events, event_layout_.events_offsets, event_layout_.amp_offsets,
-            data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, n_amplitudes_, n_polar_,
+        return NLLFunction::apply(params, &params_, amplitudes_.d_all_amplitudes.data(), &amp_calc_,
+            amplitudes_.d_phsp_matrix.data(), amplitudes_.d_phsp_matrix_double.data(), event_layout_.events, event_layout_.events_offsets, event_layout_.amp_offsets,
+            data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, amplitudes_.n_amplitudes, amplitudes_.n_polar,
             &nllWorkspace());
     
 }
@@ -219,16 +219,16 @@ torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
 
         // P4：实现已搬到 ctpwa::computeCouplingHessian（include/CouplingHessian.h）
         ctpwa::CouplingHessianCtx ctx;
-        ctx.d_all_amplitudes = &d_all_amplitudes_.data();
+        ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes.data();
         ctx.events = &event_layout_.events;
         ctx.amp_offsets = &event_layout_.amp_offsets;
         ctx.data_weights = &data_weights_;
         ctx.bkg_weights = &bkg_weights_;
-        ctx.d_phsp_matrix = d_phsp_matrix_.data();
+        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
         ctx.params = &params_;
-        ctx.n_amplitudes = n_amplitudes_;
-        ctx.n_polar = n_polar_;
-        ctx.float_amps = float_amps_;
+        ctx.n_amplitudes = amplitudes_.n_amplitudes;
+        ctx.n_polar = amplitudes_.n_polar;
+        ctx.float_amps = amplitudes_.float_amps;
         ctx.primary_dev = primary_dev_;
         ctx.data_total_weight = data_total_weight_;
         ctx.bkg_integral = bkg_integral_;
@@ -249,13 +249,13 @@ void analysis::reCalcAmp(torch::Tensor params)
             ", expected ", amp_calc_.nFreeResParams());
 
         theta_cur_ = params.detach().clone();
-        amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
+        amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
             reinterpret_cast<const double*>(params.data_ptr()),
-            n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
+            amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
             params.device().index());
         // θ 变了就要把 phsp 的 Gram 一起更新，否则常驻 B̄ 还是旧 θ 的
         //（此前只有 getHessian 会更新，reCalcAmp 之后矩阵/份额会拿到过期值）。
-        if (!phsp_freed_) rebuildPhspGram();
+        if (!amplitudes_.phsp_freed) rebuildPhspGram();
     
 }
 
