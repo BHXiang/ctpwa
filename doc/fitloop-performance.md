@@ -70,6 +70,22 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 |---|---|---|
 | **Step 1** | 合并 data+bkg 两次 `computeUnifiedHessian` 为一次（bkg 紧接 data，权重在 host 侧拼 `[w_data, -w_bkg]`） | `UH-call data+bkg` **8.9 ms**（原 data 11.2 + bkg 6.7 = **17.9 ms**）；Hessian 总量 82.6 → **77.7 ms**（×0.94）；`bench --compare` 全项 ok；CPU/GPU A/B 均一致 |
 
+### 阶段 3 进展（FitWorkspace）
+
+| 提交 | 内容 | 门禁 | bench(CPU) | bench(GPU) | A/B |
+|---|---|---|---|---|---|
+| `e4f2bbc` | 每卡 Hessian 累加缓冲 → `DevBuffer` | ✅ | ×1.02/1.09/1.07 | — | ✅ |
+| `e209e3e` | 新增 `HessianWorkspace`；θ 分支 4 缓冲 | ✅ | ×0.93/1.01/1.04 | — | ✅ |
+| `6e5e60c` | 约束投影 + phsp 归一化缓冲 | ✅ | ×0.92/1.10/1.07 | — | ✅ |
+| `119c742` | 二次型 matvec + 合并权重 | ✅ | ×1.01/1.04/1.09 | — | ✅ |
+| `6f7ea66` | 耦合分支梯度缓冲（整文件裸分配归零） | ✅ | ×0.89/1.04/1.18 | 0.79/1.02/**0.90** | ✅ |
+
+`src/fit/FullHessian.cu` 里 `cudaMalloc(&` / `cudaFree(` 的 grep 计数已经为 **0**。
+
+后面的阶段 3 待办：NLL 的 `NLLPersistentWorkspace`（持久缓冲，改成 DevBuffer 时要保住
+"跨调用复用"的语义，不能每次 forward 重新分配）、输出路径的上转窗口、以及
+workspace 跨调用复用 + 按 analysis 隔离。
+
 ### 待做（原清单保留）
 
 ### A. 合并三次 `computeUnifiedHessian` 调用（低风险，预计 −10~13 ms）
