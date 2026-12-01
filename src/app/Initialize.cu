@@ -20,7 +20,7 @@ void analysis::initialize(std::string config_file)
         std::cout << "Constraints: " << config_parser_.getConstraints().size()
             << std::endl;
 
-        // 主设备统一固定为 cuda:0。d_phsp_matrix_、耦合表和统一参数向量都
+        // 主设备统一固定为 cuda:0。amplitudes_.d_phsp_matrix、耦合表和统一参数向量都
         // 先放在主卡，再显式复制到其他卡；不能继承前一个多卡调用残留的
         // current device=1，否则后续 make_params(cuda:0) 与主卡定义冲突。
         primary_dev_ = 0;
@@ -40,7 +40,7 @@ void analysis::initialize(std::string config_file)
         const auto& data_order = config_parser_.getDataOrder();
 
         legends_ = config_parser_.getLegends();
-        n_gls_ = n_amplitudes_;
+        n_gls_ = amplitudes_.n_amplitudes;
 
         std::vector<std::string> particles_names;
         for (const auto& particle : particles_)
@@ -107,7 +107,7 @@ void analysis::initialize(std::string config_file)
                           << " 已按 double 运行（float 档位仅用于省显存）" << std::endl;
             }
             prec_mode_ = PrecMode::Double;
-            float_amps_ = false;
+            amplitudes_.float_amps = false;
 #else
             if (req == "double") {
                 if (!double_so) {
@@ -119,15 +119,15 @@ void analysis::initialize(std::string config_file)
             } else if (!double_so) {
                 // float .so: float/hybrid/auto 均原生 float（编译期已定），档位记 Float
                 prec_mode_ = PrecMode::Float;
-                float_amps_ = true;
+                amplitudes_.float_amps = true;
             } else if (req == "float") {
                 // double .so 上的"全 float 档"（模板化双实例；接线中）
                 prec_mode_ = PrecMode::Float;
-                float_amps_ = true;   // A 等大表先按 float2 存储（hybrid 同款布局）
+                amplitudes_.float_amps = true;   // A 等大表先按 float2 存储（hybrid 同款布局）
             } else {
                 // double .so 上 hybrid / auto: A float2 + double 核心（默认体验）
                 prec_mode_ = PrecMode::Double;
-                float_amps_ = true;
+                amplitudes_.float_amps = true;
             }
 #endif  // CTPWA_BACKEND_CPU
             // 精度档位 banner 注释掉（真实分析每次 ctor 刷屏）:
@@ -135,18 +135,18 @@ void analysis::initialize(std::string config_file)
             // if (prec_mode_ == PrecMode::Float) {
             //     std::cout << "[ctpwa] 全 float 档（precision:float）: 存储/计算 float;"
             //                  " 尚未接线的入口会显式报错，请先用 precision:hybrid/double" << std::endl;
-            // } else if (float_amps_) {
+            // } else if (amplitudes_.float_amps) {
             //     std::cout << "[ctpwa] 混合精度模式: A 存 float（省显存）, 核心计算 double";
             //     if (req == "auto" || req == "hybrid")
             //         std::cout << "（precision:" << req << " 默认; 需全 double 请在 config 写 precision: double）";
             //     std::cout << std::endl;
             // }
-            amp_calc_.setFloatOutput(float_amps_);
+            amp_calc_.setFloatOutput(amplitudes_.float_amps);
             // d_dF 表存储档位: 仅全 float 档存 float2（hybrid 保持 double 语义）
             amp_calc_.setDFloat(prec_mode_ == PrecMode::Float);
             // 容量预检必须使用 A 的运行时存储档位：double .so + auto/hybrid
             // 实际是 float2(8B)，不能再按 sizeof(ctComplex)=16B 高估一倍。
-            device_mgr_.setAmplitudeBytes(float_amps_ ? sizeof(float2) : sizeof(ctComplex));
+            device_mgr_.setAmplitudeBytes(amplitudes_.float_amps ? sizeof(float2) : sizeof(ctComplex));
         }
         if (event_layout_.n_gpus == 0) {
             std::cerr << "ERROR: 无可用 CUDA 设备。ctpwa 当前仅支持 GPU 计算"
@@ -158,7 +158,7 @@ void analysis::initialize(std::string config_file)
         //   float:       A/dF float2(8B) + float 核心（Hessian 走 double 上转）
         //   double:      全 double2(16B)
         {
-            const char* a_st = float_amps_ ? "float2 (8B)" : "double2 (16B)";
+            const char* a_st = amplitudes_.float_amps ? "float2 (8B)" : "double2 (16B)";
             const char* d_st = (prec_mode_ == PrecMode::Float) ? "float2 (8B)"
                                                                : "double2 (16B)";
             const char* core =
@@ -207,8 +207,8 @@ void analysis::initialize(std::string config_file)
             const bool early_sl_release = earlyStaticSLReleaseEnabled();
             const auto& config_res = config_parser_.getResonances();
             memory_layout_ = ctpwa::MemoryLayout{};
-            memory_layout_.n_amplitudes = n_amplitudes_;
-            memory_layout_.n_polar = n_polar_;
+            memory_layout_.n_amplitudes = amplitudes_.n_amplitudes;
+            memory_layout_.n_polar = amplitudes_.n_polar;
             memory_layout_.n_particles = static_cast<int>(particles_.size());
             memory_layout_.amplitude_element_bytes = device_mgr_.amplitudeBytes();
             memory_layout_.complex_element_bytes = device_mgr_.complexSize();
@@ -290,7 +290,7 @@ void analysis::initialize(std::string config_file)
             {
                 // std::cout << "Events in dataset " << i << ", type " << j << ": " << event_layout_.events[i][j] << std::endl;
                 ev_sum += event_layout_.events[i][j];
-                amp_sum += event_layout_.events[i][j] * n_polar_ * n_amplitudes_;
+                amp_sum += event_layout_.events[i][j] * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                 ev_offsets.push_back(ev_sum);
                 amp_offsets.push_back(amp_sum);
                 // std::cout << "  Cumulative events: " << ev_sum << ", Cumulative amplitudes: " << amp_sum << std::endl;
@@ -316,10 +316,10 @@ void analysis::initialize(std::string config_file)
                     dst.assign(v.begin() + nP, v.begin() + nP + nD + nB);
                 }
                 event_layout_.events_offsets[g] = {0, nD, nD + nB};
-                event_layout_.amp_offsets[g] = {0, nD * n_polar_ * n_amplitudes_,
-                                   (nD + nB) * n_polar_ * n_amplitudes_};
+                event_layout_.amp_offsets[g] = {0, nD * amplitudes_.n_polar * amplitudes_.n_amplitudes,
+                                   (nD + nB) * amplitudes_.n_polar * amplitudes_.n_amplitudes};
             }
-            d_all_amplitudes_ = calculateAmplitudes(Vp4_db, &amp_calc_);
+            amplitudes_.d_all_amplitudes = calculateAmplitudes(Vp4_db, &amp_calc_);
             // 防御: config 层判定（无 free 声明）应与实际自由参数数一致
             if (amp_calc_.nFreeResParams() > 0) {
                 throw std::runtime_error(
@@ -338,24 +338,24 @@ void analysis::initialize(std::string config_file)
                 std::vector<int> amp_off = {0, 0};
                 int amp_cum = 0;
                 for (size_t j = 1; j < event_layout_.events[g].size(); ++j) {
-                    amp_cum += event_layout_.events[g][j] * n_polar_ * n_amplitudes_;
+                    amp_cum += event_layout_.events[g][j] * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                     amp_off.push_back(amp_cum);
                 }
                 event_layout_.amp_offsets[g] = amp_off;   // {0, 0, N_data·PA, (N_data+N_bkg)·PA}
             }
-            phsp_freed_ = true;
+            amplitudes_.phsp_freed = true;
         } else {
-            d_all_amplitudes_ = calculateAmplitudes(Vp4_all_, &amp_calc_);
+            amplitudes_.d_all_amplitudes = calculateAmplitudes(Vp4_all_, &amp_calc_);
         }
 
 #if defined(CTPWA_BACKEND_CPU)
         // 诊断：CPU 后端振幅表填充检查（CTPWA_CPU_DEBUG=1）
-        if (getenv("CTPWA_CPU_DEBUG") && !d_all_amplitudes_.empty()) {
-            for (size_t g = 0; g < d_all_amplitudes_.size(); ++g) {
+        if (getenv("CTPWA_CPU_DEBUG") && !amplitudes_.d_all_amplitudes.empty()) {
+            for (size_t g = 0; g < amplitudes_.d_all_amplitudes.size(); ++g) {
                 const long long n = (long long)event_layout_.amp_offsets[g].back();
-                if (n <= 0 || d_all_amplitudes_[g] == nullptr) continue;
+                if (n <= 0 || amplitudes_.d_all_amplitudes[g] == nullptr) continue;
                 std::vector<ctComplex> h((size_t)n);
-                cudaMemcpy(h.data(), d_all_amplitudes_[g],
+                cudaMemcpy(h.data(), amplitudes_.d_all_amplitudes[g],
                            (size_t)n * sizeof(ctComplex), cudaMemcpyDeviceToHost);
                 long long n_nan = 0, n_zero = 0;
                 double vmin = 1e300, vmax = -1e300, amax = 0.0;
@@ -415,9 +415,9 @@ void analysis::initialize(std::string config_file)
         // {
         //     Ntotal += event_layout_.events[0][j];
         // }
-        // ctComplex* h_amp = new ctComplex[Ntotal * n_polar_ * n_amplitudes_];
-        // cudaMemcpy(h_amp, d_all_amplitudes_[0], Ntotal * n_polar_ * n_amplitudes_ * sizeof(ctComplex), cudaMemcpyDeviceToHost);
-        // for (int i = 0; i < Ntotal * n_polar_ * n_amplitudes_; ++i)
+        // ctComplex* h_amp = new ctComplex[Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes];
+        // cudaMemcpy(h_amp, amplitudes_.d_all_amplitudes[0], Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes * sizeof(ctComplex), cudaMemcpyDeviceToHost);
+        // for (int i = 0; i < Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes; ++i)
         // {
         //     std::cout << "Amplitude[" << i << "] = " << h_amp[i].x << " + " << h_amp[i].y << "i" << std::endl;
         // }
@@ -476,7 +476,7 @@ void analysis::initialize(std::string config_file)
 
             // bkg_weigths_求和
             double h_bkg_integral = 0.0;
-            for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+            for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
                 ctpwa::ensure_device(gpu);
                 if (event_layout_.events[gpu][2] > 0) {
                     thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
@@ -496,10 +496,10 @@ void analysis::initialize(std::string config_file)
         }
 
         // // 打印d_all_amplitudes_[0]的所有元素，验证数据正确加载
-        // ctComplex* h_amp = new ctComplex[n_amplitudes_ * n_polar_ * (init_events[0] + init_events[1])];
-        // cudaMemcpy(h_amp, d_all_amplitudes_[0], n_amplitudes_ * n_polar_ * (init_events[0] + init_events[1]) * sizeof(ctComplex), cudaMemcpyDeviceToHost);
+        // ctComplex* h_amp = new ctComplex[amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1])];
+        // cudaMemcpy(h_amp, amplitudes_.d_all_amplitudes[0], amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1]) * sizeof(ctComplex), cudaMemcpyDeviceToHost);
         // std::cout << "First amplitudes on GPU 0:" << std::endl;
-        // for (int i = 0; i < n_amplitudes_ * n_polar_ * (init_events[0] + init_events[1]); ++i)
+        // for (int i = 0; i < amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1]); ++i)
         // {
         //     std::cout << "  Amplitude[" << i << "] = " << h_amp[i].x << " + " << h_amp[i].y << "i" << std::endl;
         // }
@@ -508,7 +508,7 @@ void analysis::initialize(std::string config_file)
         // phsp*phsp^T矩阵: A^H diag(w) A / (Σ w)，加权或均匀
         // Pre-compute total phsp weight for correct global normalization
         double W_total = 0.0;
-        for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             int nP = event_layout_.events[gpu][0];
             if (nP == 0) continue;
             if (gpu < phsp_weights_.size() && phsp_weights_[gpu] != nullptr) {
@@ -521,24 +521,24 @@ void analysis::initialize(std::string config_file)
         }
         if (W_total <= 0.0) W_total = 1.0;
 
-        d_phsp_matrix_.allocate_bytes(primary_dev_,
-            (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
-        TORCH_CHECK(d_phsp_matrix_, "phsp Gram 矩阵分配失败");
+        amplitudes_.d_phsp_matrix.allocate_bytes(primary_dev_,
+            (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
+        TORCH_CHECK(amplitudes_.d_phsp_matrix, "phsp Gram 矩阵分配失败");
         ctpwa::ensure_device(primary_dev_);  // allocate 的 guard 会把 current device 还原到前一张卡
-        cudaMemset(d_phsp_matrix_.data(), 0, n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
+        cudaMemset(amplitudes_.d_phsp_matrix.data(), 0, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
 
-        if (phsp_freed_) {
+        if (amplitudes_.phsp_freed) {
             // ---- phsp 流式（不驻留）: 分块算 phsp 振幅 → 累加 float32 + double 矩阵 ----
             // 每批: calculateAmplitudes(单批 Vp4) → 批振幅临时缓冲 → 累加矩阵 → 释放。
             // 峰值 = 常驻 data/bkg 表 + 一批振幅，与 phsp 总量无关。
-            d_phsp_matrix_double_.allocate_bytes(primary_dev_,
-                (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(cuDoubleComplex));
-            TORCH_CHECK(d_phsp_matrix_double_, "double phsp Gram 矩阵分配失败");
+            amplitudes_.d_phsp_matrix_double.allocate_bytes(primary_dev_,
+                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
+            TORCH_CHECK(amplitudes_.d_phsp_matrix_double, "double phsp Gram 矩阵分配失败");
             ctpwa::ensure_device(primary_dev_);
-            cudaMemset(d_phsp_matrix_double_.data(), 0,
-                (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(cuDoubleComplex));
+            cudaMemset(amplitudes_.d_phsp_matrix_double.data(), 0,
+                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
             const int PHSP_BATCH = 100000;
-            long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
+            long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
             int batch_cap = PHSP_BATCH;
             if (per_ev_bytes > 0) {
                 long long cap = 200LL * 1024 * 1024 / per_ev_bytes;  // ≤ ~200MB/批
@@ -563,17 +563,17 @@ void analysis::initialize(std::string config_file)
                             for (const auto& [k, v] : Vp4_all_[gpu])
                                 Vp4_batch[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
                             event_layout_.events_offsets[g] = {0, nch};
-                            event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
+                            event_layout_.amp_offsets[g] = {0, nch * amplitudes_.n_polar * amplitudes_.n_amplitudes};
                         } else {
                             for (const auto& [k, v] : Vp4_all_[g])
                                 Vp4_batch[g][k].assign(v.begin(), v.begin() + 1);
                             event_layout_.events_offsets[g] = {0, 1};
-                            event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
+                            event_layout_.amp_offsets[g] = {0, amplitudes_.n_polar * amplitudes_.n_amplitudes};
                         }
                     }
                     ctpwa::MultiGpuStorage<ctComplex> d_batch = calculateAmplitudes(Vp4_batch);
                     ctpwa::ensure_device(gpu);
-                    int nTot = nch * n_polar_ * n_amplitudes_;
+                    int nTot = nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
 
                     // float 模式（double .so 混合精度）: 批振幅为 float2（8B/元素），
                     // 下方"原生 ctComplex 累加"与"double 累加"都按 ctComplex/cuDoubleComplex
@@ -581,7 +581,7 @@ void analysis::initialize(std::string config_file)
                     // batch_cap ≤ ~200MB/批 → 有界，与 phsp 总量无关）。
                     ctComplex* d_batch_up = nullptr;   // 非空 = d_batch_r 指向它的 double 上转段
                     const ctComplex* d_batch_r = d_batch[gpu];
-                    if (float_amps_ && !ctIsFloatComplex) {
+                    if (amplitudes_.float_amps && !ctIsFloatComplex) {
                         d_batch_up = upcastAmpSegToDouble(d_batch[gpu], (size_t)nTot);
                         d_batch_r = d_batch_up;
                     }
@@ -596,26 +596,26 @@ void analysis::initialize(std::string config_file)
                             ? phsp_weights_[gpu] : nullptr;
                         int grid = (nTot + 255) / 256;
                         CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_scaled,
-                            d_w ? d_w + c0 : nullptr, nch, n_polar_, n_amplitudes_,
+                            d_w ? d_w + c0 : nullptr, nch, amplitudes_.n_polar, amplitudes_.n_amplitudes,
                             1.0 / W_total, 0);
                         ctComplex* d_m;
-                        cudaMalloc(&d_m, (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
+                        cudaMalloc(&d_m, (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
                         ctComplex alpha = ctMake(1.0f, 0.0f), beta = ctMake(0.0f, 0.0f);
                         CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C,
-                            n_amplitudes_, n_amplitudes_, nch * n_polar_,
-                            &alpha, d_scaled, n_amplitudes_, d_scaled, n_amplitudes_,
-                            &beta, d_m, n_amplitudes_);
+                            amplitudes_.n_amplitudes, amplitudes_.n_amplitudes, nch * amplitudes_.n_polar,
+                            &alpha, d_scaled, amplitudes_.n_amplitudes, d_scaled, amplitudes_.n_amplitudes,
+                            &beta, d_m, amplitudes_.n_amplitudes);
                         if (gpu == primary_dev_) {
-                            axpyComplex(d_phsp_matrix_.data(), d_m, ctMake(1.0f, 0.0f),
-                                        n_amplitudes_ * n_amplitudes_);
+                            axpyComplex(amplitudes_.d_phsp_matrix.data(), d_m, ctMake(1.0f, 0.0f),
+                                        amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                         } else {
                             ctpwa::ensure_device(primary_dev_);
                             ctComplex* d_temp;
-                            cudaMalloc(&d_temp, (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
+                            cudaMalloc(&d_temp, (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
                             cudaMemcpyPeer(d_temp, primary_dev_, d_m, gpu,
-                                (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
-                            axpyComplex(d_phsp_matrix_.data(), d_temp, ctMake(1.0f, 0.0f),
-                                        n_amplitudes_ * n_amplitudes_);
+                                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
+                            axpyComplex(amplitudes_.d_phsp_matrix.data(), d_temp, ctMake(1.0f, 0.0f),
+                                        amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                             cudaFree(d_temp);
                             ctpwa::ensure_device(gpu);
                         }
@@ -645,27 +645,27 @@ void analysis::initialize(std::string config_file)
                             const double* d_w = (gpu < (int)phsp_weights_.size())
                                 ? phsp_weights_[gpu] : nullptr;
                             scalePhspAmpsDouble(d_batch_d, d_w ? d_w + c0 : nullptr,
-                                nch, n_polar_, n_amplitudes_, 1.0 / W_total);
+                                nch, amplitudes_.n_polar, amplitudes_.n_amplitudes, 1.0 / W_total);
                         }
                         cuDoubleComplex* d_md;
-                        cudaMalloc(&d_md, (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(cuDoubleComplex));
+                        cudaMalloc(&d_md, (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
                         cuDoubleComplex alpha = make_cuDoubleComplex(1.0, 0.0);
                         cuDoubleComplex beta = make_cuDoubleComplex(0.0, 0.0);
                         cublasZgemm(h, CUBLAS_OP_N, CUBLAS_OP_C,
-                            n_amplitudes_, n_amplitudes_, nch * n_polar_,
-                            &alpha, d_batch_d, n_amplitudes_, d_batch_d, n_amplitudes_,
-                            &beta, d_md, n_amplitudes_);
+                            amplitudes_.n_amplitudes, amplitudes_.n_amplitudes, nch * amplitudes_.n_polar,
+                            &alpha, d_batch_d, amplitudes_.n_amplitudes, d_batch_d, amplitudes_.n_amplitudes,
+                            &beta, d_md, amplitudes_.n_amplitudes);
                         if (gpu == primary_dev_) {
-                            axpyZComplex(d_phsp_matrix_double_.data(), d_md,
-                                         n_amplitudes_ * n_amplitudes_);
+                            axpyZComplex(amplitudes_.d_phsp_matrix_double.data(), d_md,
+                                         amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                         } else {
                             ctpwa::ensure_device(primary_dev_);
                             cuDoubleComplex* d_temp;
-                            cudaMalloc(&d_temp, (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(cuDoubleComplex));
+                            cudaMalloc(&d_temp, (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
                             cudaMemcpyPeer(d_temp, primary_dev_, d_md, gpu,
-                                (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(cuDoubleComplex));
-                            axpyZComplex(d_phsp_matrix_double_.data(), d_temp,
-                                         n_amplitudes_ * n_amplitudes_);
+                                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
+                            axpyZComplex(amplitudes_.d_phsp_matrix_double.data(), d_temp,
+                                         amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                             cudaFree(d_temp);
                             ctpwa::ensure_device(gpu);
                         }
@@ -686,7 +686,7 @@ void analysis::initialize(std::string config_file)
             std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
                       << std::endl;
         } else {
-            for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu)
+            for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu)
             {
                 int nPhsp = event_layout_.events[gpu][0];
                 if (nPhsp == 0) continue;
@@ -698,56 +698,56 @@ void analysis::initialize(std::string config_file)
                 const int kPhspBatch = phspGramBatchEvents();
                 for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
                     int nch = std::min(kPhspBatch, nPhsp - c0);
-                    int nch_tot = nch * n_polar_ * n_amplitudes_;
+                    int nch_tot = nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                     const double* d_w = (gpu < phsp_weights_.size()) ? phsp_weights_[gpu] : nullptr;
                     ctComplex* d_phsp_scaled;
                     ctpwaCheckedMalloc((void**)&d_phsp_scaled,
                         (size_t)nch_tot * sizeof(ctComplex), "phsp Gram scaled batch");
-                    if (float_amps_ && !ctIsFloatComplex) {
+                    if (amplitudes_.float_amps && !ctIsFloatComplex) {
                         // float2 A 块 → double 块（A 元素偏移 = c0*nPolar*nAmp，单位元素数）
-                        const float2* srcF = reinterpret_cast<const float2*>(d_all_amplitudes_[gpu])
-                            + (size_t)c0 * n_polar_ * n_amplitudes_;
+                        const float2* srcF = reinterpret_cast<const float2*>(amplitudes_.d_all_amplitudes[gpu])
+                            + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                         CTPWA_LAUNCH(castF2ToDouble2Kernel, (nch_tot + 255) / 256, 256, 0, 
                             srcF, reinterpret_cast<cuDoubleComplex*>(d_phsp_scaled), nch_tot);
                     } else {
                         cudaMemcpy(d_phsp_scaled,
-                                   d_all_amplitudes_[gpu] + (size_t)c0 * n_polar_ * n_amplitudes_,
+                                   amplitudes_.d_all_amplitudes[gpu] + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes,
                                    nch_tot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
                     }
                     int grid = (nch_tot + 255) / 256;
                     CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
-                        d_w ? d_w + c0 : nullptr, nch, n_polar_, n_amplitudes_,
+                        d_w ? d_w + c0 : nullptr, nch, amplitudes_.n_polar, amplitudes_.n_amplitudes,
                         1.0 / W_total, 0);
 
                     ctComplex* d_phsp_gpu;
                     ctpwaCheckedMalloc((void**)&d_phsp_gpu,
-                        (size_t)n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex),
+                        (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex),
                         "phsp Gram batch matrix");
                     cublasHandle_t h;
                     cublasCreate(&h);
                     ctComplex alpha = ctMake(1.0f, 0.0f);
                     ctComplex beta  = ctMake(0.0f, 0.0f);
-                    CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, n_amplitudes_, n_amplitudes_, nch * n_polar_,
-                        &alpha, d_phsp_scaled, n_amplitudes_, d_phsp_scaled, n_amplitudes_,
-                        &beta, d_phsp_gpu, n_amplitudes_);
+                    CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, amplitudes_.n_amplitudes, amplitudes_.n_amplitudes, nch * amplitudes_.n_polar,
+                        &alpha, d_phsp_scaled, amplitudes_.n_amplitudes, d_phsp_scaled, amplitudes_.n_amplitudes,
+                        &beta, d_phsp_gpu, amplitudes_.n_amplitudes);
                     cublasDestroy(h);
                     cudaFree(d_phsp_scaled);
 
                     if (gpu == (size_t)primary_dev_) {
                         ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(d_phsp_matrix_.data(), d_phsp_gpu, one, n_amplitudes_ * n_amplitudes_);
+                        axpyComplex(amplitudes_.d_phsp_matrix.data(), d_phsp_gpu, one, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                         cudaFree(d_phsp_gpu);
                     } else {
                         ctpwa::ensure_device(primary_dev_);
                         ctComplex* d_temp;
-                        cudaMalloc(&d_temp, n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
+                        cudaMalloc(&d_temp, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
                         cudaMemcpyPeer(d_temp, primary_dev_, d_phsp_gpu, gpu,
-                            n_amplitudes_ * n_amplitudes_ * sizeof(ctComplex));
+                            amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
                         ctpwa::ensure_device(gpu);
                         cudaFree(d_phsp_gpu);
                         ctpwa::ensure_device(primary_dev_);
                         ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(d_phsp_matrix_.data(), d_temp, one, n_amplitudes_ * n_amplitudes_);
+                        axpyComplex(amplitudes_.d_phsp_matrix.data(), d_temp, one, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
                         cudaFree(d_temp);
                         ctpwa::ensure_device(gpu);
                     }
@@ -756,12 +756,12 @@ void analysis::initialize(std::string config_file)
         }
         // // cudaFree(d_phsp);
         // // 打印矩阵d_phsp
-        // ctComplex* h_phsp = new ctComplex[n_amplitudes_ * n_amplitudes_];
-        // cudaMemcpy(h_phsp, d_phsp_matrix_, n_amplitudes_* n_amplitudes_ * sizeof(ctComplex), cudaMemcpyDeviceToHost);
+        // ctComplex* h_phsp = new ctComplex[amplitudes_.n_amplitudes * amplitudes_.n_amplitudes];
+        // cudaMemcpy(h_phsp, amplitudes_.d_phsp_matrix, amplitudes_.n_amplitudes* amplitudes_.n_amplitudes * sizeof(ctComplex), cudaMemcpyDeviceToHost);
         // std::cout << "Phase space matrix (phsp*phsp^T):" << std::endl;
-        // for (int i = 0; i < n_amplitudes_; ++i) {
-        //     for (int j = 0; j < n_amplitudes_; ++j) {
-        //         std::cout << "  [" << i << "][" << j << "] = " << h_phsp[i * n_amplitudes_ + j].x << " + " << h_phsp[i * n_amplitudes_ + j].y << "j" << std::endl;
+        // for (int i = 0; i < amplitudes_.n_amplitudes; ++i) {
+        //     for (int j = 0; j < amplitudes_.n_amplitudes; ++j) {
+        //         std::cout << "  [" << i << "][" << j << "] = " << h_phsp[i * amplitudes_.n_amplitudes + j].x << " + " << h_phsp[i * amplitudes_.n_amplitudes + j].y << "j" << std::endl;
         //     }
         // }
         // delete[] h_phsp;
@@ -774,8 +774,8 @@ void analysis::initialize(std::string config_file)
         std::cout << "Number of GPUs available: " << event_layout_.n_gpus << std::endl;
         // n_gls_ 是 SL 振幅条数（= 进入 cublas 的列数），不是分波数：多 SL 的链上
         // 两者差别很大（如 51 个分波 → 105 条 SL 振幅），而 writeResult 的模板桶/
-        // 局部内存是按**分波数** nSLvectors_.size() 选的，所以两个都打出来。
-        std::cout << "Number of partial waves: " << nSLvectors_.size()
+        // 局部内存是按**分波数** amplitudes_.nSLvectors.size() 选的，所以两个都打出来。
+        std::cout << "Number of partial waves: " << amplitudes_.nSLvectors.size()
                   << " (SL amplitudes: " << n_gls_ << ")" << std::endl;
         std::cout << "Number of res parameters: " << params_.nFreeTheta() << std::endl;
         std::cout << "Initialization complete." << std::endl;
@@ -800,8 +800,8 @@ void analysis::initializeDecayChains()
         amplitude_names_   = info.amplitudeNames();
         resonance_names_   = info.resonanceNames();
         chains_info_       = info.chainInfos();
-        n_amplitudes_      = info.nAmplitudes();
-        nSLvectors_        = info.nSLvectors();
+        amplitudes_.n_amplitudes      = info.nAmplitudes();
+        amplitudes_.nSLvectors        = info.nSLvectors();
 
         // Set coupling matrix + param names on Parameters
         if (info.hasCouplingMatrix()) {
@@ -843,7 +843,7 @@ void analysis::initializeDecayChains()
                     con_trans_values.push_back(values);
                 }
             }
-            params_.initialize(n_amplitudes_ - static_cast<int>(con_trans_id.size()),
+            params_.initialize(amplitudes_.n_amplitudes - static_cast<int>(con_trans_id.size()),
                                con_trans_id, con_trans_values);
         }
 
@@ -852,17 +852,17 @@ void analysis::initializeDecayChains()
             const auto& cm = info.couplingMatrix();
 
             CouplingMatrixResult id;
-            id.n_amps = n_amplitudes_;
+            id.n_amps = amplitudes_.n_amplitudes;
             id.n_step_free = 0;
-            id.amp_step_params.resize(n_amplitudes_);
-            id.amp_chain.resize(n_amplitudes_);
+            id.amp_step_params.resize(amplitudes_.n_amplitudes);
+            id.amp_chain.resize(amplitudes_.n_amplitudes);
             // 保留 buildWithTrans 计算的 trans ratio（非折叠=1.0，折叠=-1.0 等）
             id.amp_chain_ratio = cm.amp_chain_ratio;
 
             // 判断是否需要"拆分"：检查是否有 active chain 包含多个 owner 振幅
             // 这发生在同一共振态有多个 SL 组合时
             std::map<int, std::vector<int>> chain_owners;
-            for (int ai = 0; ai < n_amplitudes_; ++ai) {
+            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
                 if (cm.amp_chain[ai] < 0) continue;   // 不按 ratio 过滤: trans 值可为 1.0
                 chain_owners[cm.amp_chain[ai]].push_back(ai);
             }
@@ -935,7 +935,7 @@ void analysis::initializeDecayChains()
 
             // 参数名 = 最后一个映射到该 free param 的振幅名（与历史行为一致：
             // 折叠链共享参数时均指向同一个 index, 后写覆盖 = 展开序靠后者）
-            for (int ai = 0; ai < n_amplitudes_; ++ai) {
+            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
                 int f = id.amp_chain[ai];
                 if (f < 0) continue;
                 free_idx_to_name[f] = amplitude_names_[ai];
@@ -1048,13 +1048,13 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
                 std::vector<int>{});
             for (int g = 0; g < n_gpu; ++g) {
                 event_layout_.events_offsets[g] = { 0, counts[g] };
-                event_layout_.amp_offsets[g] = { 0, counts[g] * n_polar_ * n_amplitudes_ };
+                event_layout_.amp_offsets[g] = { 0, counts[g] * amplitudes_.n_polar * amplitudes_.n_amplitudes };
             }
 
             // 临时 AmpCalc 必须与 analysis 的存储档位一致：calculateAmplitudes
-            // 按 float_amps_ 分配 A 表，reComputeAmps 按 tmp.float_out_/dF_float_
+            // 按 amplitudes_.float_amps 分配 A 表，reComputeAmps 按 tmp.float_out_/dF_float_
             // 选择写入布局；不一致会把 double 写进 float2 表（实测全 NaN）。
-            tmp.setFloatOutput(float_amps_);
+            tmp.setFloatOutput(amplitudes_.float_amps);
             tmp.setDFloat(prec_mode_ == PrecMode::Float);
 
             amps = calculateAmplitudes(Vp4, &tmp, n_gpu);
@@ -1065,15 +1065,15 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
             torch::Tensor vector, theta;
             std::tie(vector, theta) = params_.splitParams(params);
             torch::Tensor v_ext = freeParamsToAmplitudes(vector);
-            TORCH_CHECK(v_ext.numel() == n_amplitudes_,
+            TORCH_CHECK(v_ext.numel() == amplitudes_.n_amplitudes,
                 "getIntensity: extended vector size ", v_ext.numel(),
-                " != n_amplitudes ", n_amplitudes_);
+                " != n_amplitudes ", amplitudes_.n_amplitudes);
             TORCH_CHECK(theta.numel() == tmp.nFreeResParams(),
                 "getIntensity: theta size ", theta.numel(),
                 " != free resonance params ", tmp.nFreeResParams());
             if (tmp.nFreeResParams() > 0) {
                 tmp.reComputeAmps(amps.data(), theta.data_ptr<double>(),
-                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
+                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
                     primary_dev_);
             }
 
@@ -1087,10 +1087,10 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
             for (int g = 0; g < n_gpu; ++g) {
                 ctpwa::ensure_device(g);
                 ctComplex* a = amps[g];
-                if (float_amps_ && !ctIsFloatComplex && a) {
+                if (amplitudes_.float_amps && !ctIsFloatComplex && a) {
                     const size_t n_el = static_cast<size_t>(counts[g]) *
-                        static_cast<size_t>(n_polar_) *
-                        static_cast<size_t>(n_amplitudes_);
+                        static_cast<size_t>(amplitudes_.n_polar) *
+                        static_cast<size_t>(amplitudes_.n_amplitudes);
                     ctComplex* dbl = upcastAmpSegToDouble(a, n_el);
                     upcast.push_back(dbl);
                     a = dbl;
@@ -1101,7 +1101,7 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
                     "getIntensity: cudaMalloc(out) 失败: ",
                     cudaGetErrorString(e));
                 computeTotalIntensity(a, d_vec[g], d_out[g], counts[g],
-                    n_amplitudes_, n_polar_);
+                    amplitudes_.n_amplitudes, amplitudes_.n_polar);
             }
 
             torch::Tensor out = torch::empty({ N }, opts);

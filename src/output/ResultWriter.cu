@@ -25,7 +25,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             ctpwa::ensure_device(primary_dev_);
         });
 
-        int npartials_all = (int)nSLvectors_.size();
+        int npartials_all = (int)amplitudes_.nSLvectors.size();
         std::vector<int> wave_mask_host(npartials_all, 0);
         bool has_waves = !waves.empty();
         if (has_waves) {
@@ -61,12 +61,12 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             if (nt > 0) {
                 auto theta = params.slice(0, 2 * ncf, params.size(0));
                 theta_cur_ = theta.detach().clone();
-                amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
+                amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
-                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
+                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
                     dev.index());
                 // θ 变了：常驻 B̄ 同步刷新（否则再算矩阵还是旧 θ 的）
-                if (!phsp_freed_) rebuildPhspGram();
+                if (!amplitudes_.phsp_freed) rebuildPhspGram();
             }
         } else {
             TORCH_CHECK(params.dtype() == TORCH_COMPLEX, "params must be complex128 in legacy mode");
@@ -75,17 +75,17 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
         // 将extended_vector分配到多个GPU
         std::vector<torch::Tensor> extended_vec_per_gpu;
-        for (int i = 0; i < d_all_amplitudes_.size(); ++i) {
+        for (int i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i) {
             extended_vec_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
         }
 
         const int target_dev = dev.index();
 
-        int npartials = nSLvectors_.size();
+        int npartials = amplitudes_.nSLvectors.size();
         // 每个GPU在自己的设备上分配输出缓冲区
         std::vector<double*> d_final_result_vec;
         std::vector<double*> d_partial_result_vec;
-        for (int i = 0; i < d_all_amplitudes_.size(); ++i) {
+        for (int i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i) {
             ctpwa::ensure_device(i);
             double* d_final_result;
             cudaMalloc(&d_final_result, event_layout_.events[i][0] * sizeof(double));
@@ -102,8 +102,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
         // 分配nSLvectors_的设备内存
         // int* d_nSLvectors;
-        // cudaMalloc(&d_nSLvectors, nSLvectors_.size() * sizeof(int));
-        // cudaMemcpy(d_nSLvectors, nSLvectors_.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
+        // cudaMalloc(&d_nSLvectors, amplitudes_.nSLvectors.size() * sizeof(int));
+        // cudaMemcpy(d_nSLvectors, amplitudes_.nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
 
         // 分配干涉矩阵和事件干涉项的设备内存
         // 干涉矩阵不再由 computeResults 累加（改由 computeFileBatchIntegrals 出
@@ -112,7 +112,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         int N_phsp = 0;
         int N_data = 0;
         int N_bkg = 0;
-        for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             ctpwa::ensure_device(gpu);
             int phsp_events = event_layout_.events[gpu][0];
             N_phsp += static_cast<int>(phsp_events);
@@ -132,11 +132,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             delete[] h_partial_results;
         });
         int ev_cumulative = 0;  // 多GPU累加偏移
-        for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             ctpwa::ensure_device(gpu);
             int* d_nSLvectors;
-            cudaMalloc(&d_nSLvectors, nSLvectors_.size() * sizeof(int));
-            cudaMemcpy(d_nSLvectors, nSLvectors_.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
+            cudaMalloc(&d_nSLvectors, amplitudes_.nSLvectors.size() * sizeof(int));
+            cudaMemcpy(d_nSLvectors, amplitudes_.nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
             // 单个GPU integral
             double* d_total_integral_gpu;
             cudaMalloc(&d_total_integral_gpu, sizeof(double));
@@ -159,7 +159,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             // 每卡一份、按 analysis 持有：跨调用复用（批大小不变时零分配）
             ctpwa::OutputWorkspace& outWs = outputWorkspace((int)gpu);
 
-            if (!phsp_freed_) {
+            if (!amplitudes_.phsp_freed) {
                 // phsp 驻留模式: 逐批上转 + computeResults 累加。原实现整表
                 // upcast(double 副本) + computeResults 内部整段临时, 大 phsp 下
                 // 峰值 = 2×PA×nEv×16B(可达 7GB+), A100-40GB 实测 OOM →
@@ -168,28 +168,28 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 if (ne > 0) {
                     // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
                     //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
-                    long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
+                    long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
                     int batch_cap = ctpwa::writeResultWindowEvents(
                         (int)gpu, per_ev_bytes, npartials);
-                    const ctComplex* d_amp_base = d_all_amplitudes_[gpu];
+                    const ctComplex* d_amp_base = amplitudes_.d_all_amplitudes[gpu];
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                         int nch = std::min(batch_cap, ne - c0);
                         const ctComplex* d_amp_seg = d_amp_base;
-                        if (float_amps_ && !ctIsFloatComplex) {
+                        if (amplitudes_.float_amps && !ctIsFloatComplex) {
                             // 注意: A 表为 float2(8B) 存储而 d_amp_base 是
                             // ctComplex*(16B 语义) —— 段偏移必须按 float2 算术,
                             // 否则 c0>0 的批指针翻倍错位（分批后 hfit 全 nan）
                             const float2* f2 =
                                 reinterpret_cast<const float2*>(d_amp_base)
-                                + (size_t)c0 * n_polar_ * n_amplitudes_;
+                                + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                             const std::size_t nElem =
-                                (size_t)nch * n_polar_ * n_amplitudes_;
+                                (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                             d_amp_seg = upcastAmpSegToDouble(
                                 reinterpret_cast<const ctComplex*>(f2), nElem,
                                 outWs.ampUpcast(nElem));
                         } else {
                             d_amp_seg =
-                                d_amp_base + (size_t)c0 * n_polar_ * n_amplitudes_;
+                                d_amp_base + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                         }
                         // 批缓冲由 OutputWorkspace 复用：批大小在一轮内恒定，
                         // 因此只会在第一批真正分配（原来是每批 malloc 三块）。
@@ -205,8 +205,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             d_wave_mask_gpu, d_selected_integral_gpu,
                             d_ct,
                             nullptr, 0,
-                            d_nSLvectors, npartials, nch, n_amplitudes_,
-                            n_polar_);
+                            d_nSLvectors, npartials, nch, amplitudes_.n_amplitudes,
+                            amplitudes_.n_polar);
                         // 批结果拷回全尺寸缓冲偏移（total 段 = 赋值, partial
                         // 段 [p][ev] 主序）
                         cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
@@ -225,7 +225,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 int ne = event_layout_.events[gpu][0];
                 if (ne > 0) {
                     const int PHSP_BATCH = 100000;
-                    long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
+                    long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
                     int batch_cap = PHSP_BATCH;
                     if (per_ev_bytes > 0) {
                         long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
@@ -241,12 +241,12 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                 for (const auto& [k, v] : Vp4_all_[gpu])
                                     Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
                                 event_layout_.events_offsets[g] = {0, nch};
-                                event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
+                                event_layout_.amp_offsets[g] = {0, nch * amplitudes_.n_polar * amplitudes_.n_amplitudes};
                             } else {
                                 for (const auto& [k, v] : Vp4_all_[g])
                                     Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
                                 event_layout_.events_offsets[g] = {0, 1};
-                                event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
+                                event_layout_.amp_offsets[g] = {0, amplitudes_.n_polar * amplitudes_.n_amplitudes};
                             }
                         }
                         ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
@@ -256,8 +256,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
                         {
                         const ctComplex* d_chunk_res = d_chunk[gpu];
-                        if (float_amps_ && !ctIsFloatComplex) {
-                            size_t nElem = (size_t)nch * n_polar_ * n_amplitudes_;
+                        if (amplitudes_.float_amps && !ctIsFloatComplex) {
+                            size_t nElem = (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                             d_chunk_res = upcastAmpSegToDouble(
                                 d_chunk_res, nElem, outWs.ampUpcast(nElem));
                         }
@@ -268,7 +268,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             d_wave_mask_gpu, d_selected_integral_gpu,
                             d_ct,
                             nullptr, 0,
-                            d_nSLvectors, npartials, nch, n_amplitudes_, n_polar_);
+                            d_nSLvectors, npartials, nch, amplitudes_.n_amplitudes, amplitudes_.n_polar);
                         }
                         // 拷贝进全尺寸结果缓冲（chunk 结果 → 偏移 c0）
                         cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
@@ -322,8 +322,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             // // std::cout << "Calculating background integral with " << event_layout_.events[2] << " events..." << std::endl;
             // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + event_layout_.events[2]);
             // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + bkg_length /
-            // // n_polar_, 0.0, thrust::plus<double>());
-            // for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+            // // amplitudes_.n_polar, 0.0, thrust::plus<double>());
+            // for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             //     ctpwa::ensure_device(gpu);
             //     if (event_layout_.events[gpu][2] > 0) {
             //         // double* d_bkg_weights_gpu;
@@ -336,7 +336,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             // }
         }
 
-        // int dataIntegral = data_length / n_polar_;
+        // int dataIntegral = data_length / amplitudes_.n_polar;
         // if (bkg_fix_ != nullptr && bkg_length > 0)
         // data 加权时用总权重（无权重时 = 事件数），与 NLL 的 N_eff 一致
         double dataIntegral = data_total_weight_;
@@ -969,7 +969,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         // 计算并保存部分波直方图（多GPU版本）
         if (N_phsp > 0)
         {
-            int npartials = nSLvectors_.size();
+            int npartials = amplitudes_.nSLvectors.size();
             for (int partial_idx = 0; partial_idx < npartials; ++partial_idx)
             {
                 // 为当前部分波创建质量直方图
@@ -1557,7 +1557,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             event_layout_.amp_offsets = wi_amp0;
             ctpwa::ensure_device(primary_dev_);
         });
-        int npartials = (int)nSLvectors_.size();
+        int npartials = (int)amplitudes_.nSLvectors.size();
         std::vector<int> pair_list;
         std::vector<std::pair<int, int>> pair_named;
         for (const auto& pr : pairs) {
@@ -1590,9 +1590,9 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             if (nt > 0) {
                 auto theta = params.slice(0, 2 * ncf, params.size(0));
                 theta_cur_ = theta.detach().clone();
-                amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
+                amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
-                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
+                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
                     dev.index());
             }
         } else {
@@ -1601,11 +1601,11 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             extended_vector = params_.extendVector(params, dev);
         }
         std::vector<torch::Tensor> ev_per_gpu;
-        for (size_t i = 0; i < d_all_amplitudes_.size(); ++i)
+        for (size_t i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i)
             ev_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
 
         int N_phsp = 0;
-        for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu)
+        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu)
             N_phsp += event_layout_.events[gpu][0];
         TORCH_CHECK(N_phsp > 0, "没有 phsp 事件");
 
@@ -1619,7 +1619,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         });
 
         int ev_cum = 0;
-        for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
+        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
             int ne = event_layout_.events[gpu][0];
             if (ne == 0) continue;
             ctpwa::ensure_device(gpu);
@@ -1632,12 +1632,12 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 cudaMemcpyHostToDevice);
             int* d_nsl = nullptr;
             cudaMalloc(&d_nsl, npartials * sizeof(int));
-            cudaMemcpy(d_nsl, nSLvectors_.data(), npartials * sizeof(int),
+            cudaMemcpy(d_nsl, amplitudes_.nSLvectors.data(), npartials * sizeof(int),
                 cudaMemcpyHostToDevice);
             double* d_total = nullptr;
             double* d_partial = nullptr;
             double* d_intf = nullptr;
-            if (!phsp_freed_) {
+            if (!amplitudes_.phsp_freed) {
                 // phsp 驻留模式: 每 GPU 全尺寸结果缓冲
                 cudaMalloc(&d_total, ne * sizeof(double));
                 cudaMalloc(&d_partial, (size_t)ne * npartials * sizeof(double));
@@ -1647,11 +1647,11 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             // 本函数只用逐事例干涉项（d_intf）与 partial，矩阵传 nullptr
             cudaMemset(d_total_integral, 0, sizeof(double));
 
-            if (!phsp_freed_) {
-                const ctComplex* d_amp_res = d_all_amplitudes_[gpu];
+            if (!amplitudes_.phsp_freed) {
+                const ctComplex* d_amp_res = amplitudes_.d_all_amplitudes[gpu];
                 ctComplex* d_amp_dbl = nullptr;
-                if (float_amps_ && !ctIsFloatComplex) {
-                    size_t nElem = (size_t)ne * n_polar_ * n_amplitudes_;
+                if (amplitudes_.float_amps && !ctIsFloatComplex) {
+                    size_t nElem = (size_t)ne * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                     d_amp_dbl = upcastAmpSegToDouble(d_amp_res, nElem);
                     d_amp_res = d_amp_dbl;
                 }
@@ -1660,12 +1660,12 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                     d_total, d_total_integral, d_partial, nullptr, d_intf,
                     nullptr, nullptr, nullptr,
                     d_pair_list, npairs,
-                    d_nsl, npartials, ne, n_amplitudes_, n_polar_);
+                    d_nsl, npartials, ne, amplitudes_.n_amplitudes, amplitudes_.n_polar);
                 if (d_amp_dbl) cudaFree(d_amp_dbl);
             } else {
                 // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
                 const int PHSP_BATCH = 100000;
-                long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
+                long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
                 int batch_cap = PHSP_BATCH;
                 if (per_ev_bytes > 0) {
                     long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
@@ -1681,12 +1681,12 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                             for (const auto& [k, v] : Vp4_all_[gpu])
                                 Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
                             event_layout_.events_offsets[g] = {0, nch};
-                            event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
+                            event_layout_.amp_offsets[g] = {0, nch * amplitudes_.n_polar * amplitudes_.n_amplitudes};
                         } else {
                             for (const auto& [k, v] : Vp4_all_[g])
                                 Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
                             event_layout_.events_offsets[g] = {0, 1};
-                            event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
+                            event_layout_.amp_offsets[g] = {0, amplitudes_.n_polar * amplitudes_.n_amplitudes};
                         }
                     }
                     ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
@@ -1699,8 +1699,8 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                     double* d_cintf = outWs.chunkInterf((size_t)nch * npairs);
                     {
                     const ctComplex* d_chunk_res = d_chunk[gpu];
-                    if (float_amps_ && !ctIsFloatComplex) {
-                        size_t nElem = (size_t)nch * n_polar_ * n_amplitudes_;
+                    if (amplitudes_.float_amps && !ctIsFloatComplex) {
+                        size_t nElem = (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
                         d_chunk_res = upcastAmpSegToDouble(
                             d_chunk_res, nElem, outWs.ampUpcast(nElem));
                     }
@@ -1709,7 +1709,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                         d_ct, d_total_integral, d_cp, nullptr, d_cintf,
                         nullptr, nullptr, nullptr,
                         d_pair_list, npairs,
-                        d_nsl, npartials, nch, n_amplitudes_, n_polar_);
+                        d_nsl, npartials, nch, amplitudes_.n_amplitudes, amplitudes_.n_polar);
                     }
                     cudaMemcpy(h_total + ev_cum + c0, d_ct, nch * sizeof(double),
                         cudaMemcpyDeviceToHost);
@@ -1729,7 +1729,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 event_layout_.amp_offsets = saved_amp;
             }
 
-            if (!phsp_freed_) {
+            if (!amplitudes_.phsp_freed) {
                 // phsp 驻留模式: 每 GPU 全尺寸结果缓冲 → 一次性拷到 host
                 cudaMemcpy(h_total + ev_cum, d_total, ne * sizeof(double),
                     cudaMemcpyDeviceToHost);
