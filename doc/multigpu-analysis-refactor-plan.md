@@ -695,16 +695,16 @@ A/B 与 bench 均不变。
 |---|---|---|
 | 4.1 成员分组 | ✅ 42 → **26** | `EventLayout` / `AmplitudeStore` / `FitState`；每步门禁 + A/B 逐位一致 |
 | 4.2 裸分配棘轮 | ✅ 预算 **350**，只许降 | `scripts/check_alloc_calls.sh`，已接 CI 与 `verify_all.sh` |
-| 4.3 多卡循环下沉 | 🟡 `Initialize.cu` **7 → 2** | `include/fit/EventCounts.h`：`countEvents` / `totalPhspWeight` / `totalWeightSum` / `absentWeights` / `residentEventsPerGpu` |
+| 4.3 多卡循环下沉 | ✅ `Initialize.cu` **7 → 0**（⚠ 仅单卡验证） | `fit/EventCounts`（5 个纯 host 函数）+ `fit/PhspGramBuild`（流式/驻留两种 B̄ 构建） |
 | 4.4 writeResult 拆分 | ✅ | `ResultWriter` 1829 → 1078 行；ROOT 写入全在 `output/RootResultWriter`；`scripts/check_output_purity.sh` 绿 |
 
-**4.3 剩下的两处**（`Initialize.cu:517` 流式 phsp Gram 分块构建、`:655` 驻留 phsp Gram 构建）
-不是"循环写在 app 层"的味道问题，而是**真正的设备计算**（每卡 cublas 句柄、逐批上转+GEMM、
-P2P 归并）。要搬得建 `fit/PhspGramBuild` 模块，把"构建 B̄"变成模块职责（与现有
-`PhspGram.cu` 合并），并复用 `MemoryLayout` 的窗口预算。**这是独立的一步，不属于薄编排化。**
+**4.3 的最后一块**：`fit/PhspGramBuild`（`buildPhspGramResident` / `buildPhspGramStreaming`）
+——每卡 cublas 句柄、逐批上转+GEMM、跨卡 P2P 归并，逻辑逐行照搬。流式版本还会临时改写
+`EventLayout` 的 offsets 来驱动 `calculateAmplitudes`（函数内保存/恢复）。
 
 四条判据（门禁 265/0/63、bench 不退化、CPU A/B 逐位一致、host 单测）在每一批都验过。
-**多卡语义仍未验证**——本机只有 1 张卡，见上面的 ⚠ 说明。
+**多卡语义仍未验证**——本机只有 1 张卡；P2P 归并分支（`gpu != primary`）在单卡上根本
+跑不到，代码里已逐处标注 ⚠。
 
 ### 阶段 5：`FitResult` 与 `RootResultWriter`
 
