@@ -58,6 +58,9 @@ public:
     void writePlotBkg(const FitResult::FitPlot& p);
     void writePlotFit(const FitResult::FitPlot& p);   // 含每分波的 h_<name>
 
+    // 访问误差矩阵：n×n，行主序（空 = 不写）
+    void writeMatrix(const std::string& name, const std::vector<double>& m, int n);
+
     // integrals 树：样本量（Σw）与相干总额
     struct IntegralsSummary {
         double N_rec = 0.0, W_rec = 0.0;
