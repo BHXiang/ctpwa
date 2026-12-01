@@ -5,6 +5,7 @@
 #include "CouplingHessian.h"
 #include "DeviceGuard.h"
 #include <DevBuffer.h>   // 每卡 Hessian 累加缓冲的所有权
+#include <HessianWorkspace.h>
 #include "HessianContrib.h"
 
 #include <PhspGram.h>
@@ -307,16 +308,14 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             }
             ctpwa::ensure_device(primary_dev);
 
-            double* d_hess;
-            ctpwaCheckedMalloc((void**)&d_hess, (size_t)P * P * sizeof(double), "d_hess(2n+P 全 Hessian)");
+            // 临时缓冲统一由 HessianWorkspace 持有（析构即释放，早退不漏）
+            ctpwa::HessianWorkspace ws(primary_dev);
+            double* d_hess = ws.hessian((size_t)P * P);
             cudaMemset(d_hess, 0, P * P * sizeof(double));
-            double* d_mixed = nullptr;
-            ctpwaCheckedMalloc((void**)&d_mixed, (size_t)2 * ctx.n_amplitudes * P * sizeof(double), "d_mixed");
+            double* d_mixed = ws.mixed((size_t)2 * ctx.n_amplitudes * P);
             cudaMemset(d_mixed, 0, 2 * ctx.n_amplitudes * P * sizeof(double));
-            double* d_phsp_mixed_sum = nullptr;
-            double* d_phsp_mixed_t3 = nullptr;
-            ctpwaCheckedMalloc((void**)&d_phsp_mixed_sum, (size_t)2 * ctx.n_amplitudes * P * sizeof(double), "d_phsp_mixed_sum");
-            ctpwaCheckedMalloc((void**)&d_phsp_mixed_t3, (size_t)2 * ctx.n_amplitudes * sizeof(double), "d_phsp_mixed_t3");
+            double* d_phsp_mixed_sum = ws.phspMixedSum((size_t)2 * ctx.n_amplitudes * P);
+            double* d_phsp_mixed_t3 = ws.phspMixedT3((size_t)2 * ctx.n_amplitudes);
             cudaMemset(d_phsp_mixed_sum, 0, 2 * ctx.n_amplitudes * P * sizeof(double));
             cudaMemset(d_phsp_mixed_t3, 0, 2 * ctx.n_amplitudes * sizeof(double));
 
@@ -424,12 +423,10 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             {
                 std::vector<double> h_mixed(2*ctx.n_amplitudes*P);
                 cudaMemcpy(h_mixed.data(), d_mixed, 2*ctx.n_amplitudes*P*sizeof(double), cudaMemcpyDeviceToHost);
-                cudaFree(d_mixed);
                 if (phsp_h_pg) {
                     std::vector<double> h_sum(2*ctx.n_amplitudes*P), h_t3(2*ctx.n_amplitudes);
                     cudaMemcpy(h_sum.data(), d_phsp_mixed_sum, 2*ctx.n_amplitudes*P*sizeof(double), cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_t3.data(), d_phsp_mixed_t3, 2*ctx.n_amplitudes*sizeof(double), cudaMemcpyDeviceToHost);
-                    cudaFree(d_phsp_mixed_sum); cudaFree(d_phsp_mixed_t3);
                     if (phsp_pf > 0.0) {
                         double c1m=2.0*phsp_A/(phsp_pf*phsp_np), c2m=2.0*phsp_A/(phsp_pf*phsp_pf*phsp_np*phsp_np);
                         for(int a=0;a<ctx.n_amplitudes;++a) for(int j=0;j<P;++j) {
@@ -477,7 +474,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             // Copy theta-theta result
             torch::Tensor res_hess = torch::empty({P, P}, torch::TensorOptions().dtype(torch::kFloat64).device(dev));
             cudaMemcpy(res_hess.data_ptr(), d_hess, P*P*sizeof(double), cudaMemcpyDeviceToDevice);
-            cudaFree(d_hess);
             hessian.slice(0,n2,total).slice(1,n2,total).copy_(res_hess);
         }
         hT3 = std::chrono::high_resolution_clock::now();  // vθ/θθ 段完成
