@@ -504,8 +504,9 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     reinterpret_cast<ctComplex*>(v_ext_tensor.data_ptr()));
                 const ctComplex* d_v_ext = reinterpret_cast<const ctComplex*>(v_ext_tensor.data_ptr());
 
-                // Allocate g_v on primary GPU
-                cudaMalloc(&d_g_v, 2 * na * sizeof(double));
+                // ⚠ 这里必须用**外层**已声明的 d_g_v（它在块外被后续代码使用）：
+                // 写成 `double* d_g_v = ...` 会遮蔽外层变量，块外仍是 nullptr。
+                d_g_v = ws.gradVec((size_t)2 * na);
                 cudaMemset(d_g_v, 0, 2 * na * sizeof(double));
 
                 // --- Data gradient: g = ∂(-log I)/∂conj(v) via computeFactorNLL ---
@@ -513,12 +514,14 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     int nEv = (*ctx.events)[gpu][1];
                     if (nEv == 0) continue;
                     ctpwa::ensure_device(gpu);
-                    ctComplex* d_g_gpu;
-                    cudaMalloc(&d_g_gpu, na * sizeof(ctComplex));
+                    // 每卡缓冲：DevBuffer 在分配它的设备上释放，不再依赖调用方的
+                    // ensure_device 配对（原来这里 malloc 在副卡、free 前要切回去）
+                    ctpwa::DevBuffer<ctComplex> d_g_gpu_buf(gpu, (size_t)na);
+                    ctComplex* d_g_gpu = d_g_gpu_buf.data();
                     // d_v_ext 在主 GPU，需每 GPU 副本——跨设备传入 computeFactorNLL
                     // 的 cublas gemv 会非法访问（实测 2×A100 getHessian 必现）
-                    ctComplex* d_v_gpu;
-                    cudaMalloc(&d_v_gpu, na * sizeof(ctComplex));
+                    ctpwa::DevBuffer<ctComplex> d_v_gpu_buf(gpu, (size_t)na);
+                    ctComplex* d_v_gpu = d_v_gpu_buf.data();
                     cudaMemcpyPeer(d_v_gpu, gpu, d_v_ext, primary_dev, na * sizeof(ctComplex));
                     const double* d_w_data = (gpu < (int)(*ctx.data_weights).size()) ? (*ctx.data_weights)[gpu] : nullptr;
                     if (ctx.float_amps) {
@@ -529,7 +532,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         computeFactorNLL((*ctx.d_all_amplitudes)[gpu] + (*ctx.amp_offsets)[gpu][1],
                             d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_w_data, nullptr);
                     }
-                    cudaFree(d_v_gpu);
                     // Convert ctComplex [Re,Im,Re,Im,...] → double [Re...,Im...] layout
                     std::vector<ctComplex> h_g_tmp(na);
                     cudaMemcpy(h_g_tmp.data(), d_g_gpu, na * sizeof(ctComplex), cudaMemcpyDeviceToHost);
@@ -539,14 +541,11 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         h_g[na + a] = (double)h_g_tmp[a].y;
                     }
                     ctpwa::ensure_device(primary_dev);
-                    double* d_tmp; cudaMalloc(&d_tmp, 2 * na * sizeof(double));
+                    ctpwa::DevBuffer<double> d_tmp_buf(primary_dev, (size_t)2 * na);
+                    double* d_tmp = d_tmp_buf.data();
                     cudaMemcpy(d_tmp, h_g.data(), 2 * na * sizeof(double), cudaMemcpyHostToDevice);
                     int grid = (2 * na + 255) / 256;
                     CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_g_v, d_tmp, 1.0, 2 * na);
-                    cudaFree(d_tmp);
-                    // d_g_gpu 在副卡分配，切回所属设备后释放。
-                    ctpwa::ensure_device(gpu);
-                    cudaFree(d_g_gpu);
                 }
 
                 // --- Bkg gradient: contribution to loss = data_nll - bkg_nll ---
@@ -556,20 +555,20 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     if ((*ctx.events)[gpu].size() <= 2 || (*ctx.events)[gpu][2] == 0) continue;
                     int nEv = (*ctx.events)[gpu][2];
                     ctpwa::ensure_device(gpu);
-                    ctComplex* d_g_gpu;
-                    cudaMalloc(&d_g_gpu, na * sizeof(ctComplex));
+                    ctpwa::DevBuffer<ctComplex> d_g_gpu_buf(gpu, (size_t)na);
+                    ctComplex* d_g_gpu = d_g_gpu_buf.data();
                     // Negate bkg weights (same as in NLL forward)
-                    const double* d_w = (gpu < (int)(*ctx.bkg_weights).size() && (*ctx.bkg_weights)[gpu]) ? nullptr : nullptr;
-                    // Use negated bkg weights
+                    ctpwa::DevBuffer<double> d_neg_w_buf;   // 空 = 无本底权重
                     double* d_neg_w = nullptr;
                     if (gpu < (int)(*ctx.bkg_weights).size() && (*ctx.bkg_weights)[gpu] != nullptr) {
-                        cudaMalloc(&d_neg_w, nEv * sizeof(double));
+                        d_neg_w_buf.allocate(gpu, (size_t)nEv);
+                        d_neg_w = d_neg_w_buf.data();
                         int grid = (nEv + 255) / 256;
                         CTPWA_LAUNCH(negateWeightsKernel, grid, 256, 0, d_neg_w, (*ctx.bkg_weights)[gpu], nEv);
                     }
                     // 同 data：v 每 GPU 副本（d_v_ext 在主 GPU，跨设备 gemv 非法访问）
-                    ctComplex* d_v_gpu;
-                    cudaMalloc(&d_v_gpu, na * sizeof(ctComplex));
+                    ctpwa::DevBuffer<ctComplex> d_v_gpu_buf(gpu, (size_t)na);
+                    ctComplex* d_v_gpu = d_v_gpu_buf.data();
                     cudaMemcpyPeer(d_v_gpu, gpu, d_v_ext, primary_dev, na * sizeof(ctComplex));
                     if (ctx.float_amps) {
                         const float2* d_ampF = reinterpret_cast<const float2*>((*ctx.d_all_amplitudes)[gpu])
@@ -579,8 +578,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         computeFactorNLL((*ctx.d_all_amplitudes)[gpu] + (*ctx.amp_offsets)[gpu][2],
                             d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_neg_w, nullptr);
                     }
-                    cudaFree(d_v_gpu);
-                    if (d_neg_w) cudaFree(d_neg_w);
                     // Convert ctComplex [Re,Im,Re,Im,...] → double [Re...,Im...] layout
                     std::vector<ctComplex> h_g_tmp(na);
                     cudaMemcpy(h_g_tmp.data(), d_g_gpu, na * sizeof(ctComplex), cudaMemcpyDeviceToHost);
@@ -590,7 +587,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         h_g[na + a] = (double)h_g_tmp[a].y;
                     }
                     ctpwa::ensure_device(primary_dev);
-                    double* d_tmp; cudaMalloc(&d_tmp, 2 * na * sizeof(double));
+                    ctpwa::DevBuffer<double> d_tmp_buf(primary_dev, (size_t)2 * na);
+                    double* d_tmp = d_tmp_buf.data();
                     cudaMemcpy(d_tmp, h_g.data(), 2 * na * sizeof(double), cudaMemcpyHostToDevice);
                     int grid = (2 * na + 255) / 256;
                     // bkg 的 g_v 符号分两种情况（很容易翻错）:
@@ -602,10 +600,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     // Σ g_v·∂²v 的 bkg 贡献加反（J/psi→ωηη' 69 振幅案例）。
                     const double bkg_axpy = (d_neg_w != nullptr) ? 1.0 : -1.0;
                     CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_g_v, d_tmp, bkg_axpy, 2 * na);
-                    cudaFree(d_tmp);
-                    // d_g_gpu 在副卡分配，切回所属设备后释放。
-                    ctpwa::ensure_device(gpu);
-                    cudaFree(d_g_gpu);
                 }
 
                 // --- Phsp gradient: g_phsp = N_eff / phsp_factor * (M × v) ---
@@ -614,7 +608,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     ctpwa::ensure_device(primary_dev);
 
                     // Compute phsp_factor and P_vec = M × v
-                    ctComplex* d_P_vec; cudaMalloc(&d_P_vec, na * sizeof(ctComplex));
+                    ctComplex* d_P_vec = ws.quadraticVec((size_t)na);
                     {
                         cublasHandle_t h; cublasCreate(&h);
                         ctComplex alpha = ctMake(1,0), beta = ctMake(0,0);
@@ -626,11 +620,10 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     {
                         auto v_conj = v_ext_tensor.conj();
                         const ctComplex* d_vc = reinterpret_cast<const ctComplex*>(v_conj.data_ptr());
-                        ctPhspReal *d_pr, *d_pi;
-                        cudaMalloc(&d_pr, sizeof(ctPhspReal)); cudaMalloc(&d_pi, sizeof(ctPhspReal));
+                        ctPhspReal* d_pr = ws.quadraticReal();
+                        ctPhspReal* d_pi = ws.quadraticImag();
                         computeQuadraticForm(ctx.d_phsp_matrix, d_vc, d_P_vec, d_pr, d_pi, na);
                         cudaMemcpy(&phr, d_pr, sizeof(ctPhspReal), cudaMemcpyDeviceToHost);
-                        cudaFree(d_pr); cudaFree(d_pi);
                     }
                     double phsp_factor = (double)phr;
 
@@ -643,13 +636,12 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                             h_g[a]      = scale * (double)h_P[a].x;
                             h_g[na + a] = scale * (double)h_P[a].y;
                         }
-                        double* d_tmp; cudaMalloc(&d_tmp, 2 * na * sizeof(double));
+                        ctpwa::DevBuffer<double> d_tmp_buf(primary_dev, (size_t)2 * na);
+                        double* d_tmp = d_tmp_buf.data();
                         cudaMemcpy(d_tmp, h_g.data(), 2 * na * sizeof(double), cudaMemcpyHostToDevice);
                         int grid = (2 * na + 255) / 256;
                         CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_g_v, d_tmp, 1.0, 2 * na);  // accumulate!
-                        cudaFree(d_tmp);
                     }
-                    cudaFree(d_P_vec);
                 }
 
                 // Convert d_g_v from ∂NLL/∂conj(v) (Wirtinger) to real gradient:
@@ -672,7 +664,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 params.data_ptr<double>(), d_g_v,
                 hess_fit.data_ptr<double>(),
                 nv, ncf, nt);
-            cudaFree(d_g_v);
             // Constraints.gauss_constr: 罚项 Hessian 对角 1/σ²（θ 块起点 = 2*ncf；
             // transform 对 θθ 块是直接拷贝，变换前后追加等价）
             if ((*ctx.params).nGaussConstr() > 0)

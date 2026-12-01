@@ -47,6 +47,9 @@ public:
     ctPhspReal* quadraticReal() { quad_pr_.allocate(dev_, 1); return quad_pr_.data(); }
     ctPhspReal* quadraticImag() { quad_pi_.allocate(dev_, 1); return quad_pi_.data(); }
 
+    // 耦合分支的梯度累加器（2·n_amp）
+    double* gradVec(std::size_t n) { grad_vec_.allocate(dev_, n); return grad_vec_.data(); }
+
     // 约束投影（trans 约束的 id/实部/虚部）
     int* consOids(std::size_t n) { cons_oids_.allocate(dev_, n); return cons_oids_.data(); }
     int* consEids(std::size_t n) { cons_eids_.allocate(dev_, n); return cons_eids_.data(); }
@@ -58,7 +61,7 @@ public:
     {
         cons_im_.reset(); cons_re_.reset();
         cons_eids_.reset(); cons_oids_.reset();
-        quad_pi_.reset(); quad_pr_.reset(); quad_vec_.reset();
+        quad_pi_.reset(); quad_pr_.reset(); quad_vec_.reset(); grad_vec_.reset();
         phsp_hess_.reset(); phsp_grad_.reset(); phsp_I_.reset();
         phsp_mixed_t3_.reset(); phsp_mixed_sum_.reset();
         mixed_.reset(); hess_.reset();
@@ -69,7 +72,7 @@ public:
         return hess_.bytes() + mixed_.bytes() + phsp_mixed_sum_.bytes() + phsp_mixed_t3_.bytes()
              + phsp_I_.bytes() + phsp_grad_.bytes() + phsp_hess_.bytes()
              + cons_oids_.bytes() + cons_eids_.bytes() + cons_re_.bytes() + cons_im_.bytes()
-             + quad_vec_.bytes() + quad_pr_.bytes() + quad_pi_.bytes();
+             + quad_vec_.bytes() + quad_pr_.bytes() + quad_pi_.bytes() + grad_vec_.bytes();
     }
 
 private:
@@ -81,6 +84,7 @@ private:
     DevBuffer<double> phsp_I_;
     DevBuffer<double> phsp_grad_;
     DevBuffer<double> phsp_hess_;
+    DevBuffer<double> grad_vec_;
     DevBuffer<ctComplex> quad_vec_;
     DevBuffer<ctPhspReal> quad_pr_;
     DevBuffer<ctPhspReal> quad_pi_;
