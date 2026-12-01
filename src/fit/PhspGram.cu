@@ -32,7 +32,9 @@
 constexpr int kPhspGramThreads = 256;
 
 CTPWA_KERNEL void phspGramPartKernel(const ctComplex* __restrict__ A,
-                                     int n_rows, int nA, int nThreads,
+                                     int n_rows, int nA, int n_polar,
+                                     const double* __restrict__ d_w,
+                                     double inv_W_total, int nThreads,
                                      double* __restrict__ part_r,
                                      double* __restrict__ part_i)
 {
@@ -48,8 +50,12 @@ CTPWA_KERNEL void phspGramPartKernel(const ctComplex* __restrict__ A,
     for (int r = lane; r < n_rows; r += nThreads) {
         const ctComplex a = A[(size_t)r * nA + i];
         const ctComplex b = A[(size_t)r * nA + j];
-        sr += (double)a.x * (double)b.x + (double)a.y * (double)b.y;
-        si += (double)a.y * (double)b.x - (double)a.x * (double)b.y;
+        // 权重直接在这里乘：省掉"拷到 scratch + 逐元素 scale"两遍搬运。
+        // 原来对两个因子各乘 sqrt(w/W)，乘积就是 w/W —— 这里等价地只乘一次。
+        const int evt = (n_polar > 0) ? (r / n_polar) : 0;
+        const double wt = (d_w != nullptr) ? (d_w[evt] * inv_W_total) : inv_W_total;
+        sr += wt * ((double)a.x * (double)b.x + (double)a.y * (double)b.y);
+        si += wt * ((double)a.y * (double)b.x - (double)a.x * (double)b.y);
     }
     part_r[item] = sr;
     part_i[item] = si;
@@ -124,28 +130,38 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                 for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
                     int nch = std::min(kPhspBatch, nPhsp - c0);
                     int nTot = nch * n_polar * n_amplitudes;
+                    // 自建 Gram 路径（nA==1）不需要 scratch：权重直接在累加时乘，
+                    // 省掉"拷一份 + 逐元素 scale"两遍搬运。
+                    const bool fused_gram = (n_amplitudes == 1);
                     ctComplex* d_phsp_scaled;
                     auto pc0 = pgTick();
-                    ctpwaCheckedMalloc((void**)&d_phsp_scaled,
-                        (size_t)nTot * sizeof(ctComplex), "phsp Gram scaled batch");
-                    // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
-                    if (float_amps && !ctIsFloatComplex) {
-                        const float2* srcF = reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
-                            + (size_t)c0 * n_polar * n_amplitudes;
-                        CTPWA_LAUNCH(castF2ToDouble2Kernel, (nTot + 255) / 256, 256, 0, 
-                            srcF, reinterpret_cast<cuDoubleComplex*>(d_phsp_scaled), nTot);
+                    const ctComplex* d_amp_src = d_all_amplitudes[gpu]
+                                               + (size_t)c0 * n_polar * n_amplitudes;
+                    if (!fused_gram) {
+                        ctpwaCheckedMalloc((void**)&d_phsp_scaled,
+                            (size_t)nTot * sizeof(ctComplex), "phsp Gram scaled batch");
+                        // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
+                        if (float_amps && !ctIsFloatComplex) {
+                            const float2* srcF = reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
+                                + (size_t)c0 * n_polar * n_amplitudes;
+                            CTPWA_LAUNCH(castF2ToDouble2Kernel, (nTot + 255) / 256, 256, 0,
+                                srcF, reinterpret_cast<cuDoubleComplex*>(d_phsp_scaled), nTot);
+                        } else {
+                            cudaMemcpy(d_phsp_scaled, d_amp_src,
+                                nTot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
+                        }
+                        int grid = (nTot + 255) / 256;
+                        auto p0 = pgTick();
+                        if (pgprof) { t_copy += pgMs(pc0, p0); }
+                        CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
+                            d_w ? d_w + c0 : nullptr, nch, n_polar, n_amplitudes,
+                            1.0 / W_total, 0);
+                        auto p1 = pgTick();
+                        if (pgprof) { t_scale += pgMs(p0, p1); }
                     } else {
-                        cudaMemcpy(d_phsp_scaled,
-                            d_all_amplitudes[gpu] + (size_t)c0 * n_polar * n_amplitudes,
-                            nTot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
+                        auto p0 = pgTick();
+                        if (pgprof) { t_copy += pgMs(pc0, p0); }
                     }
-                    int grid = (nTot + 255) / 256;
-                    auto p0 = pgTick();
-                    if (pgprof) { t_copy += pgMs(pc0, p0); }
-                    CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
-                        d_w ? d_w + c0 : nullptr, nch, n_polar, n_amplitudes,
-                        1.0 / W_total, 0);
-                    auto p1 = pgTick();
 
                     ctComplex* d_phsp_gpu;
                     ctpwaCheckedMalloc((void**)&d_phsp_gpu,
@@ -166,7 +182,8 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                         ctpwa::DevBuffer<double> part_r((int)gpu, (size_t)nPart);
                         ctpwa::DevBuffer<double> part_i((int)gpu, (size_t)nPart);
                         CTPWA_LAUNCH(phspGramPartKernel, nPart, 1, 0,
-                                     d_phsp_scaled, nch * n_polar, n_amplitudes,
+                                     d_amp_src, nch * n_polar, n_amplitudes, n_polar,
+                                     d_w ? d_w + c0 : nullptr, 1.0 / W_total,
                                      kPhspGramThreads, part_r.data(), part_i.data());
                         CTPWA_LAUNCH(phspGramSumKernel, nPairGram, 1, 0,
                                      kPhspGramThreads, part_r.data(), part_i.data(),
@@ -177,8 +194,8 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                             n_amplitudes, &beta, d_phsp_gpu, n_amplitudes);
                     }
                     auto p3 = pgTick();
-                    cudaFree(d_phsp_scaled);
-                    if (pgprof) { t_scale += pgMs(p0, p1); t_gemm += pgMs(p2, p3); }
+                    if (!fused_gram) cudaFree(d_phsp_scaled);
+                    if (pgprof) { t_gemm += pgMs(p2, p3); }
 
                     if (gpu == (size_t)primary_dev) {
                         ctComplex one = ctMake(1.0f, 0.0f);
