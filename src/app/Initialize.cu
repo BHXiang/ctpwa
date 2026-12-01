@@ -4,6 +4,7 @@
 // 方法体一字未改，接口未动。
 #include <Analysis.h>
 #include <EventCounts.h>
+#include <IntensityEvaluator.h>
 #include <PhspGramBuild.h>
 
 void analysis::initialize(std::string config_file)
@@ -748,175 +749,75 @@ void analysis::initializeDecayChains()
 
 torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params)
 {
+    TORCH_CHECK(fit_state_.initialized, "analysis not initialized");
+    TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+        "getIntensity: params 必须位于主设备 (primary=" +
+        std::to_string(primary_dev_) + ")");
+    TORCH_CHECK(params.numel() == getNParams(),
+        "getIntensity: params size mismatch: got ", params.numel(),
+        ", expected ", getNParams());
 
-        TORCH_CHECK(fit_state_.initialized, "analysis not initialized");
-        TORCH_CHECK(momenta.defined() && momenta.dim() == 3 &&
-                momenta.size(2) == 4,
-            "getIntensity: momenta must have shape [N, n_final, 4] "
-            "(E, px, py, pz)");
-        TORCH_CHECK(momenta.scalar_type() == torch::kFloat64,
-            "getIntensity: momenta must be float64");
-        TORCH_CHECK(momenta.device().is_cpu(),
-            "getIntensity: momenta must be a CPU tensor");
-        TORCH_CHECK(ctpwa_is_cuda_like(params),
-            "getIntensity: params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
-        TORCH_CHECK(params.dtype() == torch::kFloat64 && params.dim() == 1,
-            "getIntensity: params must be 1-D float64");
-        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
-            "getIntensity: params 必须位于主设备 (primary=" +
-                std::to_string(primary_dev_) + ")");
-        TORCH_CHECK(params.numel() == getNParams(),
-            "getIntensity: params size mismatch: got ", params.numel(),
-            ", expected ", getNParams());
+    // 阶段 6.2：强度计算下沉到 ctpwa::evaluateIntensity；这里只把 analysis 特有的
+    // 三件事包成回调——临时 AmpCalc 的生命周期、偏移设置、按 θ 重算。
+    ctpwa::IntensityCtx ictx;
+    ictx.data_order = config_parser_.getDataOrder();
+    ictx.params = &params_;
+    ictx.n_amplitudes = amplitudes_.n_amplitudes;
+    ictx.n_polar = amplitudes_.n_polar;
+    ictx.primary_dev = primary_dev_;
+    ictx.float_amps = amplitudes_.float_amps;
+    ictx.n_gpus = event_layout_.n_gpus;
 
-        const auto& data_order = config_parser_.getDataOrder();
-        TORCH_CHECK(momenta.size(1) == static_cast<int64_t>(data_order.size()),
-            "getIntensity: momenta final-state count ", momenta.size(1),
-            " != Data.order size ", data_order.size());
+    // 临时 AmpCalc 与振幅表必须活到 evaluateIntensity 返回之后（它只用回调期间的指针），
+    // 所以把它们放在这一层的 shared_ptr 里，由 lambda 捕获。
+    auto tmp = std::make_shared<AmpCalc>();
+    auto amps = std::make_shared<ctpwa::MultiGpuStorage<ctComplex>>();
+    auto saved_ev = std::make_shared<std::vector<std::vector<int>>>(event_layout_.events_offsets);
+    auto saved_amp = std::make_shared<std::vector<std::vector<int>>>(event_layout_.amp_offsets);
+    auto released = std::make_shared<bool>(false);
 
-        const int64_t N = momenta.size(0);
-        auto opts = torch::TensorOptions().dtype(torch::kFloat64);
-        if (N == 0) return torch::empty({ 0 }, opts);
+    auto restore = [this, tmp, amps, saved_ev, saved_amp, released]() {
+        amps->clear();
+        if (!*released) { tmp->release(); *released = true; }
+        event_layout_.events_offsets = *saved_ev;
+        event_layout_.amp_offsets = *saved_amp;
+        ctpwa::ensure_device(primary_dev_);
+    };
 
-        auto mom = momenta.contiguous();
-        auto acc = mom.accessor<double, 3>();
-
-        // N < n_gpus 时只启用前 N 个 GPU；每个启用 GPU 至少 1 个事例。
-        const int n_gpu = static_cast<int>(
-            std::min<int64_t>(static_cast<int64_t>(event_layout_.n_gpus), N));
-        std::vector<int> counts(static_cast<size_t>(n_gpu), 0);
-        const int base = static_cast<int>(N / n_gpu);
-        const int rem = static_cast<int>(N % n_gpu);
-        for (int g = 0; g < n_gpu; ++g) counts[g] = base + (g < rem ? 1 : 0);
-
-        std::vector<std::map<std::string, std::vector<LorentzVector>>>
-            Vp4(static_cast<size_t>(n_gpu));
-        int ev_off = 0;
-        for (int g = 0; g < n_gpu; ++g) {
-            const int ng = counts[g];
-            for (size_t a = 0; a < data_order.size(); ++a) {
-                auto& v = Vp4[g][data_order[a]];
-                v.resize(static_cast<size_t>(ng));
-                for (int e = 0; e < ng; ++e) {
-                    const int64_t i = ev_off + e;
-                    v[e] = LorentzVector(acc[i][a][0], acc[i][a][1],
-                        acc[i][a][2], acc[i][a][3]);
-                }
+    ictx.build_amplitudes =
+        [this, tmp, amps](const ctpwa::IntensityCtx::Vp4Tables& Vp4, int n_gpu) {
+            event_layout_.events_offsets.assign((size_t)n_gpu, std::vector<int>{});
+            event_layout_.amp_offsets.assign((size_t)n_gpu, std::vector<int>{});
+            for (int g = 0; g < n_gpu; ++g) {
+                const int ng = (int)Vp4[(size_t)g].begin()->second.size();
+                event_layout_.events_offsets[(size_t)g] = { 0, ng };
+                event_layout_.amp_offsets[(size_t)g] =
+                    { 0, ng * amplitudes_.n_polar * amplitudes_.n_amplitudes };
             }
-            ev_off += ng;
-        }
-
-        auto saved_ev = event_layout_.events_offsets;
-        auto saved_amp = event_layout_.amp_offsets;
-
-        AmpCalc tmp;
-        ctpwa::MultiGpuStorage<ctComplex> amps;
-        std::vector<ctComplex*> upcast;
-        std::vector<ctComplex*> d_vec(static_cast<size_t>(n_gpu), nullptr);
-        std::vector<double*> d_out(static_cast<size_t>(n_gpu), nullptr);
-        std::vector<torch::Tensor> v_hold;
-        bool released = false;
-
-        auto cleanup = [&]() {
-            for (int g = 0; g < static_cast<int>(upcast.size()); ++g)
-                if (upcast[g]) { ctpwa::ensure_device(g); cudaFree(upcast[g]); }
-            upcast.clear();
-            amps.clear();  // MultiGpuStorage 统一负责释放，不再手动 cudaFree
-            for (int g = 0; g < static_cast<int>(d_out.size()); ++g)
-                if (d_out[g]) { ctpwa::ensure_device(g); cudaFree(d_out[g]); }
-            d_out.clear();
-            d_vec.clear();
-            if (!released) {
-                tmp.release();
-                released = true;
-            }
-            event_layout_.events_offsets = saved_ev;
-            event_layout_.amp_offsets = saved_amp;
-            ctpwa::ensure_device(primary_dev_);
+            // 存储档位必须与 analysis 一致，否则会把 double 写进 float2 表（实测全 NaN）
+            tmp->setFloatOutput(amplitudes_.float_amps);
+            tmp->setDFloat(fit_state_.prec_mode == PrecMode::Float);
+            *amps = calculateAmplitudes(Vp4, tmp.get(), n_gpu);
+            std::vector<ctComplex*> ptrs;
+            ptrs.reserve((size_t)n_gpu);
+            for (int g = 0; g < n_gpu; ++g) ptrs.push_back((*amps)[(size_t)g]);
+            return ptrs;
         };
+    ictx.n_free_res = amp_calc_.nFreeResParams();
+    ictx.recompute_amplitudes = [this, tmp, amps](const double* d_theta) {
+        ctpwa::ensure_device(primary_dev_);
+        tmp->reComputeAmps(amps->data(), d_theta, amplitudes_.n_amplitudes,
+                           event_layout_.events_offsets, event_layout_.amp_offsets,
+                           amplitudes_.n_polar, primary_dev_);
+    };
 
-        try {
-            event_layout_.events_offsets.assign(static_cast<size_t>(n_gpu),
-                std::vector<int>{});
-            event_layout_.amp_offsets.assign(static_cast<size_t>(n_gpu),
-                std::vector<int>{});
-            for (int g = 0; g < n_gpu; ++g) {
-                event_layout_.events_offsets[g] = { 0, counts[g] };
-                event_layout_.amp_offsets[g] = { 0, counts[g] * amplitudes_.n_polar * amplitudes_.n_amplitudes };
-            }
-
-            // 临时 AmpCalc 必须与 analysis 的存储档位一致：calculateAmplitudes
-            // 按 amplitudes_.float_amps 分配 A 表，reComputeAmps 按 tmp.float_out_/dF_float_
-            // 选择写入布局；不一致会把 double 写进 float2 表（实测全 NaN）。
-            tmp.setFloatOutput(amplitudes_.float_amps);
-            tmp.setDFloat(fit_state_.prec_mode == PrecMode::Float);
-
-            amps = calculateAmplitudes(Vp4, &tmp, n_gpu);
-            TORCH_CHECK(static_cast<int>(amps.size()) == n_gpu,
-                "getIntensity: calculateAmplitudes returned ", amps.size(),
-                " amplitude tables, expected ", n_gpu);
-
-            torch::Tensor vector, theta;
-            std::tie(vector, theta) = params_.splitParams(params);
-            torch::Tensor v_ext = freeParamsToAmplitudes(vector);
-            TORCH_CHECK(v_ext.numel() == amplitudes_.n_amplitudes,
-                "getIntensity: extended vector size ", v_ext.numel(),
-                " != n_amplitudes ", amplitudes_.n_amplitudes);
-            TORCH_CHECK(theta.numel() == tmp.nFreeResParams(),
-                "getIntensity: theta size ", theta.numel(),
-                " != free resonance params ", tmp.nFreeResParams());
-            if (tmp.nFreeResParams() > 0) {
-                tmp.reComputeAmps(amps.data(), theta.data_ptr<double>(),
-                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
-                    primary_dev_);
-            }
-
-            v_hold.reserve(static_cast<size_t>(n_gpu));
-            for (int g = 0; g < n_gpu; ++g) {
-                v_hold.push_back(v_ext.to(ctpwa_dev(g)));
-                d_vec[g] =
-                    reinterpret_cast<ctComplex*>(v_hold.back().data_ptr());
-            }
-
-            for (int g = 0; g < n_gpu; ++g) {
-                ctpwa::ensure_device(g);
-                ctComplex* a = amps[g];
-                if (amplitudes_.float_amps && !ctIsFloatComplex && a) {
-                    const size_t n_el = static_cast<size_t>(counts[g]) *
-                        static_cast<size_t>(amplitudes_.n_polar) *
-                        static_cast<size_t>(amplitudes_.n_amplitudes);
-                    ctComplex* dbl = upcastAmpSegToDouble(a, n_el);
-                    upcast.push_back(dbl);
-                    a = dbl;
-                }
-                cudaError_t e = cudaMalloc(&d_out[g],
-                    static_cast<size_t>(counts[g]) * sizeof(double));
-                TORCH_CHECK(e == cudaSuccess,
-                    "getIntensity: cudaMalloc(out) 失败: ",
-                    cudaGetErrorString(e));
-                computeTotalIntensity(a, d_vec[g], d_out[g], counts[g],
-                    amplitudes_.n_amplitudes, amplitudes_.n_polar);
-            }
-
-            torch::Tensor out = torch::empty({ N }, opts);
-            double* host = out.data_ptr<double>();
-            int off = 0;
-            for (int g = 0; g < n_gpu; ++g) {
-                ctpwa::ensure_device(g);
-                cudaError_t e = cudaMemcpy(host + off, d_out[g],
-                    static_cast<size_t>(counts[g]) * sizeof(double),
-                    cudaMemcpyDeviceToHost);
-                TORCH_CHECK(e == cudaSuccess,
-                    "getIntensity: cudaMemcpy(D2H) 失败: ",
-                    cudaGetErrorString(e));
-                off += counts[g];
-            }
-            cleanup();
-            return out;
-        } catch (...) {
-            cleanup();
-            throw;
-        }
-    
+    try {
+        torch::Tensor out = ctpwa::evaluateIntensity(ictx, momenta, params);
+        restore();
+        return out;
+    } catch (...) {
+        restore();
+        throw;
+    }
 }
 

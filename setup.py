@@ -164,6 +164,7 @@ SOURCES_CORE = [
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
     "src/io/RejectionSampler.cu",
+    "src/io/IntensityEvaluator.cu",
     "src/io/PhaseSpace.cu",
     "src/config/Info.cu",
     "src/model/ResModel.cu",
