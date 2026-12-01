@@ -659,6 +659,8 @@ A/B 与 bench 均不变。
 |---|---|
 | `countEvents(events) -> {phsp, data, bkg, n_gpus}` | `AnalysisWrite.cu` 里一段 per-GPU 累加 |
 | `totalPhspWeight(events, phsp_weights)`（跨卡 Σw） | `Initialize.cu` 里一段 per-GPU reduce（含 `ensure_device` 切换） |
+| `totalWeightSum(events, weights, slot)` | `Initialize.cu` 里 data/bkg 权重的两段 per-GPU reduce |
+| `absentWeights(n_gpus)` | 三处"逐卡 push nullptr"的循环 |
 
 两者纯 host（`totalPhspWeight` 只在有 per-GPU 权重时切设备做 thrust reduce），
 并有 `tests/cpu_backend/test_event_counts.cpp` 覆盖单卡/多卡求和、缺字段、空布局。

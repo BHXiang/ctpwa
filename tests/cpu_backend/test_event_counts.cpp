@@ -38,6 +38,15 @@ int main()
         const std::vector<double*> no_w(2, nullptr);
         check(ctpwa::totalPhspWeight(ev, no_w) == 150.0, "无权重 → Σw = nPhsp");
     }
+    // totalWeightSum：无权重按事件数、slot 区分数据/本底
+    {
+        const std::vector<std::vector<int>> ev = {{100, 20, 5}, {50, 10, 7}};
+        const auto no_w = ctpwa::absentWeights(ev.size());
+        check(ctpwa::totalWeightSum(ev, no_w, 0) == 150.0, "Σw(phsp) 无权重 = 150");
+        check(ctpwa::totalWeightSum(ev, no_w, 1) == 30.0,  "Σw(data) 无权重 = 30");
+        check(ctpwa::totalWeightSum(ev, no_w, 2) == 12.0,  "Σw(bkg) 无权重 = 12");
+        check(no_w.size() == 2 && no_w[0] == nullptr, "absentWeights 全空");
+    }
     // 空输入
     {
         check(ctpwa::countEvents({}).phsp == 0, "空布局 → 0");

@@ -26,4 +26,12 @@ EventCounts countEvents(const std::vector<std::vector<int>>& events);
 double totalPhspWeight(const std::vector<std::vector<int>>& events,
                        const std::vector<double*>& phsp_weights);
 
+// 任意一类样本（slot: 0=phsp, 1=data, 2=bkg）的 Σw。
+// 某卡没有权重时按该卡事件数计——与原实现一致（无权重 = 每条 1.0）。
+double totalWeightSum(const std::vector<std::vector<int>>& events,
+                      const std::vector<double*>& weights, int slot);
+
+// 各卡都没有权重数组时的占位（全 nullptr）+ 对应的 Σw（= 事件数之和）。
+std::vector<double*> absentWeights(std::size_t n_gpus);
+
 }  // namespace ctpwa
