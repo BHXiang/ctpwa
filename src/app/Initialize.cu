@@ -433,24 +433,12 @@ void analysis::initialize(std::string config_file)
                 data_events_per_gpu.push_back(event_layout_.events[i][1]);
             data_weights_ = readWeightsFromFile(data_files.at("data_weights"), data_events_per_gpu);
             // Σ data 权重（phsp 归一化 N_eff 用；无权重 GPU 按事件数计）
-            for (size_t gpu = 0; gpu < data_weights_.size(); ++gpu) {
-                if (data_weights_[gpu] != nullptr && event_layout_.events[gpu].size() > 1 && event_layout_.events[gpu][1] > 0) {
-                    ctpwa::ensure_device(gpu);
-                    thrust::device_ptr<double> dp(data_weights_[gpu]);
-                    data_total_weight_ += thrust::reduce(dp, dp + event_layout_.events[gpu][1]);
-                }
-                else if (event_layout_.events[gpu].size() > 1) {
-                    data_total_weight_ += event_layout_.events[gpu][1];
-                }
-            }
+            data_total_weight_ = ctpwa::totalWeightSum(event_layout_.events, data_weights_, 1);
         }
         else
         {
-            for (size_t i = 0; i < event_layout_.events.size(); ++i) {
-                data_weights_.push_back(nullptr);
-                if (event_layout_.events[i].size() > 1)
-                    data_total_weight_ += event_layout_.events[i][1];
-            }
+            data_weights_ = ctpwa::absentWeights(event_layout_.events.size());
+            data_total_weight_ = ctpwa::totalWeightSum(event_layout_.events, data_weights_, 1);
         }
 
         // phsp_weights_
@@ -475,25 +463,13 @@ void analysis::initialize(std::string config_file)
                 bkg_events_per_gpu.push_back(event_layout_.events[i][2]);
             bkg_weights_ = readWeightsFromFile(data_files.at("bkg_weights"), bkg_events_per_gpu);
 
-            // bkg_weigths_求和
-            double h_bkg_integral = 0.0;
-            for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-                ctpwa::ensure_device(gpu);
-                if (event_layout_.events[gpu][2] > 0) {
-                    thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
-                    h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + event_layout_.events[gpu][2]);
-                }
-            }
-            bkg_integral_ = h_bkg_integral;
+            // bkg_weights 求和（跨卡归约下沉到 EventCounts）
+            bkg_integral_ = ctpwa::totalWeightSum(event_layout_.events, bkg_weights_, 2);
         }
         else
         {
-            for (size_t i = 0; i < event_layout_.events.size(); ++i)
-            {
-                bkg_weights_.push_back(nullptr);
-                if (event_layout_.events[i].size() > 2)
-                    bkg_integral_ += event_layout_.events[i][2];
-            }
+            bkg_weights_ = ctpwa::absentWeights(event_layout_.events.size());
+            bkg_integral_ = ctpwa::totalWeightSum(event_layout_.events, bkg_weights_, 2);
         }
 
         // // 打印d_all_amplitudes_[0]的所有元素，验证数据正确加载

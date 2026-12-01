@@ -38,4 +38,27 @@ double totalPhspWeight(const std::vector<std::vector<int>>& events,
     return W;
 }
 
+double totalWeightSum(const std::vector<std::vector<int>>& events,
+                      const std::vector<double*>& weights, int slot)
+{
+    double W = 0.0;
+    for (std::size_t gpu = 0; gpu < events.size(); ++gpu) {
+        const int n = (slot >= 0 && slot < (int)events[gpu].size()) ? events[gpu][(std::size_t)slot] : 0;
+        if (n <= 0) continue;
+        if (gpu < weights.size() && weights[gpu] != nullptr) {
+            ctpwa::ensure_device(static_cast<int>(gpu));
+            thrust::device_ptr<double> dp(weights[gpu]);
+            W += thrust::reduce(dp, dp + n);
+        } else {
+            W += static_cast<double>(n);   // 无权重：每条 1.0
+        }
+    }
+    return W;
+}
+
+std::vector<double*> absentWeights(std::size_t n_gpus)
+{
+    return std::vector<double*>(n_gpus, nullptr);
+}
+
 }  // namespace ctpwa
