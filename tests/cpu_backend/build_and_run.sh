@@ -84,6 +84,26 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
     "${ROOT}/tests/cpu_backend/test_decay_desc.cpp" \
     -o "${OUT}/test_decay_desc"
 
+# RootResultWriter 的独立写出/读回需要 ROOT
+ROOT_INC="$(root-config --incdir 2>/dev/null || echo "")"
+if [[ -n "${ROOT_INC}" ]]; then
+    echo "[build] ${CXX} -> ${OUT}/test_result_writer"
+    "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
+        -DCTPWA_DOUBLE_COMPLEX \
+        -I"${ROOT}/include" -I"${ROOT}/include/device" -I"${ROOT}/include/output" \
+        -I"${ROOT}/include/amplitude" -I"${ROOT}/include/cpu_shims" \
+        -I"${ROOT_INC}" ${TORCH_INC} ${PY_INC} \
+        -x c++ "${ROOT}/src/output/RootResultWriter.cu" -x none \
+        "${ROOT}/src/device/Backend.cpp" \
+        "${ROOT}/tests/cpu_backend/test_result_writer.cpp" \
+        $(root-config --libs) -lCore -lRIO -lHist -lTree -lMatrix -lPhysics \
+        -o "${OUT}/test_result_writer"
+    echo "[run] test_result_writer"
+    "${OUT}/test_result_writer" "${OUT}/test_result_writer.root"
+else
+    echo "[skip] root-config 不可用，跳过 test_result_writer"
+fi
+
 echo "[build] ${CXX} -> ${OUT}/test_event_counts"
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
     -I"${ROOT}/include" -I"${ROOT}/include/fit" -I"${ROOT}/include/device" \

@@ -729,6 +729,15 @@ A/B 与 bench 均不变。
 
 验收：`output/` 无 `analysis` 依赖；固定结果可独立写出并读回比较。
 
+**状态：已完成。**
+- `output/` 无 `analysis`：由 `scripts/check_output_purity.sh` 守住（接 CI），当前绿。
+- 独立写出/读回：`tests/cpu_backend/test_result_writer.cpp` —— **不构造 analysis、不碰 GPU**，
+  手工构造 `FitResult` 后用 `RootResultWriter` 写出，再逐项读回校验：legends /
+  saved_weight / interference_rec（TMatrixD，含对称性）/ integrals（分支值）/ 
+  `<obs>/hdata|hbkg|hfit` / 分波形状 `h_<波名>`，共 18 项断言。
+- ROOT 对象名与内容兼容：`test_write_result_robustness` / `test_identical` /
+  `test_plot_obs` 仍在跑同一批 key（`interference_rec`、`integrals`、`hfit`…）。
+
 ### 阶段 6：ToyMC 独立化
 
 - 将 `getIntensity` 抽成 `IntensityEvaluator(DecayModel + FitState)`；
