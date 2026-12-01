@@ -667,23 +667,19 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     }
                 }
 
-                // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> 子目录 ----
-                // (与旧格式的 mass/angle 分波形状一致; 1d 用 TH1F, 2d 用 TH2F)
+                // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> ----
+                // 阶段 4.4b：同样只填 bin 数组，writer 统一写（writePlotFit 里已有该路径）
                 for (size_t j = 0; j < obshists.size(); ++j) {
+                    auto& fp = fit_result.plots[j];
+                    if (fp.nbins <= 0) continue;
                     const auto& cfg = obshists[j];
-                    const bool is2 = (cfg.obs.size() == 2);
-                    std::vector<TH1F*> obs1d_part(npartials, nullptr);
-                    std::vector<TH2F*> obs2d_part(npartials, nullptr);
-                    for (int p = 0; p < npartials; ++p) {
-                        std::string pn = cfg.name + "_p" + std::to_string(p);
-                        if (is2)
-                            obs2d_part[p] = new TH2F(pn.c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                        else
-                            obs1d_part[p] = new TH1F(pn.c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                    }
+                    const bool is2 = cfg.obs.size() == 2;
+                    const size_t ncell = fp.nCells();
+                    fp.partial_names.assign((size_t)npartials, std::string());
+                    fp.partials.assign((size_t)npartials, std::vector<double>(ncell, 0.0));
+                    for (int p = 0; p < npartials; ++p)
+                        fp.partial_names[(size_t)p] = sanitizeROOTName(resonance_names_[p]);
+
                     for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                         if (event_layout_.events[gpu][0] == 0) continue;
                         ctpwa::ensure_device(gpu);
@@ -704,31 +700,16 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             CalculateObsHist(device_momenta_list[gpu], particleToIndex,
                                 one, partial_weight_ptr, t1, t2,
                                 event_layout_.events[gpu][0], n_particles, motherIdx);
-                            if (is2) obs2d_part[p]->Add(t2[0]);
-                            else obs1d_part[p]->Add(t1[0]);
+                            if (is2) acc2d(fp.partials[(size_t)p], t2[0], fp.nbins_y);
+                            else acc1d(fp.partials[(size_t)p], t1[0]);
                             if (!t1.empty() && t1[0]) delete t1[0];
                             if (!t2.empty() && t2[0]) delete t2[0];
                         }
                     }
-                    for (int p = 0; p < npartials; ++p) {
-                        std::string partial_dir_name =
-                            "h_" + sanitizeROOTName(resonance_names_[p]);
-                        TDirectory* dir = rootFile->GetDirectory(cfg.name.c_str());
-                        dir->cd();
-                        if (is2) {
-                            if (!obs2d_part[p]) continue;
-                            obs2d_part[p]->Scale(normFactor);
-                            obs2d_part[p]->Write(partial_dir_name.c_str(),
-                                TObject::kOverwrite);
-                            delete obs2d_part[p];
-                        } else {
-                            if (!obs1d_part[p]) continue;
-                            obs1d_part[p]->Scale(normFactor);
-                            obs1d_part[p]->Write(partial_dir_name.c_str(),
-                                TObject::kOverwrite);
-                            delete obs1d_part[p];
-                        }
-                    }
+                    // 与原实现一致：分波形状按 normFactor 缩放后再写
+                    for (auto& pv : fp.partials)
+                        for (double& v : pv) v *= normFactor;
+                    root_writer.writePlotFit(fp);   // hfit 已在前面写过，这里补 h_<波名>
                 }
             }
         }
