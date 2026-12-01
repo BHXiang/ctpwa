@@ -172,6 +172,19 @@ void RootResultWriter::writePlotFit(const FitResult::FitPlot& p)
     }
 }
 
+void RootResultWriter::writeMatrix(const std::string& name,
+                                   const std::vector<double>& m, int n)
+{
+    if (file_ == nullptr || n <= 0 ||
+        m.size() < (std::size_t)n * (std::size_t)n) return;
+    file_->cd();
+    TMatrixD mat(n, n);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            mat[i][j] = m[(std::size_t)i * (std::size_t)n + (std::size_t)j];
+    mat.Write(name.c_str());
+}
+
 void RootResultWriter::writeInterferenceMatrix(const std::string& name,
                                               const std::vector<double>& diag,
                                               const std::vector<double>& off,

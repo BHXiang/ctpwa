@@ -488,19 +488,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     }
                 }
 
-                // ---- 数据直方图 ----
-                std::vector<TH1F*> obs1d_data(obshists.size(), nullptr);
-                std::vector<TH2F*> obs2d_data(obshists.size(), nullptr);
-                for (size_t j = 0; j < obshists.size(); ++j) {
-                    const auto& cfg = obshists[j];
-                    if (cfg.obs.size() == 1)
-                        obs1d_data[j] = new TH1F((cfg.name + "_data").c_str(), "",
-                            cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                    else
-                        obs2d_data[j] = new TH2F((cfg.name + "_data").c_str(), "",
-                            cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                            cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                }
+                // ---- 数据直方图（1D/2D 都直接累加进 FitPlot 的 bin 数组）----
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                     if (event_layout_.events[gpu][1] == 0) continue;
                     ctpwa::ensure_device(gpu);
@@ -521,33 +509,14 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
                         event_layout_.events[gpu][1], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].nbins > 0)
-                            acc1d(fit_result.plots[j].data, t1[j]);
-                        if (obs1d_data[j] && obs1d_data[j] != nullptr && obshists[j].obs.size() == 1) {
-                            // 1D 已改走 bin 数组；这里保留仅为兼容 2D 分支的累加器
-                        }
-                        if (fit_result.plots[j].is2d && t2[j])
-                            acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
-                        else if (obs2d_data[j]) obs2d_data[j]->Add(t2[j]);
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].data, t1[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
-                for (size_t j = 0; j < obshists.size(); ++j) {
-                    if (fit_result.plots[j].nbins > 0) {
-                        // 1D/2D：writer 只吃 bin 数组
-                        root_writer.writePlotData(fit_result.plots[j]);
-                        continue;
-                    }
-                    TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
-                    dir->cd();
-                    if (obs1d_data[j]) { delete obs1d_data[j]; obs1d_data[j] = nullptr; }
-                    if (obs2d_data[j]) {
-                        obs2d_data[j]->Write("hdata", TObject::kOverwrite);
-                        delete obs2d_data[j];
-                        obs2d_data[j] = nullptr;
-                    }
-                }
+                for (size_t j = 0; j < obshists.size(); ++j)
+                    root_writer.writePlotData(fit_result.plots[j]);
 
                 // ---- 本底直方图 hbkg (与旧格式一致: bkg 事件 × bkg_weights_, 不 Scale) ----
                 if (N_bkg > 0) {
@@ -608,19 +577,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     }
                 }
 
-                // ---- 模型直方图 ----
-                std::vector<TH1F*> obs1d_fit(obshists.size(), nullptr);
-                std::vector<TH2F*> obs2d_fit(obshists.size(), nullptr);
-                for (size_t j = 0; j < obshists.size(); ++j) {
-                    const auto& cfg = obshists[j];
-                    if (cfg.obs.size() == 1)
-                        obs1d_fit[j] = new TH1F((cfg.name + "_fit").c_str(), "",
-                            cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                    else
-                        obs2d_fit[j] = new TH2F((cfg.name + "_fit").c_str(), "",
-                            cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                            cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                }
+                // ---- 模型直方图（同样直接累加进 FitPlot）----
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                     if (event_layout_.events[gpu][0] == 0) continue;
                     ctpwa::ensure_device(gpu);
@@ -640,31 +597,16 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         obshists, d_final_result_vec[gpu], t1, t2,
                         event_layout_.events[gpu][0], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].nbins > 0)
-                            acc1d(fit_result.plots[j].fit, t1[j]);
-                        if (fit_result.plots[j].is2d && t2[j])
-                            acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
-                        else if (obs2d_fit[j]) obs2d_fit[j]->Add(t2[j]);
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].fit, t1[j]);
                     }
                     for (auto* h : t1) if (h) delete h;
                     for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
-                    if (fit_result.plots[j].nbins > 0) {
-                        // 1D/2D：先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
-                        for (double& v : fit_result.plots[j].fit) v *= normFactor;
-                        root_writer.writePlotFit(fit_result.plots[j]);
-                        if (obs1d_fit[j]) { delete obs1d_fit[j]; obs1d_fit[j] = nullptr; }
-                        continue;
-                    }
-                    TDirectory* dir = rootFile->GetDirectory(obshists[j].name.c_str());
-                    dir->cd();
-                    if (obs2d_fit[j]) {
-                        obs2d_fit[j]->Scale(normFactor);
-                        obs2d_fit[j]->Write("hfit", TObject::kOverwrite);
-                        delete obs2d_fit[j];
-                        obs2d_fit[j] = nullptr;
-                    }
+                    // 先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
+                    for (double& v : fit_result.plots[j].fit) v *= normFactor;
+                    root_writer.writePlotFit(fit_result.plots[j]);
                 }
 
                 // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> ----
@@ -827,13 +769,13 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             auto errs = computeMatrixErrors(params, hessian_in);
             bool wrote_err = false;
             if (errs.size() == 2) {
+                // 误差矩阵也交给 writer：先把张量摊平成 host 数组（行主序）
                 auto writeTensor = [&](const char* name, const torch::Tensor& E) {
-                    rootFile->cd();
-                    TMatrixD m(npartials, npartials);
+                    std::vector<double> flat((size_t)npartials * (size_t)npartials, 0.0);
                     for (int i = 0; i < npartials; ++i)
                         for (int j = 0; j < npartials; ++j)
-                            m[i][j] = E[i][j].item<double>();
-                    m.Write(name);
+                            flat[(size_t)i * npartials + j] = E[i][j].item<double>();
+                    root_writer.writeMatrix(name, flat, npartials);
                 };
                 // rec/gen 独立写：空 phsp 时 rec_err 为空但 gen_err 仍有效。
                 if (errs[0].numel() > 0) {
