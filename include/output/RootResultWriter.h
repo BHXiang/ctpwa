@@ -44,6 +44,14 @@ public:
     // 逐事件的 total/partial 权重（saved_weight 树）
     void writeSavedWeight(const FitResult& result, const SavedWeightInputs& in);
 
+    // 逐事件的权重 + 干涉对（writeInterfResult 用；树名同为 saved_weight）
+    //   partial_names[i] : 第 i 个分波的分支名（weight_<name>）
+    //   interf[p*q + e]  : 第 q 对干涉、第 e 个事件的值
+    void writeInterfWeights(const FitResult& result, const SavedWeightInputs& in,
+                            const std::vector<std::string>& partial_names,
+                            const std::vector<std::string>& pair_names,
+                            const std::vector<double>& interf);
+
     // 干涉矩阵（对称）：元素 = 矩阵块 / 相干总额。
     //   diag[i]      = M_ii
     //   off[i*n+j]   = M_ij (i<j)，对称写两侧
