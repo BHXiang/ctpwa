@@ -623,9 +623,13 @@ A/B 与 bench 均不变。
 |---|---|---|
 | `EventLayout` | `events_` / `events_offsets_` / `amp_offsets_` / `n_gpus_` | 42 → 39 |
 | `AmplitudeStore` | `d_all_amplitudes_` / `d_phsp_matrix_` / `d_phsp_matrix_double_` / `nSLvectors_` / `n_amplitudes_` / `n_polar_` / `n_polar_total_` / `polarization_map_` / `float_amps_` / `phsp_freed_` | 39 → **30** |
-| `FitState` | 待做（`theta_cur_` / `fit_mode_` / `frozen_fit_mode_` / `initialized_` / `prec_mode_`） | 30 → 26 |
+| `FitState` | `theta_cur_` / `fit_mode_` / `frozen_fit_mode_` / `initialized_` / `prec_mode_` | 30 → **26** |
 
 顺带把 writeResult/Initialize 里手写的 `saved_ev/saved_amp` 换成 `EventLayout::save()/restore()`。
+
+**4.1 到此收尾**：42 → 26 个成员，三个结构体（`EventLayout` / `AmplitudeStore` / `FitState`）
+都落地。剩下 26 个是异质的（权重指针、配置、粒子表、workspace 句柄…），继续分组的收益递减，
+**不再往下切**。真正的架构收益在 4.4（`FitResult` 改变模块接口，满足 §7.3 硬判据）。
 
 **改名踩坑（两次）**：① 必须长名优先（`d_phsp_matrix_double_` 先于 `d_phsp_matrix_`，
 `events_offsets_` 先于 `events_`），否则前缀被拆；② 声明行会被正则误伤成

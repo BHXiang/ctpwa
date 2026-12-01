@@ -44,6 +44,7 @@
 #include <FullHessian.h>    // getHessian（P4 抽出）
 #include <AmplitudeStore.h>  // 阶段4.1：振幅表分组
 #include <EventLayout.h>   // 阶段4.1：事件布局分组
+#include <FitState.h>       // 阶段4.1：运行期拟合状态
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
 
@@ -430,19 +431,19 @@ class analysis
 {
 public:
     analysis(const std::string& config_file = "config.yml", int fit_mode = 0)
-        : config_parser_(config_file), initialized_(false)
+        : config_parser_(config_file)
     {
         // fit mode 必须在 initialize()（→ initializeDecayChains）之前定好：
         // params_ 的耦合映射在那里一次性构建，构造后再 setFitMode 改不动参数化。
-        fit_mode_ = fit_mode;
-        frozen_fit_mode_ = fit_mode;
+        fit_state_.fit_mode = fit_mode;
+        fit_state_.frozen_fit_mode = fit_mode;
         if (!config_parser_.isValid()) {
             std::cerr << "Warning: Config file \"" << config_file
                       << "\" is empty or not found. Analysis not initialized." << std::endl;
             return;
         }
         initialize();
-        initialized_ = true;
+        fit_state_.initialized = true;
     }
 
     // 正常运行中显式释放本对象持有的设备资源；析构时也会调用。
@@ -453,7 +454,7 @@ public:
     // 析构函数，用于释放 CUDA 内存
     ~analysis() { release(); }
 
-    bool isValid() const { return initialized_; }
+    bool isValid() const { return fit_state_.initialized; }
 
     torch::Tensor getNLL(torch::Tensor params);
 
@@ -462,28 +463,28 @@ public:
     // 决定。构造后调用 setFitMode 只能改 getNVector/getParamNames 的语义，改不了
     // 实际拟合——需要 VSPACE 请用 ctpwa.analysis(config, 1)。
     void setFitMode(int mode) {
-        if (mode != frozen_fit_mode_) {
+        if (mode != fit_state_.frozen_fit_mode) {
             std::cerr << "[ctpwa] Warning: setFitMode(" << mode << ") 在构造后调用"
-                         "无法改变参数化（构造期为 " << frozen_fit_mode_ << "，"
+                         "无法改变参数化（构造期为 " << fit_state_.frozen_fit_mode << "，"
                          "params 结构已固定）；如需模式 " << mode
                       << " 请在构造时指定：ctpwa.analysis(config, " << mode << ")。"
                       << std::endl;
         }
-        fit_mode_ = mode;
+        fit_state_.fit_mode = mode;
     }
-    int getFitMode() const { return fit_mode_; }
+    int getFitMode() const { return fit_state_.fit_mode; }
 
     // legends: config 的 legends 规则按展开后的链顺序解析出的图例名 (getLegends() 结果)
     std::vector<std::string> getLegends() const { return legends_; }
 
     int getNVector() const {
-        if (fit_mode_ == 1) return params_.nFreeVector();  // vspace: 自由振幅 (trans 折叠后)
+        if (fit_state_.fit_mode == 1) return params_.nFreeVector();  // vspace: 自由振幅 (trans 折叠后)
         if (params_.hasCouplingMatrix()) return params_.couplingMatrix().n_free;
         return params_.nFreeVector();
     }
     int getNFreeTheta() const { return params_.nFreeTheta(); }
     std::vector<std::string> getParamNames() const {
-        if (fit_mode_ == 1) {
+        if (fit_state_.fit_mode == 1) {
             // vspace: 非折叠振幅名 + 共振态参数名（从实际 slots 生成）
             std::vector<std::string> names;
             if (params_.hasCouplingMatrix()) {
@@ -920,9 +921,9 @@ public:
     {
         std::vector<double> h;
         const int nfree = amp_calc_.nFreeResParams();
-        if (nfree <= 0 || !theta_cur_.defined() || theta_cur_.numel() != nfree)
+        if (nfree <= 0 || !fit_state_.theta.defined() || fit_state_.theta.numel() != nfree)
             return h;
-        auto cpu = theta_cur_.to(torch::kCPU).contiguous();
+        auto cpu = fit_state_.theta.to(torch::kCPU).contiguous();
         h.assign(cpu.data_ptr<double>(), cpu.data_ptr<double>() + nfree);
         return h;
     }
@@ -981,7 +982,7 @@ public:
         int64_t batch = 100000, pybind11::object max_weight = pybind11::none(),
         pybind11::object max_trials = pybind11::none())
     {
-        TORCH_CHECK(initialized_, "generateMC: analysis not initialized");
+        TORCH_CHECK(fit_state_.initialized, "generateMC: analysis not initialized");
         TORCH_CHECK(n > 0, "generateMC: n must be positive");
         TORCH_CHECK(ctpwa_is_cuda_like(params),
             "generateMC: params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
@@ -1181,7 +1182,6 @@ private:
     // 当前自由共振态参数（设备张量，最后调用者给的值）。真值积分
     // （getFitFractions/getEfficiency/矩阵/ writeResult 原始矩阵）从这里取 θ —— 那条
     // 路径重建振幅用的是配置粒子对象，不读驻留振幅，必须显式带上 θ。
-    torch::Tensor theta_cur_;
 
     // 阶段 4.1：事件划分与每卡偏移分组
     ctpwa::EventLayout event_layout_;
@@ -1189,10 +1189,12 @@ private:
     // 阶段 4.1：常驻振幅表与维度分组
     ctpwa::AmplitudeStore amplitudes_;
 
+    // 阶段 4.1：运行期拟合状态分组
+    ctpwa::FitState fit_state_;
+
     // 振幅数据，设备端
     // 双精度 phsp 矩阵（Constraints.free_phsp_amplitudes 流式模式用，主 GPU）：
     // phsp_sum = Re(v^H M_double v)，替代对原始 phsp 振幅的逐 forward 扫描
-    PrecMode prec_mode_ = PrecMode::Double;  // 运行期档位（config precision）: Float=全 float;
                                              // Double=全 double（hybrid/auto 记 Double + amplitudes_.float_amps）
     std::vector<double*> data_weights_;
     std::vector<double*> phsp_weights_;
@@ -1252,13 +1254,10 @@ private:
         return *out_ws_[dev];
     }
 
-    bool initialized_ = false;
     int primary_dev_ = 0;  // 主 GPU：构造时 torch 当前设备；amplitudes_.d_phsp_matrix 等跨 GPU 缓冲所在
 
     // fit mode: 0 = FREEPARAMS (chain×step, default), 1 = VSPACE (direct amplitudes)
-    int fit_mode_ = 0;
     // 构造期冻结的 fit mode（参数化实际生效的模式）；构造后 setFitMode 只改语义
-    int frozen_fit_mode_ = 0;
 
     void initialize(std::string config_file = "config.yml");
 

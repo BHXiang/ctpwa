@@ -97,7 +97,7 @@ void analysis::initialize(std::string config_file)
                 throw std::runtime_error("invalid precision in config");
             }
             const bool double_so = std::string(PRECISION_NAME) == "double";
-            prec_mode_ = PrecMode::Double;
+            fit_state_.prec_mode = PrecMode::Double;
 #if defined(CTPWA_BACKEND_CPU)
             // CPU 后端固定全 double：float2 档位的意义是省显存，RAM 上不需要，
             // 而且能直接砍掉 9 个 float2 专用 kernel（见 doc/cpu-backend-plan.md §1.3）。
@@ -106,7 +106,7 @@ void analysis::initialize(std::string config_file)
                 std::cerr << "[ctpwa] CPU 后端：precision=" << req
                           << " 已按 double 运行（float 档位仅用于省显存）" << std::endl;
             }
-            prec_mode_ = PrecMode::Double;
+            fit_state_.prec_mode = PrecMode::Double;
             amplitudes_.float_amps = false;
 #else
             if (req == "double") {
@@ -118,21 +118,21 @@ void analysis::initialize(std::string config_file)
                 }
             } else if (!double_so) {
                 // float .so: float/hybrid/auto 均原生 float（编译期已定），档位记 Float
-                prec_mode_ = PrecMode::Float;
+                fit_state_.prec_mode = PrecMode::Float;
                 amplitudes_.float_amps = true;
             } else if (req == "float") {
                 // double .so 上的"全 float 档"（模板化双实例；接线中）
-                prec_mode_ = PrecMode::Float;
+                fit_state_.prec_mode = PrecMode::Float;
                 amplitudes_.float_amps = true;   // A 等大表先按 float2 存储（hybrid 同款布局）
             } else {
                 // double .so 上 hybrid / auto: A float2 + double 核心（默认体验）
-                prec_mode_ = PrecMode::Double;
+                fit_state_.prec_mode = PrecMode::Double;
                 amplitudes_.float_amps = true;
             }
 #endif  // CTPWA_BACKEND_CPU
             // 精度档位 banner 注释掉（真实分析每次 ctor 刷屏）:
             // 精度信息由 DeviceManager.print() 的 "complex precision" 行提供。
-            // if (prec_mode_ == PrecMode::Float) {
+            // if (fit_state_.prec_mode == PrecMode::Float) {
             //     std::cout << "[ctpwa] 全 float 档（precision:float）: 存储/计算 float;"
             //                  " 尚未接线的入口会显式报错，请先用 precision:hybrid/double" << std::endl;
             // } else if (amplitudes_.float_amps) {
@@ -143,7 +143,7 @@ void analysis::initialize(std::string config_file)
             // }
             amp_calc_.setFloatOutput(amplitudes_.float_amps);
             // d_dF 表存储档位: 仅全 float 档存 float2（hybrid 保持 double 语义）
-            amp_calc_.setDFloat(prec_mode_ == PrecMode::Float);
+            amp_calc_.setDFloat(fit_state_.prec_mode == PrecMode::Float);
             // 容量预检必须使用 A 的运行时存储档位：double .so + auto/hybrid
             // 实际是 float2(8B)，不能再按 sizeof(ctComplex)=16B 高估一倍。
             device_mgr_.setAmplitudeBytes(amplitudes_.float_amps ? sizeof(float2) : sizeof(ctComplex));
@@ -159,10 +159,10 @@ void analysis::initialize(std::string config_file)
         //   double:      全 double2(16B)
         {
             const char* a_st = amplitudes_.float_amps ? "float2 (8B)" : "double2 (16B)";
-            const char* d_st = (prec_mode_ == PrecMode::Float) ? "float2 (8B)"
+            const char* d_st = (fit_state_.prec_mode == PrecMode::Float) ? "float2 (8B)"
                                                                : "double2 (16B)";
             const char* core =
-                (prec_mode_ == PrecMode::Float) ? "float" : "double";
+                (fit_state_.prec_mode == PrecMode::Float) ? "float" : "double";
             std::string note = std::string("A ") + a_st + " | dF " + d_st +
                                " | 核心 " + core + " (precision: " + req + ")";
             device_mgr_.setStorageNote(note);
@@ -848,7 +848,7 @@ void analysis::initializeDecayChains()
         }
 
         // vspace mode: direct amplitude mapping, preserving trans folding
-        if (fit_mode_ == 1) {
+        if (fit_state_.fit_mode == 1) {
             const auto& cm = info.couplingMatrix();
 
             CouplingMatrixResult id;
@@ -955,7 +955,7 @@ void analysis::initializeDecayChains()
 torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params)
 {
 
-        TORCH_CHECK(initialized_, "analysis not initialized");
+        TORCH_CHECK(fit_state_.initialized, "analysis not initialized");
         TORCH_CHECK(momenta.defined() && momenta.dim() == 3 &&
                 momenta.size(2) == 4,
             "getIntensity: momenta must have shape [N, n_final, 4] "
@@ -1055,7 +1055,7 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
             // 按 amplitudes_.float_amps 分配 A 表，reComputeAmps 按 tmp.float_out_/dF_float_
             // 选择写入布局；不一致会把 double 写进 float2 表（实测全 NaN）。
             tmp.setFloatOutput(amplitudes_.float_amps);
-            tmp.setDFloat(prec_mode_ == PrecMode::Float);
+            tmp.setDFloat(fit_state_.prec_mode == PrecMode::Float);
 
             amps = calculateAmplitudes(Vp4, &tmp, n_gpu);
             TORCH_CHECK(static_cast<int>(amps.size()) == n_gpu,
