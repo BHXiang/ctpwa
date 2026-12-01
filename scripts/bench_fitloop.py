@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import statistics
 import sys
 import time
@@ -98,7 +99,12 @@ def main():
     hess_reps = max(3, args.reps // 4)
     hess_ms, hess_min = bench(hess, hess_reps)
 
+    try:
+        load1 = os.getloadavg()[0]
+    except OSError:
+        load1 = -1.0
     rec = {
+        "load1": load1,
         "backend": ctpwa.backend(),
         "config": Path(args.config).name,
         "n_vec": nv, "n_theta": nt,
@@ -109,7 +115,8 @@ def main():
         "grad_increment_ms": grad_ms - nll_ms,
     }
 
-    print(f"backend={rec['backend']} config={rec['config']} nv={nv} nt={nt} reps={args.reps}")
+    print(f"backend={rec['backend']} config={rec['config']} nv={nv} nt={nt} "
+          f"reps={args.reps} load1={load1:.2f}")
     for k in ("nll_ms", "grad_ms", "grad_increment_ms", "hess_ms"):
         print(f"  {k:20s} {rec[k]:9.3f} ms")
 
@@ -121,6 +128,9 @@ def main():
 
     if args.compare:
         base = json.loads(Path(args.compare).read_text())
+        if base.get("load1", 0) > 0 and abs(base["load1"] - load1) > 2.0:
+            print(f"⚠ 基线录制时 load1={base['load1']:.2f}，现在 {load1:.2f}；"
+                  f"CPU 上差异>2 时比值不可信，建议重新录基线")
         bad = []
         print(f"\n对比基线 {args.compare}（阈值 {args.max_slowdown:.2f}×）:")
         for k in ("nll_ms", "grad_ms", "hess_ms"):

@@ -1238,6 +1238,16 @@ private:
         return *hess_ws_;
     }
 
+    // NLL 的跨 forward/backward 持久缓存：**按 analysis 持有**。
+    // 原来是 NLLFunction 里的函数内静态单例 —— 两个 analysis 会共享同一批设备
+    // 缓冲（尺寸/设备互相对不上），正是方案 §4.4 禁止的"进程级静态缓冲"。
+    std::unique_ptr<ctpwa::NLLPersistentWorkspace> nll_ws_;
+    ctpwa::NLLPersistentWorkspace& nllWorkspace()
+    {
+        if (!nll_ws_) nll_ws_ = std::make_unique<ctpwa::NLLPersistentWorkspace>();
+        return *nll_ws_;
+    }
+
     // 写出路径的分块缓冲：**每张卡一份**（writeResult 在多卡上逐卡写），
     // 按 analysis 持有 → 跨调用复用 + 多对象互不影响。
     std::vector<std::unique_ptr<ctpwa::OutputWorkspace>> out_ws_;

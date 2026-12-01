@@ -10,13 +10,17 @@
 class NLLFunction : public torch::autograd::Function<NLLFunction>
 {
 public:
-    static ctpwa::NLLPersistentWorkspace& persistentWorkspace()
+    // 持久工作区**不再**是函数内静态单例：那会让两个 analysis 对象共享同一批
+    // 设备缓冲（尺寸/设备互相对不上），正是方案 §4.4 点名的
+    // "没有明确所有者的进程级静态设备缓冲"。现在由 analysis 持有并逐次传入；
+    // 为空时退回一个进程级临时对象（仅为兼容单测/一次性调用）。
+    static ctpwa::NLLPersistentWorkspace& fallbackWorkspace()
     {
         static ctpwa::NLLPersistentWorkspace ws;
         return ws;
     }
 
-    static void releaseWorkspace() { persistentWorkspace().release(); }
+    static void releaseWorkspace() { fallbackWorkspace().release(); }
 
     // 多 GPU 前向传播：输入统一 params = [real(v_0..n-1), imag(v_0..n-1), θ_0..P-1] float64
     static torch::Tensor forward(
@@ -35,12 +39,13 @@ public:
         std::vector<double*>& d_bkg_weights_list,
         double bkg_integral_,
         int n_amplitudes_,
-        int n_polar_)
+        int n_polar_,
+        ctpwa::NLLPersistentWorkspace* persistent_ws = nullptr)
     {
         TORCH_CHECK(params_mgr && params_mgr->initialized(), "Parameters not initialized");
         bool tprof = getenv("CTPWA_PROF") != nullptr;
         auto tF0 = std::chrono::high_resolution_clock::now();
-        auto& persistent = persistentWorkspace();
+        auto& persistent = (persistent_ws != nullptr) ? *persistent_ws : fallbackWorkspace();
         auto& s_phsp_handle = persistent.phsp_handles;
         auto& s_d_S_bufs = persistent.d_S_bufs;
         auto& s_d_P_part = persistent.d_P_part;   // vector<DevBuffer>：按 size() 判复用
@@ -753,6 +758,9 @@ public:
                 torch::Tensor(), torch::Tensor(), torch::Tensor(),
                 torch::Tensor(), torch::Tensor(), torch::Tensor(),
                 torch::Tensor(), torch::Tensor(), torch::Tensor(),
-                torch::Tensor() };  // d_phsp_matrix_double_（流式 phsp 矩阵，裸指针无梯度）
+                torch::Tensor(),   // d_phsp_matrix_double_（流式 phsp 矩阵，裸指针无梯度）
+                // 每加一个 forward 的裸参数，backward 就要多回一个空梯度：
+                // autograd 要求返回个数 == 前向参数个数（本轮加 persistent_ws 踩到）
+                torch::Tensor() };  // persistent_ws（NLLPersistentWorkspace*）
     }
 };
