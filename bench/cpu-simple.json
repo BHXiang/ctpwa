@@ -1,0 +1,15 @@
+{
+ "backend": "cpu",
+ "config": "simple.yml",
+ "n_vec": 1,
+ "n_theta": 2,
+ "reps": 15,
+ "hess_reps": 3,
+ "nll_ms": 1.3280590064823627,
+ "nll_min_ms": 1.2054929975420237,
+ "grad_ms": 1.2559460010379553,
+ "grad_min_ms": 1.202455023303628,
+ "hess_ms": 15.694953966885805,
+ "hess_min_ms": 15.356383984908462,
+ "grad_increment_ms": -0.07211300544440746
+}

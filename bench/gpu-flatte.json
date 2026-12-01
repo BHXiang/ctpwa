@@ -1,0 +1,15 @@
+{
+ "backend": "cuda",
+ "config": "flatte.yml",
+ "n_vec": 1,
+ "n_theta": 3,
+ "reps": 30,
+ "hess_reps": 7,
+ "nll_ms": 4.027823451906443,
+ "nll_min_ms": 1.5465449541807175,
+ "grad_ms": 2.8292719507589936,
+ "grad_min_ms": 1.93882011808455,
+ "hess_ms": 82.58962701074779,
+ "hess_min_ms": 80.52047085948288,
+ "grad_increment_ms": -1.198551501147449
+}
