@@ -87,7 +87,22 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
 # RootResultWriter 的独立写出/读回需要 ROOT
 ROOT_INC="$(root-config --incdir 2>/dev/null || echo "")"
 if [[ -n "${ROOT_INC}" ]]; then
-    echo "[build] ${CXX} -> ${OUT}/test_result_writer"
+    echo "[build] ${CXX} -> ${OUT}/test_rejection_sampler"
+"${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
+    -DCTPWA_DOUBLE_COMPLEX \
+    -I"${ROOT}/include" -I"${ROOT}/include/io" \
+    ${TORCH_INC} ${PY_INC} \
+    -x c++ "${ROOT}/src/io/RejectionSampler.cu" -x none \
+    "${ROOT}/tests/cpu_backend/test_rejection_sampler.cpp" \
+    -L"$(python3 -c 'import torch,os;print(os.path.join(os.path.dirname(torch.__file__),"lib"))')" \
+    -L"$(python3 -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))')" \
+    -ltorch -ltorch_cpu -lc10 -lpython3.12 \
+    -Wl,-rpath,"$(python3 -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))')" -Wl,-rpath,"$(python3 -c 'import torch,os;print(os.path.join(os.path.dirname(torch.__file__),"lib"))')" \
+    -o "${OUT}/test_rejection_sampler"
+echo "[run] test_rejection_sampler"
+"${OUT}/test_rejection_sampler"
+
+echo "[build] ${CXX} -> ${OUT}/test_result_writer"
     "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
         -DCTPWA_DOUBLE_COMPLEX \
         -I"${ROOT}/include" -I"${ROOT}/include/device" -I"${ROOT}/include/output" \
