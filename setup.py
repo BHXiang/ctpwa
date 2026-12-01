@@ -171,6 +171,7 @@ SOURCES_CORE = [
     "src/config/DecayDesc.cu",      # P3：Amp2BD 实现（纯 host）
     "src/io/DataReader.cu",     # P4：数据文件读取（纯 host）
     "src/fit/MatrixStats.cu",    # P4：矩阵统计（纯张量数学）
+    "src/fit/PhspGramBuild.cu",
     "src/fit/PhspGram.cu",       # P4：phsp Gram → 干涉矩阵
     "src/fit/MatrixErrors.cu",   # P4：干涉矩阵统计误差
     "src/output/SLAmpsIO.cu",       # P4：SL 振幅表导出
