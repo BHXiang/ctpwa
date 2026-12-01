@@ -136,18 +136,14 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
 
             // phsp factor
             ctpwa::ensure_device(dev.index());
-            ctComplex* d_P_vec;
-            cudaMalloc(&d_P_vec, ctx.n_amplitudes * sizeof(ctComplex));
-            ctPhspReal *d_pr, *d_pi;
-            cudaMalloc(&d_pr, sizeof(ctPhspReal));
-            cudaMalloc(&d_pi, sizeof(ctPhspReal));
+            ctComplex* d_P_vec = ws.quadraticVec((size_t)ctx.n_amplitudes);
+            ctPhspReal* d_pr = ws.quadraticReal();
+            ctPhspReal* d_pi = ws.quadraticImag();
             computeQuadraticForm(ctx.d_phsp_matrix, d_vec, d_P_vec, d_pr, d_pi, ctx.n_amplitudes);
             ctPhspReal phr, phi;
             cudaMemcpy(&phr, d_pr, sizeof(ctPhspReal), cudaMemcpyDeviceToHost);
             cudaMemcpy(&phi, d_pi, sizeof(ctPhspReal), cudaMemcpyDeviceToHost);
             double phsp_factor = (double)phr;
-            cudaFree(d_pr); cudaFree(d_pi);
-            cudaFree(d_P_vec);
 
             // Extended Hessian (2·n_ext × 2·n_ext)
             torch::Tensor hess_ext = torch::zeros({2 * n_ext, 2 * n_ext}, torch::kDouble).to(dev);
@@ -337,6 +333,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             {
                 std::vector<int> n_db_ev(n_gpu, 0), db_off(n_gpu, 0);
                 std::vector<double*> db_weights(n_gpu, nullptr);
+                std::vector<ctpwa::DevBuffer<double>> db_bufs(n_gpu);   // 所有权：每卡权重数组
                 bool any_db = false;
                 for (int g = 0; g < n_gpu; ++g) {
                     const auto& ev = (*ctx.events)[g];
@@ -362,7 +359,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         for (int i = 0; i < n_bkg; ++i) w[n_data + i] = -w[n_data + i];
                     }
                     ctpwa::ensure_device(g);
-                    ctpwaCheckedMalloc((void**)&db_weights[g], (size_t)n_db_ev[g] * sizeof(double), "d_db_weights");
+                    db_bufs[g].allocate(g, (size_t)n_db_ev[g]);
+                    db_weights[g] = db_bufs[g].data();
                     cudaMemcpy(db_weights[g], w.data(), n_db_ev[g] * sizeof(double), cudaMemcpyHostToDevice);
                 }
                 ctpwa::ensure_device(primary_dev);
@@ -378,9 +376,6 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                             std::chrono::duration<double, std::milli>(uT1 - uT0).count());
                         fflush(stdout);
                     }
-                }
-                for (int g = 0; g < n_gpu; ++g) {
-                    if (db_weights[g]) { ctpwa::ensure_device(g); cudaFree(db_weights[g]); }
                 }
                 ctpwa::ensure_device(primary_dev);
             }
