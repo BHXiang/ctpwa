@@ -46,6 +46,14 @@ else
     cat /tmp/ctpwa_alloc.log; rc_total=1
 fi
 
+# ---------- 2c. output/ 纯度 ----------
+step "output/ 纯度（scripts/check_output_purity.sh）"
+if bash scripts/check_output_purity.sh > /tmp/ctpwa_purity.log 2>&1; then
+    tail -1 /tmp/ctpwa_purity.log
+else
+    cat /tmp/ctpwa_purity.log; rc_total=1
+fi
+
 # ---------- 3. CPU 门禁 ----------
 step "CPU 测试门禁"
 if bash scripts/run_tests_parallel.sh > /tmp/ctpwa_cpu_tests.log 2>&1; then

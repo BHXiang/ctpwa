@@ -79,6 +79,10 @@ jobs:
       - name: Allocation-call ratchet
         run: bash scripts/check_alloc_calls.sh
 
+      # 阶段 4.4：output/ 只吃 FitResult（方案 §7.3 硬判据）
+      - name: output/ purity (no analysis)
+        run: bash scripts/check_output_purity.sh
+
       - name: Full pytest (CPU)
         run: |
           export PATH=/opt/conda/envs/ci/bin:$PATH
