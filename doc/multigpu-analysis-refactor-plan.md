@@ -517,30 +517,35 @@ struct FitResult {
 
 四条判据（CPU 门禁 / bench ≤1.25× / CPU+GPU A/B / PROF 分段不退化）每步都过。
 
-### 阶段 3b（性能，已排期）：phsp 单遍融合（Step 2b）
+### 阶段 3b（性能）：phsp Gram 的重建（原"单遍融合"计划已作废）
 
-> 记在这里防遗忘。完整测量与方法见 `doc/fitloop-performance.md`。
+> 结论先行：**原计划的"phsp 振幅被算两遍"这个前提是错的**，融合两遍遍历没有收益。
+> 真正的瓶颈是 cuBLAS 在退化形状上的病态实现。下面是实测与最终做法。
 
-**问题**：同一次 Hessian 里 phsp 振幅被算两遍——
+**原假设（错）**：`rebuildPhspGram`（28.7 ms）与 Hessian 的 phsp 段（21 ms）各算一遍
+phsp 振幅 → 融合可省 20 ms。
+**实测**：两者都读**常驻**的 `d_all_amplitudes`，没有重复计算。分段计时显示：
 
-| 谁 | 干什么 | 实测（flatte，RTX 5060） |
+| 段 | 耗时 |
+|---|---|
+| copy | 2.3 ms |
+| scale | 0.05 ms |
+| **gemm（cuBLAS cgemm）** | **24.5 ms** |
+
+nA=1、K=30000 的 cgemm 要 24.5 ms，而 K=300000（10 倍数据）只要 0.035 ms——
+cuBLAS 启发式选到了灾难性 kernel（`torch.mm` 同样复现：nA=1/K=30k 384 ms，
+nA=8 同 K 0.66 ms）。
+
+**做法**：nA==1 时改用自建两段式 Gram（部分和 + 固定顺序合并，双后端可跑、结果
+可复现），并把权重直接乘进累加、不再拷 scratch：
+
+| 指标 | 前 | 后 |
 |---|---|---|
-| `rebuildPhspGram` | 流式重算 phsp 振幅，累加 B̄ = Σ A A† | 28.7 ms |
-| `computeUnifiedHessian` 的 phsp 段 | 再算一遍同样事件的振幅与导数 | 21.0 ms |
+| `rebuildPhspGram` | 28.4 ms | **3.0 ms** |
+| **Hessian（GPU bench）** | **82.6 ms** | **52.9 ms（×0.64）** |
 
-**做法**（两步，先结构后优化）：
-
-1. **2a（结构化）**：抽出"按 chunk 产出 phsp 振幅"的接口。`rebuildPhspGram` 与
-   Hessian 的 phsp 段都从它取数，而不是各自再驱动一遍振幅计算。
-2. **2b（优化）**：合成**一次**遍历——每个 chunk 算一次振幅，同时累加 B̄ 与 Hessian
-   的 phsp 项。预计 −20 ms（Hessian 77.7 → ~57 ms）。
-
-**硬约束**：
-
-- **必须保持分块流式**，禁止把 phsp 振幅常驻成表——大统计量下那是显存峰值的主要来源
-  （用户在 `freeParams` 的 d_F 表上已经遇到过这个问题）；
-- 融合后 chunk 大小仍由当前空闲显存决定，并在 `CTPWA_PROF` 下可诊断；
-- 判据：`scripts/bench_fitloop.py --compare` 不超 1.25×；CPU/GPU 的 A/B 指纹一致。
+**未做**：nA>1 仍走 cuBLAS（布局假设不成立，实测 with_trans 的 Hessian 会差 1e-1）；
+以及原 2a（"phsp 振幅 chunk 源"接口）——前提证伪后它没有性能收益，**不再实施**。
 
 ### 阶段 4：`analysis` 薄编排化
 
