@@ -512,7 +512,7 @@ struct FitResult {
 |---|---|---|
 | Hessian | `HessianWorkspace`（`include/fit/`）收纳 θ 分支、耦合分支、约束投影、phsp 归一化、二次型 matvec、合并权重；每卡累加缓冲用 `DevBuffer`。`src/fit/FullHessian.cu` 裸 `cudaMalloc/cudaFree` **归零** | 门禁 259/0/63；CPU/GPU A/B 一致；GPU bench hess ×0.92 |
 | NLL | `NLLPersistentWorkspace` 从裸指针+size 变量改成 `DevBuffer`（复用判据改成 `size()`）；**从函数内静态单例改为 analysis 持有** | GPU NLL 4.03 → **1.69~2.29 ms**（原 size 变量与实际缓冲不同步 → 每轮重复 cudaMalloc） |
-| 输出 | `OutputWorkspace`（每卡一份，挂在 analysis 上）；驻留与流式两个分支都走它；批窗口 = min(200MB, 空闲显存/4)，可用 `CTPWA_WR_BATCH` 覆盖，`CTPWA_PROF` 打印来源 | GPU `write_result_robustness`+`efficiency`+`ownership` 23 passed |
+| 输出 | `OutputWorkspace`（每卡一份，挂在 analysis 上）；`writeResult` 的驻留/流式两个分支 + `writeInterfResult` 都走它；批窗口 = min(200MB, 空闲显存/4)，可用 `CTPWA_WR_BATCH` 覆盖，`CTPWA_PROF` 打印来源 | GPU `write_result_robustness`+`efficiency`+`ownership` 23 passed |
 | 隔离 | `test_workspace_isolation.py`：A→B→A，NLL/Hessian 必须一致（3 组配对） | 3 passed |
 
 四条判据（CPU 门禁 / bench ≤1.25× / CPU+GPU A/B / PROF 分段不退化）每步都过。
