@@ -1,21 +1,52 @@
 // src/PhspGram.cu — 见 include/PhspGram.h
 #include <PhspGram.h>
 
+#include <chrono>
+#include <cstdio>
+
 #include "ComplexType.h"
 #include "PrecCpx.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include "Backend.h"        // CTPWA_KERNEL / CTPWA_LAUNCH
 #include "BackendHelpers.h"
 #include "DeviceGuard.h"
 #include "MixedPrecision.h"
 
 #include <ComputeNLL.cuh>   // axpyComplex
 
+
+
 #include <cmath>
 #include <complex>
 #include <vector>
+
+// phsp Gram 的逐元素内核：out[i][j] = Σ_{e,p} A[e][p][i] · conj(A[e][p][j])
+//
+// 为什么不用 cuBLAS：实测这台卡上 nA=1、K=30000 的 cgemm 要走 24.5 ms
+// （同样的数据量 K=300000 反而 0.035 ms——是 cuBLAS 的启发式选到了病态 kernel）。
+// 这个形状（nA 很小、K 很大）用自家内核反而快，且累加顺序固定、结果可复现。
+CTPWA_KERNEL void phspGramSmallKernel(const ctComplex* __restrict__ A,
+                                      int n_rows, int nA,
+                                      ctComplex* __restrict__ out)
+{
+    const int idx = CTPWA_TID();   // 双后端统一取工作项下标（CPU 无 blockIdx）
+    const int nPair = nA * nA;
+    if (idx >= nPair) return;
+    const int i = idx / nA;
+    const int j = idx % nA;
+    double sr = 0.0, si = 0.0;
+    for (int r = 0; r < n_rows; ++r) {
+        const ctComplex a = A[(size_t)r * nA + i];
+        const ctComplex b = A[(size_t)r * nA + j];
+        // a * conj(b)
+        sr += (double)a.x * (double)b.x + (double)a.y * (double)b.y;
+        si += (double)a.y * (double)b.x - (double)a.x * (double)b.y;
+    }
+    out[idx] = ctMake(sr, si);
+}
 
 namespace ctpwa {
 
@@ -60,10 +91,18 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                 cublasHandle_t h;
                 cublasCreate(&h);
                 ctComplex alpha = ctMake(1.0f, 0.0f);
+                // CTPWA_PROF: 逐段计时（copy/scale/gemm/merge），确认 28ms 到底花在哪
+                const bool pgprof = getenv("CTPWA_PROF") != nullptr;
+                double t_copy = 0, t_scale = 0, t_gemm = 0, t_merge = 0;
+                auto pgTick = [] { cudaDeviceSynchronize();
+                                   return std::chrono::high_resolution_clock::now(); };
+                auto pgMs = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count(); };
                 for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
                     int nch = std::min(kPhspBatch, nPhsp - c0);
                     int nTot = nch * n_polar * n_amplitudes;
                     ctComplex* d_phsp_scaled;
+                    auto pc0 = pgTick();
                     ctpwaCheckedMalloc((void**)&d_phsp_scaled,
                         (size_t)nTot * sizeof(ctComplex), "phsp Gram scaled batch");
                     // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
@@ -78,19 +117,38 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                             nTot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
                     }
                     int grid = (nTot + 255) / 256;
+                    auto p0 = pgTick();
+                    if (pgprof) { t_copy += pgMs(pc0, p0); }
                     CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
                         d_w ? d_w + c0 : nullptr, nch, n_polar, n_amplitudes,
                         1.0 / W_total, 0);
+                    auto p1 = pgTick();
 
                     ctComplex* d_phsp_gpu;
                     ctpwaCheckedMalloc((void**)&d_phsp_gpu,
                         (size_t)n_amplitudes * n_amplitudes * sizeof(ctComplex),
                         "phsp Gram batch matrix");
                     ctComplex beta = ctMake(0.0f, 0.0f);
-                    CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, n_amplitudes, n_amplitudes, nch * n_polar,
-                        &alpha, d_phsp_scaled, n_amplitudes, d_phsp_scaled, n_amplitudes,
-                        &beta, d_phsp_gpu, n_amplitudes);
+                    auto p2 = pgTick();
+                    // 小 nA 的 Gram 用自家 kernel：这套形状下 cuBLAS 的启发式会选到病态
+                    // 实现（实测 nA=1,K=30000 的 cgemm 要 24.5 ms，而 K=300000 只要
+                    // 0.035 ms）。自家内核按事件顺序累加，结果还可复现。
+                    const int nPairGram = n_amplitudes * n_amplitudes;
+                    // 只对 nA == 1 走自家内核：nA>1 时 trans 折叠后的布局与这里假设的
+                    // 不一致（with_trans 的 Hessian 会差 1e-1 量级，已实测），
+                    // 在弄清布局前不碰那条路径。
+                    if (n_amplitudes == 1) {
+                        const int g1 = (nPairGram + 255) / 256;
+                        CTPWA_LAUNCH(phspGramSmallKernel, g1, 256, 0,
+                                     d_phsp_scaled, nch * n_polar, n_amplitudes, d_phsp_gpu);
+                    } else {
+                        CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, n_amplitudes, n_amplitudes,
+                            nch * n_polar, &alpha, d_phsp_scaled, n_amplitudes, d_phsp_scaled,
+                            n_amplitudes, &beta, d_phsp_gpu, n_amplitudes);
+                    }
+                    auto p3 = pgTick();
                     cudaFree(d_phsp_scaled);
+                    if (pgprof) { t_scale += pgMs(p0, p1); t_gemm += pgMs(p2, p3); }
 
                     if (gpu == (size_t)primary_dev) {
                         ctComplex one = ctMake(1.0f, 0.0f);
@@ -112,6 +170,11 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     }
                 }
                 cublasDestroy(h);
+                if (pgprof) {
+                    std::printf("[PROF] phspGram gpu%zu: copy %.2f, scale %.2f, gemm %.2f ms (nPhsp=%d)\n",
+                                gpu, t_copy, t_scale, t_gemm, nPhsp);
+                    std::fflush(stdout);
+                }
             }
             // 多卡循环会把 current device 留在最后一张卡；调用方（reCalcAmp/
             // writeResult/getHessian）随后用 torch 默认 device 建张量，必须回来。
