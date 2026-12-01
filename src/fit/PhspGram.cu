@@ -115,7 +115,32 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                 int nPhsp = events[gpu][0];
                 if (nPhsp == 0) continue;
                 ctpwa::ensure_device(gpu);
-                const int kPhspBatch = batch_events();
+                // 分块大小：调用方给的只是**上限**；实际再按当前空闲显存收窄，
+                // 保证"大统计量下不会因为一块太大而 OOM"（方案 §4.4 的窗口要求）。
+                int kPhspBatch = batch_events();
+                {
+                    int free_ev = kPhspBatch;
+                    size_t free_b = 0, tot_b = 0;
+                    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > 0) {
+                        // 一块要两份：scratch（16B/元素）+ 可能的 float2 上转
+                        const long long per_ev =
+                            (long long)n_polar * n_amplitudes * (long long)sizeof(ctComplex) * 2;
+                        if (per_ev > 0) {
+                            const long long budget = (long long)(free_b / 4);
+                            long long n = budget / per_ev;
+                            if (n < 2000) n = 2000;
+                            if (n < free_ev) free_ev = (int)n;
+                        }
+                    }
+                    if (free_ev != kPhspBatch) {
+                        if (getenv("CTPWA_PROF"))
+                            std::printf("[PROF] phspGram chunk: %d → %d events (free-mem bound)\n",
+                                        kPhspBatch, free_ev);
+                        kPhspBatch = free_ev;
+                    } else if (getenv("CTPWA_PROF")) {
+                        std::printf("[PROF] phspGram chunk: %d events (caller cap)\n", kPhspBatch);
+                    }
+                }
                 const double* d_w = (gpu < phsp_weights.size()) ? phsp_weights[gpu] : nullptr;
                 cublasHandle_t h;
                 cublasCreate(&h);
