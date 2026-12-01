@@ -42,6 +42,7 @@
 #include <HessianContrib.h> // hessianSegmentContrib（P4 抽出）
 #include <CouplingHessian.h> // computeCouplingHessian（P4 抽出）
 #include <FullHessian.h>    // getHessian（P4 抽出）
+#include <EventLayout.h>   // 阶段4.1：事件布局分组
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
 
@@ -547,7 +548,7 @@ public:
                                int n_amp, bool fast)
     {
         // P4：实现已搬到 ctpwa::hessianSegmentContrib（include/HessianContrib.h）
-        ctpwa::hessianSegmentContrib(d_all_amplitudes_.data(), events_, amp_offsets_,
+        ctpwa::hessianSegmentContrib(d_all_amplitudes_.data(), event_layout_.events, event_layout_.amp_offsets,
                                      data_weights_, bkg_weights_,
                                      float_amps_, n_amplitudes_, n_polar_,
                                      gpu, seg, d_v, d_hess, n_amp, fast);
@@ -739,7 +740,7 @@ public:
     {
         // P4：计算在 ctpwa::phspMatrixFromGram（include/PhspGram.h），这里只把状态显式化。
         ctpwa::PhspGramInputs in;
-        in.events = &events_;
+        in.events = &event_layout_.events;
         in.phsp_weights = &phsp_weights_;
         in.nSLvectors = &nSLvectors_;
         in.d_matrix = d_phsp_matrix_.data();
@@ -822,8 +823,8 @@ public:
     // ---------------------------------------------------------------------
     torch::Tensor getDataTensor() const
     {
-        return ampSegmentToTensor(d_all_amplitudes_[0], amp_offsets_[0][1],
-            (int64_t)events_[0][1] * n_polar_ * n_amplitudes_);
+        return ampSegmentToTensor(d_all_amplitudes_[0], event_layout_.amp_offsets[0][1],
+            (int64_t)event_layout_.events[0][1] * n_polar_ * n_amplitudes_);
     }
 
     int getNDevices() const { return static_cast<int>(d_all_amplitudes_.size()); }
@@ -840,7 +841,7 @@ public:
         TORCH_CHECK(gpu >= 0 && gpu < static_cast<int>(d_all_amplitudes_.size()),
             "getPhspTensor: gpu=", gpu, " 超出设备数 ", d_all_amplitudes_.size());
         return ampSegmentToTensor(d_all_amplitudes_[gpu], 0,
-            (int64_t)events_[gpu][0] * n_polar_ * n_amplitudes_, gpu);
+            (int64_t)event_layout_.events[gpu][0] * n_polar_ * n_amplitudes_, gpu);
     }
 
     // ---------------------------------------------------------------------
@@ -848,10 +849,10 @@ public:
     // ---------------------------------------------------------------------
     torch::Tensor getBkgTensor() const
     {
-        if (events_[0].size() <= 2 || events_[0][2] == 0)
+        if (event_layout_.events[0].size() <= 2 || event_layout_.events[0][2] == 0)
             return torch::empty({ 0 }, torch::TensorOptions().dtype(TORCH_COMPLEX).device(ctpwa_dev(0)));
-        return ampSegmentToTensor(d_all_amplitudes_[0], amp_offsets_[0][2],
-            (int64_t)events_[0][2] * n_polar_ * n_amplitudes_);
+        return ampSegmentToTensor(d_all_amplitudes_[0], event_layout_.amp_offsets[0][2],
+            (int64_t)event_layout_.events[0][2] * n_polar_ * n_amplitudes_);
     }
 
     // ---------------------------------------------------------------------
@@ -860,9 +861,9 @@ public:
     torch::Tensor getBkgWeightsTensor() const
     {
         // if (bkg_weights_ != nullptr && bkg_length > 0)
-        if (events_[0].size() > 2 && events_[0][2] > 0 && !bkg_weights_.empty() && bkg_weights_[0] != nullptr)
+        if (event_layout_.events[0].size() > 2 && event_layout_.events[0][2] > 0 && !bkg_weights_.empty() && bkg_weights_[0] != nullptr)
         {
-            torch::Tensor output = torch::from_blob(bkg_weights_[0], { events_[0][2] },
+            torch::Tensor output = torch::from_blob(bkg_weights_[0], { event_layout_.events[0][2] },
                 torch::TensorOptions().dtype(torch::kFloat).device(ctpwa_dev(0))).clone();
             return output;
         }
@@ -947,7 +948,7 @@ public:
     void rebuildPhspGram()
     {
         // P4：实现已搬到 ctpwa::rebuildPhspGram（include/PhspGram.h）
-        ctpwa::rebuildPhspGram(d_all_amplitudes_.data(), events_, phsp_weights_,
+        ctpwa::rebuildPhspGram(d_all_amplitudes_.data(), event_layout_.events, phsp_weights_,
                                float_amps_, n_amplitudes_, n_polar_, primary_dev_,
                                d_phsp_matrix_.data(),
                                [this]() { return phspGramBatchEvents(); });
@@ -961,7 +962,7 @@ public:
     // params:  当前后端设备上的统一参数 [Re(v), Im(v), θ]（与 getNLL 同布局）。
     //
     // 内部用局部 AmpCalc（不污染拟合用的 amp_calc_）：临时替换
-    // events_offsets_/amp_offsets_ → calculateAmplitudes → reComputeAmps(θ)
+    // event_layout_.events_offsets/event_layout_.amp_offsets → calculateAmplitudes → reComputeAmps(θ)
     // → computeTotalIntensity → 释放 + 恢复。返回 CPU float64 [N]。
     // 归一化任意（只保证相对值），供舍选/诊断使用。
     torch::Tensor getIntensity(torch::Tensor momenta, torch::Tensor params);
@@ -1185,6 +1186,9 @@ private:
     // 路径重建振幅用的是配置粒子对象，不读驻留振幅，必须显式带上 θ。
     torch::Tensor theta_cur_;
 
+    // 阶段 4.1：事件划分与每卡偏移分组
+    ctpwa::EventLayout event_layout_;
+
     // 振幅数据，设备端
     ctpwa::MultiGpuStorage<ctComplex> d_all_amplitudes_;
     ctpwa::DevBuffer<ctComplex> d_phsp_matrix_;
@@ -1205,11 +1209,7 @@ private:
     DeviceManager device_mgr_;
     ctpwa::MemoryLayout memory_layout_;
 
-    // 事件数量、振幅偏移等信息
-    int n_gpus_ = 0;
-    std::vector<std::vector<int>> events_;
-    std::vector<std::vector<int>> events_offsets_;
-    std::vector<std::vector<int>> amp_offsets_;
+    // （事件数量/振幅偏移已搬进 event_layout_，见上方声明）
 
     // 四动量数据，主机端
     std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_all_;
@@ -1313,20 +1313,20 @@ private:
         const double* theta_override = nullptr) const
     {
         int block_cursor = 0;   // 与 AmpCalc::blocks_ 顺序一致的 block 计数器（θ 覆盖用）
-        // n_gpus_used < 0 = 现有行为（全部 GPU）；getIntensity 在 N < n_gpus_ 时
+        // n_gpus_used < 0 = 现有行为（全部 GPU）；getIntensity 在 N < event_layout_.n_gpus 时
         // 只启用前 N 个 GPU，避免空分片让 computeSLAmps 解引用空 map。
         const int n_gpu_eff = (n_gpus_used > 0)
-            ? std::min(n_gpus_used, n_gpus_) : n_gpus_;
+            ? std::min(n_gpus_used, event_layout_.n_gpus) : event_layout_.n_gpus;
 
         // 多GPU支持：每卡一份带所有权的振幅缓冲，裸指针视图只供 kernel 使用
         ctpwa::MultiGpuStorage<ctComplex> d_all_amplitudes_vec;
         d_all_amplitudes_vec.resize(n_gpu_eff);
 
         // 计算每个GPU的总事件数
-        // std::vector<int> nEvents_per_gpu(n_gpus_, 0);
-        // for (int gpu = 0; gpu < n_gpus_; ++gpu) {
-        //     for (size_t file_type = 0; file_type < events_[gpu].size(); ++file_type) {
-        //         nEvents_per_gpu[gpu] += events_[gpu][file_type];
+        // std::vector<int> nEvents_per_gpu(event_layout_.n_gpus, 0);
+        // for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
+        //     for (size_t file_type = 0; file_type < event_layout_.events[gpu].size(); ++file_type) {
+        //         nEvents_per_gpu[gpu] += event_layout_.events[gpu][file_type];
         //     }
         // }
 
@@ -1334,12 +1334,12 @@ private:
         // amp_offsets 语义不变，消费端按 float2* reinterpret 读取）
         size_t amp_elem_bytes = float_amps_ ? sizeof(float2) : sizeof(ctComplex);
         for (int gpu = 0; gpu < n_gpu_eff; ++gpu) {
-            if (amp_offsets_[gpu].back() > 0) {
+            if (event_layout_.amp_offsets[gpu].back() > 0) {
                 d_all_amplitudes_vec.at(gpu).allocate_bytes(gpu,
-                    (size_t)amp_offsets_[gpu].back() * amp_elem_bytes);
+                    (size_t)event_layout_.amp_offsets[gpu].back() * amp_elem_bytes);
                 TORCH_CHECK(d_all_amplitudes_vec[gpu],
                     "振幅表分配失败 gpu=", gpu, " bytes=",
-                    (size_t)amp_offsets_[gpu].back() * amp_elem_bytes);
+                    (size_t)event_layout_.amp_offsets[gpu].back() * amp_elem_bytes);
             }
         }
         // ctpwa::ensure_device(0);
@@ -1581,7 +1581,7 @@ private:
                 // 调用多GPU版本的getAmps函数
                 for (const auto resonance : resonance_combinations)
                 {
-                    cas->getAmps(d_all_amplitudes_vec.data(), resonance, gls_index, n_amplitudes_, events_offsets_, amp_offsets_, float_amps_);
+                    cas->getAmps(d_all_amplitudes_vec.data(), resonance, gls_index, n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, float_amps_);
 
                     // 如果有 scan 配置且 amp_calc 非空，注册到 AmpCalc
                     if (amp_calc)

@@ -18,10 +18,10 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
 
         // 流式 phsp 分支会临时改写 offsets；异常时也要还原。
-        auto wr_ev0 = events_offsets_, wr_amp0 = amp_offsets_;
+        auto wr_ev0 = event_layout_.events_offsets, wr_amp0 = event_layout_.amp_offsets;
         auto wr_guard = makeScopeExit([this, wr_ev0, wr_amp0]() {
-            events_offsets_ = wr_ev0;
-            amp_offsets_ = wr_amp0;
+            event_layout_.events_offsets = wr_ev0;
+            event_layout_.amp_offsets = wr_amp0;
             ctpwa::ensure_device(primary_dev_);
         });
 
@@ -63,7 +63,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 theta_cur_ = theta.detach().clone();
                 amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
-                    n_amplitudes_, events_offsets_, amp_offsets_, n_polar_,
+                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
                     dev.index());
                 // θ 变了：常驻 B̄ 同步刷新（否则再算矩阵还是旧 θ 的）
                 if (!phsp_freed_) rebuildPhspGram();
@@ -88,14 +88,14 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         for (int i = 0; i < d_all_amplitudes_.size(); ++i) {
             ctpwa::ensure_device(i);
             double* d_final_result;
-            cudaMalloc(&d_final_result, events_[i][0] * sizeof(double));
+            cudaMalloc(&d_final_result, event_layout_.events[i][0] * sizeof(double));
             d_final_result_vec.push_back(d_final_result);
             double* d_partial_result;
-            cudaMalloc(&d_partial_result, events_[i][0] * npartials * sizeof(double));
+            cudaMalloc(&d_partial_result, event_layout_.events[i][0] * npartials * sizeof(double));
             // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
             // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
             cudaMemset(d_partial_result, 0,
-                events_[i][0] * npartials * sizeof(double));
+                event_layout_.events[i][0] * npartials * sizeof(double));
             d_partial_result_vec.push_back(d_partial_result);
         }
         ctpwa::ensure_device(target_dev);
@@ -114,11 +114,11 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         int N_bkg = 0;
         for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
             ctpwa::ensure_device(gpu);
-            int phsp_events = events_[gpu][0];
+            int phsp_events = event_layout_.events[gpu][0];
             N_phsp += static_cast<int>(phsp_events);
-            int data_events = events_[gpu][1];
+            int data_events = event_layout_.events[gpu][1];
             N_data += static_cast<int>(data_events);
-            int bkg_events = (events_[gpu].size() > 2) ? events_[gpu][2] : 0;
+            int bkg_events = (event_layout_.events[gpu].size() > 2) ? event_layout_.events[gpu][2] : 0;
             N_bkg += static_cast<int>(bkg_events);
         }
 
@@ -164,7 +164,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 // upcast(double 副本) + computeResults 内部整段临时, 大 phsp 下
                 // 峰值 = 2×PA×nEv×16B(可达 7GB+), A100-40GB 实测 OOM →
                 // 改按批（峰值 ~批内 2×PA×16B, 默认 100k 事件 ≈ 0.3GB）。
-                int ne = events_[gpu][0];
+                int ne = event_layout_.events[gpu][0];
                 if (ne > 0) {
                     // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
                     //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
@@ -222,7 +222,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
             } else {
                 // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
-                int ne = events_[gpu][0];
+                int ne = event_layout_.events[gpu][0];
                 if (ne > 0) {
                     const int PHSP_BATCH = 100000;
                     long long per_ev_bytes = (long long)n_polar_ * n_amplitudes_ * 8;
@@ -232,21 +232,21 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         if (cap < 2000) cap = 2000;
                         if (cap < batch_cap) batch_cap = (int)cap;
                     }
-                    auto saved_ev = events_offsets_, saved_amp = amp_offsets_;
+                    auto saved_ev = event_layout_.events_offsets, saved_amp = event_layout_.amp_offsets;
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                         int nch = std::min(batch_cap, ne - c0);
-                        std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(n_gpus_);
-                        for (int g = 0; g < n_gpus_; ++g) {
+                        std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(event_layout_.n_gpus);
+                        for (int g = 0; g < event_layout_.n_gpus; ++g) {
                             if (g == (int)gpu) {
                                 for (const auto& [k, v] : Vp4_all_[gpu])
                                     Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
-                                events_offsets_[g] = {0, nch};
-                                amp_offsets_[g] = {0, nch * n_polar_ * n_amplitudes_};
+                                event_layout_.events_offsets[g] = {0, nch};
+                                event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
                             } else {
                                 for (const auto& [k, v] : Vp4_all_[g])
                                     Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
-                                events_offsets_[g] = {0, 1};
-                                amp_offsets_[g] = {0, n_polar_ * n_amplitudes_};
+                                event_layout_.events_offsets[g] = {0, 1};
+                                event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
                             }
                         }
                         ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
@@ -280,8 +280,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         d_chunk.clear();
                         ctpwa::ensure_device(gpu);
                     }
-                    events_offsets_ = saved_ev;
-                    amp_offsets_ = saved_amp;
+                    event_layout_.events_offsets = saved_ev;
+                    event_layout_.amp_offsets = saved_amp;
                 }
             }
 
@@ -295,15 +295,15 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     sizeof(double), cudaMemcpyDeviceToHost);
             }
             h_phsp_integral += h_total_integral_gpu;
-            double* h_total_results_gpu = new double[events_[gpu][0]];
-            cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], events_[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            std::copy(h_total_results_gpu, h_total_results_gpu + events_[gpu][0], h_total_results + ev_cumulative);
+            double* h_total_results_gpu = new double[event_layout_.events[gpu][0]];
+            cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            std::copy(h_total_results_gpu, h_total_results_gpu + event_layout_.events[gpu][0], h_total_results + ev_cumulative);
             // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
             for (int p = 0; p < npartials; ++p)
                 cudaMemcpy(h_partial_results + (size_t)p * N_phsp + ev_cumulative,
-                    d_partial_result_vec[gpu] + (size_t)p * events_[gpu][0],
-                    events_[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            ev_cumulative += events_[gpu][0];
+                    d_partial_result_vec[gpu] + (size_t)p * event_layout_.events[gpu][0],
+                    event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            ev_cumulative += event_layout_.events[gpu][0];
             cudaFree(d_total_integral_gpu);
             cudaFree(d_nSLvectors);
             if (d_wave_mask_gpu) cudaFree(d_wave_mask_gpu);
@@ -319,18 +319,18 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         {
             h_bkg_integral = bkg_integral_;
             // // thrust::device_ptr<double> d_ptr(bkg_weights_);
-            // // std::cout << "Calculating background integral with " << events_[2] << " events..." << std::endl;
-            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + events_[2]);
+            // // std::cout << "Calculating background integral with " << event_layout_.events[2] << " events..." << std::endl;
+            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + event_layout_.events[2]);
             // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + bkg_length /
             // // n_polar_, 0.0, thrust::plus<double>());
             // for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
             //     ctpwa::ensure_device(gpu);
-            //     if (events_[gpu][2] > 0) {
+            //     if (event_layout_.events[gpu][2] > 0) {
             //         // double* d_bkg_weights_gpu;
-            //         // cudaMalloc(&d_bkg_weights_gpu, events_[gpu][2] * sizeof(double));
-            //         // cudaMemcpy(d_bkg_weights_gpu, bkg_weights_[gpu], events_[gpu][2] * sizeof(double), cudaMemcpyDeviceToDevice);
+            //         // cudaMalloc(&d_bkg_weights_gpu, event_layout_.events[gpu][2] * sizeof(double));
+            //         // cudaMemcpy(d_bkg_weights_gpu, bkg_weights_[gpu], event_layout_.events[gpu][2] * sizeof(double), cudaMemcpyDeviceToDevice);
             //         thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
-            //         h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + events_[gpu][2]);
+            //         h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + event_layout_.events[gpu][2]);
             //         // cudaFree(d_bkg_weights_gpu);
             //     }
             // }
@@ -396,7 +396,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             {
                 int off = 0;
                 for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                    int ne = events_[gpu][0];
+                    int ne = event_layout_.events[gpu][0];
                     for (int m = 0; m < n_mom; ++m) {
                         const auto& vec = Vp4_all_[gpu].at(mom_names[m]);
                         for (int e = 0; e < ne; ++e)
@@ -582,7 +582,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     temp.emplace_back(hist);
                 }
                 // 计算当前GPU的直方图
-                CalculateMassHist(device_momenta_list[i] + events_offsets_[i][1] * n_particles, particleToIndex, masshist, data_weights_for_gpu(i), temp, events_[i][1], n_particles);
+                CalculateMassHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, masshist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < masshist.size(); ++j)
                 {
@@ -618,7 +618,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     temp.emplace_back(hist);
                 }
                 // 计算当前GPU的直方图
-                CalculateAngleHist(device_momenta_list[i] + events_offsets_[i][1] * n_particles, particleToIndex, anglehist, data_weights_for_gpu(i), temp, events_[i][1], n_particles);
+                CalculateAngleHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, anglehist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < anglehist.size(); ++j)
                 {
@@ -658,7 +658,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     temp.emplace_back(hist);
                 }
                 // 计算当前GPU的直方图
-                CalculateDalitzHist(device_momenta_list[i] + events_offsets_[i][1] * n_particles, particleToIndex, dalitzhist, data_weights_for_gpu(i), temp, events_[i][1], n_particles);
+                CalculateDalitzHist(device_momenta_list[i] + event_layout_.events_offsets[i][1] * n_particles, particleToIndex, dalitzhist, data_weights_for_gpu(i), temp, event_layout_.events[i][1], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < dalitzhist.size(); ++j)
                 {
@@ -707,7 +707,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
                 // 计算当前GPU的直方图（phsp偏移量为0）
                 CalculateMassHist(device_momenta_list[i], particleToIndex, masshist,
-                    d_final_result_vec[i], temp, events_[i][0], n_particles);
+                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < masshist.size(); ++j)
                 {
@@ -751,7 +751,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
                 // 计算当前GPU的直方图
                 CalculateAngleHist(device_momenta_list[i], particleToIndex, anglehist,
-                    d_final_result_vec[i], temp, events_[i][0], n_particles);
+                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < anglehist.size(); ++j)
                 {
@@ -796,7 +796,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
                 // 计算当前GPU的直方图
                 CalculateDalitzHist(device_momenta_list[i], particleToIndex, dalitzhist,
-                    d_final_result_vec[i], temp, events_[i][0], n_particles);
+                    d_final_result_vec[i], temp, event_layout_.events[i][0], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < dalitzhist.size(); ++j)
                 {
@@ -834,7 +834,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             int bkg_weight_offset = 0;
             for (size_t i = 0; i < device_momenta_list.size(); ++i)
             {
-                if (events_[i][2] == 0) continue;  // 该GPU无bkg事件
+                if (event_layout_.events[i][2] == 0) continue;  // 该GPU无bkg事件
 
                 ctpwa::ensure_device(i);
                 // 为当前GPU创建临时直方图
@@ -846,9 +846,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         histConfig.range[0], histConfig.range[1]);
                     temp.emplace_back(hist);
                 }
-                CalculateMassHist(device_momenta_list[i] + events_offsets_[i][2] * n_particles,
+                CalculateMassHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
                     particleToIndex, masshist,
-                    bkg_weights_[i], temp, events_[i][2], n_particles);
+                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < masshist.size(); ++j)
                 {
@@ -858,7 +858,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 for (auto* hist : temp) delete hist;
 
                 // 更新权重偏移量
-                bkg_weight_offset += events_[i][2];
+                bkg_weight_offset += event_layout_.events[i][2];
             }
             for (size_t i = 0; i < masshist.size(); ++i)
             {
@@ -881,7 +881,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             bkg_weight_offset = 0;
             for (size_t i = 0; i < device_momenta_list.size(); ++i)
             {
-                if (events_[i][2] == 0) continue;
+                if (event_layout_.events[i][2] == 0) continue;
 
                 ctpwa::ensure_device(i);
                 // 为当前GPU创建临时直方图
@@ -894,9 +894,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     temp.emplace_back(hist);
                 }
                 // 计算当前GPU的直方图
-                CalculateAngleHist(device_momenta_list[i] + events_offsets_[i][2] * n_particles,
+                CalculateAngleHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
                     particleToIndex, anglehist,
-                    bkg_weights_[i], temp, events_[i][2], n_particles);
+                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < anglehist.size(); ++j)
                 {
@@ -905,7 +905,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 // 清理临时直方图
                 for (auto* hist : temp) delete hist;
 
-                bkg_weight_offset += events_[i][2];
+                bkg_weight_offset += event_layout_.events[i][2];
             }
             for (size_t i = 0; i < anglehist.size(); ++i)
             {
@@ -929,7 +929,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             bkg_weight_offset = 0;
             for (size_t i = 0; i < device_momenta_list.size(); ++i)
             {
-                if (events_[i][2] == 0) continue;
+                if (event_layout_.events[i][2] == 0) continue;
 
                 ctpwa::ensure_device(i);
                 // 为当前GPU创建临时直方图
@@ -944,9 +944,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
                 // 计算当前GPU的直方图
                 // double* bkg_weight_ptr = nullptr;//bkg_weights_[i] + bkg_weight_offset;
-                CalculateDalitzHist(device_momenta_list[i] + events_offsets_[i][2] * n_particles,
+                CalculateDalitzHist(device_momenta_list[i] + event_layout_.events_offsets[i][2] * n_particles,
                     particleToIndex, dalitzhist,
-                    bkg_weights_[i], temp, events_[i][2], n_particles);
+                    bkg_weights_[i], temp, event_layout_.events[i][2], n_particles);
                 // 累加到总直方图
                 for (size_t j = 0; j < dalitzhist.size(); ++j)
                 {
@@ -955,7 +955,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 // 清理临时直方图
                 for (auto* hist : temp) delete hist;
 
-                bkg_weight_offset += events_[i][2];
+                bkg_weight_offset += event_layout_.events[i][2];
             }
             for (size_t i = 0; i < dalitzhist.size(); ++i)
             {
@@ -986,7 +986,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 std::vector<std::vector<TH1F*>> temp_mass_hists(device_momenta_list.size());
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu)
                 {
-                    if (events_[gpu][0] == 0) continue;  // 该GPU无phsp事件
+                    if (event_layout_.events[gpu][0] == 0) continue;  // 该GPU无phsp事件
 
                     ctpwa::ensure_device(gpu);
                     // 为当前GPU创建临时直方图
@@ -999,10 +999,10 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         temp.emplace_back(hist);
                     }
                     // 计算当前GPU的部分波直方图
-                    // 权重指针：d_partial_result_vec[gpu][partial_idx * events_[gpu][0]]
-                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * events_[gpu][0];
+                    // 权重指针：d_partial_result_vec[gpu][partial_idx * event_layout_.events[gpu][0]]
+                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * event_layout_.events[gpu][0];
                     CalculateMassHist(device_momenta_list[gpu], particleToIndex, masshist,
-                        partial_weight_ptr, temp, events_[gpu][0], n_particles);
+                        partial_weight_ptr, temp, event_layout_.events[gpu][0], n_particles);
                     // 累加到总直方图
                     for (size_t j = 0; j < masshist.size(); ++j)
                     {
@@ -1039,7 +1039,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 std::vector<std::vector<TH1F*>> temp_angle_hists(device_momenta_list.size());
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu)
                 {
-                    if (events_[gpu][0] == 0) continue;
+                    if (event_layout_.events[gpu][0] == 0) continue;
 
                     ctpwa::ensure_device(gpu);
                     std::vector<TH1F*>& temp = temp_angle_hists[gpu];
@@ -1050,9 +1050,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             histConfig.range[0], histConfig.range[1]);
                         temp.emplace_back(hist);
                     }
-                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * events_[gpu][0];
+                    double* partial_weight_ptr = d_partial_result_vec[gpu] + partial_idx * event_layout_.events[gpu][0];
                     CalculateAngleHist(device_momenta_list[gpu], particleToIndex, anglehist,
-                        partial_weight_ptr, temp, events_[gpu][0], n_particles);
+                        partial_weight_ptr, temp, event_layout_.events[gpu][0], n_particles);
                     for (size_t j = 0; j < anglehist.size(); ++j)
                     {
                         anglehist_partial[j]->Add(temp[j]);
@@ -1131,7 +1131,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                 }
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                    if (events_[gpu][1] == 0) continue;
+                    if (event_layout_.events[gpu][1] == 0) continue;
                     ctpwa::ensure_device(gpu);
                     std::vector<TH1F*> t1(obshists.size(), nullptr);
                     std::vector<TH2F*> t2(obshists.size(), nullptr);
@@ -1146,9 +1146,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                 cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                     }
                     CalculateObsHist(
-                        device_momenta_list[gpu] + events_offsets_[gpu][1] * n_particles,
+                        device_momenta_list[gpu] + event_layout_.events_offsets[gpu][1] * n_particles,
                         particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
-                        events_[gpu][1], n_particles, motherIdx);
+                        event_layout_.events[gpu][1], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
                         if (obs1d_data[j]) obs1d_data[j]->Add(t1[j]);
                         if (obs2d_data[j]) obs2d_data[j]->Add(t2[j]);
@@ -1184,7 +1184,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                 cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                     }
                     for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                        if (events_[gpu][2] == 0) continue;
+                        if (event_layout_.events[gpu][2] == 0) continue;
                         ctpwa::ensure_device(gpu);
                         std::vector<TH1F*> t1(obshists.size(), nullptr);
                         std::vector<TH2F*> t2(obshists.size(), nullptr);
@@ -1199,9 +1199,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                     cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                         }
                         CalculateObsHist(
-                            device_momenta_list[gpu] + events_offsets_[gpu][2] * n_particles,
+                            device_momenta_list[gpu] + event_layout_.events_offsets[gpu][2] * n_particles,
                             particleToIndex, obshists, bkg_weights_[gpu], t1, t2,
-                            events_[gpu][2], n_particles, motherIdx);
+                            event_layout_.events[gpu][2], n_particles, motherIdx);
                         for (size_t j = 0; j < obshists.size(); ++j) {
                             if (obs1d_bkg[j]) obs1d_bkg[j]->Add(t1[j]);
                             if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
@@ -1237,7 +1237,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                             cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                 }
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                    if (events_[gpu][0] == 0) continue;
+                    if (event_layout_.events[gpu][0] == 0) continue;
                     ctpwa::ensure_device(gpu);
                     std::vector<TH1F*> t1(obshists.size(), nullptr);
                     std::vector<TH2F*> t2(obshists.size(), nullptr);
@@ -1253,7 +1253,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                     }
                     CalculateObsHist(device_momenta_list[gpu], particleToIndex,
                         obshists, d_final_result_vec[gpu], t1, t2,
-                        events_[gpu][0], n_particles, motherIdx);
+                        event_layout_.events[gpu][0], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
                         if (obs1d_fit[j]) obs1d_fit[j]->Add(t1[j]);
                         if (obs2d_fit[j]) obs2d_fit[j]->Add(t2[j]);
@@ -1294,7 +1294,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                 cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
                     }
                     for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                        if (events_[gpu][0] == 0) continue;
+                        if (event_layout_.events[gpu][0] == 0) continue;
                         ctpwa::ensure_device(gpu);
                         for (int p = 0; p < npartials; ++p) {
                             std::vector<PlotConfig> one = {cfg};
@@ -1309,10 +1309,10 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                                 t1[0] = new TH1F(tn.c_str(), "",
                                     cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
                             double* partial_weight_ptr =
-                                d_partial_result_vec[gpu] + (size_t)p * events_[gpu][0];
+                                d_partial_result_vec[gpu] + (size_t)p * event_layout_.events[gpu][0];
                             CalculateObsHist(device_momenta_list[gpu], particleToIndex,
                                 one, partial_weight_ptr, t1, t2,
-                                events_[gpu][0], n_particles, motherIdx);
+                                event_layout_.events[gpu][0], n_particles, motherIdx);
                             if (is2) obs2d_part[p]->Add(t2[0]);
                             else obs1d_part[p]->Add(t1[0]);
                             if (!t1.empty() && t1[0]) delete t1[0];
@@ -1551,10 +1551,10 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
         TORCH_CHECK(!pairs.empty(), "pairs 不能为空");
         ctpwa::ensure_device(primary_dev_);
-        auto wi_ev0 = events_offsets_, wi_amp0 = amp_offsets_;
+        auto wi_ev0 = event_layout_.events_offsets, wi_amp0 = event_layout_.amp_offsets;
         auto wi_guard = makeScopeExit([this, wi_ev0, wi_amp0]() {
-            events_offsets_ = wi_ev0;
-            amp_offsets_ = wi_amp0;
+            event_layout_.events_offsets = wi_ev0;
+            event_layout_.amp_offsets = wi_amp0;
             ctpwa::ensure_device(primary_dev_);
         });
         int npartials = (int)nSLvectors_.size();
@@ -1592,7 +1592,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 theta_cur_ = theta.detach().clone();
                 amp_calc_.reComputeAmps(d_all_amplitudes_.data(),
                     reinterpret_cast<const double*>(theta.data_ptr()),
-                    n_amplitudes_, events_offsets_, amp_offsets_, n_polar_,
+                    n_amplitudes_, event_layout_.events_offsets, event_layout_.amp_offsets, n_polar_,
                     dev.index());
             }
         } else {
@@ -1606,7 +1606,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
 
         int N_phsp = 0;
         for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu)
-            N_phsp += events_[gpu][0];
+            N_phsp += event_layout_.events[gpu][0];
         TORCH_CHECK(N_phsp > 0, "没有 phsp 事件");
 
         double* h_total = new double[N_phsp];
@@ -1620,7 +1620,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
 
         int ev_cum = 0;
         for (size_t gpu = 0; gpu < d_all_amplitudes_.size(); ++gpu) {
-            int ne = events_[gpu][0];
+            int ne = event_layout_.events[gpu][0];
             if (ne == 0) continue;
             ctpwa::ensure_device(gpu);
             // 每 GPU 自己的归约/索引缓冲：跨设备指针传给 computeResults 会非法访问。
@@ -1672,21 +1672,21 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                     if (cap < 2000) cap = 2000;
                     if (cap < batch_cap) batch_cap = (int)cap;
                 }
-                auto saved_ev = events_offsets_, saved_amp = amp_offsets_;
+                auto saved_ev = event_layout_.events_offsets, saved_amp = event_layout_.amp_offsets;
                 for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                     int nch = std::min(batch_cap, ne - c0);
-                    std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(n_gpus_);
-                    for (int g = 0; g < n_gpus_; ++g) {
+                    std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(event_layout_.n_gpus);
+                    for (int g = 0; g < event_layout_.n_gpus; ++g) {
                         if (g == (int)gpu) {
                             for (const auto& [k, v] : Vp4_all_[gpu])
                                 Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
-                            events_offsets_[g] = {0, nch};
-                            amp_offsets_[g] = {0, nch * n_polar_ * n_amplitudes_};
+                            event_layout_.events_offsets[g] = {0, nch};
+                            event_layout_.amp_offsets[g] = {0, nch * n_polar_ * n_amplitudes_};
                         } else {
                             for (const auto& [k, v] : Vp4_all_[g])
                                 Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
-                            events_offsets_[g] = {0, 1};
-                            amp_offsets_[g] = {0, n_polar_ * n_amplitudes_};
+                            event_layout_.events_offsets[g] = {0, 1};
+                            event_layout_.amp_offsets[g] = {0, n_polar_ * n_amplitudes_};
                         }
                     }
                     ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
@@ -1721,12 +1721,12 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                         cudaMemcpy(h_interf + (size_t)q * N_phsp + ev_cum + c0,
                             d_cintf + (size_t)q * nch, nch * sizeof(double),
                             cudaMemcpyDeviceToHost);
-                    for (int g = 0; g < n_gpus_; ++g)
+                    for (int g = 0; g < event_layout_.n_gpus; ++g)
                         if (d_chunk[g]) { ctpwa::ensure_device(g); cudaFree(d_chunk[g]); }
                     ctpwa::ensure_device(gpu);
                 }
-                events_offsets_ = saved_ev;
-                amp_offsets_ = saved_amp;
+                event_layout_.events_offsets = saved_ev;
+                event_layout_.amp_offsets = saved_amp;
             }
 
             if (!phsp_freed_) {
@@ -1784,7 +1784,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         {
             int off = 0;
             for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                int ne = events_[gpu][0];
+                int ne = event_layout_.events[gpu][0];
                 for (int m = 0; m < n_mom; ++m) {
                     const auto& vec = Vp4_all_[gpu].at(mom_names[m]);
                     for (int e = 0; e < ne; ++e)

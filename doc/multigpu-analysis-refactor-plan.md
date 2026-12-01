@@ -603,7 +603,7 @@ nA=8 同 K 0.66 ms）。
 初版只写了"清理静态工作区、上转窗口、按 analysis 隔离"这类描述。按实施到现在的结论，
 **阶段 4 的目标不是把某个计数器清零，而是让 `analysis` 只做编排**。四条可验收的子步骤：
 
-**4.1 成员分组（可测：`Analysis.h` 行数 / 成员类型）**
+**4.1 成员分组（可测：成员数 42 → 39，进行中）**
 
 现在 `analysis` 有 42 个成员（22 标量 + 15 `std::vector` + 2 `DevBuffer` + 2 `unique_ptr`
 + 1 tensor），236 个方法声明。按 §5.1 分成：
@@ -616,6 +616,12 @@ struct FitState      { theta_cur_, fit_mode_, initialized_, ... };
 
 验收：构造/释放顺序不变（`test_ownership` + `test_workspace_isolation` 全过），
 A/B 与 bench 均不变。
+
+**进度**：`EventLayout` 已完成（`events_`/`events_offsets_`/`amp_offsets_`/`n_gpus_`
+四个成员 → 一个 `event_layout_`，42 → 39）；顺带把 writeResult/Initialize 里手写的
+`saved_ev/saved_amp` 换成 `EventLayout::save()/restore()`。下一步 `AmplitudeStore`
+（`d_all_amplitudes_` / `n_amplitudes_` / `n_polar_` / `d_phsp_matrix*_` / `nSLvectors_`
+/ `float_amps_` 等），最后 `FitState`。
 
 **4.2 裸分配棘轮（可测：脚本退出码）— ✅ 已完成**
 
