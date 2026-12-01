@@ -4,6 +4,13 @@
 > 日期：2026-11-27
 > 适用范围：`refactor/modular` 后续开发
 > 核心目标：**多卡资源归属明确、显存峰值可复核、`analysis` 只做编排，不再成为连锁 bug 的来源。**
+>
+> **v0.2（2026-12）修订要点**：
+> 1. §5.3 的"`analysis` 内不出现 `cudaMalloc`"改成**分层规则 + 棘轮**——基础分配函数不需要重新设计，
+>    要治的是"业务代码直接管内存"（详见 §5.3 的事故表）。
+> 2. 阶段 4 从描述性目标改成四条可验收子步骤（4.1–4.4）。
+> 3. 阶段 3b 的原假设（phsp 振幅算了两遍）**被实测推翻**，改为换掉病态 cuBLAS 调用。
+> 4. 新增 "§11 经验教训 → 设计规则"，把本轮的实测教训固化成判据。
 
 ## 1. 为什么只做这两条主线
 
@@ -310,14 +317,33 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename, ..
 | ROOT 文件操作 | `RootResultWriter` |
 | 参数名、slot、约束 | `Parameters` |
 
-建议硬约束：
+**硬约束（v0.2 修订）**
 
-1. `analysis` 内不直接出现 `cudaMalloc/cudaFree`；
-2. 多卡循环只出现在 storage/backend/workspace；
-3. 输出函数不改变 NLL 所需的 theta、offset 或设备状态；
-4. 不允许无归属的静态设备缓冲；
-5. `analysis` 不读取 SL 表的内部字节布局；
-6. ROOT 不出现在拟合计算路径。
+初版写的是"`analysis` 内不直接出现 `cudaMalloc/cudaFree`"。实施到阶段 3 后要修正这条：
+**`cudaMalloc/cudaFree` 是正确的基础原语，不需要重新设计**；有问题的是"业务代码直接管内存"。
+那条计数只是**代理指标**，照它做全量清扫收益很低。改成分层规则 + 棘轮：
+
+| # | 约束 | 判据（可自动检查） | 现状 |
+|---|---|---|---|
+| 1 | `cudaMalloc/cudaFree` 只允许出现在**所有权原语**（`DevBuffer`、各 workspace）与 `device/` 后端层 | 棘轮脚本：`src/`+`include/` 里裸分配计数**只许降**（同 `scripts/check_device_calls.sh` 的做法） | 约 60 处待收敛，**不做全量清扫**，新代码不许新增 |
+| 2 | 设备缓冲必须能回答"在哪张卡、多大、谁释放" | 类型即答案：`DevBuffer`/workspace 成员 | 阶段 3 已覆盖 NLL/Hessian/输出三条路径 |
+| 3 | 输出函数不改变 NLL 依赖的 theta/offset/设备状态 | `tests/test_write_leaves_state.py`（已通过） | ✅ 已满足 |
+| 4 | 不允许无归属的静态设备缓冲 | `grep 'static .*DevBuffer'`；NLL 单例已改按对象 | ✅ 已满足 |
+| 5 | `analysis` 不读 SL 表内部字节布局 | `grep d_slamp\|slamp_tab\|slCombs src/app include/app` = 0 | ✅ 已满足 |
+| 6 | ROOT 不出现在拟合计算路径 | 拟合路径（NLL/Hessian）不 include ROOT | ✅ 已满足（ROOT 只在 `output/`） |
+| 7 | 多卡循环只出现在 storage/backend/workspace | 未实现 | 🟡 仍散在 `app/`、`output/` |
+
+**为什么第 1 条改成棘轮而不是清零**——三类真实事故都不是"分配函数"本身的问题：
+
+| 症状 | 根因 | 实测后果 |
+|---|---|---|
+| 每轮 forward 重新 `cudaMalloc` | **大小账本与指针分开存**（`w_buf_sizes` / `alloc_sz` 与实际缓冲不同步） | GPU NLL 4.03 → **1.7 ms**（改成读 `DevBuffer::size()` 后） |
+| `deep_4pi0` 构造失败 | `DevBuffer(0)` 返回空指针，而旧代码依赖 `cudaMalloc(0)` 返回非空 | 整个配置构造不出来，且当时没有任何测试覆盖它 |
+| 三份手写回滚 | 多错误路径 + 手工 `cudaFree` | 漏释放风险；换成 workspace 后代码少 ~30 行 |
+
+所以规则落在"**谁拥有**"，不是"**别用哪个函数**"。真正要优先处理的是这三类：
+① 每轮/每次调用重新分配；② 多错误路径；③ 尺寸计算重复。一次性初始化、末尾单点释放的
+（如 `d_momenta_i`）属低价值，**碰到再改**。
 
 ## 6. ToyMC：从 `analysis` 中独立
 
@@ -474,6 +500,9 @@ struct FitResult {
 
 ## 9. 分阶段实施顺序
 
+> **状态总览（2026-12）**：阶段 0/1/2/3/3b 已完成；阶段 4 重新定义为下面 4.1–4.4；
+> 阶段 5（`FitResult`）与 4.4 高度重叠，建议合并做；阶段 6（ToyMC）未动。
+
 ### 阶段 0：建立基线
 
 - 保存当前 CPU/CUDA/多卡数值回归；
@@ -481,6 +510,9 @@ struct FitResult {
 - 记录典型模型的显存阶段账本。
 
 验收：后续每次迁移都能比较 NLL、梯度、Hessian 和输出矩阵。
+
+**状态：已完成。** 工具：`scripts/ab_fingerprint.py`（三档判据）、`scripts/bench_fitloop.py`
+（median + load1 警告 + `--compare` 1.25× 阈值）、`doc/parity/` 下的基线指纹。
 
 ### 阶段 1：`DeviceBuffer` 与释放责任
 
@@ -490,6 +522,9 @@ struct FitResult {
 
 验收：无 double free、跨卡释放、释放后使用；当前设备不变。
 
+**状态：已完成**（多数由用户在 `b58281f`…`1e14511` 落地，本轮补齐 Hessian/NLL/输出）。
+`include/device/DevBuffer.h` + `tests/cpu_backend/test_dev_buffer.cpp`。
+
 ### 阶段 2：`MemoryLayout` 与 `MultiGpuStorage`
 
 - 统一 A/SL/事件 offset 和预检；
@@ -497,6 +532,9 @@ struct FitResult {
 - 预检与实际分配逐项对照。
 
 验收：多链、多共振态、多卡配置不再因重复估算被误拒。
+
+**状态：已完成**（用户提交 `652ec51`）：`include/device/MemoryLayout.h`、
+`include/device/MultiGpuStorage.h`。
 
 ### 阶段 3：`FitWorkspace`
 
@@ -560,13 +598,41 @@ nA=8 同 K 0.66 ms）。
 | CPU + GPU A/B | 均一致 |
 | CTPWA_PROF 分段 | `rebuildPhspGram` 28.4 → **3.0 ms**；copy/scale 归零 |
 
-### 阶段 4：`analysis` 薄编排化
+### 阶段 4：`analysis` 薄编排化（重新定义）
 
-- 将方法改成参数检查 + 委派；
-- 引入显式 `FitState` 和振幅版本；
-- 隐藏 theta/offset 副作用移出公开方法。
+初版只写了"清理静态工作区、上转窗口、按 analysis 隔离"这类描述。按实施到现在的结论，
+**阶段 4 的目标不是把某个计数器清零，而是让 `analysis` 只做编排**。四条可验收的子步骤：
 
-验收：公开 API 不变，改变输出或调用顺序不改变 NLL/Hessian 结果。
+**4.1 成员分组（可测：`Analysis.h` 行数 / 成员类型）**
+
+现在 `analysis` 有 42 个成员（22 标量 + 15 `std::vector` + 2 `DevBuffer` + 2 `unique_ptr`
++ 1 tensor），236 个方法声明。按 §5.1 分成：
+
+```cpp
+struct EventLayout   { events_, events_offsets_, amp_offsets_, n_gpus_ };
+struct AmplitudeStore{ d_all_amplitudes_, nSLvectors_, n_amplitudes_, n_polar_, d_phsp_matrix_ };
+struct FitState      { theta_cur_, fit_mode_, initialized_, ... };
+```
+
+验收：构造/释放顺序不变（`test_ownership` + `test_workspace_isolation` 全过），
+A/B 与 bench 均不变。
+
+**4.2 裸分配棘轮（可测：脚本退出码）**
+
+新增 `scripts/check_alloc_calls.sh`：统计 `src/`+`include/` 里的 `cudaMalloc/cudaFree`
+（排除 `DevBuffer`/workspace/`device/` 后端与注释），预算 = 当前值，**只许降**。
+这是把 §5.3 第 1 条从"理想"变成"不会退化的现状"。
+
+**4.3 多卡循环下沉（§5.3 第 7 条，风险最高，放最后）**
+
+`app/Initialize.cu`、`output/ResultWriter.cu` 里的 per-GPU 循环收进 storage 层。
+**单卡无法验证多卡语义**（同 P0-B 的处境），实施时只做"不改变语义的搬移 + 单卡验证"。
+
+**4.4 `writeResult` 拆成编排 + 写入器（= 阶段 5 的前半）**
+
+`src/output/ResultWriter.cu` 现在 1850 行、`writeResult` 单函数 1500 行。拆成
+`buildFitResult(...) -> FitResult` + `RootResultWriter::write(const FitResult&)`
+之后，`output/` 里就不再出现 `analysis`（§7.3 的硬判据）。**建议与阶段 5 合并做一次。**
 
 ### 阶段 5：`FitResult` 与 `RootResultWriter`
 
@@ -669,3 +735,41 @@ nA=8 同 K 0.66 ms）。
 最终目标不是文件数量或类数量，而是：
 
 > **设备状态可证明、显存峰值可复核、资源释放可预测、修改一个功能不再连锁破坏其他模块。**
+
+---
+
+## 11. 经验教训 → 设计规则
+
+这一节记录本轮实施中**被实测推翻的判断**和**由此产生的规则**，避免后人重犯。
+
+### 11.1 性能类
+
+| 教训 | 证据 | 规则 |
+|---|---|---|
+| "大小变量与指针分离"是 bug 温床 | `w_buf_sizes`/`alloc_sz` 与实际缓冲不同步 → 每轮 forward 重新 `cudaMalloc` → GPU NLL 4.03 → 1.7 ms | 复用判据一律读 `DevBuffer::size()` |
+| 基础库在小形状上可能病态 | cuBLAS `cgemm` nA=1/K=30000 = 24.5 ms，而同数据量 K=300000 只要 0.035 ms | 关键路径上对小形状要单独量；必要时上自建内核 |
+| 分段计时必须先确认标签 | `CTPWA_PROF` 的 `H.reAmp` 实际测的是 `rebuildPhspGram`，误导了一整轮 | 加计时时必须同时校准名字与区间，并让"准备类"开销单独可见 |
+| 单机 CPU bench 会被负载污染 | 同一构建连跑 5 次 hess 16.8–18.9 ms；与 pytest 并行时 1.25→1.74 ms | bench 记录 `load1`，差值 >2 时拒绝比较；GPU 数字为准 |
+| 优化前先证伪前提 | 2b 假设"算了两遍"，实测根本没有 | 任何"省掉重复"的优化，先用分段计时证明那部分是重复的 |
+
+### 11.2 正确性类
+
+| 教训 | 证据 | 规则 |
+|---|---|---|
+| 分配器的边界语义会被依赖 | `cudaMalloc(0)` 返回非空，`DevBuffer(0)` 返回空 → `deep_4pi0` 构造失败，且无测试覆盖 | 所有权类型必须保持底层原语的边界语义，并为它写回归 |
+| 加裸参数要改 backward | autograd `Function::forward` 多一个参数后，"expected 16, got 15" → 19 个数值用例红 | 改 autograd 签名时同步改 `backward` 的返回个数 |
+| 变量遮蔽编译器不报 | `double* d_g_v = ws.gradVec(...)` 遮蔽外层同名变量 → `hess_mult` 的 FD 判据挂 | 换缓冲所有权时用**赋值**不用声明；靠 FT 测试兜底 |
+| 测试自己也会错 | `test_reparam` 桩没跟上 `example/fit.py` 的新 import；`test_dev_buffer` 用了已删除的字段 | 重构删字段时必须全仓 grep 测试引用 |
+
+### 11.3 判据类（A/B 比较器演进）
+
+三代判据，每次都是被具体数据打回来才改的：
+
+| 版本 | 判据 | 被什么击穿 |
+|---|---|---|
+| v1 | 整条向量 `max\|Δ\|/‖v‖∞` | `interp` 有个 ≈0 的梯度分量，绝对差 9e-13 算成 7.9e-8 |
+| v2 | 逐元素 `atol + rtol·max(\|a\|,\|b\|)`，atol=1e-12 | `grad[0]`（固定参考振幅方向，解析为 0）逐次抖动 ~1e-12 |
+| **v3** | `max(1e-8·‖v‖∞, 1e-10) + 1e-7·max(\|a\|,\|b\|)` | —— |
+
+**规则**：A/B 报不一致时，先判断"这个量物理上应该是多少"，再决定是代码问题还是判据问题。
+`interp` 的 Hessian 整个矩阵是 1e-12 量级的噪声——对它用相对判据没有意义。
