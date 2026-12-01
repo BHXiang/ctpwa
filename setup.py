@@ -152,6 +152,7 @@ SOURCES_CORE = [
     "src/amplitude/Amplitude.cu",
     "src/fit/ComputeHessian.cu",
     "src/amplitude/AmpGen.cu",
+    "src/fit/EventCounts.cu",
     "src/fit/ComputeNLL.cu",
     "src/fit/ComputeResults.cu",
     "src/fit/ComputeBF.cu",

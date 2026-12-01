@@ -645,10 +645,23 @@ A/B 与 bench 均不变。
 当前基线：**350 处**（全量 356，允许清单内 6）。已接进 CI 的 `gate-cpu` 与
 `scripts/verify_all.sh`，新代码再加裸分配就红。
 
-**4.3 多卡循环下沉（§5.3 第 7 条，风险最高，放最后）**
+**4.3 多卡循环下沉（§5.3 第 7 条）— 进行中**
 
-`app/Initialize.cu`、`output/ResultWriter.cu` 里的 per-GPU 循环收进 storage 层。
-**单卡无法验证多卡语义**（同 P0-B 的处境），实施时只做"不改变语义的搬移 + 单卡验证"。
+把 `app/` 里的 per-GPU 循环收进下层模块。**只做不改变语义的搬移**，且——
+
+> ⚠ **仅单卡验证**：本机只有 1 张 RTX 5060，多卡语义（每卡缓冲、P2P 归并、
+> 循环结束后的 current device）无法在这里验证，与 P0-B 是同一个限制。
+> 已搬的部分靠"逐位不变的 A/B + 单卡门禁"保证没动语义，但**多卡正确性未经证实**。
+
+已完成的第一步：`include/fit/EventCounts.h` + `src/fit/EventCounts.cu`
+
+| 函数 | 原来在哪 |
+|---|---|
+| `countEvents(events) -> {phsp, data, bkg, n_gpus}` | `AnalysisWrite.cu` 里一段 per-GPU 累加 |
+| `totalPhspWeight(events, phsp_weights)`（跨卡 Σw） | `Initialize.cu` 里一段 per-GPU reduce（含 `ensure_device` 切换） |
+
+两者纯 host（`totalPhspWeight` 只在有 per-GPU 权重时切设备做 thrust reduce），
+并有 `tests/cpu_backend/test_event_counts.cpp` 覆盖单卡/多卡求和、缺字段、空布局。
 
 **4.4 `writeResult` 拆成编排 + 写入器（= 阶段 5 的前半）— ✅ 已完成**
 
