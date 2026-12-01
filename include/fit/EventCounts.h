@@ -34,4 +34,9 @@ double totalWeightSum(const std::vector<std::vector<int>>& events,
 // 各卡都没有权重数组时的占位（全 nullptr）+ 对应的 Σw（= 事件数之和）。
 std::vector<double*> absentWeights(std::size_t n_gpus);
 
+// 每卡"常驻事件数"：phsp 流式模式下 phsp 不驻留，只统计 data/bkg。
+// 显存预检与临时 buffer 上界都用它（原来写在 Initialize 里）。
+std::vector<int> residentEventsPerGpu(const std::vector<std::vector<int>>& events,
+                                      bool phsp_streamed);
+
 }  // namespace ctpwa

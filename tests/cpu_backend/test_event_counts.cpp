@@ -47,6 +47,15 @@ int main()
         check(ctpwa::totalWeightSum(ev, no_w, 2) == 12.0,  "Σw(bkg) 无权重 = 12");
         check(no_w.size() == 2 && no_w[0] == nullptr, "absentWeights 全空");
     }
+    // residentEventsPerGpu：流式模式下 phsp 不计入常驻
+    {
+        const std::vector<std::vector<int>> ev = {{100, 20, 5}, {50, 10, 7}};
+        auto r_all = ctpwa::residentEventsPerGpu(ev, false);
+        auto r_str = ctpwa::residentEventsPerGpu(ev, true);
+        check(r_all[0] == 125 && r_all[1] == 67, "常驻(全驻留) = 三类之和");
+        check(r_str[0] == 25 && r_str[1] == 17, "常驻(流式) = data+bkg");
+    }
+
     // 空输入
     {
         check(ctpwa::countEvents({}).phsp == 0, "空布局 → 0");

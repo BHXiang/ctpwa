@@ -661,9 +661,15 @@ A/B 与 bench 均不变。
 | `totalPhspWeight(events, phsp_weights)`（跨卡 Σw） | `Initialize.cu` 里一段 per-GPU reduce（含 `ensure_device` 切换） |
 | `totalWeightSum(events, weights, slot)` | `Initialize.cu` 里 data/bkg 权重的两段 per-GPU reduce |
 | `absentWeights(n_gpus)` | 三处"逐卡 push nullptr"的循环 |
+| `residentEventsPerGpu(events, phsp_streamed)` | `Initialize.cu` 里算每卡常驻事件数的循环（显存预检用） |
 
-两者纯 host（`totalPhspWeight` 只在有 per-GPU 权重时切设备做 thrust reduce），
-并有 `tests/cpu_backend/test_event_counts.cpp` 覆盖单卡/多卡求和、缺字段、空布局。
+纯 host（`totalWeightSum`/`totalPhspWeight` 只在有 per-GPU 权重时切设备做 thrust reduce），
+有 `tests/cpu_backend/test_event_counts.cpp` 覆盖单卡/多卡求和、缺字段、空布局、
+权重的 slot 区分、以及流式/全驻留两种常驻事件数。
+
+`Initialize.cu` 里 `for (gpu ...)` 从 **7 → 2**。剩下的两处都是真正的设备计算
+（流式 phsp Gram 分块构建、驻留 phsp Gram 构建），不是"循环味道"的问题，
+要搬得先有 `PhspGramBuilder` 之类的模块，属于后续独立一步。
 
 **4.4 `writeResult` 拆成编排 + 写入器（= 阶段 5 的前半）— ✅ 已完成**
 

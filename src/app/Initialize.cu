@@ -197,10 +197,9 @@ void analysis::initialize(std::string config_file)
             // 常驻振幅表按该 GPU 的 phsp+data+bkg 总事件数分配，不能用单个
             // 样本的最大值估；其他临时 buffer 用它作上界是可接受的保守估计。
             // phsp 流式模式下 phsp 不驻留，只统计 data/bkg。
-            std::vector<int> resident_events(event_layout_.n_gpus, 0);
-            for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu)
-                for (size_t j = (phsp_streamed ? 1 : 0); j < event_layout_.events[gpu].size(); ++j)
-                    resident_events[gpu] += event_layout_.events[gpu][j];
+            // 阶段 4.3：每卡常驻事件数下沉到 EventCounts（纯 host）
+            std::vector<int> resident_events =
+                ctpwa::residentEventsPerGpu(event_layout_.events, phsp_streamed);
             bool has_bkg = (init_events.size() > 2 && init_events[2] > 0);
             // SL 表按独立的 chain×JP 级联组合分配，同一 JP 下的全部共振态组合
             // 共享一张表。无 trans/var_equal 时，固定 JP 的表在 A 物化后立即释放；
