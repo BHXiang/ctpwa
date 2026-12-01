@@ -23,30 +23,53 @@
 #include <complex>
 #include <vector>
 
-// phsp Gram 的逐元素内核：out[i][j] = Σ_{e,p} A[e][p][i] · conj(A[e][p][j])
-//
-// 为什么不用 cuBLAS：实测这台卡上 nA=1、K=30000 的 cgemm 要走 24.5 ms
-// （同样的数据量 K=300000 反而 0.035 ms——是 cuBLAS 的启发式选到了病态 kernel）。
-// 这个形状（nA 很小、K 很大）用自家内核反而快，且累加顺序固定、结果可复现。
-CTPWA_KERNEL void phspGramSmallKernel(const ctComplex* __restrict__ A,
-                                      int n_rows, int nA,
-                                      ctComplex* __restrict__ out)
+// phsp Gram 的逐元素计算，两段式（双后端都能跑，且结果可复现）：
+//   1) phspGramPartKernel: 每个 (工作项 = pair×chunk) 先算一段部分和；
+//   2) phspGramSumKernel : 单工作项按固定顺序把部分和加起来。
+// 为什么不用 CTPWA_TID 一线程算全部：nA=1 时只有 1 个工作项，30k 次乘加跑在
+// 单线程上要 4.8 ms；两段式把行按 256 路切开，快一个量级。
+// 为什么不用 blockIdx/shared mem：CPU 垫片没有 block 概念，只有扁平 tid。
+constexpr int kPhspGramThreads = 256;
+
+CTPWA_KERNEL void phspGramPartKernel(const ctComplex* __restrict__ A,
+                                     int n_rows, int nA, int nThreads,
+                                     double* __restrict__ part_r,
+                                     double* __restrict__ part_i)
 {
-    const int idx = CTPWA_TID();   // 双后端统一取工作项下标（CPU 无 blockIdx）
+    // 工作项 = pair × nThreads + lane
+    const int item = CTPWA_TID();
     const int nPair = nA * nA;
-    if (idx >= nPair) return;
-    const int i = idx / nA;
-    const int j = idx % nA;
+    if (item >= nPair * nThreads) return;
+    const int pair = item / nThreads;
+    const int lane = item - pair * nThreads;
+    const int i = pair / nA;
+    const int j = pair % nA;
     double sr = 0.0, si = 0.0;
-    for (int r = 0; r < n_rows; ++r) {
+    for (int r = lane; r < n_rows; r += nThreads) {
         const ctComplex a = A[(size_t)r * nA + i];
         const ctComplex b = A[(size_t)r * nA + j];
-        // a * conj(b)
         sr += (double)a.x * (double)b.x + (double)a.y * (double)b.y;
         si += (double)a.y * (double)b.x - (double)a.x * (double)b.y;
     }
-    out[idx] = ctMake(sr, si);
+    part_r[item] = sr;
+    part_i[item] = si;
 }
+
+CTPWA_KERNEL void phspGramSumKernel(int nThreads, double* __restrict__ part_r,
+                                    double* __restrict__ part_i, int nA,
+                                    ctComplex* __restrict__ out)
+{
+    const int pair = CTPWA_TID();
+    const int nPair = nA * nA;
+    if (pair >= nPair) return;
+    double sr = 0.0, si = 0.0;
+    for (int l = 0; l < nThreads; ++l) {   // 固定顺序
+        sr += part_r[pair * nThreads + l];
+        si += part_i[pair * nThreads + l];
+    }
+    out[pair] = ctMake(sr, si);
+}
+
 
 namespace ctpwa {
 
@@ -138,9 +161,16 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     // 不一致（with_trans 的 Hessian 会差 1e-1 量级，已实测），
                     // 在弄清布局前不碰那条路径。
                     if (n_amplitudes == 1) {
-                        const int g1 = (nPairGram + 255) / 256;
-                        CTPWA_LAUNCH(phspGramSmallKernel, g1, 256, 0,
-                                     d_phsp_scaled, nch * n_polar, n_amplitudes, d_phsp_gpu);
+                        // 两段式部分和：part_r/part_i 各 nPair×kPhspGramThreads
+                        const int nPart = nPairGram * kPhspGramThreads;
+                        ctpwa::DevBuffer<double> part_r((int)gpu, (size_t)nPart);
+                        ctpwa::DevBuffer<double> part_i((int)gpu, (size_t)nPart);
+                        CTPWA_LAUNCH(phspGramPartKernel, nPart, 1, 0,
+                                     d_phsp_scaled, nch * n_polar, n_amplitudes,
+                                     kPhspGramThreads, part_r.data(), part_i.data());
+                        CTPWA_LAUNCH(phspGramSumKernel, nPairGram, 1, 0,
+                                     kPhspGramThreads, part_r.data(), part_i.data(),
+                                     n_amplitudes, d_phsp_gpu);
                     } else {
                         CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, n_amplitudes, n_amplitudes,
                             nch * n_polar, &alpha, d_phsp_scaled, n_amplitudes, d_phsp_scaled,
