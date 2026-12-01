@@ -70,28 +70,34 @@ int main() {
     fw.clear();
     assert(!fw.d_P_vec && !fw.d_phsp_r && !fw.d_phsp_i);
 
+    // NLL 持久工作区：缓冲改成 DevBuffer 之后，"是否已分配"由 size() 表达，
+    // 不再有 dX_alloc_sz 这类与指针分离的大小变量（那类变量不同步正是
+    // "每轮都重新 cudaMalloc" 的根源）。
     ctpwa::NLLPersistentWorkspace persistent;
-    auto alloc_one = []() {
-        return static_cast<ctComplex*>(ctpwa::alloc(sizeof(ctComplex)));
-    };
-    persistent.d_P_peer = alloc_one();
-    persistent.d_grad_global = alloc_one();
-    persistent.d_grad_buf = alloc_one();
-    persistent.d_grad_res = static_cast<double*>(ctpwa::alloc(sizeof(double)));
-    persistent.d_P_part = {alloc_one()};
-    persistent.d_S_bufs = {alloc_one()};
-    persistent.d_grad_per_gpu = {alloc_one()};
-    persistent.d_w_bufs = {alloc_one()};
-    persistent.d_w_bkg_bufs = {alloc_one()};
-    persistent.d_P_part_sz = {1};
-    persistent.dS_alloc_sz = {1};
-    persistent.w_buf_sizes = {1};
-    persistent.w_bkg_buf_sizes = {1};
+    persistent.d_P_peer.allocate(0, 1);
+    persistent.d_grad_global.allocate(0, 1);
+    persistent.d_grad_buf.allocate(0, 1);
+    persistent.d_grad_res.allocate(0, 1);
+    persistent.d_P_part.resize(1);
+    persistent.d_P_part[0].allocate(0, 4);
+    persistent.d_S_bufs.resize(1);
+    persistent.d_S_bufs[0].allocate(0, 8);
+    persistent.d_grad_per_gpu.resize(1);
+    persistent.d_grad_per_gpu[0].allocate(0, 2);
+    persistent.d_w_bufs.resize(1);
+    persistent.d_w_bufs[0].allocate(0, 3);
+    persistent.d_w_bkg_bufs.resize(1);
+    persistent.d_w_bkg_bufs[0].allocate(0, 3);
     persistent.alloc_n = 1;
-    persistent.grad_res_sz = 1;
+
+    // 复用判据：size() 反映真实分配量（而不是另一份大小变量）
+    assert(persistent.d_grad_global.size() == 1);
+    assert(persistent.d_P_part[0].size() == 4);
+    assert(persistent.d_S_bufs[0].size() == 8);
+
     persistent.release();
     assert(!persistent.d_P_peer && !persistent.d_grad_global && !persistent.d_grad_buf);
-    assert(!persistent.d_grad_res && persistent.grad_res_sz == 0);
+    assert(!persistent.d_grad_res);
     assert(persistent.d_P_part.empty() && persistent.d_S_bufs.empty());
     assert(persistent.d_grad_per_gpu.empty() && persistent.d_w_bufs.empty());
     assert(persistent.d_w_bkg_bufs.empty() && persistent.alloc_n == 0);
