@@ -46,6 +46,7 @@
 #include <EventLayout.h>   // 阶段4.1：事件布局分组
 #include <FitState.h>       // 阶段4.1：运行期拟合状态
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
+#include <RejectionSampler.h>  // 阶段6：舍选抽样（从 generateMC 抽出）
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
 
 // ---------------------------------------------------------------------------
@@ -982,6 +983,8 @@ public:
         int64_t batch = 100000, pybind11::object max_weight = pybind11::none(),
         pybind11::object max_trials = pybind11::none())
     {
+        // 阶段 6.3：舍选循环已下沉到 ctpwa::runRejectionSampler，这里只剩
+        // "准备两个回调 + 组统计字典"——即兼容包装。
         TORCH_CHECK(fit_state_.initialized, "generateMC: analysis not initialized");
         TORCH_CHECK(n > 0, "generateMC: n must be positive");
         TORCH_CHECK(ctpwa_is_cuda_like(params),
@@ -993,148 +996,51 @@ public:
             ", expected ", getNParams());
         TORCH_CHECK(mode == "unweighted" || mode == "weighted",
             "generateMC: mode must be 'unweighted' or 'weighted'");
-        if (batch < 1) batch = 1;
 
-        const bool weighted = (mode == "weighted");
-        auto opts = torch::TensorOptions().dtype(torch::kFloat64);
-
-        PhaseSpaceGenerator ps(config_parser_);
-        std::vector<torch::Tensor> ev_chunks, u_chunks, i_chunks;
-        int64_t total_flat = 0;
+        auto ps = std::make_shared<PhaseSpaceGenerator>(config_parser_);
         int64_t total_genbod = 0;
-        int64_t accepted_total = 0;
-        bool truncated = false;
 
-        bool have_max = !max_weight.is_none();
-        double Imax = have_max ? max_weight.cast<double>() : 0.0;
-        TORCH_CHECK(!have_max || (Imax > 0.0 && std::isfinite(Imax)),
-            "generateMC: max_weight must be positive and finite");
+        ctpwa::RejectionSamplerCtx sctx;
+        sctx.batch = batch;
+        sctx.seed = seed;
+        sctx.weighted = (mode == "weighted");
+        if (!max_weight.is_none()) sctx.max_weight = max_weight.cast<double>();
+        if (!max_trials.is_none()) sctx.max_trials = max_trials.cast<int64_t>();
 
-        const int64_t max_trials_val =
-            max_trials.is_none() ? -1 : max_trials.cast<int64_t>();
+        sctx.generate_flat = [ps, &total_genbod](int64_t want, uint64_t s) {
+            torch::Tensor flat = ps->generate(want, s);
+            total_genbod += ps->lastTrials();
+            return flat;
+        };
+        sctx.intensity = [this, &params](const torch::Tensor& ev) {
+            return getIntensity(ev, params);
+        };
 
-        std::mt19937_64 urng(seed ^ 0xD1B54A32D192ED03ULL);
-        std::uniform_real_distribution<double> unif(0.0, 1.0);
+        const ctpwa::RejectionSamplerResult r = ctpwa::runRejectionSampler(sctx, n);
 
-        int64_t iter = 0;
-        while (true) {
-            int64_t want = batch;
-            if (max_trials_val >= 0) {
-                const int64_t left = max_trials_val - total_flat;
-                if (left <= 0) {
-                    truncated = true;
-                    break;
-                }
-                want = std::min(want, left);
-            }
-            if (weighted) want = std::min(want, n - total_flat);
-            if (want <= 0) {
-                truncated = true;
-                break;
-            }
+        torch::Tensor events = r.events;
+        torch::Tensor weights = r.weights;
+        const int64_t n_events = events.size(0);
 
-            const uint64_t batch_seed =
-                seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(iter + 1);
-            torch::Tensor flat = ps.generate(want, batch_seed);
-            total_genbod += ps.lastTrials();
-            torch::Tensor I = getIntensity(flat, params);
-            total_flat += flat.size(0);
-
-            if (weighted) {
-                TORCH_CHECK(torch::isfinite(I).all().item<bool>(),
-                    "generateMC: non-finite intensity in weighted mode "
-                    "(check params/model)");
-                ev_chunks.push_back(flat);
-                i_chunks.push_back(I);
-                if (total_flat >= n) break;
-                if (max_trials_val >= 0 && total_flat >= max_trials_val) {
-                    truncated = true;
-                    break;
-                }
-                ++iter;
-                continue;
-            }
-
-            const double bmax = I.max().item<double>();
-            TORCH_CHECK(std::isfinite(bmax) && bmax > 0.0,
-                "generateMC: all/部分 intensity 非有限或为零 "
-                "(bmax=", bmax, "); 检查 params/模型");
-            if (!have_max || bmax * 1.05 > Imax) {
-                const double new_max = std::max(bmax * 1.05, 1e-300);
-                if (have_max && new_max > Imax) {
-                    // Imax 抬高后，已接受事例按保存的 u 精确重判：
-                    // 最终判据统一为 u*Imax_final < I，样本无偏。
-                    for (size_t c = 0; c < ev_chunks.size(); ++c) {
-                        auto keep = (u_chunks[c] * new_max < i_chunks[c]);
-                        ev_chunks[c] = ev_chunks[c].index({ keep });
-                        u_chunks[c] = u_chunks[c].index({ keep });
-                        i_chunks[c] = i_chunks[c].index({ keep });
-                    }
-                    accepted_total = 0;
-                    for (const auto& t : ev_chunks) accepted_total += t.size(0);
-                }
-                Imax = new_max;
-                have_max = true;
-            }
-
-            std::vector<double> u(static_cast<size_t>(want));
-            for (auto& x : u) x = unif(urng);
-            torch::Tensor u_t =
-                torch::from_blob(u.data(), { want }, opts).clone();
-            auto keep = (u_t * Imax < I);
-            torch::Tensor ev_keep = flat.index({ keep });
-            ev_chunks.push_back(ev_keep);
-            u_chunks.push_back(u_t.index({ keep }));
-            i_chunks.push_back(I.index({ keep }));
-            accepted_total += ev_keep.size(0);
-
-            if (accepted_total >= n) break;
-            if (max_trials_val >= 0 && total_flat >= max_trials_val) {
-                truncated = true;
-                break;
-            }
-            ++iter;
-        }
-
-        torch::Tensor events, weights;
-        const int64_t nf = ps.nFinal();
-        if (ev_chunks.empty()) {
-            events = torch::empty({ 0, nf, 4 }, opts);
-            weights = torch::empty({ 0 }, opts);
-        } else if (weighted) {
-            events = torch::cat(ev_chunks, 0);
-            weights = torch::cat(i_chunks, 0);
-            if (events.size(0) > n) {
-                events = events.narrow(0, 0, n);
-                weights = weights.narrow(0, 0, n);
-            }
-        } else {
-            events = torch::cat(ev_chunks, 0);
-            if (events.size(0) > n) events = events.narrow(0, 0, n);
-            weights = torch::empty({ 0 }, opts);
-        }
-
-        double max_w = Imax;
-        if (weighted && weights.numel() > 0)
+        double max_w = r.max_weight;
+        if (sctx.weighted && weights.numel() > 0)
             max_w = weights.max().item<double>();
 
         pybind11::dict stats;
         stats["mode"] = mode;
         stats["n_requested"] = n;
-        stats["n_events"] = events.size(0);
-        stats["n_flat"] = total_flat;
+        stats["n_events"] = n_events;
+        stats["n_flat"] = r.n_flat;
         stats["n_genbod_trials"] = total_genbod;
-        stats["n_accepted"] = events.size(0);
-        stats["acceptance"] = total_flat > 0
-            ? static_cast<double>(events.size(0)) /
-                static_cast<double>(total_flat)
+        stats["n_accepted"] = n_events;
+        stats["acceptance"] = r.n_flat > 0
+            ? static_cast<double>(n_events) / static_cast<double>(r.n_flat)
             : 0.0;
         stats["flat_acceptance"] = total_genbod > 0
-            ? static_cast<double>(total_flat) /
-                static_cast<double>(total_genbod)
+            ? static_cast<double>(r.n_flat) / static_cast<double>(total_genbod)
             : 0.0;
         stats["max_weight"] = max_w;
-        stats["truncated"] = truncated;
+        stats["truncated"] = r.truncated;
         stats["seed"] = seed;
 
         pybind11::dict out;
