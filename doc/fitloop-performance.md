@@ -96,6 +96,34 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 "跨调用复用"的语义，不能每次 forward 重新分配）、输出路径的上转窗口、以及
 workspace 跨调用复用 + 按 analysis 隔离。
 
+### 2b 修正版（已做）：换掉病态 cuBLAS 调用
+
+**原计划的前提是错的。** 我以为"phsp 振幅算了两遍"，实测：`rebuildPhspGram` 与
+Hessian 的 phsp 段都是读**常驻**的 `d_all_amplitudes`，没有重复计算。
+
+profile 分段（copy/scale/gemm）显示真正的浪费：
+
+| 段 | 耗时 |
+|---|---|
+| copy | 2.3 ms |
+| scale | 0.05 ms |
+| **gemm（cuBLAS cgemm）** | **24.5 ms** |
+
+nA=1、K=30000 的 cgemm 在这张卡上要 24.5 ms，而 K=300000 只要 0.035 ms
+（`torch.mm` 复现同样的病态：nA=1/K=30k 384 ms，nA=8 同 K 反而 0.66 ms）——
+cuBLAS 的启发式给这个形状选了灾难性的 kernel。
+
+改用自家 kernel（每个 (i,j) 一个工作项、按事件顺序累加）：
+
+| 指标 | 前 | 后 |
+|---|---|---|
+| `rebuildPhspGram` | 28.4 ms | **8.4 ms** |
+| **Hessian total（GPU bench）** | **82.6 ms** | **56.5 ms（×0.68）** |
+| NLL / grad | — | ×0.69 / ×0.91 |
+
+限制：只对 `n_amplitudes == 1` 生效（nA>1 时 trans 折叠的布局与内核假设不一致，
+实测 with_trans 的 Hessian 差 1e-1 量级），nA>1 仍走 cuBLAS。
+
 ### 待做（原清单保留）
 
 ### A. 合并三次 `computeUnifiedHessian` 调用（低风险，预计 −10~13 ms）
