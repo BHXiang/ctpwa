@@ -51,9 +51,16 @@ public:
         return chunk_p_.data();
     }
 
+    // 干涉矩阵结果（writeInterfResult 用：nch × npairs）
+    double* chunkInterf(std::size_t n)
+    {
+        if (chunk_i_.size() < n) chunk_i_.allocate(dev_, n);
+        return chunk_i_.data();
+    }
+
     std::size_t bytes() const
     {
-        return amp_dbl_.bytes() + chunk_t_.bytes() + chunk_p_.bytes();
+        return amp_dbl_.bytes() + chunk_t_.bytes() + chunk_p_.bytes() + chunk_i_.bytes();
     }
 
 private:
@@ -61,6 +68,7 @@ private:
     DevBuffer<ctComplex> amp_dbl_;
     DevBuffer<double> chunk_t_;
     DevBuffer<double> chunk_p_;
+    DevBuffer<double> chunk_i_;
 };
 
 // 一次写出批次的窗口大小（事件数）。

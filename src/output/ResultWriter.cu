@@ -1691,20 +1691,18 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                     }
                     ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
                     ctpwa::ensure_device(gpu);
-                    double* d_ct;
-                    cudaMalloc(&d_ct, nch * sizeof(double));
-                    double* d_cp;
-                    cudaMalloc(&d_cp, (size_t)nch * npartials * sizeof(double));
+                    // 与 writeResult 共用同一套分块缓冲（够用就复用）
+                    ctpwa::OutputWorkspace& outWs = outputWorkspace((int)gpu);
+                    double* d_ct = outWs.chunkTotal((size_t)nch);
+                    double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
                     cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
-                    double* d_cintf;
-                    cudaMalloc(&d_cintf, (size_t)nch * npairs * sizeof(double));
+                    double* d_cintf = outWs.chunkInterf((size_t)nch * npairs);
                     {
                     const ctComplex* d_chunk_res = d_chunk[gpu];
-                    ctComplex* d_chunk_dbl = nullptr;
                     if (float_amps_ && !ctIsFloatComplex) {
                         size_t nElem = (size_t)nch * n_polar_ * n_amplitudes_;
-                        d_chunk_dbl = upcastAmpSegToDouble(d_chunk_res, nElem);
-                        d_chunk_res = d_chunk_dbl;
+                        d_chunk_res = upcastAmpSegToDouble(
+                            d_chunk_res, nElem, outWs.ampUpcast(nElem));
                     }
                     computeResults(d_chunk_res,
                         reinterpret_cast<const ctComplex*>(ev_per_gpu[gpu].data_ptr()),
@@ -1712,7 +1710,6 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                         nullptr, nullptr, nullptr,
                         d_pair_list, npairs,
                         d_nsl, npartials, nch, n_amplitudes_, n_polar_);
-                    if (d_chunk_dbl) cudaFree(d_chunk_dbl);
                     }
                     cudaMemcpy(h_total + ev_cum + c0, d_ct, nch * sizeof(double),
                         cudaMemcpyDeviceToHost);
@@ -1724,7 +1721,6 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                         cudaMemcpy(h_interf + (size_t)q * N_phsp + ev_cum + c0,
                             d_cintf + (size_t)q * nch, nch * sizeof(double),
                             cudaMemcpyDeviceToHost);
-                    cudaFree(d_ct); cudaFree(d_cp); cudaFree(d_cintf);
                     for (int g = 0; g < n_gpus_; ++g)
                         if (d_chunk[g]) { ctpwa::ensure_device(g); cudaFree(d_chunk[g]); }
                     ctpwa::ensure_device(gpu);
