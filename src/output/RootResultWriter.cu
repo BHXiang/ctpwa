@@ -6,6 +6,7 @@
 #include <TH1F.h>
 #include <TH2F.h>
 #include <TMatrixD.h>
+#include <TObjString.h>
 #include <TTree.h>
 #include <TTree.h>
 
@@ -151,6 +152,21 @@ void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
 }
 
 }  // namespace
+
+void RootResultWriter::writePlotTitles(const std::string& dir_name,
+                                       const std::vector<std::string>& display)
+{
+    if (file_ == nullptr) return;
+    TDirectory* dir = ensureDir(file_, dir_name);
+    dir->cd();
+    if (display.size() >= 2) {
+        TObjString xl(display[0].c_str());
+        TObjString yl(display[1].c_str());
+        xl.Write("xlabel", TObject::kOverwrite);
+        yl.Write("ylabel", TObject::kOverwrite);
+    }
+    file_->cd();
+}
 
 void RootResultWriter::writePlotData(const FitResult::FitPlot& p)
 {
