@@ -4,6 +4,7 @@
 // 方法体一字未改，接口未动。
 #include <Analysis.h>
 #include <EventCounts.h>
+#include <PhspGramBuild.h>
 
 void analysis::initialize(std::string config_file)
 {
@@ -652,73 +653,19 @@ void analysis::initialize(std::string config_file)
             std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
                       << std::endl;
         } else {
-            for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu)
-            {
-                int nPhsp = event_layout_.events[gpu][0];
-                if (nPhsp == 0) continue;
-                ctpwa::ensure_device(gpu);
-
-                // resident 模式构造期 B̄ 构建。float 模式下 A 为 float2（8B/元素），
-                // B̄ 保持 double（phsp_factor 恒走 double 轨道）→ 按块上转 double 再
-                // 走原 scale+CGEMM（峰值 = 单块，与 getHessian 分块重建同模式）。
-                const int kPhspBatch = phspGramBatchEvents();
-                for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
-                    int nch = std::min(kPhspBatch, nPhsp - c0);
-                    int nch_tot = nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                    const double* d_w = (gpu < phsp_weights_.size()) ? phsp_weights_[gpu] : nullptr;
-                    ctComplex* d_phsp_scaled;
-                    ctpwaCheckedMalloc((void**)&d_phsp_scaled,
-                        (size_t)nch_tot * sizeof(ctComplex), "phsp Gram scaled batch");
-                    if (amplitudes_.float_amps && !ctIsFloatComplex) {
-                        // float2 A 块 → double 块（A 元素偏移 = c0*nPolar*nAmp，单位元素数）
-                        const float2* srcF = reinterpret_cast<const float2*>(amplitudes_.d_all_amplitudes[gpu])
-                            + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                        CTPWA_LAUNCH(castF2ToDouble2Kernel, (nch_tot + 255) / 256, 256, 0, 
-                            srcF, reinterpret_cast<cuDoubleComplex*>(d_phsp_scaled), nch_tot);
-                    } else {
-                        cudaMemcpy(d_phsp_scaled,
-                                   amplitudes_.d_all_amplitudes[gpu] + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes,
-                                   nch_tot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
-                    }
-                    int grid = (nch_tot + 255) / 256;
-                    CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
-                        d_w ? d_w + c0 : nullptr, nch, amplitudes_.n_polar, amplitudes_.n_amplitudes,
-                        1.0 / W_total, 0);
-
-                    ctComplex* d_phsp_gpu;
-                    ctpwaCheckedMalloc((void**)&d_phsp_gpu,
-                        (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex),
-                        "phsp Gram batch matrix");
-                    cublasHandle_t h;
-                    cublasCreate(&h);
-                    ctComplex alpha = ctMake(1.0f, 0.0f);
-                    ctComplex beta  = ctMake(0.0f, 0.0f);
-                    CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, amplitudes_.n_amplitudes, amplitudes_.n_amplitudes, nch * amplitudes_.n_polar,
-                        &alpha, d_phsp_scaled, amplitudes_.n_amplitudes, d_phsp_scaled, amplitudes_.n_amplitudes,
-                        &beta, d_phsp_gpu, amplitudes_.n_amplitudes);
-                    cublasDestroy(h);
-                    cudaFree(d_phsp_scaled);
-
-                    if (gpu == (size_t)primary_dev_) {
-                        ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(amplitudes_.d_phsp_matrix.data(), d_phsp_gpu, one, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
-                        cudaFree(d_phsp_gpu);
-                    } else {
-                        ctpwa::ensure_device(primary_dev_);
-                        ctComplex* d_temp;
-                        cudaMalloc(&d_temp, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
-                        cudaMemcpyPeer(d_temp, primary_dev_, d_phsp_gpu, gpu,
-                            amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
-                        ctpwa::ensure_device(gpu);
-                        cudaFree(d_phsp_gpu);
-                        ctpwa::ensure_device(primary_dev_);
-                        ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(amplitudes_.d_phsp_matrix.data(), d_temp, one, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes);
-                        cudaFree(d_temp);
-                        ctpwa::ensure_device(gpu);
-                    }
-                }
-            }
+            // 阶段 4.3：常驻模式的 B̄ 构建下沉到 ctpwa::buildPhspGramResident
+            ctpwa::PhspGramBuildCtx pg_ctx;
+            pg_ctx.events = &event_layout_.events;
+            pg_ctx.n_amplitudes = amplitudes_.n_amplitudes;
+            pg_ctx.n_polar = amplitudes_.n_polar;
+            pg_ctx.primary_dev = primary_dev_;
+            pg_ctx.float_amps = amplitudes_.float_amps;
+            pg_ctx.W_total = W_total;
+            pg_ctx.phsp_weights = &phsp_weights_;
+            pg_ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes;
+            pg_ctx.d_phsp_matrix = &amplitudes_.d_phsp_matrix;
+            pg_ctx.batch_events = [this]() { return phspGramBatchEvents(); };
+            ctpwa::buildPhspGramResident(pg_ctx);
         }
         // // cudaFree(d_phsp);
         // // 打印矩阵d_phsp
