@@ -83,5 +83,17 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
     "${ROOT}/tests/cpu_backend/test_decay_desc.cpp" \
     -o "${OUT}/test_decay_desc"
 
+echo "[build] ${CXX} -> ${OUT}/test_output_window"
+"${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
+    -DCTPWA_DOUBLE_COMPLEX \
+    -I"${ROOT}/include" -I"${ROOT}/include/device" -I"${ROOT}/include/output" \
+    -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
+    -x c++ "${ROOT}/src/output/OutputWorkspace.cu" -x none \
+    "${ROOT}/src/device/Backend.cpp" \
+    "${ROOT}/tests/cpu_backend/test_output_window.cpp" \
+    -o "${OUT}/test_output_window"
+echo "[run] test_output_window"
+"${OUT}/test_output_window"
+
 echo "[run] test_decay_desc"
 "${OUT}/test_decay_desc"
