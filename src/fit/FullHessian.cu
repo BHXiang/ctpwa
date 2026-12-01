@@ -316,52 +316,65 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             cudaMemset(d_phsp_mixed_sum, 0, 2 * ctx.n_amplitudes * P * sizeof(double));
             cudaMemset(d_phsp_mixed_t3, 0, 2 * ctx.n_amplitudes * sizeof(double));
 
-            // Data
+            // Data + Bkg：合并成一次 computeUnifiedHessian 调用
+            //
+            // 两者走同一条代码路径，只是符号不同（data +1、bkg -1），而振幅表里
+            // 它们是**连续**的：bkg 紧接在 data 之后（bkg_off = data_off + nData）。
+            // 拆成两次调用的代价是实打实的：实测每次 UH 调用有 ~6 ms 固定开销
+            // （每块的临时 buffer 分配 + 多次 kernel 启动），100 事件的 bkg 段因此
+            // 要 6.7 ms，而 1000 事件的 data 段只 11.2 ms。
+            //
+            // 合并后权重必须显式给出（一次调用只有一个 default_weight），所以在
+            // host 侧拼一张 [w_data, -w_bkg] 的数组；数据量是每卡 nData+nBkg 个
+            // double（千级），host 拼 + 一次 memcpy 完全无所谓。
             {
-                std::vector<int> n_data_ev(n_gpu, 0), data_off(n_gpu, 0);
-                for (int g = 0; g < n_gpu; ++g) { n_data_ev[g] = (*ctx.events)[g][1]; data_off[g] = (*ctx.events)[g][0]; }
-                auto uT0 = std::chrono::high_resolution_clock::now();
-                ctx.amp_calc->computeUnifiedHessian(ctx.primary_dev, n_data_ev, d_hess, P, data_off, 1.0,
-                    d_v_per_gpu, (*ctx.d_all_amplitudes), ctx.n_amplitudes, (*ctx.data_weights),
-                    nullptr, nullptr, nullptr, d_mixed, nullptr, nullptr);
-                if (hprof) {
-                    auto uT1 = std::chrono::high_resolution_clock::now();
-                    printf("[PROF] UH-call data: %.2f ms\n",
-                        std::chrono::duration<double, std::milli>(uT1 - uT0).count());
-                    fflush(stdout);
-                }
-            }
-
-            // Bkg
-            {
-                bool has_bkg = false;
-                for (int g = 0; g < n_gpu; ++g) { if ((*ctx.events)[g].size() > 2 && (*ctx.events)[g][2] > 0) { has_bkg = true; break; } }
-                std::vector<int> n_bkg_ev(n_gpu, 0), bkg_off(n_gpu, 0);
-                if (has_bkg) {
-                    for (int g = 0; g < n_gpu; ++g) { n_bkg_ev[g] = ((*ctx.events)[g].size() > 2) ? (*ctx.events)[g][2] : 0; bkg_off[g] = (*ctx.events)[g][0] + (*ctx.events)[g][1]; }
-                }
-                std::vector<double*> neg_bkg_weights;
+                std::vector<int> n_db_ev(n_gpu, 0), db_off(n_gpu, 0);
+                std::vector<double*> db_weights(n_gpu, nullptr);
+                bool any_db = false;
                 for (int g = 0; g < n_gpu; ++g) {
-                    double* d_neg = nullptr;
-                    if (g < (int)(*ctx.bkg_weights).size() && (*ctx.bkg_weights)[g] != nullptr && n_bkg_ev[g] > 0) {
-                        ctpwa::ensure_device(g); cudaMalloc(&d_neg, n_bkg_ev[g] * sizeof(double));
-                        int grid = (n_bkg_ev[g] + 255) / 256;
-                        CTPWA_LAUNCH(negateWeightsKernel, grid, 256, 0, d_neg, (*ctx.bkg_weights)[g], n_bkg_ev[g]);
+                    const auto& ev = (*ctx.events)[g];
+                    const int n_data = ev.size() > 1 ? ev[1] : 0;
+                    const int n_bkg = ev.size() > 2 ? ev[2] : 0;
+                    n_db_ev[g] = n_data + n_bkg;
+                    db_off[g] = ev.empty() ? 0 : ev[0];
+                    if (n_db_ev[g] <= 0) continue;
+                    any_db = true;
+
+                    std::vector<double> w(static_cast<size_t>(n_db_ev[g]), 1.0);
+                    const double* src_data = (g < (int)(*ctx.data_weights).size()) ? (*ctx.data_weights)[g] : nullptr;
+                    const double* src_bkg = (g < (int)(*ctx.bkg_weights).size()) ? (*ctx.bkg_weights)[g] : nullptr;
+                    if (src_data) {
+                        ctpwa::ensure_device(g);
+                        cudaMemcpy(w.data(), src_data, n_data * sizeof(double), cudaMemcpyDeviceToHost);
                     }
-                    neg_bkg_weights.push_back(d_neg);
+                    if (n_bkg > 0) {
+                        if (src_bkg) {
+                            ctpwa::ensure_device(g);
+                            cudaMemcpy(w.data() + n_data, src_bkg, n_bkg * sizeof(double), cudaMemcpyDeviceToHost);
+                        }
+                        for (int i = 0; i < n_bkg; ++i) w[n_data + i] = -w[n_data + i];
+                    }
+                    ctpwa::ensure_device(g);
+                    ctpwaCheckedMalloc((void**)&db_weights[g], (size_t)n_db_ev[g] * sizeof(double), "d_db_weights");
+                    cudaMemcpy(db_weights[g], w.data(), n_db_ev[g] * sizeof(double), cudaMemcpyHostToDevice);
                 }
                 ctpwa::ensure_device(primary_dev);
-                auto uT0 = std::chrono::high_resolution_clock::now();
-                ctx.amp_calc->computeUnifiedHessian(ctx.primary_dev, n_bkg_ev, d_hess, P, bkg_off, -1.0,
-                    d_v_per_gpu, (*ctx.d_all_amplitudes), ctx.n_amplitudes, neg_bkg_weights,
-                    nullptr, nullptr, nullptr, d_mixed, nullptr, nullptr);
-                if (hprof) {
-                    auto uT1 = std::chrono::high_resolution_clock::now();
-                    printf("[PROF] UH-call bkg: %.2f ms\n",
-                        std::chrono::duration<double, std::milli>(uT1 - uT0).count());
-                    fflush(stdout);
+
+                if (any_db) {
+                    auto uT0 = std::chrono::high_resolution_clock::now();
+                    ctx.amp_calc->computeUnifiedHessian(ctx.primary_dev, n_db_ev, d_hess, P, db_off, 1.0,
+                        d_v_per_gpu, (*ctx.d_all_amplitudes), ctx.n_amplitudes, db_weights,
+                        nullptr, nullptr, nullptr, d_mixed, nullptr, nullptr);
+                    if (hprof) {
+                        auto uT1 = std::chrono::high_resolution_clock::now();
+                        printf("[PROF] UH-call data+bkg: %.2f ms\n",
+                            std::chrono::duration<double, std::milli>(uT1 - uT0).count());
+                        fflush(stdout);
+                    }
                 }
-                for (int g = 0; g < n_gpu; ++g) { if (neg_bkg_weights[g]) { ctpwa::ensure_device(g); cudaFree(neg_bkg_weights[g]); } }
+                for (int g = 0; g < n_gpu; ++g) {
+                    if (db_weights[g]) { ctpwa::ensure_device(g); cudaFree(db_weights[g]); }
+                }
                 ctpwa::ensure_device(primary_dev);
             }
 

@@ -64,6 +64,14 @@ CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/flatte.yml \
 
 ## 4. 优化清单（按 收益/风险 排序）
 
+### 已完成
+
+| 步骤 | 内容 | 实测 |
+|---|---|---|
+| **Step 1** | 合并 data+bkg 两次 `computeUnifiedHessian` 为一次（bkg 紧接 data，权重在 host 侧拼 `[w_data, -w_bkg]`） | `UH-call data+bkg` **8.9 ms**（原 data 11.2 + bkg 6.7 = **17.9 ms**）；Hessian 总量 82.6 → **77.7 ms**（×0.94）；`bench --compare` 全项 ok；CPU/GPU A/B 均一致 |
+
+### 待做（原清单保留）
+
 ### A. 合并三次 `computeUnifiedHessian` 调用（低风险，预计 −10~13 ms）
 
 data / bkg / phsp 三段共用同一套 block 临时缓冲。现在每段都重新 `cudaMalloc` + 启动
