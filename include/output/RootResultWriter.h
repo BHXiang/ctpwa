@@ -52,10 +52,11 @@ public:
                                  const std::vector<double>& off,
                                  int npartials, double scale);
 
-    // 1D 观测直方图：三个来源分别写进同名目录（hdata / hbkg / hfit）
-    void writePlot1DData(const FitResult::FitPlot& p);
-    void writePlot1DBkg(const FitResult::FitPlot& p);
-    void writePlot1DFit(const FitResult::FitPlot& p);   // 含每分波的 h_<name>
+    // 观测直方图：三个来源分别写进同名目录（hdata / hbkg / hfit）。
+    // 1D/2D 由 plot.is2d 决定，调用方不用分支。
+    void writePlotData(const FitResult::FitPlot& p);
+    void writePlotBkg(const FitResult::FitPlot& p);
+    void writePlotFit(const FitResult::FitPlot& p);   // 含每分波的 h_<name>
 
     // integrals 树：样本量（Σw）与相干总额
     struct IntegralsSummary {

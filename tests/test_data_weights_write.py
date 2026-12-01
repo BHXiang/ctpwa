@@ -102,7 +102,12 @@ def test_plot_obs_hdata_uses_data_weights(tmp_path):
         assert cos_total == pytest.approx(weights.sum(), rel=1e-10)
 
 
-def test_legacy_hdata_uses_data_weights(tmp_path):
+def test_legacy_mass_angle_dalitz_removed(tmp_path):
+    """旧的 mass/angle/dalitz 直方图已删除（被 1D/2D obs 覆盖）。
+
+    这条用例钉住"删除是真的"：即使 config 里还写着 legacy 的 mass/angle/dalitz，
+    writeResult 也不会再产出 mass0_*/cosbeta0_*/dalitz0_* 目录，只写 obs 目录。
+    """
     weights = _make_weights(tmp_path / "data_weights.dat")
     cfg = _make_config(
         "simple.yml", tmp_path, tmp_path / "data_weights.dat", LEGACY_PLOT
@@ -110,12 +115,6 @@ def test_legacy_hdata_uses_data_weights(tmp_path):
     out = _run_write_result(cfg, tmp_path)
 
     with uproot.open(out) as f:
-        data_keys = [
-            "mass0_Kp_Km/hdata",
-            "cosbeta0_Jpsi_KpKm_Kp/hdata",
-            "dalitz0_KpKm_Kpeta/hdata",
-        ]
-        # mass/cosbeta/dalitz 的 range 都覆盖全相空间，三个谱都应等于 Σw。
-        for key in data_keys:
-            total = f[key].values().sum()
-            assert total == pytest.approx(weights.sum(), rel=1e-10), key
+        for legacy in ("mass0_Kp_Km", "cosbeta0_Jpsi_KpKm_Kp", "dalitz0_KpKm_Kpeta"):
+            assert legacy not in f, f"legacy 目录 {legacy} 不该再出现"
+        # obs 段仍然工作：m_KK 的 hdata 总数 = Σw（range 覆盖全相空间）

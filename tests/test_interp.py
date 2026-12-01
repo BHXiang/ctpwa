@@ -46,11 +46,11 @@ Resonances:
   @RES@:
 @MODEL@
 Plot:
-  mass:
-    - input: [Kp, Km]
-      bins: 100
-      range: [0.5, 3.0]
-      display: ["M(K+K-)", "Events"]
+  - name: m_KK
+    expression: "M([Kp,Km])"
+    bins: [100]
+    ranges: [[0.5, 3.0]]
+    display: ["M(K+K-)", "Events"]
 """
 
 
@@ -82,13 +82,20 @@ def _nll(cfg_path, dev):
 
 
 def _wave_hist(root_path):
-    """取 mass0_Kp_Km 目录下第一个 h_ 分波直方图（避免硬编码拓扑名）。"""
+    """取任一观测目录下第一个 h_ 分波直方图。
+
+    旧版取 mass0_Kp_Km（legacy mass 直方图）；那套已删，分波形状现在写在 obs 目录里
+    （<obs 名>/h_<分波名>），所以这里只按 "h_ 前缀" 找，不绑目录名。
+    """
     import uproot
     with uproot.open(root_path) as rf:
         key = None
         for k in rf.keys(recursive=True):
-            name = k.split("/")[-1].split(";")[0]
-            if k.startswith("mass0_Kp_Km/") and name.startswith("h_"):
+            parts = k.split("/")
+            if len(parts) < 2:
+                continue
+            name = parts[-1].split(";")[0]
+            if name.startswith("h_"):
                 key = k
                 break
         assert key is not None, f"{root_path}: 未找到 h_ 分波直方图"

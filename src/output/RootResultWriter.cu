@@ -4,6 +4,7 @@
 #include <TFile.h>
 #include <TDirectory.h>
 #include <TH1F.h>
+#include <TH2F.h>
 #include <TMatrixD.h>
 #include <TTree.h>
 #include <TTree.h>
@@ -104,62 +105,71 @@ void RootResultWriter::writeSavedWeight(const FitResult& result, const SavedWeig
 
 namespace {
 
-// 建一个 1D 直方图并填 bin 内容（contents 长度 = nbins）
-TH1F* make1D(const std::string& name, const ctpwa::FitResult::FitPlot& p,
-             const std::vector<double>& contents, double scale)
+// 建 1D/2D 直方图并按 bin 内容填充。contents 顺序与 FitPlot 一致：
+//   1D: [bin]
+//   2D: [bin_x][bin_y]（y 变化最快）
+TH1* makePlotHist(const std::string& name, const ctpwa::FitResult::FitPlot& p,
+                 const std::vector<double>& contents, double scale)
 {
+    if (p.is2d) {
+        TH2F* h = new TH2F(name.c_str(), "", p.nbins, p.lo, p.hi,
+                           p.nbins_y, p.lo_y, p.hi_y);
+        for (int bx = 0; bx < p.nbins; ++bx)
+            for (int by = 0; by < p.nbins_y; ++by) {
+                const std::size_t k = (std::size_t)bx * (std::size_t)p.nbins_y + (std::size_t)by;
+                const double v = (k < contents.size()) ? contents[k] : 0.0;
+                h->SetBinContent(bx + 1, by + 1, v * scale);
+            }
+        return h;
+    }
     TH1F* h = new TH1F(name.c_str(), "", p.nbins, p.lo, p.hi);
     for (int b = 0; b < p.nbins; ++b) {
-        const double v = (b < (int)contents.size()) ? contents[(size_t)b] : 0.0;
-        h->SetBinContent(b + 1, v * scale);   // ROOT bin 从 1 开始
+        const double v = ((std::size_t)b < contents.size()) ? contents[(std::size_t)b] : 0.0;
+        h->SetBinContent(b + 1, v * scale);
     }
     return h;
 }
 
+TDirectory* ensureDir(TFile* f, const std::string& name)
+{
+    TDirectory* dir = f->GetDirectory(name.c_str());
+    if (dir == nullptr) dir = f->mkdir(name.c_str());
+    return dir;
+}
+
+void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
+              const ctpwa::FitResult::FitPlot& p, const std::vector<double>& contents,
+              double scale)
+{
+    if (f == nullptr || p.nbins <= 0) return;
+    TDirectory* dir = ensureDir(f, dir_name);
+    dir->cd();
+    TH1* h = makePlotHist(hname, p, contents, scale);
+    h->Write(hname.c_str(), TObject::kOverwrite);
+    delete h;
+    f->cd();
+}
+
 }  // namespace
 
-void RootResultWriter::writePlot1DData(const FitResult::FitPlot& p)
+void RootResultWriter::writePlotData(const FitResult::FitPlot& p)
 {
-    if (file_ == nullptr || p.nbins <= 0) return;
-    TDirectory* dir = file_->GetDirectory(p.name.c_str());
-    if (dir == nullptr) dir = file_->mkdir(p.name.c_str());
-    dir->cd();
-    TH1F* h = make1D("hdata", p, p.data, 1.0);
-    h->Write("hdata", TObject::kOverwrite);
-    delete h;
-    file_->cd();
+    writeOne(file_, p.name, "hdata", p, p.data, 1.0);
 }
 
-void RootResultWriter::writePlot1DBkg(const FitResult::FitPlot& p)
+void RootResultWriter::writePlotBkg(const FitResult::FitPlot& p)
 {
-    if (file_ == nullptr || p.nbins <= 0) return;
-    TDirectory* dir = file_->GetDirectory(p.name.c_str());
-    if (dir == nullptr) dir = file_->mkdir(p.name.c_str());
-    dir->cd();
-    TH1F* h = make1D("hbkg", p, p.bkg, 1.0);
-    h->Write("hbkg", TObject::kOverwrite);
-    delete h;
-    file_->cd();
+    writeOne(file_, p.name, "hbkg", p, p.bkg, 1.0);
 }
 
-void RootResultWriter::writePlot1DFit(const FitResult::FitPlot& p)
+void RootResultWriter::writePlotFit(const FitResult::FitPlot& p)
 {
-    if (file_ == nullptr || p.nbins <= 0) return;
-    TDirectory* dir = file_->GetDirectory(p.name.c_str());
-    if (dir == nullptr) dir = file_->mkdir(p.name.c_str());
-    dir->cd();
-    TH1F* h = make1D("hfit", p, p.fit, 1.0);
-    h->Write("hfit", TObject::kOverwrite);
-    delete h;
-
+    writeOne(file_, p.name, "hfit", p, p.fit, 1.0);
     // 每个分波的形状写在 <dir>/h_<name>
-    for (size_t q = 0; q < p.partials.size(); ++q) {
+    for (std::size_t q = 0; q < p.partials.size(); ++q) {
         if (p.partials[q].empty()) continue;
-        TH1F* hp = make1D("h_" + p.partial_names[q], p, p.partials[q], 1.0);
-        hp->Write(("h_" + p.partial_names[q]).c_str(), TObject::kOverwrite);
-        delete hp;
+        writeOne(file_, p.name, "h_" + p.partial_names[q], p, p.partials[q], 1.0);
     }
-    file_->cd();
 }
 
 void RootResultWriter::writeInterferenceMatrix(const std::string& name,
