@@ -20,7 +20,10 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, "refactor/**"]
+    # 只对 main 自动跑；工作分支（refactor/**）按需手动触发（workflow_dispatch），
+    # 避免每次推中间状态都占用 runner。
+    branches: [main]
+  workflow_dispatch:
   workflow_dispatch:
 
 concurrency:
