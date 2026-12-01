@@ -14,6 +14,9 @@
 
 判据说明：取 median（不是 mean），并跳过前 2 次 warmup；GPU 上每个区间前后都
 torch.cuda.synchronize()，否则测到的是"入队时间"而不是"算完时间"。
+
+⚠ 测量时机器必须空闲：实测与全量 pytest 并行跑时，CPU 上的 grad_ms 会从
+1.25→1.74 ms（+39%），全是负载噪声，不是代码退化。对比基线前先确认没别的重活在跑。
 """
 import argparse
 import contextlib
