@@ -642,7 +642,9 @@ A/B 与 bench 均不变。
 （跳过注释；允许清单 = `DevBuffer.h`、`Backend.h`、`BackendHelpers.h`、`Backend.cpp`、
 `DeviceManager.cu`、`cpu_shims/`），预算写在 `scripts/alloc_call_budget.txt`，**只许降**。
 
-当前基线：**350 处**（全量 356，允许清单内 6）。已接进 CI 的 `gate-cpu` 与
+当前基线：**172 处裸分配**（只统计 `cudaMalloc`；`cudaFree` 不进预算——多写一个 free
+永远是改进，不该被"只许降"惩罚。2026-12 集群的泄漏修复新增 2 个 free 曾把旧口径从
+350 顶到 352，因此改了统计口径，基线随之重定为 172）。已接进 CI 的 `gate-cpu` 与
 `scripts/verify_all.sh`，新代码再加裸分配就红。
 
 **4.3 多卡循环下沉（§5.3 第 7 条）— 进行中**
@@ -709,7 +711,7 @@ A/B 与 bench 均不变。
 | 子步骤 | 状态 | 证据 |
 |---|---|---|
 | 4.1 成员分组 | ✅ 42 → **26** | `EventLayout` / `AmplitudeStore` / `FitState`；每步门禁 + A/B 逐位一致 |
-| 4.2 裸分配棘轮 | ✅ 预算 **350**，只许降 | `scripts/check_alloc_calls.sh`，已接 CI 与 `verify_all.sh` |
+| 4.2 裸分配棘轮 | ✅ 预算 **172**（仅分配），只许降 | `scripts/check_alloc_calls.sh`，已接 CI 与 `verify_all.sh` |
 | 4.3 多卡循环下沉 | ✅ `Initialize.cu` **7 → 0**（⚠ 仅单卡验证） | `fit/EventCounts`（5 个纯 host 函数）+ `fit/PhspGramBuild`（流式/驻留两种 B̄ 构建） |
 | 4.4 writeResult 拆分 | ✅ | `ResultWriter` 1829 → 1078 行；ROOT 写入全在 `output/RootResultWriter`；`scripts/check_output_purity.sh` 绿 |
 
@@ -729,7 +731,7 @@ A/B 与 bench 均不变。
 | bench（CPU） | grad ×1.04／hess ×1.14（阈值 1.25× 内；本机 load1 高时会抖） |
 | host 单测 | 5 个可执行文件全过 |
 | `cudaSetDevice` 棘轮 `--strict` | 通过（违规 0） |
-| 裸分配棘轮 | 350/350 通过 |
+| 裸分配棘轮 | 172/172 通过（仅分配口径） |
 | `output/` 纯度 | 通过（无 `analysis`） |
 
 **唯一实质遗留：多卡语义未验证。** 本机只有 1 张 RTX 5060，P2P 归并分支
