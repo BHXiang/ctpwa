@@ -654,8 +654,12 @@ public:
         // loss 重置时跳过 phsp 梯度累加——phsp_factor 已 clamp 到 1e-30，
         // scale_phsp ~ 1e33 会把 d_P_vec 中的任何 NaN/Inf 重新注入梯度
         if (!loss_reset) {
-            ctComplex scale_phsp = ctMake(
-                static_cast<float>(totalDataWeight - bkg_integral_) / static_cast<float>(phsp_factor), 0.0f);
+            // 与 loss 中的 log(phsp_factor) 一样，在 double 构建下全程保留 double。
+            // 先把分子和分母窄化成 float 会把单/多卡归约的微小 phsp_factor
+            // 差异放大成 1 个 float ULP 的梯度跳变；原生 float 构建由 ctMake
+            // 自行完成最后一次必要转换。
+            const double scale = (totalDataWeight - bkg_integral_) / phsp_factor;
+            ctComplex scale_phsp = ctMake(scale, 0.0);
             axpyComplex(d_grad_global, d_P_vec, scale_phsp, extended_n_gls);
         }
 

@@ -20,6 +20,7 @@
 """
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -78,9 +79,11 @@ def main():
     # trans 的多卡规约顺序也可让 NLL 有 ~6e-9 相对差；1e-8 仍远小于
     # 任何漏并/权重错误，同时避免把正常舍入差判成失败。
     ap.add_argument("--nll-rtol", type=float, default=1e-8)
-    # 多卡梯度用 atomic/跨卡规约，顺序不同会带来 ~1e-8 相对噪声；
-    # V100 实测可达 5.4e-8，1e-8 会把正常结果误判为失败。
-    ap.add_argument("--grad-rtol", type=float, default=1e-7)
+    # 默认 configs 走 double .so + hybrid float2 振幅/CGEMV：卡数改变 GEMV
+    # 长度和求和树。V100 实测最大 6.1e-8，双 A100 的 with_trans 稳定为
+    # 1.175e-7；同配置强制 precision:double 后为 8.2e-16。2e-7 是 hybrid
+    # 的归约噪声预算，不用于掩盖漏项；double 对照应额外用 --grad-rtol 收紧。
+    ap.add_argument("--grad-rtol", type=float, default=2e-7)
     args = ap.parse_args()
 
     if args.child:
@@ -99,29 +102,49 @@ def main():
 
     env1 = dict(os.environ)
     env1["CUDA_VISIBLE_DEVICES"] = "0"
+    envN = dict(os.environ)
+
+    # 两端都为每个 config 使用全新进程：computeFactorNLL 的 auto-tune 有
+    # 进程级缓存，父进程连续跑 configs 会让正确性结果依赖执行顺序。
+    def run_fresh(cfg, env):
+        out = subprocess.run([sys.executable, __file__, "--child", cfg],
+                             cwd=str(ROOT), env=env, capture_output=True,
+                             text=True, timeout=3600)
+        if out.returncode != 0:
+            raise RuntimeError(f"子进程失败 rc={out.returncode}\n{out.stderr[-2000:]}")
+        return _parse(out.stdout)
 
     worst_all = 0.0
     failed = []
     for cfg in args.configs:
-        out = subprocess.run([sys.executable, __file__, "--child", cfg],
-                             cwd=str(ROOT), env=env1, capture_output=True,
-                             text=True, timeout=3600)
-        if out.returncode != 0:
-            print(f"[mgp] {cfg}: 子进程失败\n{out.stderr[-2000:]}")
+        try:
+            nll1, grad1 = run_fresh(cfg, env1)
+            nll2, grad2 = run_fresh(cfg, envN)
+        except RuntimeError as exc:
+            print(f"[mgp] {cfg}: {exc}")
             failed.append(cfg)
             continue
-        nll1, grad1 = _parse(out.stdout)
-        nll2, grad2 = _evaluate(cfg)
+        if len(grad1) != len(grad2):
+            print(f"[mgp] {cfg}: 梯度维度不同: 单卡={len(grad1)} N卡={len(grad2)}")
+            failed.append(cfg)
+            continue
+        if not all(math.isfinite(x) for x in [nll1, nll2, *grad1, *grad2]):
+            print(f"[mgp] {cfg}: NLL/梯度含 NaN 或 Inf")
+            failed.append(cfg)
+            continue
 
-        nll_rel = abs(nll1 - nll2) / max(abs(nll2), 1.0)
-        scale = max(max(abs(x) for x in grad2), 1e-30)
-        grad_abs = max(abs(a - b) for a, b in zip(grad1, grad2)) if grad1 else 0.0
+        nll_rel = abs(nll1 - nll2) / max(abs(nll1), abs(nll2), 1.0)
+        diffs = [abs(a - b) for a, b in zip(grad1, grad2)]
+        grad_abs = max(diffs, default=0.0)
+        worst_idx = max(range(len(diffs)), key=diffs.__getitem__) if diffs else -1
+        scale = max(max((abs(x) for x in grad1), default=0.0),
+                    max((abs(x) for x in grad2), default=0.0), 1e-30)
         grad_rel = grad_abs / scale
         worst_all = max(worst_all, nll_rel, grad_rel)
 
         ok = nll_rel <= args.nll_rtol and grad_rel <= args.grad_rtol
         print(f"[mgp] {cfg:14s} NLL {nll2:.10f}  rel={nll_rel:.2e} | "
-              f"grad max|Δ|={grad_abs:.2e} rel={grad_rel:.2e} | "
+              f"grad max|Δ|={grad_abs:.2e} rel={grad_rel:.2e} idx={worst_idx} | "
               f"{'OK' if ok else 'FAIL'}")
         if not ok:
             failed.append(cfg)

@@ -151,7 +151,12 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     int nTot = nch * n_polar * n_amplitudes;
                     // 自建 Gram 路径（nA==1）不需要 scratch：权重直接在累加时乘，
                     // 省掉"拷一份 + 逐元素 scale"两遍搬运。
-                    const bool fused_gram = (n_amplitudes == 1);
+                    // 但 double .so + float2 振幅的 hybrid 模式下，fused kernel
+                    // 的输入是 ctComplex(double2)，不能把 float2 原缓冲区直接传入。
+                    // 此时走下方已有的非 fused 分支，先上转再 scale+CGEMM；原生
+                    // float .so 与全 double 路径仍可使用 fused kernel。
+                    const bool upcast_float = float_amps && !ctIsFloatComplex;
+                    const bool fused_gram = (n_amplitudes == 1) && !upcast_float;
                     ctComplex* d_phsp_scaled;
                     auto pc0 = pgTick();
                     const ctComplex* d_amp_src = d_all_amplitudes[gpu]
@@ -195,7 +200,7 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     // 只对 nA == 1 走自家内核：nA>1 时 trans 折叠后的布局与这里假设的
                     // 不一致（with_trans 的 Hessian 会差 1e-1 量级，已实测），
                     // 在弄清布局前不碰那条路径。
-                    if (n_amplitudes == 1) {
+                    if (fused_gram) {
                         // 两段式部分和：part_r/part_i 各 nPair×kPhspGramThreads
                         const int nPart = nPairGram * kPhspGramThreads;
                         ctpwa::DevBuffer<double> part_r((int)gpu, (size_t)nPart);
