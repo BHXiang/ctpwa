@@ -51,7 +51,7 @@ jobs:
             -o "$RUNNER_TEMP/miniconda.sh"
           bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda"
           "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
-            --override-channels -c conda-forge python=3.12 root ninja
+            --override-channels -c conda-forge python=3.12 root ninja yaml-cpp
           "$HOME/miniconda/envs/ci/bin/root-config" --version
 
       - name: Install torch (CPU)
@@ -63,7 +63,16 @@ jobs:
         run: |
           export PATH="$HOME/miniconda/envs/ci/bin:$PATH"
           export ROOTSYS="$HOME/miniconda/envs/ci"
-          CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace
+          set -o pipefail
+          # 失败时把日志尾巴打出来：否则 GitHub 只给 "exit code 1"，看不出是缺库还是编译错
+          if ! CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace \
+                > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo "::error::CPU 构建失败，日志末尾："
+            tail -60 "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+          tail -5 "$RUNNER_TEMP/build.log"
+          ls -l ctpwa/_cpu.so
 
       # 预检：能 import 才继续（缺符号时 pytest 只会给出成片 usage error）
       - name: Smoke import
@@ -131,7 +140,7 @@ jobs:
             -o "$RUNNER_TEMP/miniconda.sh"
           bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda"
           "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
-            --override-channels -c conda-forge python=3.12 root ninja
+            --override-channels -c conda-forge python=3.12 root ninja yaml-cpp
           "$HOME/miniconda/envs/ci/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Build (CUDA backend, compile only)
@@ -140,8 +149,13 @@ jobs:
           export ROOTSYS="$HOME/miniconda/envs/ci"
           export CUDA_HOME=/usr/local/cuda-12.4
           # 单架构即可验证"能编过"；8 架构会让这一步变慢 8 倍
-          CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=4 \
-            python3 setup.py build_ext --inplace
+          if ! CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=4 \
+                python3 setup.py build_ext --inplace > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo "::error::CUDA 编译失败，日志末尾："
+            tail -60 "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+          tail -5 "$RUNNER_TEMP/build.log"
           ls -l ctpwa/_cuda.so
 
       - name: No undefined ctpwa symbols
