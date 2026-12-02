@@ -704,8 +704,12 @@ A/B 与 bench 均不变。
 |---|---|
 | `include/device/AllocWrap.h` | 编译期把 `cudaMalloc/cudaFree` 改名为记账版本，用 `-include` / `--pre-include` **强制**加在每个 TU 最前面 |
 | `src/device/AllocLedger.cu` | 记账实现：`live_count / alloc_bytes / total_allocs / total_frees`，开销是一次原子读+分支 |
+| `src/device/Backend.cpp` | CPU 后端的 `ctpwa::alloc/dealloc` 是唯一入口，在这里也记一笔 —— **于是没有 GPU 的 CI 同样能跑这条用例**（漏释放是纯逻辑错误，与后端无关） |
 | `ctpwa.analysis._alloc_ledger(enable=None)` | Python 侧开关与查询（`None` = 只查询，不改开关） |
-| `tests/test_device_leak.py` | 5 条用例：`getNLL` / `getHessian` / `getIntensity` / `generateMC` / `writeResult`，热身 2 次后重复 5 次，要求存活分配**不增长** |
+| `tests/test_device_leak.py` | 5 条用例：`getNLL` / `getHessian` / `getIntensity` / `generateMC` / `writeResult`，热身 2 次后重复 5 次，要求存活分配**不增长**。**CPU 构建下也跑**（门禁 269 → 274 passed） |
+
+**发布前必须全绿**：`bash scripts/run_tests_parallel.sh`（CI 的 `gate-cpu` 跑同一套）。
+泄漏用例不再依赖 GPU，所以"发布前 pytest 通过"就等价于"没有新增漏释放"。
 
 **为什么不用现成工具**：
 - `compute-sanitizer --leak-check full` 在本机**不可用**——RTX 5060（sm_120）不在支持列表，
@@ -716,8 +720,14 @@ A/B 与 bench 均不变。
   `cuda_device_runtime_api.h` 里的 device 版 `cudaMalloc` 也被改名 → 与记账实现撞车。
 
 **有效性验证（关键）**：把集群修好的那两行 `cudaFree` 重新注释掉，重建后
-`test_device_leak.py` **确实变红**（`getHessian` 与 `writeResult` 两条：
-`存活分配 +12`）；恢复后重新变绿。
+`test_device_leak.py` **确实变红**，而且是在**无 GPU 的 CPU 构建**上红的：
+
+```
+getHessian:   重复 5 次后存活分配 +20（38 → 58）
+writeResult:  重复 3 次后存活分配 +12（64 → 76）
+```
+
+恢复代码后重新变绿。这条链路（改坏 → pytest 红 → 修好 → pytest 绿）就是发布前的守门人。
 
 ### 阶段 5 / 6 最终验收（2026-12）
 

@@ -20,11 +20,11 @@ import torch
 
 import ctpwa
 
-from conftest import CONFIGS_DIR, TESTS_DIR, is_cuda_build, make_params
+from conftest import CONFIGS_DIR, TESTS_DIR, make_params
 
-pytestmark = [
-    pytest.mark.skipif(not is_cuda_build(), reason="分配台账只在 CUDA 构建下生效（--wrap）"),
-]
+# 台账两端都生效：CUDA 靠编译期改名（AllocWrap.h），CPU 靠 ctpwa::alloc/dealloc
+# 这个唯一入口（src/device/Backend.cpp）。所以**没有 GPU 的 CI 也会跑这条**——
+# "漏释放"是纯逻辑错误，与后端无关。
 
 # 允许的抖动：个别路径第一次调用会惰性建立 cublas handle / 事件池。
 # 热身之后仍应为 0；留 0 表示"严格"。
@@ -35,14 +35,20 @@ def _live():
     return ctpwa.analysis._alloc_ledger()["live_count"]   # None = 只查询
 
 
+def _sync():
+    """CPU 构建下没有 CUDA 运行时，不能无条件 synchronize。"""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def _check_growth(label, fn, warmup=2, reps=5):
     for _ in range(warmup):
         fn()
-    torch.cuda.synchronize()
+    _sync()
     before = _live()
     for _ in range(reps):
         fn()
-    torch.cuda.synchronize()
+    _sync()
     after = _live()
     delta = after - before
     assert delta <= TOL, (
@@ -52,39 +58,45 @@ def _check_growth(label, fn, warmup=2, reps=5):
 
 
 @pytest.fixture(scope="module")
+def dev():
+    """后端无关的设备：CUDA 构建用 cuda:0，CPU 构建用 cpu。"""
+    return torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+
+
+@pytest.fixture(scope="module")
 def ana():
     a = ctpwa.analysis(str(CONFIGS_DIR / "flatte.yml"))
     ctpwa.analysis._alloc_ledger(True)   # 打开台账并清零
     return a
 
 
-def test_get_nll_does_not_leak(ana, device):
-    params = make_params(ana, device)
+def test_get_nll_does_not_leak(ana, dev):
+    params = make_params(ana, dev)
     _check_growth("getNLL", lambda: ana.getNLL(params))
 
 
-def test_get_hessian_does_not_leak(ana, device):
+def test_get_hessian_does_not_leak(ana, dev):
     """这条钉住 BlockTemp 泄漏：Hessian 内部按窗口 × block × GPU 分配临时缓冲。"""
-    params = make_params(ana, device)
+    params = make_params(ana, dev)
     _check_growth("getHessian", lambda: ana.getHessian(params))
 
 
-def test_get_intensity_does_not_leak(ana, device):
-    params = make_params(ana, device)
+def test_get_intensity_does_not_leak(ana, dev):
+    params = make_params(ana, dev)
     mom = torch.from_numpy(
         __import__("numpy").loadtxt(TESTS_DIR / "data" / "test_phsp.dat")
     ).double().reshape(-1, 3, 4)[:64]
     _check_growth("getIntensity", lambda: ana.getIntensity(mom, params))
 
 
-def test_generate_mc_does_not_leak(ana, device):
-    params = make_params(ana, device)
+def test_generate_mc_does_not_leak(ana, dev):
+    params = make_params(ana, dev)
     _check_growth("generateMC",
                   lambda: ana.generateMC(32, params, seed=7, batch=2000))
 
 
-def test_write_result_does_not_leak(ana, device, tmp_path):
-    params = make_params(ana, device)
+def test_write_result_does_not_leak(ana, dev, tmp_path):
+    params = make_params(ana, dev)
     out = tmp_path / "leak.root"
     _check_growth("writeResult",
                   lambda: ana.writeResult(params, str(out), 0, []),
