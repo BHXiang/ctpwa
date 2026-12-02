@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [v0.3.28] - 2026-12-03
+
+### Fixed
+
+- **重复 `getHessian` 的显存泄漏**：`BlockTemp` 的 `d_res_off` / `d_res_cnt` 在
+  每个事件窗口 × 每个 block × 每张 GPU 都会分配，但释放循环里漏了这两个指针。
+  单次泄漏只有几十字节，小统计量测试完全看不出来；真实分析一次 Hessian 有
+  成千上万个窗口 × block，几次调用后就是持续的显存碎片，最终 OOM。
+- **多卡对等归并的设备作用域**：`DevBuffer` 的 `DeviceGuard` 在分配结束时恢复的是
+  *调用前*的设备（副卡），所以构造 peer 缓冲之后的 `cudaMemcpyPeer` + `cublasDaxpy`
+  实际在副卡上执行、操作主卡指针，产生**异步** illegal memory access——
+  报错往往出现在后续无关的 kernel 里。归并段现在显式 `DeviceGuard` 到主卡。
+- **单卡/多卡梯度一致性**：`NLL` 梯度里 `(N_eff−bkg)/phsp_factor` 不再先窄化成
+  float 再乘。抵消项在 1e4 量级，float 的 1 ULP 会把单/多卡归约的微小差异放大成
+  ~1e-4 的梯度跳变（固定参考振幅方向的假信号由 1e-4 降到 1e-11）。
+- **混合精度 + 单振幅时的 phsp Gram**：`n_amplitudes == 1` 走自建 Gram 内核的前提
+  补上"振幅不是 float2"；否则 double `.so` + `precision:auto/hybrid` 会把 float2
+  缓冲当 `double2` 读，B̄ 静默算错。
+
+### Changed
+
+- **`writeResult` 不再输出 `mass0_*` / `cosbeta0_*` / `dalitz0_*` 三套遗留直方图。**
+  它们的功能已被 `Plot` 段的 1D/2D 观测直方图（`<obs>/hdata`、`hfit`、每个分波的
+  `h_<波名>`）完全覆盖。**若下游脚本按老目录名取图，需要改用 `Plot` 名称。**
+- 内部结构重构（对用户不可见）：`analysis` 成员 42 → 26（`EventLayout` /
+  `AmplitudeStore` / `FitState`），构造期 B̄ 构建下沉到 `fit/PhspGramBuild`，
+  跨卡归约下沉到 `fit/EventCounts`，强度计算下沉到 `io/IntensityEvaluator`，
+  舍选抽样下沉到 `io/RejectionSampler`，ROOT 写出集中在 `output/RootResultWriter`。
+
+### Added
+
+- **设备显存泄漏检测**（`tests/test_device_leak.py`）：按"存活分配个数"判定，
+  8 字节级泄漏也能抓住；CUDA 构建与 CPU 构建都跑，所以没有 GPU 的 CI 同样能拦住。
+- `generateMC` 的舍选循环抽成独立的 `runRejectionSampler`，新增同 seed 可复现、
+  weighted 权重有限性、以及"生成前后 NLL 逐位不变"的回归用例。
+- `example/gen_toy_mc.py`：`--params-from` 支持复数向量 / dict / (Re,Im) 矩阵，
+  `--batch` 默认自动，新增 `--batch-max`、`--threads`、`--auto-threads`、
+  `--estimate`、`--verify-output`。
+
+
 ## [v0.3.27] - 2026-11-27
 
 ### Fixed
