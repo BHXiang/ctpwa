@@ -105,7 +105,7 @@ budget=${budget:-0}
 echo "棘轮预算: $budget 处裸分配（$BUDGET_FILE）"
 if (( viol_alloc > budget )); then
     echo "失败: 违规分配 $viol_alloc > 预算 $budget —— 新增了裸 cudaMalloc。"
-    echo "      请改用 DevBuffer / workspace 的成员（见 doc/multigpu-analysis-refactor-plan.md §5.3）。"
+    echo "      请改用 DevBuffer / workspace 的成员（所有权原语见 include/device/DevBuffer.h）。"
     exit 1
 fi
 echo "通过: 未超过预算。"
