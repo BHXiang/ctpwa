@@ -125,7 +125,16 @@ jobs:
           # 会污染 runner 的 shell 查找 → exec: bash not found）
           export PATH=/opt/conda/envs/build/bin:$PATH
           # 手动改 manylinux 标签（只改 WHEEL 元数据和文件名，不碰 ELF）
-          python setup.py bdist_wheel
+          # 失败时把错误行写进 ::error:: annotation —— 无 token 也能从
+          # check-runs/annotations API 读到根因（日志下载需要 admin 权限）
+          if ! python setup.py bdist_wheel > "$RUNNER_TEMP/wheel.log" 2>&1; then
+            TAIL="$(grep -iE "error|fatal|undefined|cannot find|No such file|not found" "$RUNNER_TEMP/wheel.log" \
+                    | tail -8 | tr '\n' '|' | cut -c1-1200)"
+            echo "::error::wheel 构建失败: ${TAIL:-（日志里没匹配到 error 行）}"
+            tail -60 "$RUNNER_TEMP/wheel.log"
+            exit 1
+          fi
+          tail -5 "$RUNNER_TEMP/wheel.log"
           WHEEL=$(ls -1 dist/ctpwa-*.whl | head -1)
           python - <<PYEOF
           import zipfile, os
