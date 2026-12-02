@@ -141,6 +141,20 @@ else:
     raise SystemExit(
         f"CTPWA_BACKEND={_RAW_BACKENDS!r} 无效；只能是 'both' | 'cuda' | 'cpu'")
 
+# ---- 分配台账（仅开发/测试构建）----
+# `include/device/AllocWrap.h` 把 cudaMalloc/cudaFree 改名成记账版本，供
+# tests/test_device_leak.py 用"存活分配个数"检测泄漏。它是**测试设施**，不该进
+# 发布产物：一来没必要，二来会给 wheel 构建多带两个编译器开关（nvcc 的
+# --pre-include 在 CUDA 12.9 上还没验证过）。所以默认关闭，需要时：
+#     CTPWA_ALLOC_LEDGER=1 CTPWA_BACKEND=cuda python setup.py build_ext --inplace
+# CPU 后端的台账（src/device/Backend.cpp 的 alloc/dealloc）不受影响，始终可用。
+_LEDGER_ON = os.environ.get("CTPWA_ALLOC_LEDGER") == "1"
+_ALLOC_LEDGER_HEADER = os.path.join(project_dir, "include", "device", "AllocWrap.h")
+_ALLOC_LEDGER_CXX_FLAGS = (
+    ["-DCTPWA_ALLOC_LEDGER", "-include", _ALLOC_LEDGER_HEADER] if _LEDGER_ON else [])
+_ALLOC_LEDGER_NVCC_FLAGS = (
+    ["-DCTPWA_ALLOC_LEDGER", "--pre-include=" + _ALLOC_LEDGER_HEADER] if _LEDGER_ON else [])
+
 # ---- 源文件清单 ----
 # P1（真 TU）：DeviceManager / Config / PhaseSpace / Info / ResModel / Resonance
 # 已是独立翻译单元，各自编译（此前由 main.cu 以 #include "*.cu" 文本内联）。
@@ -308,8 +322,7 @@ def make_cuda_extension():
                 "-DCTPWA_MODULE_CUDA",
                 # 分配台账：把 cudaMalloc/cudaFree 改名为带记账的版本
                 # （链接期 --wrap 对 nvcc TU 无效，实测过）
-                "-DCTPWA_ALLOC_LEDGER",
-                "-include", os.path.join(project_dir, "include", "device", "AllocWrap.h"),
+                *_ALLOC_LEDGER_CXX_FLAGS,
                 *define_complex,
             ],
             "nvcc": [
@@ -319,8 +332,7 @@ def make_cuda_extension():
                 "--extended-lambda",
                 "-DCTPWA_BACKEND_CUDA",
                 "-DCTPWA_MODULE_CUDA",
-                "-DCTPWA_ALLOC_LEDGER",
-                "--pre-include=" + os.path.join(project_dir, "include", "device", "AllocWrap.h"),
+                *_ALLOC_LEDGER_NVCC_FLAGS,
                 *define_complex,
             ],
             "nvcc_dlink": ["-dlink"],
