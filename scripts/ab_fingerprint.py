@@ -94,6 +94,11 @@ def compare(a_path, b_path, rel_tol, atol_scale, abs_floor):
       2. 也不能用固定的绝对 atol——`grad[0]`（被固定的参考振幅方向）解析上应为 0，
          实际是 ~1e-4 的抵消噪声，且**逐次运行会抖动 ~1e-12**（同一二进制两次跑就不同）。
          对这种"零方向"，有意义的判据是"相对向量尺度的绝对误差"。
+      3. `grad[0]` 干脆**不比较**（仅当 `n_vec == 1`）：单耦合模型里那个耦合就是
+         整体相位/归一化参考，振幅整体乘一个复数不改变 NLL，所以它的导数解析恒为 0，
+         量到的只是抵消噪声（CPU ~1e-11、GPU ~1e-4，且随构建/机器变）。
+         把它纳入比较只会制造假警报——实测 GPU 上换一次实现就从 1.3e-4 抖到 1.6e-4。
+         `n_vec > 1` 时（如 with_trans）第一个分量混进了物理方向，照常比较。
     """
     a = json.loads(Path(a_path).read_text())
     b = json.loads(Path(b_path).read_text())
@@ -108,6 +113,11 @@ def compare(a_path, b_path, rel_tol, atol_scale, abs_floor):
                 continue
             va = x[field] if isinstance(x[field], list) else [x[field]]
             vb = y[field] if isinstance(y[field], list) else [y[field]]
+            skipped = ""
+            # 单耦合模型：grad[0] 是整体相位/归一化方向，解析恒为 0，只有噪声（见文件头第 3 条）
+            if field == "grad" and x.get("n_vec") == 1 and len(va) > 1:
+                va, vb = va[1:], vb[1:]
+                skipped = "  (跳过 grad[0])"
             if len(va) != len(vb):
                 print(f"{name:12s} {field:6s} {'—':>11s} {'—':>11s} {'—':>7s}  长度不同 {len(va)} vs {len(vb)}")
                 bad_total += 1
@@ -129,7 +139,7 @@ def compare(a_path, b_path, rel_tol, atol_scale, abs_floor):
                 if d > atol_eff + rel_tol * scale:
                     bad += 1
             bad_total += bad
-            print(f"{name:12s} {field:6s} {max_abs:11.3e} {max_rel:11.3e} {bad:7d}  {'ok' if bad==0 else 'MISMATCH'}")
+            print(f"{name:12s} {field:6s} {max_abs:11.3e} {max_rel:11.3e} {bad:7d}  {'ok' if bad==0 else 'MISMATCH'}{skipped}")
     print(f"\n判据: 逐元素 |Δ| <= max({atol_scale:g}·‖v‖∞, {abs_floor:g}) + {rel_tol:g}·max(|a|,|b|)")
     print("结论:", "全部一致" if bad_total == 0 else f"{bad_total} 个元素不一致")
     return 1 if bad_total else 0
