@@ -4270,6 +4270,12 @@ void AmpCalc::computeUnifiedHessian(
             if (bt.d_dF_re) cudaFree(bt.d_dF_re);
             if (bt.d_dF_im) cudaFree(bt.d_dF_im);
             if (bt.d_gidx) cudaFree(bt.d_gidx);
+            // d_res_off/d_res_cnt 原先只分配未释放；每个事件窗口、每个 block、
+            // 每张卡都会泄漏一对小分配，跨多次 Hessian 后造成显存碎片的持续累积。
+            // 同时把所有指针清零，避免下一窗口/跳过分支误用已释放的悬垂指针。
+            if (bt.d_res_off) cudaFree(bt.d_res_off);
+            if (bt.d_res_cnt) cudaFree(bt.d_res_cnt);
+            bt = BlockTemp{};
         }
         cudaFree(d_S_re); cudaFree(d_S_im); cudaFree(d_I_full);
         if (d_amp_dbl) cudaFree(d_amp_dbl);

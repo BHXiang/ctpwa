@@ -75,6 +75,28 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         auto dev = params.device();
         torch::Tensor hessian = torch::zeros({total, total}, torch::kFloat64).to(dev);
 
+        // 可选的分阶段诊断：CTPWA_HESS_CHECK=1 时在每个 Hessian 子阶段后同步
+        // 所有设备，把异步 sticky error 收敛到实际出错阶段。默认关闭，不改变
+        // 正常生产路径。
+        const bool hcheck = std::getenv("CTPWA_HESS_CHECK") != nullptr;
+        auto hess_check = [&](const char* stage) {
+            if (!hcheck) return;
+            const int n_gpu = static_cast<int>((*ctx.d_all_amplitudes).size());
+            for (int g = 0; g < n_gpu; ++g) {
+                ctpwa::ensure_device(g);
+                cudaError_t e = cudaDeviceSynchronize();
+                if (e != cudaSuccess) {
+                    std::fprintf(stderr,
+                        "[H-check] stage=%s gpu=%d failed: %s\n",
+                        stage, g, cudaGetErrorString(e));
+                    TORCH_CHECK(false, "[H-check] ", stage, " gpu=", g,
+                                ": ", cudaGetErrorString(e));
+                }
+            }
+            ctpwa::ensure_device(dev.index());
+        };
+        hess_check("entry");
+
         // 打印hessian全部元素
         // std::cout << "Hessian elements " << __LINE__ << ": \n" << hessian << std::endl;
 
@@ -96,6 +118,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 hRe0 = hRe1;
             }
         }
+
+        hess_check("after_recompute");
 
         auto hT0 = std::chrono::high_resolution_clock::now();  // reComputeAmps 完成
         // ---- Hessian 分段显存快照（CTPWA_PROF 下打印; 主卡视角）----
@@ -128,6 +152,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             fflush(stdout);
         }
         // （原内联重建代码已抽成 rebuildPhspGram()）
+
+        hess_check("after_phspgram");
 
         // std::cout << "Hessian elements in line." << __LINE__ << ": \n" << hessian << std::endl;
 
@@ -220,7 +246,11 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     cublasDaxpy(h, hess_sz, &one, d_hess_gpu, 1, d_hess_ext, 1);
                     cublasDestroy(h);
                 } else {
-                    // 对端缓冲同样交给 DevBuffer：分配在主卡，作用域结束即释放
+                    // P2P 拷贝和 DAXPY 的输入/输出都在主卡，整个归并段必须切到主卡。
+                    // DevBuffer 的 DeviceGuard 在分配结束时会恢复调用前的副卡，不能
+                    // 用它代替这里的设备作用域；否则 cuBLAS 在副卡读取主卡指针，
+                    // 产生异步 illegal memory access（常在后续 phsp kernel 才报告）。
+                    ctpwa::DeviceGuard merge_guard(dev.index());
                     ctpwa::DevBuffer<double> hess_peer_buf(dev.index(), (size_t)hess_sz);
                     double* d_hess_buf = hess_peer_buf.data();
                     TORCH_CHECK(d_hess_buf != nullptr, "d_hess_buf 分配失败");
@@ -232,6 +262,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 }
             }
             ctpwa::ensure_device(dev.index());
+            hess_check("after_vv");
 
             // phsp Hessian contribution
             {
@@ -395,6 +426,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 }
                 ctpwa::ensure_device(primary_dev);
             }
+            hess_check("after_uh_data_bkg");
 
             // Phsp
             double phsp_pf = 1.0, phsp_A = 0.0; int phsp_np = 1; double* phsp_h_pg = nullptr;
@@ -415,6 +447,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         std::chrono::duration<double, std::milli>(uT1 - uT0).count());
                     fflush(stdout);
                 }
+                hess_check("after_uh_phsp");
                 double h_pI; cudaMemcpy(&h_pI, d_pI, sizeof(double), cudaMemcpyDeviceToHost);
                 phsp_h_pg = new double[P];
                 cudaMemcpy(phsp_h_pg, d_pg, P*sizeof(double), cudaMemcpyDeviceToHost);
@@ -672,6 +705,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     cudaMemcpy(d_g_v, h_g.data(), 2 * na * sizeof(double), cudaMemcpyHostToDevice);
                 }
             }
+            hess_check("after_grad_v");
 
             int n_fit = 2 * ncf + nt;
             auto hess_fit = torch::zeros({n_fit, n_fit}, torch::kFloat64).to(dev);
@@ -684,6 +718,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             // transform 对 θθ 块是直接拷贝，变换前后追加等价）
             if ((*ctx.params).nGaussConstr() > 0)
                 (*ctx.params).addGaussHessianDiag(hess_fit, 2 * ncf);
+            hess_check("after_coupling_transform");
 
             if (hprof) {
                 auto hTend = std::chrono::high_resolution_clock::now();
@@ -744,6 +779,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         // 导致后续 torch.device('cuda')（index=None → 当前设备）的 tensor 落在
         // 非主 GPU，触发 getNLL/getHessian 的 params 位置检查（测试套件实测）。
         ctpwa::ensure_device(ctx.primary_dev);
+        hess_check("before_return");
 
         if (hprof) {
             auto hTend = std::chrono::high_resolution_clock::now();
