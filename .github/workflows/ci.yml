@@ -77,7 +77,11 @@ jobs:
           # 失败时把日志尾巴打出来：否则 GitHub 只给 "exit code 1"，看不出是缺库还是编译错
           if ! CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace \
                 > "$RUNNER_TEMP/build.log" 2>&1; then
-            echo "::error::CPU 构建失败，日志末尾："
+            # 整段尾巴塞进 annotation：这样没有 token 也能通过
+            # check-runs/annotations API 读到真正的报错行
+            TAIL="$(grep -iE "error|fatal|undefined|cannot find|No such file" "$RUNNER_TEMP/build.log" \
+                    | tail -8 | tr '\n' '|' | cut -c1-1200)"
+            echo "::error::CPU 构建失败: ${TAIL:-（日志里没匹配到 error 行，见下方完整尾巴）}"
             tail -60 "$RUNNER_TEMP/build.log"
             exit 1
           fi
@@ -161,7 +165,9 @@ jobs:
           # 单架构即可验证"能编过"；8 架构会让这一步变慢 8 倍
           if ! CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=4 \
                 python3 setup.py build_ext --inplace > "$RUNNER_TEMP/build.log" 2>&1; then
-            echo "::error::CUDA 编译失败，日志末尾："
+            TAIL="$(grep -iE "error|fatal|undefined|cannot find|No such file" "$RUNNER_TEMP/build.log" \
+                    | tail -8 | tr '\n' '|' | cut -c1-1200)"
+            echo "::error::CUDA 编译失败: ${TAIL:-（日志里没匹配到 error 行）}"
             tail -60 "$RUNNER_TEMP/build.log"
             exit 1
           fi
