@@ -7,7 +7,7 @@
 用法：
     # 记录基线
     CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/simple.yml \
-        --reps 20 --out bench/gpu-simple.json
+        --reps 20 --out bench/gpu-simple.json   # 本地输出，默认被 .gitignore 忽略
     # 与基线对比（超过阈值直接退出码 1）
     CTPWA_DEVICE=cuda python3 scripts/bench_fitloop.py tests/configs/simple.yml \
         --reps 20 --compare bench/gpu-simple.json --max-slowdown 1.25
