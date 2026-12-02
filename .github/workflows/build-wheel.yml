@@ -28,6 +28,13 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# 同一个 ref 同时只允许一个构建：tag 被移动/重推时，旧的那次会被自动取消。
+# 否则两次运行会拿同一个 wheel 文件名去传 PyPI，先到的成功、后到的报
+# "File already exists"，看起来像发布失败（而且哪一份上去取决于谁先跑完）。
+concurrency:
+  group: build-wheel-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     # almalinux:9（glibc 2.34）容器中构建，产物符号 <= 2.34 → manylinux_2_34 合法。
