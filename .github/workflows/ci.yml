@@ -45,29 +45,32 @@ jobs:
       # 在 dlink=True 时强制要求的。
       - name: Install miniconda + ROOT
         run: |
+          # 注意：本 job **没有** container，跑在 runner 用户下，`/opt` 属于 root
+          # 写不进去（实测报 "installation directory is not writable"）。
+          # build-wheel.yml 里能写 /opt 是因为那个 job 在 almalinux 容器里跑（root）。
           curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-            -o /tmp/miniconda.sh
-          bash /tmp/miniconda.sh -b -p /opt/conda
-          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/ci \
+            -o "$RUNNER_TEMP/miniconda.sh"
+          bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda"
+          "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
             --override-channels -c conda-forge python=3.12 root ninja
-          /opt/conda/envs/ci/bin/root-config --version
+          "$HOME/miniconda/envs/ci/bin/root-config" --version
 
       - name: Install torch (CPU)
         run: |
-          /opt/conda/envs/ci/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          /opt/conda/envs/ci/bin/python -c "import torch; print('torch', torch.__version__)"
+          "$HOME/miniconda/envs/ci/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+          "$HOME/miniconda/envs/ci/bin/python" -c "import torch; print('torch', torch.__version__)"
 
       - name: Build (CPU backend)
         run: |
-          export PATH=/opt/conda/envs/ci/bin:$PATH
-          export ROOTSYS=/opt/conda/envs/ci
+          export PATH="$HOME/miniconda/envs/ci/bin:$PATH"
+          export ROOTSYS="$HOME/miniconda/envs/ci"
           CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace
 
       # 预检：能 import 才继续（缺符号时 pytest 只会给出成片 usage error）
       - name: Smoke import
         run: |
-          export PATH=/opt/conda/envs/ci/bin:$PATH
-          export ROOTSYS=/opt/conda/envs/ci
+          export PATH="$HOME/miniconda/envs/ci/bin:$PATH"
+          export ROOTSYS="$HOME/miniconda/envs/ci"
           python3 -c "import ctpwa; print('backend =', ctpwa.backend(), ctpwa.build_info())"
 
       # P0 的机械门禁：裸 cudaSetDevice 只允许出现在 device 模块（清单见脚本）
@@ -85,8 +88,8 @@ jobs:
 
       - name: Full pytest (CPU)
         run: |
-          export PATH=/opt/conda/envs/ci/bin:$PATH
-          export ROOTSYS=/opt/conda/envs/ci
+          export PATH="$HOME/miniconda/envs/ci/bin:$PATH"
+          export ROOTSYS="$HOME/miniconda/envs/ci"
           bash scripts/run_tests_parallel.sh | tee /tmp/gate.log
 
       - name: Upload gate log
@@ -124,17 +127,18 @@ jobs:
 
       - name: Install miniconda + ROOT
         run: |
+          # 同 gate-cpu：本 job 也没有 container，只有 $HOME 可写
           curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-            -o /tmp/miniconda.sh
-          bash /tmp/miniconda.sh -b -p /opt/conda
-          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/ci \
+            -o "$RUNNER_TEMP/miniconda.sh"
+          bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda"
+          "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
             --override-channels -c conda-forge python=3.12 root ninja
-          /opt/conda/envs/ci/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          "$HOME/miniconda/envs/ci/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Build (CUDA backend, compile only)
         run: |
-          export PATH=/usr/local/cuda-12.4/bin:/opt/conda/envs/ci/bin:$PATH
-          export ROOTSYS=/opt/conda/envs/ci
+          export PATH=/usr/local/cuda-12.4/bin:"$HOME/miniconda/envs/ci/bin:$PATH"
+          export ROOTSYS="$HOME/miniconda/envs/ci"
           export CUDA_HOME=/usr/local/cuda-12.4
           # 单架构即可验证"能编过"；8 架构会让这一步变慢 8 倍
           CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=4 \
