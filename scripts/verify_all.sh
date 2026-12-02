@@ -14,8 +14,8 @@ ROOT="$(pwd)"
 WITH_GPU=0
 [[ "${1:-}" == "--with-gpu" ]] && WITH_GPU=1
 
-BASELINE_CPU="doc/parity/fingerprint-baseline-v0.3.27.json"
-BASELINE_GPU="doc/parity/fingerprint-baseline-gpu-sm120.json"
+BASELINE_CPU="bench/parity/fingerprint-baseline-v0.3.27.json"
+BASELINE_GPU="bench/parity/fingerprint-baseline-gpu-sm120.json"
 OUTDIR="${OUTDIR:-$(mktemp -d)}"
 rc_total=0
 
