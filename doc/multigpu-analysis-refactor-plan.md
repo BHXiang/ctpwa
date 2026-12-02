@@ -691,6 +691,34 @@ A/B 与 bench 均不变。
 门禁：`scripts/check_output_purity.sh`（已接 CI 与 `verify_all.sh`）——output/ 的代码行
 里出现 `analysis` 就红。`mass/angle/dalitz` 三套遗留直方图已按用户确认删除（被 1D/2D obs 覆盖）。
 
+### 设备泄漏监测（2026-12，集群泄漏事故后补）
+
+**问题**：`BlockTemp::d_res_off/d_res_cnt` 每个事件窗口 × 每个 block × 每张 GPU
+分配一次却从不释放。一次只漏 8 字节——`cudaMemGetInfo` 的噪声是 MB 级，完全看不出；
+但真实分析一次 Hessian 有成千上万个窗口/block，几次调用后就是持续的碎片与 OOM。
+这类 bug **小统计量测试必然漏网**。
+
+**方案**：按"存活分配**个数**"判定，而不是按字节。
+
+| 组件 | 作用 |
+|---|---|
+| `include/device/AllocWrap.h` | 编译期把 `cudaMalloc/cudaFree` 改名为记账版本，用 `-include` / `--pre-include` **强制**加在每个 TU 最前面 |
+| `src/device/AllocLedger.cu` | 记账实现：`live_count / alloc_bytes / total_allocs / total_frees`，开销是一次原子读+分支 |
+| `ctpwa.analysis._alloc_ledger(enable=None)` | Python 侧开关与查询（`None` = 只查询，不改开关） |
+| `tests/test_device_leak.py` | 5 条用例：`getNLL` / `getHessian` / `getIntensity` / `generateMC` / `writeResult`，热身 2 次后重复 5 次，要求存活分配**不增长** |
+
+**为什么不用现成工具**：
+- `compute-sanitizer --leak-check full` 在本机**不可用**——RTX 5060（sm_120）不在支持列表，
+  实测报 `Device not supported`（集群的 V100/A100 上可以用，可作为补充）；
+- 链接期 `-Wl,--wrap=cudaMalloc` 对 **nvcc 编出来的 TU 无效**（实测：`getIntensity`
+  每卡都有 `cudaMalloc`，台账却一条都没记到），所以改用编译期改名；
+- 不能用 `-DcudaMalloc=...`：nvcc 会在源文件前自动包含 `cuda_runtime.h`，那时宏已生效，
+  `cuda_device_runtime_api.h` 里的 device 版 `cudaMalloc` 也被改名 → 与记账实现撞车。
+
+**有效性验证（关键）**：把集群修好的那两行 `cudaFree` 重新注释掉，重建后
+`test_device_leak.py` **确实变红**（`getHessian` 与 `writeResult` 两条：
+`存活分配 +12`）；恢复后重新变绿。
+
 ### 阶段 5 / 6 最终验收（2026-12）
 
 | 项 | 结果 |

@@ -36,6 +36,8 @@ ALLOW_FILES=(
     "src/device/Backend.cpp"
     "src/device/DeviceManager.cu"
     "include/device/BackendHelpers.h"   # ctpwaCheckedMalloc：带 OOM 诊断的分配包装
+    "src/device/AllocLedger.cu"        # 分配台账：记账转发的实现
+    "include/device/AllocWrap.h"       # 分配台账：编译期改名入口（#define + 声明）
 )
 ALLOW_PREFIX=(
     "include/cpu_shims/"

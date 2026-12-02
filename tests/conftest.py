@@ -67,6 +67,11 @@ def make_analysis():
     return _make
 
 
+def is_cuda_build() -> bool:
+    """当前导入的 ctpwa 是否是 CUDA 后端构建。"""
+    return not is_cpu_build()
+
+
 def is_cpu_build() -> bool:
     """当前导入的 ctpwa.so 是否为 CPU 后端构建。
 
