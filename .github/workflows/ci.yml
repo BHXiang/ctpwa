@@ -45,14 +45,24 @@ jobs:
       - name: Install miniconda + ROOT
         run: |
           # 注意：本 job **没有** container，跑在 runner 用户下，`/opt` 属于 root
-          # 写不进去（实测报 "installation directory is not writable"）。
-          # build-wheel.yml 里能写 /opt 是因为那个 job 在 almalinux 容器里跑（root）。
-          curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-            -o "$RUNNER_TEMP/miniconda.sh"
-          bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda"
-          "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
-            --override-channels -c conda-forge python=3.12 root ninja yaml-cpp
-          "$HOME/miniconda/envs/ci/bin/root-config" --version
+          # 写不进去。build-wheel.yml 里能写 /opt 是因为那个 job 在 almalinux 容器里跑。
+          set -o pipefail
+          # 失败时用 ::error:: 把日志尾巴塞进 annotation —— 这样即使没有
+          # 认证 token，也能通过 check-runs/annotations API 读到失败原因。
+          if ! {
+                curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
+                  -o "$RUNNER_TEMP/miniconda.sh" &&
+                bash "$RUNNER_TEMP/miniconda.sh" -b -p "$HOME/miniconda" &&
+                "$HOME/miniconda/bin/conda" create -y -q -p "$HOME/miniconda/envs/ci" \
+                  --override-channels -c conda-forge python=3.12 root ninja yaml-cpp &&
+                "$HOME/miniconda/envs/ci/bin/root-config" --version
+              } > "$RUNNER_TEMP/conda.log" 2>&1; then
+            TAIL="$(tail -6 "$RUNNER_TEMP/conda.log" | tr '\n' '|' | cut -c1-900)"
+            echo "::error::conda 安装失败: $TAIL"
+            tail -40 "$RUNNER_TEMP/conda.log"
+            exit 1
+          fi
+          tail -3 "$RUNNER_TEMP/conda.log"
 
       - name: Install torch (CPU)
         run: |
