@@ -9,6 +9,8 @@
 
 #include "Backend.h"
 
+#include <AllocLedger.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -158,12 +160,18 @@ void* alloc(std::size_t bytes)
         std::fprintf(stderr, "[ctpwa] alloc(%zu) failed\n", bytes);
         return nullptr;
     }
+    // 分配台账（tests/test_device_leak.py）：CPU 后端所有分配都经过这里，
+    // 于是"漏释放"这种纯逻辑错误在**没有 GPU 的 CI 上同样能被 pytest 抓住**。
+    if (ctpwa::ledger::enabled())
+        ctpwa::ledger::noteAlloc(static_cast<std::int64_t>(bytes));
     return p;
 }
 
 void dealloc(void* p)
 {
     ::free(p);
+    if (p != nullptr && ctpwa::ledger::enabled())
+        ctpwa::ledger::noteFree();
 }
 
 void copy(void* dst, const void* src, std::size_t bytes, Dir /*dir*/)
