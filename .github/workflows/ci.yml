@@ -24,7 +24,6 @@ on:
     # 避免每次推中间状态都占用 runner。
     branches: [main]
   workflow_dispatch:
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
