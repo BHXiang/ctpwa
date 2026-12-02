@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """数值指纹：把一组 config 的 NLL / 梯度 / Hessian 打成 JSON，用于重构前后 A/B 对照。
 
-为什么要这个（doc/modularization-plan.md / refactor-release-workflow.md §4）：
+为什么要这个：
 "重构没改变物理"这句话必须能被**数值**证明，而不是靠"测试都过了"。测试只覆盖
 它们写的断言；指纹是同一组固定参数的逐值快照，可以跨构建、跨分支逐元素对比。
 
 用法:
-    python3 scripts/ab_fingerprint.py --out doc/parity/refactor.json
+    python3 scripts/ab_fingerprint.py --out bench/parity/refactor.json
     # 对比两份指纹
     python3 scripts/ab_fingerprint.py --compare a.json b.json
 
