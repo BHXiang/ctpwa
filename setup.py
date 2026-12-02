@@ -161,6 +161,7 @@ SOURCES_CORE = [
     "src/model/CustomExpr.cu",
     "src/model/JITCustom.cu",
     # P1：原 main.cu 内联的 6 个 host 侧文件，现各自成 TU
+    "src/device/AllocLedger.cu",
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
     "src/io/RejectionSampler.cu",
@@ -305,6 +306,10 @@ def make_cuda_extension():
                 "-D_GLIBCXX_USE_CXX11_ABI=1",
                 "-DCTPWA_BACKEND_CUDA",
                 "-DCTPWA_MODULE_CUDA",
+                # 分配台账：把 cudaMalloc/cudaFree 改名为带记账的版本
+                # （链接期 --wrap 对 nvcc TU 无效，实测过）
+                "-DCTPWA_ALLOC_LEDGER",
+                "-include", os.path.join(project_dir, "include", "device", "AllocWrap.h"),
                 *define_complex,
             ],
             "nvcc": [
@@ -314,6 +319,8 @@ def make_cuda_extension():
                 "--extended-lambda",
                 "-DCTPWA_BACKEND_CUDA",
                 "-DCTPWA_MODULE_CUDA",
+                "-DCTPWA_ALLOC_LEDGER",
+                "--pre-include=" + os.path.join(project_dir, "include", "device", "AllocWrap.h"),
                 *define_complex,
             ],
             "nvcc_dlink": ["-dlink"],

@@ -24,6 +24,7 @@
 #include <Config.cuh>
 #include <PhaseSpace.cuh>
 #include <Figure.cuh>
+#include <AllocLedger.h>
 #include <Analysis.h>
 #include <Info.cuh>
 #include <Parameters.cuh>
@@ -326,6 +327,24 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("getConstraintsValues", &analysis::getConstraintsValues)
         .def("getAmplitudeNames", &analysis::getAmplitudeNames)
         .def("getNPolarizations", &analysis::getNPolarizations)
+        // 分配台账（泄漏监测用，见 include/device/AllocLedger.h）
+        .def_static("_alloc_ledger",
+             [](pybind11::object enable) {
+                 // enable=None → 只查询（不改变开关）；True/False → 重置并开/关
+                 if (!enable.is_none()) {
+                     const bool on = enable.cast<bool>();
+                     if (on) ctpwa::ledger::reset();
+                     ctpwa::ledger::setEnabled(on);
+                 }
+                 auto s = ctpwa::ledger::snapshot();
+                 pybind11::dict d;
+                 d["live_count"] = s.live_count;
+                 d["alloc_bytes"] = s.alloc_bytes;
+                 d["total_allocs"] = s.total_allocs;
+                 d["total_frees"] = s.total_frees;
+                 return d;
+             },
+             pybind11::arg("enable") = pybind11::none())
         .def("getIntensity", &analysis::getIntensity,
              pybind11::arg("momenta"), pybind11::arg("params"),
              "getIntensity(momenta, params): 任意四动量的逐事件强度 "
