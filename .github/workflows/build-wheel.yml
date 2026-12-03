@@ -148,6 +148,12 @@ jobs:
           # 无 GPU runner 上 torch 检测不到架构 → 显式指定（空格分隔）
           # 7.0 = V100, 12.0 = RTX 50 系（Blackwell）
           TORCH_CUDA_ARCH_LIST: "7.0 7.5 8.0 8.6 8.9 9.0 10.0 12.0"
+          # 并发编译数。**这是 OOM 的唯一变量**：本地同规格实测（16 GB / 7 架构 /
+          # -j4）峰值编译进程 RSS = 11.94 GB；runner 是 8 架构 → 外推 ≈13.6 GB，
+          # 叠加 conda/torch/agent 的常驻后超过 16 GB → 被 OOM killer SIGKILL
+          # （日志里只有 "exit code 137"，因为进程没机会输出）。
+          # -j2 把峰值压到约 6–7 GB，代价是构建时间约 2 倍。
+          MAX_JOBS: "2"
         run: |
           # PATH 必须在 bash 内展开（workflow env 的 $PATH 是字面量，
           # 会污染 runner 的 shell 查找 → exec: bash not found）
