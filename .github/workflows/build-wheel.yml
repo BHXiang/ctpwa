@@ -141,6 +141,7 @@ jobs:
 
       # ---- 3. 构建 wheel（容器 glibc 2.34 → manylinux_2_34 标签）----
       - name: Build wheel
+        shell: bash
         env:
           CUDA_HOME: /usr/local/cuda-12.9
           ROOTSYS: /opt/conda/envs/build
@@ -160,9 +161,12 @@ jobs:
               sleep 20
             done ) > "$RUNNER_TEMP/res.log" 2>&1 &
           MON=$!
+          # tee：既实时显示（否则页面上完全看不到进度，像是卡死），又留日志
           set +e
-          python setup.py bdist_wheel > "$RUNNER_TEMP/wheel.log" 2>&1
+          set -o pipefail
+          python setup.py bdist_wheel 2>&1 | tee "$RUNNER_TEMP/wheel.log"
           RC=$?
+          set +o pipefail
           set -e
           if [ $RC -ne 0 ]; then
             kill $MON 2>/dev/null || true
