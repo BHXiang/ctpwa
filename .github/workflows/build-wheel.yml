@@ -61,8 +61,13 @@ jobs:
       # ---- 0b. 版本一致性: tag 名必须等于 setup.py 版本（防 400 重传）----
       - name: Check version matches tag
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
           VER=$(grep -oP 'version="\K[^"]+' setup.py | head -1)
+          # workflow_dispatch 在分支上手动跑时没有 tag，跳过校验（用于做资源测量实验）
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "非 tag 触发（${GITHUB_REF_TYPE}:${GITHUB_REF_NAME}），跳过版本校验；当前 setup.py 版本 $VER"
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME#v}"
           if [ "$TAG" != "$VER" ]; then
             echo "ERROR: tag $TAG != setup.py version $VER —— 同步 setup.py 版本号后重打 tag"
             exit 1
@@ -119,6 +124,16 @@ jobs:
           cmake --install /tmp/yaml-build
           ls -l /usr/local/lib/libyaml-cpp.a
 
+      # ---- 2c. 资源基线（磁盘/内存）----
+      # "The hosted runner lost communication with the server" 通常是**资源耗尽**
+      # （磁盘满 / OOM 杀掉了 runner），而不是编译错误。先量基线，再决定控制哪个变量。
+      - name: Resource baseline
+        run: |
+          echo "=== 磁盘 ==="; df -h / /tmp 2>/dev/null || df -h /
+          echo "=== 内存 ==="; free -m
+          echo "=== 各目录占用（顶层，MB）==="
+          du -sm /opt/conda /usr/local/cuda-12.9 /root/.cache 2>/dev/null | sort -rn | head
+
       # ---- 3. 构建 wheel（容器 glibc 2.34 → manylinux_2_34 标签）----
       - name: Build wheel
         env:
@@ -134,13 +149,24 @@ jobs:
           # 手动改 manylinux 标签（只改 WHEEL 元数据和文件名，不碰 ELF）
           # 失败时把错误行写进 ::error:: annotation —— 无 token 也能从
           # check-runs/annotations API 读到根因（日志下载需要 admin 权限）
+          # 后台采样：磁盘 & 可用内存，每 20 s 一行（构建失败时能看出是不是资源耗尽）
+          ( while :; do
+              echo "$(date +%H:%M:%S) disk=$(df -Pm / | awk 'NR==2{print $4}')MB free=$(awk '/MemAvailable/{printf "%d", $2/1024}' /proc/meminfo)MB";
+              sleep 20
+            done ) > "$RUNNER_TEMP/res.log" 2>&1 &
+          MON=$!
           if ! python setup.py bdist_wheel > "$RUNNER_TEMP/wheel.log" 2>&1; then
+            kill $MON 2>/dev/null || true
             TAIL="$(grep -iE "error|fatal|undefined|cannot find|No such file|not found" "$RUNNER_TEMP/wheel.log" \
-                    | tail -8 | tr '\n' '|' | cut -c1-1200)"
-            echo "::error::wheel 构建失败: ${TAIL:-（日志里没匹配到 error 行）}"
-            tail -60 "$RUNNER_TEMP/wheel.log"
+                    | tail -6 | tr '\n' '|' | cut -c1-700)"
+            RES="$(tail -3 "$RUNNER_TEMP/res.log" 2>/dev/null | tr '\n' '|')"
+            echo "::error::wheel 构建失败. 错误: ${TAIL:-无}; 资源(采样末尾): ${RES:-无}"
+            tail -40 "$RUNNER_TEMP/res.log" 2>/dev/null || true
+            tail -40 "$RUNNER_TEMP/wheel.log"
             exit 1
           fi
+          kill $MON 2>/dev/null || true
+          echo "=== 构建期间资源采样（每 20s）==="; tail -20 "$RUNNER_TEMP/res.log"
           tail -5 "$RUNNER_TEMP/wheel.log"
           WHEEL=$(ls -1 dist/ctpwa-*.whl | head -1)
           python - <<PYEOF
