@@ -129,9 +129,14 @@ jobs:
       # （磁盘满 / OOM 杀掉了 runner），而不是编译错误。先量基线，再决定控制哪个变量。
       - name: Resource baseline
         run: |
-          echo "=== 磁盘 ==="; df -h / /tmp 2>/dev/null || df -h /
-          echo "=== 内存 ==="; free -m
-          echo "=== 各目录占用（顶层，MB）==="
+          # almalinux 容器里没有 free/procps，直接读 /proc 与 cgroup
+          echo "=== 磁盘（63G+ 剩余 ⇒ 磁盘不是瓶颈）==="; df -h / | tail -1
+          echo "=== CPU ==="; nproc
+          echo "=== 内存（/proc/meminfo）==="; grep -E "MemTotal|MemAvailable|SwapTotal" /proc/meminfo
+          echo "=== cgroup 内存上限 / 事件 ==="
+          cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo "（读不到 cgroup 限制）"
+          cat /sys/fs/cgroup/memory.events 2>/dev/null || echo "（读不到 memory.events）"
+          echo "=== 各目录占用（MB）==="
           du -sm /opt/conda /usr/local/cuda-12.9 /root/.cache 2>/dev/null | sort -rn | head
 
       # ---- 3. 构建 wheel（容器 glibc 2.34 → manylinux_2_34 标签）----
@@ -155,12 +160,18 @@ jobs:
               sleep 20
             done ) > "$RUNNER_TEMP/res.log" 2>&1 &
           MON=$!
-          if ! python setup.py bdist_wheel > "$RUNNER_TEMP/wheel.log" 2>&1; then
+          set +e
+          python setup.py bdist_wheel > "$RUNNER_TEMP/wheel.log" 2>&1
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
             kill $MON 2>/dev/null || true
             TAIL="$(grep -iE "error|fatal|undefined|cannot find|No such file|not found" "$RUNNER_TEMP/wheel.log" \
-                    | tail -6 | tr '\n' '|' | cut -c1-700)"
+                    | tail -6 | tr '\n' '|' | cut -c1-600)"
             RES="$(tail -3 "$RUNNER_TEMP/res.log" 2>/dev/null | tr '\n' '|')"
-            echo "::error::wheel 构建失败. 错误: ${TAIL:-无}; 资源(采样末尾): ${RES:-无}"
+            OOM="$(grep -E "oom|oom_kill" /sys/fs/cgroup/memory.events 2>/dev/null | tr '\n' ' ')"
+            # 退出码很关键：137 = SIGKILL（OOM 或 runner 被杀）；1 = 正常编译失败
+            echo "::error::wheel 构建失败 rc=$RC oom[$OOM] 资源[${RES:-无}] 错误[${TAIL:-无}]"
             tail -40 "$RUNNER_TEMP/res.log" 2>/dev/null || true
             tail -40 "$RUNNER_TEMP/wheel.log"
             exit 1
