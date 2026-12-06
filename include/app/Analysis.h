@@ -512,6 +512,12 @@ public:
     int getNParams() const { return 2 * getNVector() + getNFreeTheta(); }
     const Parameters& getParams() const { return params_; }
 
+    // 只读诊断：自由 block 的结构（SL 数、每个 SL 的 (L,S)、自由参数名）
+    std::vector<AmpCalc::FreeBlockDesc> getFreeBlockInfo() const
+    {
+        return amp_calc_.describeFreeBlocks(0);
+    }
+
     torch::Tensor getSLVectors() const
     {
         torch::Device dev = ctpwa_dev(0);
@@ -828,6 +834,64 @@ public:
     {
         return ampSegmentToTensor(amplitudes_.d_all_amplitudes[0], event_layout_.amp_offsets[0][1],
             (int64_t)event_layout_.events[0][1] * amplitudes_.n_polar * amplitudes_.n_amplitudes);
+    }
+
+    // 调试/验证：整段振幅 [nEv][nPol][nAmp] 拷回 CPU（不依赖 ampSegmentToTensor）
+    torch::Tensor getAllAmpsTensor() const
+    {
+        const auto& ev = event_layout_.events[0];
+        int64_t tot = 0;
+        for (size_t s = 0; s < ev.size(); ++s) tot += ev[s];
+        const int64_t n = tot * amplitudes_.n_polar * amplitudes_.n_amplitudes;
+        auto opts = torch::TensorOptions().dtype(TORCH_COMPLEX).device(torch::kCPU);
+        torch::Tensor out = torch::empty({ tot, amplitudes_.n_polar, amplitudes_.n_amplitudes }, opts);
+        cudaMemcpy(out.data_ptr(), amplitudes_.d_all_amplitudes[0],
+                   (size_t)n * sizeof(ctComplex), cudaMemcpyDeviceToHost);
+        return out;
+    }
+
+    // 调试/验证：把自由耦合展开成 n_amps 列（coupling matrix），返回 CPU 张量
+    torch::Tensor getFullVector(torch::Tensor params)
+    {
+        const int n_cpl = 2 * getNVector();
+        auto p_slice = params.slice(0, 0, n_cpl).to(torch::kFloat64).contiguous();
+        auto p_cpl = torch::view_as_complex(p_slice.view({ -1, 2 }));
+        return freeParamsToAmplitudes(p_cpl).cpu();
+    }
+
+    // 调试/验证：某个 cas 的全部四动量 [nEv][nPart][4]（E,Px,Py,Pz）
+    torch::Tensor getMomentaTensor(int cas_idx) const
+    {
+        auto& cas_list = const_cast<AmpCalc&>(amp_calc_).casList();
+        TORCH_CHECK(cas_idx >= 0 && cas_idx < (int)cas_list.size(), "cas_idx 越界");
+        DeviceMomenta* dm_dev = cas_list[cas_idx]->getMomenta()[0];
+        TORCH_CHECK(dm_dev != nullptr, "momenta 不可用");
+        DeviceMomenta dm;
+        cudaMemcpy(&dm, dm_dev, sizeof(DeviceMomenta), cudaMemcpyDeviceToHost);
+        TORCH_CHECK(dm.momenta != nullptr, "momenta 数据为空");
+        const int64_t nEv = dm.n_events, np = dm.n_particles_per_event;
+        auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU);
+        torch::Tensor out = torch::empty({ nEv, np, 4 }, opts);
+        cudaMemcpy(out.data_ptr(), dm.momenta,
+                   (size_t)nEv * np * sizeof(LorentzVector), cudaMemcpyDeviceToHost);
+        return out;
+    }
+
+    // 调试/验证：各类样本权重（设备 → CPU）
+    torch::Tensor getWeightsTensor(const std::string& which) const
+    {
+        const std::vector<double*>* vp = nullptr;
+        int64_t n = 0;
+        if (which == "phsp") { vp = &phsp_weights_; n = event_layout_.events[0][0]; }
+        else if (which == "data") { vp = &data_weights_; n = event_layout_.events[0][1]; }
+        else if (which == "bkg") { vp = &bkg_weights_; n = event_layout_.events[0][2]; }
+        else TORCH_CHECK(false, "which must be data/phsp/bkg");
+        auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU);
+        if (n <= 0 || vp == nullptr || vp->empty() || (*vp)[0] == nullptr)
+            return torch::empty({0}, opts);
+        torch::Tensor out = torch::empty({n}, opts);
+        cudaMemcpy(out.data_ptr(), (*vp)[0], (size_t)n * sizeof(double), cudaMemcpyDeviceToHost);
+        return out;
     }
 
     int getNDevices() const { return static_cast<int>(amplitudes_.d_all_amplitudes.size()); }

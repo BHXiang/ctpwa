@@ -235,7 +235,16 @@ struct ADBlockDesc {
     // 固定节点预算：静态链因子表 Π(静态节点因子)
     // 布局 [sigma][evt][sl] 复数（2 doubles）；nullptr = 不启用（全部节点留在热循环）
     double* d_static;
+    // 运动学标量表（θ 无关）：[sigma][evt][node][4] = (mm, q, md1, md2)
+    const double* d_kin;
+    int kin_nNodes;
     unsigned int node_free_mask; // bit i = 节点 i 留在热循环；其余已折进 d_static
+    // bit i = 节点 i 的子粒子中有本块内"自由共振态"（需要跨共振 q0/Bf 导数项）。
+    // 只依赖拓扑，host 侧预计算；为 0 时热循环整块跳过，数值完全等价。
+    unsigned int node_free_daughter_mask;
+    int dbg;   // CTPWA_FD_DEBUG: 在 kernel 里打印跨共振块的命中情况
+    // 测试用：顶点表 [sl][ev][2] = (Bv, lB)。null → 现算（生产路径）。
+    const double* d_vtx;
 };
 
 // ============================================================
@@ -257,6 +266,9 @@ public:
         // 固定节点预算（每 GPU）：[sigma][nEv][nSL] 复数 = Π(静态节点因子)
         std::vector<ctpwa::DevBuffer<double>> d_static;
         std::vector<char> static_ready;                // 每 GPU：表已填充（只填一次）
+        // 运动学标量表（Step 2）：[sigma][nEv][node][4] = (mm,q,md1,md2)，θ 无关
+        std::vector<ctpwa::DevBuffer<double>> d_kin;
+        std::vector<char> kin_ready;
         unsigned int node_free_mask_ = 0xFFFFFFFFu;    // bit i = 节点 i 留在热循环
         int n_static_nodes_ = 0;                       // 折进表的节点数（诊断）
         int resonance_count;
@@ -275,6 +287,29 @@ public:
         // ---- JIT（NVRTC 字节码→原生代码物化；失败回退解释器）----
         JitBlockState jit;
     };
+
+    // 只读诊断：自由 block 的结构（供新路径/离线原型使用，不参与计算）
+    struct FreeBlockDesc {
+        int cas_idx = 0, site = 0;
+        int nSL = 0, nEv = 0, nSigma = 0, nPolar = 0, nNodes = 0;
+        unsigned int node_free_mask = 0xFFFFFFFFu;
+        std::vector<int> L;                       // [sl][node] 展平
+        std::vector<int> S;                       // [sl][node] 展平（2s+1）
+        // 每节点元数据（重算模型所需）
+        std::vector<double> node_mass;            // [node][3] 展平
+        std::vector<double> node_bfd;             // [node]
+        std::vector<int> node_lmin;               // [node]
+        std::vector<int> node_hasbf;              // [node]
+        std::vector<int> node_type;               // [node] ResModelType
+        std::vector<int> node_param_off;          // [node] -1 表示无参数
+        std::vector<int> node_param_cnt;          // [node]
+        std::vector<int> node_particle;           // [node] 母粒子索引
+        std::vector<int> node_daug1;              // [node]
+        std::vector<int> node_daug2;              // [node]
+        std::vector<std::string> slot_names;      // 该块的自由参数名
+        std::vector<double> all_params;           // 该 block 的 flat 参数（d_all_params 的 host 副本）
+    };
+    std::vector<FreeBlockDesc> describeFreeBlocks(int gpu = 0) const;
 
     // 参数槽：一个自由参数 → 对应哪个 block 的哪个共振态的哪个 params 下标
     struct ParamSlot {

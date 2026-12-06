@@ -8,6 +8,7 @@
 // 并且编译器第一次能告诉你"谁越界用了谁"。
 
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include "Backend.h"   // ctpwa::backend_name() 等
 
@@ -322,6 +323,41 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("getBkgTensor", &analysis::getBkgTensor)
         .def("getBkgWeightsTensor", &analysis::getBkgWeightsTensor)
         .def("saveSLAmps", &analysis::saveSLAmps)
+        .def("getMomentaTensor", &analysis::getMomentaTensor, pybind11::arg("cas_idx"), "某 cas 的四动量（调试）")
+        .def("getFullVector", &analysis::getFullVector, pybind11::arg("params"), "自由参数 → n_amps 列耦合（CPU，调试）")
+        .def("freeParamsToAmplitudes", &analysis::freeParamsToAmplitudes, pybind11::arg("params"), "自由参数 → 84 列耦合（调试）")
+        .def("getAllAmpsTensor", &analysis::getAllAmpsTensor, "整段振幅 [nEv][nPol][nAmp]（调试）")
+        .def("getWeightsTensor", &analysis::getWeightsTensor, pybind11::arg("which"), "样本权重（调试）")
+        .def("getFreeBlockInfo", [](analysis& a) {
+            pybind11::list out;
+            for (const auto& d : a.getFreeBlockInfo()) {
+                pybind11::dict o;
+                o["cas_idx"] = d.cas_idx;
+                o["site"] = d.site;
+                o["nSL"] = d.nSL;
+                o["nEv"] = d.nEv;
+                o["nSigma"] = d.nSigma;
+                o["nPolar"] = d.nPolar;
+                o["nNodes"] = d.nNodes;
+                o["node_free_mask"] = d.node_free_mask;
+                o["L"] = d.L;
+                o["S"] = d.S;
+                o["slot_names"] = d.slot_names;
+                o["all_params"] = d.all_params;
+                o["node_mass"] = d.node_mass;
+                o["node_bfd"] = d.node_bfd;
+                o["node_lmin"] = d.node_lmin;
+                o["node_hasbf"] = d.node_hasbf;
+                o["node_type"] = d.node_type;
+                o["node_param_off"] = d.node_param_off;
+                o["node_param_cnt"] = d.node_param_cnt;
+                o["node_particle"] = d.node_particle;
+                o["node_daug1"] = d.node_daug1;
+                o["node_daug2"] = d.node_daug2;
+                out.append(o);
+            }
+            return out;
+        }, "自由 block 结构（诊断）")
         .def("getSLAmpsTensor", &analysis::getSLAmpsTensor)
         .def("getConstraintsIndex", &analysis::getConstraintsIndex)
         .def("getConstraintsValues", &analysis::getConstraintsValues)
