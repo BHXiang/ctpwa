@@ -6,6 +6,8 @@
 #include <ComputeHessian.cuh>
 #include <CustomExpr.cuh>
 #include <SymbolicDiff.cuh>  // Q0MassDep + buildModelAST（addBlock 构建符号微分 aux）
+#include <FactorPlan.h>     // 因子登记表（Step 1：登记 core/static，kernel 不变）
+#include <KernelDump.h>    // CTPWA_DUMP_BLOCK：kernel 输入快照（独立 nvcc 测试用）
 #include <ComputeNLL.cuh>
 #include <Parameters.cuh>
 #include <thrust/device_vector.h>
@@ -13,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <iostream>
+#include <map>
 
 // ============================================================
 // nPolar 分派（CTPWA_POL_MODE 调试覆盖）:
@@ -1446,7 +1449,10 @@ computeAmpsKernelT(Out* amplitudes,                      // 输出振幅
 //   CHUNK  > 0: 每次 launch 只算 [k_start, k_start+CHUNK) 的 polar（B 变体）。
 //               输出按全局 k 覆盖写，无跨 launch 依赖；F 因子每 launch 重算，
 //               开销即实验量化的分块代价（B8/B16 均慢于 A）。
-template<int CHUNK, int MAXPOL, typename Out = ctComplex, typename OutF = Out>
+// ABL: 性能消融用编译期开关（非 0 时数值结果不保证，只用于计时）
+//   0=基线  1=dln 数组 64→8（保留动态下标）  2=不写 dF（dln 随之死代码）
+//   3=跳过模型/导数（动量+q0 保留）          4=1+2
+template<int CHUNK, int MAXPOL, typename Out = ctComplex, typename OutF = Out, int ABL = 0>
 CTPWA_KERNEL void computeCustomAmpsKernelT(
     Out* amplitudes,
     const ADBlockDesc* desc, int nblocks, int nSL_total, int n_evt_max,
@@ -1525,13 +1531,28 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                 const SL& sl = B.d_slComb[nodeIdx + sl_idx * B.decayChain_size];
                 int L = sl.L;
 
-                LorentzVector pM  = dm->getMomentum(event_idx, node.mother_idx);
-                LorentzVector pD1 = dm->getMomentum(event_idx, node.daug1_idx);
-                LorentzVector pD2 = dm->getMomentum(event_idx, node.daug2_idx);
-                double mm = pM.M();
-                double qq = breakup_momentum(mm, pD1.M(), pD2.M());
-                double md1 = pD1.M(), md2 = pD2.M();
                 bool is_target = (node.mother_idx == target_res.particle_idx && node.mass[0] <= 0);
+                // 运动学标量：有表读表（θ 无关，每 (node,evt) 一次），否则现算
+                const bool need_mom1 = is_target && !target_res.bwr_flag;
+                double mm, qq, md1, md2;
+                LorentzVector pD1, pD2;
+                const double* kp1 = B.d_kin
+                    ? (B.d_kin + (((size_t)s * B.nEvents + event_idx) * B.kin_nNodes + nodeIdx) * 4)
+                    : nullptr;
+                if (kp1) {
+                    mm = kp1[0]; qq = kp1[1]; md1 = kp1[2]; md2 = kp1[3];
+                    if (need_mom1) {
+                        pD1 = dm->getMomentum(event_idx, node.daug1_idx);
+                        pD2 = dm->getMomentum(event_idx, node.daug2_idx);
+                    }
+                } else {
+                    LorentzVector pM = dm->getMomentum(event_idx, node.mother_idx);
+                    pD1 = dm->getMomentum(event_idx, node.daug1_idx);
+                    pD2 = dm->getMomentum(event_idx, node.daug2_idx);
+                    mm = pM.M();
+                    qq = breakup_momentum(mm, pD1.M(), pD2.M());
+                    md1 = pD1.M(); md2 = pD2.M();
+                }
 
                 double m0_q0 = is_target
                     ? ((target_res.param_count > 0) ? target_rp[0] : 1.0)
@@ -1544,6 +1565,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                            ? target_rp[0] : md2);
                 double q0 = breakup_momentum(m0_q0, md1_q0, md2_q0);
 
+                if constexpr (ABL == 3) { continue; }   // 消融：跳过模型/导数（动量+q0 保留）
                 if (is_target) {
                     if (!custom_eval) {
                         // SL 复用：读传播子表（每事例每共振态只算一次），
@@ -1556,8 +1578,13 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             double q0v, q0pv, q0ppv;
                             bwrQ0Derivs(m0_q0, md1_q0, md2_q0, q0v, q0pv, q0ppv);
                             double Bv, lB, lBp;
-                            bwrVertexBv(L, qq, q0v, q0pv, q0ppv, target_res.bwr_d,
-                                        target_res.bwr_has_bf != 0, Bv, lB, lBp);
+                            if constexpr (ABL == 7) {
+                                const double* vp = B.d_vtx + (((size_t)nodeIdx * B.nSL + sl_idx) * B.nEvents + event_idx) * 2;
+                                Bv = vp[0]; lB = vp[1]; lBp = 0.0;
+                            } else {
+                                bwrVertexBv(L, qq, q0v, q0pv, q0ppv, target_res.bwr_d,
+                                            target_res.bwr_has_bf != 0, Bv, lB, lBp);
+                            }
                             Fr = p8[0] * Bv;
                             Fi = p8[1] * Bv;
                             dFr[0] = (p8[2] + p8[0] * lB) * Bv;
@@ -1643,7 +1670,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
             if (B.d_dF_tab) {
                 int base = (event_idx * B.nSL + sl_idx) * Nfree
                          + (int)((size_t)s * ((size_t)B.nEvents * B.nSL * Nfree));
-                for (int j = 0; j < Nfree; ++j) {
+                for (int j = 0; j < ((ABL == 2 || ABL == 4) ? 0 : Nfree); ++j) {
                     int p = B.d_param_map[j];
                     if (p < 0 || p >= P) continue;
                     double dtr = Or * dFr[p] - Oi * dFi[p];
@@ -1671,8 +1698,9 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
         // F_total = Π_n F_n,  ∂F_total/∂θ_j = F_total × Σ ∂ln(contrib)/∂θ_j
         // ================================================================
             double Ftr = 1.0, Fti = 0.0;
-            double dln_re[64] = {0};
-            double dln_im[64] = {0};
+            constexpr int DLN = (ABL == 1 || ABL == 4) ? 8 : 64;
+            double dln_re[DLN], dln_im[DLN];
+            for (int i = 0; i < DLN; ++i) { dln_re[i] = 0.0; dln_im[i] = 0.0; }
 
             for (int nodeIdx = 0; nodeIdx < B.decayChain_size; ++nodeIdx) {
                 // 固定节点预算：静态节点因子已折进 d_static，热循环只跑自由节点
@@ -1681,18 +1709,32 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                 const SL& sl = B.d_slComb[nodeIdx + sl_idx * B.decayChain_size];
                 int L = sl.L;
 
-                LorentzVector pM  = dm->getMomentum(event_idx, node.mother_idx);
-                LorentzVector pD1 = dm->getMomentum(event_idx, node.daug1_idx);
-                LorentzVector pD2 = dm->getMomentum(event_idx, node.daug2_idx);
-                double mm = pM.M();
-                double qq = breakup_momentum(mm, pD1.M(), pD2.M());
-                double md1 = pD1.M(), md2 = pD2.M();
-
                 int match_r = -1;
                 for (int r = 0; r < R; ++r) {
                     if (node.mother_idx == B.d_res[r].particle_idx && node.mass[0] <= 0) {
                         match_r = r; break;
                     }
+                }
+                // 运动学标量：有表读表（θ 无关，每 (node,evt) 一次），否则现算
+                const bool need_momR = (match_r >= 0) && !B.d_res[match_r].bwr_flag;
+                double mm, qq, md1, md2;
+                LorentzVector pD1, pD2;
+                const double* kpR = B.d_kin
+                    ? (B.d_kin + (((size_t)s * B.nEvents + event_idx) * B.kin_nNodes + nodeIdx) * 4)
+                    : nullptr;
+                if (kpR) {
+                    mm = kpR[0]; qq = kpR[1]; md1 = kpR[2]; md2 = kpR[3];
+                    if (need_momR) {
+                        pD1 = dm->getMomentum(event_idx, node.daug1_idx);
+                        pD2 = dm->getMomentum(event_idx, node.daug2_idx);
+                    }
+                } else {
+                    LorentzVector pM = dm->getMomentum(event_idx, node.mother_idx);
+                    pD1 = dm->getMomentum(event_idx, node.daug1_idx);
+                    pD2 = dm->getMomentum(event_idx, node.daug2_idx);
+                    mm = pM.M();
+                    qq = breakup_momentum(mm, pD1.M(), pD2.M());
+                    md1 = pD1.M(); md2 = pD2.M();
                 }
 
                 double m0_q0;
@@ -1718,6 +1760,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                 if (md2_q0 <= 0) md2_q0 = md2;
                 double q0 = breakup_momentum(m0_q0, md1_q0, md2_q0);
 
+                if constexpr (ABL == 3) { continue; }   // 消融：跳过模型/导数（动量+q0 保留）
                 if (match_r >= 0) {
                     const DeviceResonance& res = B.d_res[match_r];
                     const double* rp = all_params + res.param_offset;
@@ -1738,8 +1781,13 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                         double q0pv, q0ppv;
                         bwrQ0Derivs(m0_q0, md1_q0, md2_q0, prop_q0v, q0pv, q0ppv);
                         double Bv, lB, lBp;
-                        bwrVertexBv(L, qq, prop_q0v, q0pv, q0ppv, res.bwr_d,
-                                    res.bwr_has_bf != 0, Bv, lB, lBp);
+                        if constexpr (ABL == 7) {
+                            const double* vp = B.d_vtx + (((size_t)nodeIdx * B.nSL + sl_idx) * B.nEvents + event_idx) * 2;
+                            Bv = vp[0]; lB = vp[1]; lBp = 0.0;
+                        } else {
+                            bwrVertexBv(L, qq, prop_q0v, q0pv, q0ppv, res.bwr_d,
+                                        res.bwr_has_bf != 0, Bv, lB, lBp);
+                        }
                         Fr = p8[0] * Bv;
                         Fi = p8[1] * Bv;
                         dFr[0] = (p8[2] + p8[0] * lB) * Bv;
@@ -1795,6 +1843,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                                 /*compute_2nd=*/false);
                         }
                     }
+                    if constexpr (ABL != 5) {   // 消融：跳过导数装配（模型求值保留）
                     double den = Fr * Fr + Fi * Fi;
                     int off = B.res_dF_offset[match_r];
                     int cnt = B.res_dF_count[match_r];
@@ -1802,10 +1851,17 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                         int j_glob = off + j_loc;
                         int p = B.d_param_map[j_glob];
                         if (p < 0 || p >= P_r) continue;
-                        dln_re[j_glob] += (dFr[p] * Fr + dFi[p] * Fi) / den;
-                        dln_im[j_glob] += (dFi[p] * Fr - dFr[p] * Fi) / den;
+                        dln_re[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += (dFr[p] * Fr + dFi[p] * Fi) / den;
+                        dln_im[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += (dFi[p] * Fr - dFr[p] * Fi) / den;
                     }
 
+                    if (B.dbg && event_idx == 0 && sl_idx == 0 && s == 0)
+                        printf("[FD] node=%d match=%d R=%d mask=0x%x hasbf=%d type=%d pcnt=%d nFree=%d\n",
+                               nodeIdx, match_r, R, B.node_free_daughter_mask,
+                               (int)node.has_bf, (int)res.type, res.param_count, B.nFree);
+                    if constexpr (ABL != 6) {   // 消融：跳过跨共振项（atan2/扰动），保留 dln 累加
+                    // 门控：子粒子不是本块内自由共振态时，这些修正项恒为 0。
+                    if ((B.node_free_daughter_mask >> nodeIdx) & 1u) {
                     // 跨共振 q0 项（**模型线形内部**）:
                     // BWR/GS/Flatte 的线形里 γ = g0·(q/q0)^(2L+1)·(m0/m)·Bf²，
                     // q0 = breakup(m0, md1, md2) 依赖"子粒子是另一个自由共振态"的
@@ -1815,12 +1871,6 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                     // 数值一致），补进该子共振态的 mass 槽位。
                     // 只在"本节点确有自由共振态子粒子"时触发，代价是多两次模型求值。
                     if (res.type != ResModelType::BW && res.type != ResModelType::ONE) {
-                        const double e1_P = pD1.P(), e1_E = pD1.E;
-                        const double e1_ct = (e1_P > 0) ? pD1.Pz / e1_P : 0.0;
-                        const double e1_phi = atan2(pD1.Py, pD1.Px);
-                        const double e2_P = pD2.P(), e2_E = pD2.E;
-                        const double e2_ct = (e2_P > 0) ? pD2.Pz / e2_P : 0.0;
-                        const double e2_phi = atan2(pD2.Py, pD2.Px);
                         for (int r2 = 0; r2 < R; ++r2) {
                             if (r2 == match_r || B.d_res[r2].param_count <= 0) continue;
                             const bool d1_free = (node.mass[1] <= 0
@@ -1833,6 +1883,9 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             bool slot_free = false;
                             for (int j_loc = 0; j_loc < cnt2; ++j_loc)
                                 if (B.d_param_map[off2 + j_loc] == 0) { slot_free = true; break; }
+                            if (B.dbg && event_idx == 0 && sl_idx == 0 && s == 0)
+                                printf("[FD]   r2=%d d1f=%d d2f=%d off2=%d cnt2=%d slotfree=%d\n",
+                                       r2, (int)d1_free, (int)d2_free, off2, cnt2, (int)slot_free);
                             if (!slot_free) continue;
 
                             const double m_child = d1_free ? md1_q0 : md2_q0;
@@ -1862,8 +1915,8 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                                 for (int j_loc = 0; j_loc < cnt2; ++j_loc) {
                                     const int j_glob = off2 + j_loc;
                                     if (B.d_param_map[j_glob] == 0) {
-                                        dln_re[j_glob] += dlq0_r * dq0_dm;
-                                        dln_im[j_glob] += dlq0_i * dq0_dm;
+                                        dln_re[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += dlq0_r * dq0_dm;
+                                        dln_im[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += dlq0_i * dq0_dm;
                                     }
                                 }
                                 continue;      // 跳过数值扰动
@@ -1875,6 +1928,14 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             const double md2m = md2_q0 - (d2_free ? hh : 0.0);
                             double Fp_r, Fp_i, Fm_r, Fm_i;
                             double dFr2[16], dFi2[16], d2Fr2[1], d2Fi2[1];
+                            // 极角量只有数值扰动路径（Custom/Interp）用；BWR 闭式
+                            // 分支已 continue，不必为它付 atan2/sqrt。
+                            const double e1_P = pD1.P(), e1_E = pD1.E;
+                            const double e1_ct = (e1_P > 0) ? pD1.Pz / e1_P : 0.0;
+                            const double e1_phi = atan2(pD1.Py, pD1.Px);
+                            const double e2_P = pD2.P(), e2_E = pD2.E;
+                            const double e2_ct = (e2_P > 0) ? pD2.Pz / e2_P : 0.0;
+                            const double e2_phi = atan2(pD2.Py, pD2.Px);
                             evalCustomAll<false>(aux, (res.use_aux2_grad && res.aux2_size > 0 ? res.aux2_offset : res.aux_offset), mm, qq, q0, L, node.bf_d,
                                 md1p, md2p, e1_P, e1_E, e1_ct, e1_phi,
                                 e2_P, e2_E, e2_ct, e2_phi,
@@ -1890,13 +1951,16 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             for (int j_loc = 0; j_loc < cnt2; ++j_loc) {
                                 const int j_glob = off2 + j_loc;
                                 if (B.d_param_map[j_glob] == 0) {
-                                    dln_re[j_glob] += lq_re;
-                                    dln_im[j_glob] += lq_im;
+                                    dln_re[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += lq_re;
+                                    dln_im[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += lq_im;
                                 }
                             }
                         }
                     }
 
+                    if (B.dbg && event_idx == 0 && sl_idx == 0 && s == 0 && node.has_bf
+                        && res.type != ResModelType::BW)
+                        printf("[FD]   enter Bf block node=%d R=%d\n", nodeIdx, R);
                     // 跨共振 Bf 项: 匹配节点 aux 内含的 Bf 因子其 q0 链含共振态子粒子
                     // 质量（CVAR_MD1/2 为 VAR，aux 无该导数）→ 补 ∂lnBf/∂q0·∂q0/∂m
                     // （仅 mass 参数受影响；BW 的 aux 不含 Bf，与 K0 固定路径一致）
@@ -1929,11 +1993,14 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             int cnt2 = B.res_dF_count[r];
                             for (int j_loc = 0; j_loc < cnt2; ++j_loc) {
                                 int j_glob = off2 + j_loc;
-                                if (B.d_param_map[j_glob] == 0) dln_re[j_glob] += dlnO;
+                                if (B.d_param_map[j_glob] == 0) dln_re[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += dlnO;
                             }
                         }
                     }
 
+                    }   // node_free_daughter_mask
+                    }   // ABL != 6
+                    }   // ABL != 5
                     double nr = Ftr * Fr - Fti * Fi;
                     double ni = Ftr * Fi + Fti * Fr;
                     Ftr = nr; Fti = ni;
@@ -1953,7 +2020,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                         int cnt = B.res_dF_count[r];
                         for (int j_loc = 0; j_loc < cnt; ++j_loc) {
                             int j_glob = off + j_loc;
-                            if (B.d_param_map[j_glob] == 0) dln_re[j_glob] += dlnO;
+                            if (B.d_param_map[j_glob] == 0) dln_re[(ABL == 1 || ABL == 4) ? (j_glob & 7) : j_glob] += dlnO;
                         }
                     }
                 }
@@ -1972,9 +2039,10 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
             if (B.d_dF_tab) {
                 int base = (event_idx * B.nSL + sl_idx) * Nfree
                          + (int)((size_t)s * ((size_t)B.nEvents * B.nSL * Nfree));
-                for (int j = 0; j < Nfree; ++j) {
-                    double dtr = Ftr * dln_re[j] - Fti * dln_im[j];
-                    double dti = Ftr * dln_im[j] + Fti * dln_re[j];
+                for (int j = 0; j < ((ABL == 2 || ABL == 4) ? 0 : Nfree); ++j) {
+                    const int jj = (ABL == 1 || ABL == 4) ? (j & 7) : j;
+                    double dtr = Ftr * dln_re[jj] - Fti * dln_im[jj];
+                    double dti = Ftr * dln_im[jj] + Fti * dln_re[jj];
                     // dF 存储类型 = Out（同 A; Float 档 float2）
                     reinterpret_cast<OutF*>(B.d_dF_tab)[base + j] = cplxOut<OutF>(dtr, dti);
                 }
@@ -2171,6 +2239,34 @@ CTPWA_KERNEL void staticChainKernel(
         out[2 * sl_idx] = ar;
         out[2 * sl_idx + 1] = ai;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 运动学标量表（Step 2）：[sigma][evt][node][4] = (mm, q, md1, md2)
+// 与 SL 无关、与 θ 无关；每 (block, node, evt) 只算一次，热循环按表读。
+// ---------------------------------------------------------------------------
+CTPWA_KERNEL void kinTableKernel(
+    double* out,
+    const DeviceMomenta* d_momenta,
+    const DeviceMomenta* d_mom_tab,
+    const DecayNode* d_nodes, int nNodes,
+    int nEvents, int nSigma)
+{
+    const int tid = CTPWA_TID();
+    const int total = nSigma * nEvents * nNodes;
+    if (tid >= total) return;
+    const int node = tid % nNodes;
+    const int ev = (tid / nNodes) % nEvents;
+    const int s = tid / (nNodes * nEvents);
+    const DeviceMomenta* dm = (s == 0 || !d_mom_tab) ? d_momenta : &d_mom_tab[s];
+    const DecayNode& nd = d_nodes[node];
+    LorentzVector pM  = dm->getMomentum(ev, nd.mother_idx);
+    LorentzVector pD1 = dm->getMomentum(ev, nd.daug1_idx);
+    LorentzVector pD2 = dm->getMomentum(ev, nd.daug2_idx);
+    const double mm = pM.M();
+    const double qq = breakup_momentum(mm, pD1.M(), pD2.M());
+    double* o = out + (((size_t)s * nEvents + ev) * nNodes + node) * 4;
+    o[0] = mm; o[1] = qq; o[2] = pD1.M(); o[3] = pD2.M();
 }
 
 // 跨链全同粒子: 将交换拓扑的 SL 振幅就地累加到原始振幅
@@ -2826,6 +2922,78 @@ static inline bool staticEnabled()
     return en;
 }
 
+std::vector<AmpCalc::FreeBlockDesc> AmpCalc::describeFreeBlocks(int gpu) const
+{
+    std::vector<FreeBlockDesc> out;
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        const ResBlock& block = blocks_[bi];
+        if (block.nFree <= 0) continue;
+        auto& cas = cas_list_[block.cas_idx];
+        FreeBlockDesc d;
+        d.cas_idx = block.cas_idx;
+        d.site = block.site;
+        d.nSL = static_cast<int>(cas->getNSLCombs());
+        d.nEv = static_cast<int>(cas->getNEventsVec().at(gpu));
+        d.nSigma = static_cast<int>(cas->getNSigma());
+        d.nPolar = static_cast<int>(cas->getNPolarizations());
+        auto h_nodes = cas->getHostDecayNodes();
+        d.nNodes = static_cast<int>(h_nodes.size());
+        d.node_free_mask = block.node_free_mask_;
+        const int n = d.nSL * d.nNodes;
+        d.L.resize(n); d.S.resize(n);
+        const SL* dsl = cas->getDeviceSLCombs(gpu);
+        if (dsl && n > 0) {
+            std::vector<SL> hs(n);
+            cudaMemcpy(hs.data(), dsl, sizeof(SL) * n, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < n; ++i) { d.L[i] = hs[i].L; d.S[i] = hs[i].S; }
+        }
+        for (const auto& s : slots_)
+            if (s.block_idx == static_cast<int>(bi)) d.slot_names.push_back(s.name);
+        // 节点元数据
+        for (const auto& nd : h_nodes) {
+            d.node_mass.push_back(nd.mass[0]);
+            d.node_mass.push_back(nd.mass[1]);
+            d.node_mass.push_back(nd.mass[2]);
+            d.node_bfd.push_back(nd.bf_d);
+            d.node_lmin.push_back(nd.l_min);
+            d.node_hasbf.push_back(nd.has_bf ? 1 : 0);
+            int mr = -1;
+            const std::vector<DeviceResonance>* hres =
+                (bi < h_templates_.size()) ? &h_templates_[bi] : nullptr;
+            if (hres) {
+                for (int r = 0; r < (int)hres->size(); ++r)
+                    if ((*hres)[r].particle_idx == nd.mother_idx) { mr = r; break; }
+            }
+            if (mr >= 0 && hres) {
+                const DeviceResonance& dr = (*hres)[mr];
+                d.node_type.push_back(static_cast<int>(dr.type));
+                d.node_param_off.push_back(dr.param_count > 0 ? dr.param_offset : -1);
+                d.node_param_cnt.push_back(dr.param_count);
+            } else {
+                d.node_type.push_back(-1);
+                d.node_param_off.push_back(-1);
+                d.node_param_cnt.push_back(0);
+            }
+            d.node_particle.push_back(nd.mother_idx);
+            d.node_daug1.push_back(nd.daug1_idx);
+            d.node_daug2.push_back(nd.daug2_idx);
+        }
+        // block 的 flat 参数（d_all_params）
+        {
+            int npar = 0;
+            if (bi < h_templates_.size())
+                for (const auto& r : h_templates_[bi]) npar += r.param_count;
+            if (npar > 0 && !block.d_all_params.empty() && block.d_all_params[gpu]) {
+                d.all_params.resize(npar);
+                cudaMemcpy(d.all_params.data(), block.d_all_params[gpu],
+                           npar * sizeof(double), cudaMemcpyDeviceToHost);
+            }
+        }
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
 void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                             const double* d_params,
                             int n_amplitudes,
@@ -2837,6 +3005,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
     int n_gpu = static_cast<int>(d_amplitudes.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    std::vector<std::string> plan_blocks;   // CTPWA_PLAN_DUMP：收集各 block 的 FactorPlan
 
     // CTPWA_PROF: 分段时间（含 sync），定位 reComputeAmps 的瓶颈段
     auto _prof_ad = getenv("CTPWA_PROF") != nullptr;
@@ -3094,6 +3263,21 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                                   * (size_t)nSigma * (size_t)nEv * 8 * sizeof(double);
                 block.d_prop6[gpu].allocate_bytes(gpu, prop_bytes);
             }
+            // 运动学标量表（Step 2）：[sigma][evt][node][4] = (mm,q,md1,md2)
+            if (block.d_kin.size() != (size_t)n_gpu) block.d_kin.resize(n_gpu);
+            if (block.kin_ready.size() != (size_t)n_gpu) block.kin_ready.assign(n_gpu, 0);
+            if (!getenv("CTPWA_NO_KIN") && !block.kin_ready[gpu]) {
+                const int nNodesK = static_cast<int>(cas->getDecayChainSize());
+                const int totalK = nSigma * nEv * nNodesK;
+                if (totalK > 0) {
+                    block.d_kin[gpu].allocate_bytes(gpu, (size_t)totalK * 4 * sizeof(double));
+                    CTPWA_LAUNCH(kinTableKernel, (totalK + 255) / 256, 256, 0,
+                        block.d_kin[gpu].data(), cas->getMomenta()[gpu],
+                        cas->getMomentaTab(gpu), cas->getDecayNodes(gpu),
+                        nNodesK, nEv, nSigma);
+                    block.kin_ready[gpu] = 1;
+                }
+            }
             // ---- 固定节点预算：节点分类（host，一次）+ 静态链因子表分配 ----
             // 分类与表内容都不随 θ 变化（静态节点参数固定、动量固定），故只算一次。
             if (block.d_static.empty()) block.d_static.resize(n_gpu);
@@ -3211,7 +3395,64 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 d.nPropRes = d.d_prop6 ? block.resonance_count : 0;
                 d.d_static = (staticEnabled() && !block.d_static.empty())
                     ? block.d_static[gpu].data() : nullptr;
+                d.d_vtx = nullptr;   // 生产路径：现算顶点
+                d.d_kin = (!getenv("CTPWA_NO_KIN") && !block.kin_ready.empty()
+                           && block.kin_ready[gpu] && !block.d_kin.empty())
+                          ? block.d_kin[gpu].data() : nullptr;
+                d.kin_nNodes = static_cast<int>(cas->getDecayChainSize());
                 d.node_free_mask = d.d_static ? block.node_free_mask_ : 0xFFFFFFFFu;
+                // 跨共振导数项的门控：节点 i 的子粒子若是本块内带参数的共振态，
+                // 才需要 q0/Bf 修正项。纯拓扑，预先算好。
+                {
+                    unsigned int fd_mask = 0;
+                    const auto h_nodes_fd = cas->getHostDecayNodes();
+                    const auto& hres_fd = h_templates_[bi];
+                    // 只有"质量参数自由"的子共振态才需要 ∂q0/∂m / ∂lnBf/∂q0 修正；
+                    // 内核里对应判据是 B.d_param_map[off] == 0（0 = mass 槽位）。
+                    auto mass_free_fd = [&](int r) {
+                        if (r < 0 || r >= 8 || r >= block.resonance_count) return false;
+                        const int off = block.res_dF_offset_[r];
+                        const int cnt = block.res_dF_count_[r];
+                        if (off < 0 || cnt <= 0) return false;
+                        for (int j = 0; j < cnt; ++j) {
+                            const int g = off + j;
+                            if (g >= 0 && g < (int)block.free_param_idx.size()
+                                && block.free_param_idx[g] == 0) return true;
+                        }
+                        return false;
+                    };
+                    for (int ni = 0; ni < (int)h_nodes_fd.size() && ni < 32; ++ni) {
+                        const auto& nd = h_nodes_fd[ni];
+                        // 与内核一致：match_r = 本节点母粒子对应的共振态（第一个匹配），
+                        // 内核在 q0 项里跳过 r2 == match_r。
+                        int match_r_fd = -1;
+                        for (int rr = 0; rr < (int)hres_fd.size() && rr < 8; ++rr)
+                            if (hres_fd[rr].particle_idx == nd.mother_idx) { match_r_fd = rr; break; }
+                        // 内核里这两块只在 match_r>=0 时执行；且 q0 块要求母粒子不是
+                        // BW/ONE，Bf 块要求节点带 Bf 且母粒子不是 BW。
+                        if (match_r_fd < 0 || nd.mass[0] > 0) continue;
+                        const auto& mr_fd = hres_fd[match_r_fd];
+                        const bool q0_blk = (mr_fd.type != ResModelType::BW
+                                             && mr_fd.type != ResModelType::ONE);
+                        const bool bf_blk = (nd.has_bf
+                                             && mr_fd.type != ResModelType::BW);
+                        if (!q0_blk && !bf_blk) continue;
+                        for (int r = 0; r < (int)hres_fd.size() && r < 8; ++r) {
+                            const auto& dr = hres_fd[r];
+                            if (r == match_r_fd) continue;
+                            if (dr.param_count <= 0 || !mass_free_fd(r)) continue;
+                            if ((nd.mass[1] <= 0 && nd.daug1_idx == dr.particle_idx) ||
+                                (nd.mass[2] <= 0 && nd.daug2_idx == dr.particle_idx)) {
+                                fd_mask |= (1u << ni);
+                                break;
+                            }
+                        }
+                    }
+                    d.node_free_daughter_mask = fd_mask;
+                    d.dbg = getenv("CTPWA_FD_DEBUG") ? 1 : 0;
+                    if (getenv("CTPWA_FD_FORCE0")) d.node_free_daughter_mask = 0;
+                    if (getenv("CTPWA_FD_FORCE1")) d.node_free_daughter_mask = 0xFFFFFFFFu;
+                }
                 d.d_momenta = cas->getMomenta()[gpu];
                 d.d_slComb = cas->getDeviceSLCombs(gpu);
                 d.d_slamp_tab = cas->getSLAmpsTab(gpu);
@@ -3239,9 +3480,51 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 // JIT 读端字段：默认解释器（JIT 循环按需覆盖）
                 d.d_jit_out = nullptr;
                 d.d_jit_slice = nullptr;
+                if (getenv("CTPWA_ABLATE")) d.decayChain_size = 0;   // 消融：跳过节点求值，保留访存
+                if (getenv("CTPWA_PROF"))
+                    fprintf(stderr, "[PROF-BLK] bi=%d nSL=%d nEv=%d nFree=%d nPolar=%d nSigma=%d fdMask=0x%x\n",
+                            bi, d.nSL, d.nEvents,
+                            block.nFree, d.nPolar, cas->getNSigma(),
+                            d.node_free_daughter_mask);
+                // ---- FactorPlan 登记（Step 1：只登记已有的两张表，kernel 不读它）----
+                if (getenv("CTPWA_PLAN_DUMP")) {
+                    ctpwa::FactorPlan fp;
+                    fp.bi = bi; fp.gpu = gpu;
+                    fp.nSL = d.nSL; fp.nEv = d.nEvents; fp.nSigma = d.nSigma;
+                    if (d.d_prop6)
+                        fp.add(ctpwa::FactorKind::Core, ctpwa::SLKey::None,
+                               ctpwa::Lifetime::Iter,
+                               std::max(1, block.resonance_count) * d.nSigma,
+                               d.nEvents);
+                    if (d.d_kin)
+                        fp.add(ctpwa::FactorKind::Kin, ctpwa::SLKey::None,
+                               ctpwa::Lifetime::Dataset,
+                               d.nSigma * d.kin_nNodes, d.nEvents);
+                    if (d.d_static)
+                        fp.add(ctpwa::FactorKind::Static, ctpwa::SLKey::FullSL,
+                               ctpwa::Lifetime::Dataset,
+                               d.nSigma * d.nSL, d.nEvents);
+                    plan_blocks.push_back(fp.to_json());
+                }
                 h_desc.push_back(d);
                 sl_start += d.nSL;
                 max_evt = std::max(max_evt, d.nEvents);
+            }
+            // 只在首次 reComputeAmps 落盘（后续每轮变化相同）
+            if (!plan_blocks.empty()) {
+                if (const char* pp = getenv("CTPWA_PLAN_DUMP")) {
+                    static bool plan_dumped = false;
+                    if (!plan_dumped) {
+                        plan_dumped = true;
+                        if (FILE* pf = fopen(pp, "w")) {
+                            fprintf(pf, "{\"blocks\":[");
+                            for (size_t i = 0; i < plan_blocks.size(); ++i)
+                                fprintf(pf, "%s%s", i ? "," : "", plan_blocks[i].c_str());
+                            fprintf(pf, "]}\n");
+                            fclose(pf);
+                        }
+                    }
+                }
             }
             // ---- JIT pass-1 物化（每块每 GPU；同流顺序保证在统一 kernel 前完成）----
             for (size_t ci = 0; ci < custom_blocks.size(); ++ci) {
@@ -3334,6 +3617,14 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 if (nPol_first > 512) m = 3;
                 if (nPol_first > 1024) m = 5;
             }
+            // 性能消融开关（仅 A256 档、且 A=float2/dF=ctComplex 时生效）
+            int abl_mode = 0;
+            if (const char* e = getenv("CTPWA_AMP_ABL")) abl_mode = atoi(e);
+            if (abl_mode < 0 || abl_mode > 6) abl_mode = 0;
+            if (abl_mode > 0 && nPol_first > 256) abl_mode = 0;
+            // CTPWA_ABL_SMEM=1：每次 launch 预留 64 KB 动态共享内存，把占用率压到
+            // 1 block/SM（8 warps），用于把"工作量"与"占用率"分开。
+            int abl_smem = getenv("CTPWA_ABL_SMEM") ? 65536 : 0;
             // 输出精度由实参推导: out_amp 定 A 类型(OutA)，dF_tag 定 dF 类型(OutF)。
             // hybrid: A float2 + dF double2（D 系列语义不变）;
             // Float 档: A float2 + dF float2; double: 均为 ctComplex。
@@ -3363,13 +3654,208 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                             out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
                             d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, k0);
                     break;
-                default:  // 1 = A256：全量单 launch
+                default: {  // 1 = A256：全量单 launch
+                    if (abl_mode > 0) {
+                        if constexpr (std::is_same_v<OutA, float2>
+                                      && std::is_same_v<OutF, ctComplex>) {
+                            switch (abl_mode) {
+                            case 1:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 1>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 1>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            case 2:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 2>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 2>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            case 3:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 3>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 3>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            case 4:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 4>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 4>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            case 5:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 5>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 5>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            case 6:
+                                if (abl_smem) CTPWA_SMEM_ATTR((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 6>), abl_smem);
+                                CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF, 6>), gridC, blockSize, abl_smem,
+                                    out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
+                                    d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
+                                return;
+                            default: break;
+                            }
+                        } else {
+                            static bool abl_warned = false;
+                            if (!abl_warned) {
+                                abl_warned = true;
+                                fprintf(stderr, "[ABL] 仅支持 A=float2 + dF=ctComplex，忽略 CTPWA_AMP_ABL=%d\n",
+                                        abl_mode);
+                            }
+                        }
+                    }
                     CTPWA_LAUNCH_P((&computeCustomAmpsKernelT<0, 256, OutA, OutF>), gridC, blockSize, 0, 
                         out_amp, d_ad_desc_[gpu], nblocks, sl_start, max_evt,
                         d_amp_offsets, d_event_offsets, num_offsets, n_amplitudes, 0);
                     break;
                 }
+                }
             };
+
+            // ---- CTPWA_DUMP_BLOCK：把 kernel 输入原样落盘（独立 nvcc 测试用）----
+            if (const char* dump_path = getenv("CTPWA_DUMP_BLOCK")) {
+                static bool block_dumped = false;
+                if (!block_dumped) {
+                    block_dumped = true;
+                    FILE* f = fopen(dump_path, "wb");
+                    if (f) {
+                        ctpwa::kdump::Header hd{};
+                        hd.magic = ctpwa::kdump::kMagic;
+                        hd.version = ctpwa::kdump::kVersion;
+                        hd.n_blocks = (int)h_desc.size();
+                        hd.n_amp = n_amplitudes;
+                        hd.n_pol = (int)n_polar;
+                        hd.max_evt = max_evt;
+                        hd.sl_total = sl_start;
+                        hd.num_offsets = (int)amp_offsets[gpu].size();
+                        hd.n_ev_offsets = (int)event_offsets[gpu].size();
+                        fwrite(&hd, sizeof(hd), 1, f);
+                        fwrite(amp_offsets[gpu].data(), sizeof(int), hd.num_offsets, f);
+                        fwrite(event_offsets[gpu].data(), sizeof(int), hd.n_ev_offsets, f);
+                        for (size_t ci = 0; ci < custom_blocks.size(); ++ci) {
+                            const int bi = custom_blocks[ci];
+                            auto& block = blocks_[bi];
+                            auto& cas = cas_list_[block.cas_idx];
+                            const ADBlockDesc& d = h_desc[ci];
+                            const int nSL = d.nSL, nEv = d.nEvents, nSig = d.nSigma;
+                            const int nPol = d.nPolar, nRes = d.resonance_count;
+                            const int nNodes = (int)cas->getDecayChainSize();
+                            DeviceMomenta dm0{};
+                            cudaMemcpy(&dm0, d.d_momenta, sizeof(dm0), cudaMemcpyDeviceToHost);
+                            const int nParts = dm0.n_particles_per_event;
+                            int nParams = 0, nChannels = 0;
+                            for (const auto& dr : h_templates_[bi]) {
+                                nParams += dr.param_count;
+                                // aux 段 = Flatte channels（每道 2 个）+ 模型 aux，
+                                // 与 addBlock 里 h_all_channels 的构造一致。
+                                nChannels = std::max(nChannels,
+                                    std::max(dr.channel_offset + 2 * dr.n_channels,
+                                             dr.aux_offset + dr.aux_size));
+                            }
+                            ctpwa::kdump::BlockHeader bh{};
+                            bh.nSL = nSL; bh.nEv = nEv; bh.nSigma = nSig; bh.nPolar = nPol;
+                            bh.nRes = nRes; bh.nFree = d.nFree; bh.nNodes = nNodes;
+                            bh.site = d.site; bh.sl_start = d.sl_start;
+                            bh.node_free_mask = d.node_free_mask;
+                            bh.node_free_daughter_mask = d.node_free_daughter_mask;
+                            bh.nPropRes = d.nPropRes;
+                            bh.has_static = d.d_static ? 1 : 0;
+                            bh.has_prop6 = d.d_prop6 ? 1 : 0;
+                            bh.nParts = nParts; bh.nChannels = nChannels; bh.nParams = nParams;
+                            bh.has_kin = d.d_kin ? 1 : 0;
+                            bh.kin_nNodes = d.kin_nNodes;
+                            fwrite(&bh, sizeof(bh), 1, f);
+                            // momenta: [sigma][ev][part][4]
+                            std::vector<LorentzVector> mbuf((size_t)nSig * nEv * nParts);
+                            for (int sg = 0; sg < nSig; ++sg) {
+                                DeviceMomenta dm{};
+                                if (sg == 0 || !d.d_mom_tab) {
+                                    dm = dm0;
+                                } else {
+                                    cudaMemcpy(&dm, &d.d_mom_tab[sg], sizeof(dm),
+                                               cudaMemcpyDeviceToHost);
+                                }
+                                cudaMemcpy(mbuf.data() + (size_t)sg * nEv * nParts, dm.momenta,
+                                           (size_t)nEv * nParts * sizeof(LorentzVector),
+                                           cudaMemcpyDeviceToHost);
+                            }
+                            fwrite(mbuf.data(), sizeof(LorentzVector), mbuf.size(), f);
+                            std::vector<double> sign(nSig, 1.0);
+                            if (d.d_sign_tab)
+                                cudaMemcpy(sign.data(), d.d_sign_tab, nSig * sizeof(double),
+                                           cudaMemcpyDeviceToHost);
+                            fwrite(sign.data(), sizeof(double), nSig, f);
+                            // slComb [nSL][nNodes]
+                            std::vector<SL> sl((size_t)nSL * nNodes);
+                            cudaMemcpy(sl.data(), d.d_slComb, sl.size() * sizeof(SL),
+                                       cudaMemcpyDeviceToHost);
+                            fwrite(sl.data(), sizeof(SL), sl.size(), f);
+                            // nodes / resonances / params
+                            std::vector<DecayNode> nodes(nNodes);
+                            cudaMemcpy(nodes.data(), d.d_decayNodes, nNodes * sizeof(DecayNode),
+                                       cudaMemcpyDeviceToHost);
+                            fwrite(nodes.data(), sizeof(DecayNode), nodes.size(), f);
+                            std::vector<DeviceResonance> res(nRes);
+                            cudaMemcpy(res.data(), d.d_res, nRes * sizeof(DeviceResonance),
+                                       cudaMemcpyDeviceToHost);
+                            fwrite(res.data(), sizeof(DeviceResonance), res.size(), f);
+                            std::vector<double> pars(std::max(1, nParams));
+                            if (nParams > 0)
+                                cudaMemcpy(pars.data(), d.d_all_params, nParams * sizeof(double),
+                                           cudaMemcpyDeviceToHost);
+                            fwrite(pars.data(), sizeof(double), nParams, f);
+                            std::vector<int> pmap(std::max(1, d.nFree));
+                            if (d.nFree > 0)
+                                cudaMemcpy(pmap.data(), d.d_param_map, d.nFree * sizeof(int),
+                                           cudaMemcpyDeviceToHost);
+                            fwrite(pmap.data(), sizeof(int), d.nFree, f);
+                            int offs[8] = {0}, cnts[8] = {0};
+                            for (int r = 0; r < 8; ++r) { offs[r] = d.res_dF_offset[r]; cnts[r] = d.res_dF_count[r]; }
+                            fwrite(offs, sizeof(int), 8, f);
+                            fwrite(cnts, sizeof(int), 8, f);
+                            std::vector<double> chans(std::max(1, nChannels));
+                            if (nChannels > 0 && d.d_all_channels)
+                                cudaMemcpy(chans.data(), d.d_all_channels,
+                                           nChannels * sizeof(double), cudaMemcpyDeviceToHost);
+                            fwrite(chans.data(), sizeof(double), nChannels, f);
+                            // slamp [nSigma][nEv][nSL][nPol]（thrust::complex<double>）
+                            {
+                                size_t ns = (size_t)nSig * nEv * nSL * nPol;
+                                std::vector<thrust::complex<double>> slamp(ns);
+                                cudaMemcpy(slamp.data(), d.d_slamp_tab,
+                                           ns * sizeof(thrust::complex<double>),
+                                           cudaMemcpyDeviceToHost);
+                                fwrite(slamp.data(), sizeof(thrust::complex<double>), ns, f);
+                            }
+                            // static / prop6 表（已填好）
+                            if (d.d_static) {
+                                std::vector<double> st((size_t)nSig * nEv * nSL * 2);
+                                cudaMemcpy(st.data(), d.d_static, st.size() * sizeof(double),
+                                           cudaMemcpyDeviceToHost);
+                                fwrite(st.data(), sizeof(double), st.size(), f);
+                            }
+                            if (d.d_prop6) {
+                                std::vector<double> p6((size_t)std::max(1, nRes) * nSig * nEv * 8);
+                                cudaMemcpy(p6.data(), d.d_prop6, p6.size() * sizeof(double),
+                                           cudaMemcpyDeviceToHost);
+                                fwrite(p6.data(), sizeof(double), p6.size(), f);
+                            }
+                            if (d.d_kin) {
+                                size_t nk = (size_t)nSig * nEv * d.kin_nNodes * 4;
+                                std::vector<double> kin(nk);
+                                cudaMemcpy(kin.data(), d.d_kin, nk * sizeof(double),
+                                           cudaMemcpyDeviceToHost);
+                                fwrite(kin.data(), sizeof(double), nk, f);
+                            }
+                        }
+                        fclose(f);
+                        fprintf(stderr, "[DUMP-BLOCK] %s  blocks=%d sl_total=%d max_evt=%d\n",
+                                dump_path, (int)h_desc.size(), sl_start, max_evt);
+                    }
+                }
+            }
             prof_tick("jit+desc");
             float2* f2a = reinterpret_cast<float2*>(d_amplitudes[gpu]);
             if (dF_float_)
@@ -3385,6 +3871,39 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
         // 初始化时 getAmps 已计算，fit 循环中跳过重算（纯浪费）
     }
 
+    // 调试：把当前 A 表落盘（在 kernel 之后，保证读到刚算好的值）
+    if (const char* dump = getenv("CTPWA_DUMP_A")) {
+        static bool dumped_once = false;
+        if (!dumped_once) {
+            fprintf(stderr, "[DUMP-A] reached float_out=%d dF_float=%d off_empty=%d\n",
+                    (int)float_out_, (int)dF_float_, (int)event_offsets.empty());
+        }
+        if (!dumped_once && !event_offsets.empty()) {
+            dumped_once = true;
+            ctpwa::ensure_device(primary_dev);
+            const size_t tot = (size_t)event_offsets[primary_dev].back();
+            const size_t n = tot * n_polar * (size_t)n_amplitudes;
+            std::vector<ctComplex> buf(n);
+            if (float_out_ || dF_float_) {
+                std::vector<float2> fb(n);
+                cudaMemcpy(fb.data(), d_amplitudes[primary_dev], n * sizeof(float2),
+                           cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < n; ++i) buf[i] = ctMake(fb[i].x, fb[i].y);
+            } else {
+                cudaMemcpy(buf.data(), d_amplitudes[primary_dev], n * sizeof(ctComplex),
+                           cudaMemcpyDeviceToHost);
+            }
+            FILE* f = fopen(dump, "wb");
+            if (f) {
+                long long hdr[3] = {(long long)tot, (long long)n_polar, (long long)n_amplitudes};
+                fwrite(hdr, sizeof(long long), 3, f);
+                fwrite(buf.data(), sizeof(ctComplex), n, f);
+                fclose(f);
+                fprintf(stderr, "[DUMP-A] %s  tot=%lld nPol=%lld nAmp=%lld\n",
+                        dump, hdr[0], hdr[1], hdr[2]);
+            }
+        }
+    }
     prof_tick("tail");
     // 恢复 primary device
     ctpwa::ensure_device(primary_dev);
