@@ -1610,9 +1610,16 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                                    && target_res.param_count >= 2 && target_res.param_count <= 5
                                    && L >= 0 && L <= 3) {
                             const double* adch = B.d_all_channels + target_res.channel_offset;
-                            ctpwa::ad::flatteFdf(target_rp, target_res.param_count, adch,
+                            ctpwa::ad::flatteFdf(target_rp, target_res.n_channels, adch,
                                                  mm, qq, md1_q0, md2_q0, L, node.bf_d,
                                                  node.has_bf != 0, Fr, Fi, dFr, dFi);
+                        } else if (target_res.ad_flag && target_res.type == ResModelType::GS
+                                   && ((B.node_free_daughter_mask >> nodeIdx) & 1u) == 0
+                                   && target_res.param_count == 2 && target_res.n_channels >= 1
+                                   && L >= 0 && L <= 3) {
+                            const double* adch = B.d_all_channels + target_res.channel_offset;
+                            ctpwa::ad::gsFdf(target_rp, adch[0], mm, qq, md1_q0, md2_q0,
+                                             L, node.bf_d, node.has_bf != 0, Fr, Fi, dFr, dFi);
                         } else {
                             // JIT 物化读取（pass-1 已算 F/dF；nvals = 2+2P，同流顺序保证）
                             int joff = B.d_jit_slice ? B.d_jit_slice[nodeIdx] : -1;
@@ -1821,9 +1828,16 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                                && res.param_count >= 2 && res.param_count <= 5
                                && L >= 0 && L <= 3) {
                         const double* adch = B.d_all_channels + res.channel_offset;
-                        ctpwa::ad::flatteFdf(rp, res.param_count, adch,
+                        ctpwa::ad::flatteFdf(rp, res.n_channels, adch,
                                              mm, qq, md1_q0, md2_q0, L, node.bf_d,
                                              node.has_bf != 0, Fr, Fi, dFr, dFi);
+                    } else if (res.ad_flag && res.type == ResModelType::GS
+                               && ((B.node_free_daughter_mask >> nodeIdx) & 1u) == 0
+                               && res.param_count == 2 && res.n_channels >= 1
+                               && L >= 0 && L <= 3) {
+                        const double* adch = B.d_all_channels + res.channel_offset;
+                        ctpwa::ad::gsFdf(rp, adch[0], mm, qq, md1_q0, md2_q0,
+                                         L, node.bf_d, node.has_bf != 0, Fr, Fi, dFr, dFi);
                     } else {
                         // JIT 物化读取（pass-1 已算 F/dF；nvals = 2+2P_r）
                         int joff = B.d_jit_slice ? B.d_jit_slice[nodeIdx] : -1;
@@ -2543,8 +2557,10 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
                 const char* e = getenv("CTPWA_AD");
                 return e && e[0] == '1';
             }();
-            dr.ad_flag = (s_ad && dr.type == ResModelType::Flatte
-                          && dr.param_count >= 2 && dr.param_count <= 5) ? 1 : 0;
+            const bool ad_ok =
+                (dr.type == ResModelType::Flatte && dr.param_count >= 2 && dr.param_count <= 5) ||
+                (dr.type == ResModelType::GS && dr.param_count == 2 && !res.getChannels().empty());
+            dr.ad_flag = (s_ad && ad_ok) ? 1 : 0;
         }
 
         const auto& channels = res.getChannels();
