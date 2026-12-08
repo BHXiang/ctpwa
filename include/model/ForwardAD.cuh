@@ -96,6 +96,21 @@ template <int P> __device__ __forceinline__ Dual<P> dsqrt(const Dual<P>& a) {
     return r;
 }
 
+
+__device__ __forceinline__ double2 aclog(double2 z) {
+    return a2(0.5 * log(z.x * z.x + z.y * z.y), atan2(z.y, z.x));
+}
+template <int P> __device__ __forceinline__ Dual<P> dlog(const Dual<P>& a) {
+    Dual<P> r; r.v = aclog(a.v);
+    const double2 inv = acdiv(aone(), a.v);
+#pragma unroll
+    for (int i = 0; i < P; ++i) r.g[i] = acmul(a.g[i], inv);
+    return r;
+}
+template <int P> __device__ __forceinline__ Dual<P> dpow3(const Dual<P>& a) {
+    return dmul(dmul(a, a), a);
+}
+
 // Blatt-Weisskopf N_L(z) 的多项式（Dual 版，L<=3；更高 L 由调用方回退）
 template <int P> __device__ __forceinline__ Dual<P> bf_poly(int L, const Dual<P>& z) {
     if (L == 0) return dc<P>(aone());
@@ -165,6 +180,62 @@ __device__ __forceinline__ void flatteFdfT(const double* rp, int n_ch, const dou
         dFr[k] = F.g[k].x;
         dFi[k] = F.g[k].y;
     }
+}
+
+
+// GS F/dF, P=2 (m0, g0)；mpi = 道质量，q0 用 md1/md2 重建
+template <int P>
+__device__ __forceinline__ void gsFdfT(const double* rp, double mpi,
+                                       double m, double q, double md1, double md2,
+                                       int L, double d, bool has_bf,
+                                       double& Fr, double& Fi, double* dFr, double* dFi) {
+    const double pi = 3.14159265358979323846;
+    Dual<P> m0 = dp<P>(a2(rp[0], 0), 0);
+    Dual<P> g0 = dp<P>(a2(rp[1], 0), 1);
+    const Dual<P> s = dmul(m0, m0);
+    const Dual<P> a2c = dc<P>(a2((md1 + md2) * (md1 + md2), 0));
+    const Dual<P> b2c = dc<P>(a2((md1 - md2) * (md1 - md2), 0));
+    const Dual<P> q0 = ddiv(dsqrt(dmul(dsub(s, a2c), dsub(s, b2c))), dscale(m0, 2.0));
+    const Dual<P> q0_2 = dmul(q0, q0);
+    const Dual<P> q0_3 = dmul(q0_2, q0);
+    const Dual<P> logArg = ddiv(dadd(m0, dscale(q0, 2.0)), dc<P>(a2(2 * mpi, 0)));
+    const Dual<P> logv = dlog(logArg);
+    const Dual<P> hm = dscale(dmul(ddiv(dc<P>(a2(q, 0)), dc<P>(a2(m, 0))),
+                                   dlog(ddiv(dadd(dc<P>(a2(m, 0)), dc<P>(a2(2 * q, 0))),
+                                             dc<P>(a2(2 * mpi, 0))))), 2.0 / pi);
+    const Dual<P> dval = dsub(
+        dadd(dscale(dmul(ddiv(dc<P>(a2(mpi * mpi, 0)), q0_2), logv), 3.0 / pi),
+             ddiv(m0, dscale(q0, 2.0 * pi))),
+        ddiv(dscale(m0, mpi * mpi), dscale(q0_3, pi)));
+    const Dual<P> h0 = dscale(dmul(ddiv(q0, m0), logv), 2.0 / pi);
+    const Dual<P> dh0 = dadd(
+        dmul(h0, dsub(ddiv(dc<P>(aone()), dscale(q0_2, 8.0)),
+                      ddiv(dc<P>(aone()), dscale(dmul(m0, m0), 2.0)))),
+        ddiv(dc<P>(aone()), dscale(dmul(m0, m0), 2.0 * pi)));
+    const Dual<P> qratio = ddiv(dc<P>(a2(q, 0)), q0);
+    const Dual<P> gam = dmul(dmul(g0, dpow3(qratio)), ddiv(m0, dc<P>(a2(m, 0))));
+    const Dual<P> f = dmul(dmul(g0, ddiv(dmul(m0, m0), q0_3)),
+                           dadd(dmul(dc<P>(a2(q * q, 0)), dsub(hm, h0)),
+                                dmul(dmul(dsub(dmul(m0, m0), dc<P>(a2(m * m, 0))), q0_2), dh0)));
+    const Dual<P> Num = dadd(dc<P>(aone()), ddiv(dmul(dval, g0), m0));
+    const Dual<P> DenRe = dadd(dsub(dmul(m0, m0), dc<P>(a2(m * m, 0))), f);
+    const Dual<P> DenIm = dscale(dmul(m0, gam), -1.0);
+    Dual<P> F = ddiv(Num, dadd(DenRe, dmul(dc<P>(a2(0, 1)), DenIm)));
+    if (has_bf && L >= 0 && L <= 3) {
+        const Dual<P> z0 = dscale(q0, d);
+        const Dual<P> z = dc<P>(a2(q * d, 0));
+        F = dmul(F, dsqrt(ddiv(bf_poly<P>(L, z0), bf_poly<P>(L, z))));
+    }
+    Fr = F.v.x; Fi = F.v.y;
+#pragma unroll
+    for (int k = 0; k < P; ++k) { dFr[k] = F.g[k].x; dFi[k] = F.g[k].y; }
+}
+
+__device__ __forceinline__ void gsFdf(const double* rp, double mpi,
+                                      double m, double q, double md1, double md2,
+                                      int L, double d, bool has_bf,
+                                      double& Fr, double& Fi, double* dFr, double* dFi) {
+    gsFdfT<2>(rp, mpi, m, q, md1, md2, L, d, has_bf, Fr, Fi, dFr, dFi);
 }
 
 // 运行期 n_ch 分派（P=2..5；其它情况由调用方回退到 evalCustomAll）
