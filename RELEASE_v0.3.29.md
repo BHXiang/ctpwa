@@ -7,6 +7,8 @@
 - Custom 的 F/dF/NLL 参数上限由 16 提升到 **32**；Hessian 仍为 16。
 - 修复 P>16 时跨共振 q0/Bf 扰动与梯度 kernel 中残留的 16 元素数组越界。
 - 新增 `tests/test_forward_ad.py`；CPU / GPU 全量门禁均通过。
+- 本版的 AD 优化**仅覆盖 Flatte/GS**；Custom 不启用 AD，仍走符号微分 + 字节码/JIT，
+  性能不变（Custom 的改动只有参数上限 16→32 和越界修复）。
 
 ## 2. 背景：从 AD 到符号微分，再到混合路径
 
@@ -90,6 +92,9 @@ AST 仍由符号微分处理。二者共享同一套物理定义与数值校验�
 同一物理模型。用户仍然只需在 config 中写表达式，AD 的引入不会改变 Custom 的写法，
 也不要求用户接触 C++ 或 `Dual`。因此不存在“为了速度放弃自定义公式”的取舍。
 
+需要明确的是：**Custom 不会从本版 forward AD 获得加速**。它的 F/dF 成本仍由符号导数
+展开与字节码/JIT 决定；本版对 Custom 只做了参数上限提升和越界修复。
+
 ### 3.5 Hessian 的边界
 
 本版只将 **F/dF** 切换到 forward AD。Hessian 的 θθ 块仍使用符号 `aux2` 生成的 d²F：
@@ -147,7 +152,7 @@ CPU 后端：Flatte 1.8e-16 / 2.7e-12；GS 0 / 1.9e-11。
 - GS：`P = 2`；
 - 两者均要求 `L ≤ 3`；
 - 嵌套自由子质量：按节点回退，`nested_free` 与旧路径逐值一致；
-- Custom：F/dF/NLL 上限 32，Hessian 上限 16；
+- Custom：F/dF/NLL 上限 32，Hessian 上限 16；本版未接 AD，仍走符号微分 + 字节码/JIT；
 - BWR、Interp、ONE 等模型路径不变；
 - Hessian 的 d²F 仍为符号路径；
 - `AmpGen.cu` 与 `AmpKernel.cuh` 仍各有一份 kernel 定义，属于后续维护项，不影响本版行为。
