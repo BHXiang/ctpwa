@@ -6,6 +6,12 @@
 #include <string>
 #include <vector>
 
+// Custom 模型参数上限：
+//   F/dF/NLL 路径（parser + 主 kernel 栈数组）放到 32；
+//   Hessian 仍是 16x16（d²F 随 P² 增长，单独扩展）。
+constexpr int kCustomMaxParams = 32;
+constexpr int kCustomMaxHessianParams = 16;
+
 // ============================================================================
 // Custom DSL（用户自定义共振态模型）
 //

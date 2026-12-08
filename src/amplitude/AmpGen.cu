@@ -1517,12 +1517,12 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
             const double* target_rp = all_params + target_res.param_offset;
             int P = target_res.param_count;
             if (P < 1) P = 1;
-            if (P > 16) P = 16;
+            if (P > kCustomMaxParams) P = kCustomMaxParams;
 
             double Or = 1.0, Oi = 0.0;
             double dlnO_dm0 = 0.0;
             double Fr = 1.0, Fi = 0.0;
-            double dFr[16], dFi[16], d2Fr[1], d2Fi[1];
+            double dFr[kCustomMaxParams], dFi[kCustomMaxParams], d2Fr[1], d2Fi[1];
             bool custom_eval = false;
 
             for (int nodeIdx = 0; nodeIdx < B.decayChain_size; ++nodeIdx) {
@@ -1782,9 +1782,9 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                     const double* rp = all_params + res.param_offset;
                     int P_r = res.param_count;
                     if (P_r < 1) P_r = 1;
-                    if (P_r > 16) P_r = 16;
+                    if (P_r > kCustomMaxParams) P_r = kCustomMaxParams;
 
-                    double Fr, Fi, dFr[16], dFi[16], d2Fr_tmp[1], d2Fi_tmp[1];
+                    double Fr, Fi, dFr[kCustomMaxParams], dFi[kCustomMaxParams], d2Fr_tmp[1], d2Fi_tmp[1];
                     // SL 复用表：传播子（与 L 无关）每事例每共振态算一次，
                     // 本 SL 只算顶点 Bv/lB 后组装。
                     bool used_prop6 = false;
@@ -1931,7 +1931,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                                     if (res.bwr_has_bf != 0)
                                         dlq0_r += dlnBf_dq0(L, prop_q0v, res.bwr_d);
                                 } else {
-                                    double Fv_r, Fv_i, dFr_v[16], dFi_v[16], d2r_v[1], d2i_v[1];
+                                    double Fv_r, Fv_i, dFr_v[kCustomMaxParams], dFi_v[kCustomMaxParams], d2r_v[1], d2i_v[1];
                                     double dlq_r = 0.0, dlq_i = 0.0;
                                     bwrSpecEval(rp[0], rp[1], mm, qq, md1_q0, md2_q0,
                                                 res.bwr_d, res.bwr_lmin, L,
@@ -1958,7 +1958,7 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             const double md1m = md1_q0 - (d1_free ? hh : 0.0);
                             const double md2m = md2_q0 - (d2_free ? hh : 0.0);
                             double Fp_r, Fp_i, Fm_r, Fm_i;
-                            double dFr2[16], dFi2[16], d2Fr2[1], d2Fi2[1];
+                            double dFr2[kCustomMaxParams], dFi2[kCustomMaxParams], d2Fr2[1], d2Fi2[1];
                             // 极角量只有数值扰动路径（Custom/Interp）用；BWR 闭式
                             // 分支已 continue，不必为它付 atan2/sqrt。
                             const double e1_P = pD1.P(), e1_E = pD1.E;
@@ -4021,7 +4021,7 @@ CTPWA_KERNEL void resonanceGradientKernelRuntime(
     int nSigma, const double* d_sign_tab, int Nfree)
 {
 #if defined(CTPWA_HAS_CUDA)
-    __shared__ double shm[16];
+    __shared__ double shm[kCustomMaxParams];
     for (int j = 0; j < Nfree; ++j) shm[j] = 0.0;
     __syncthreads();
 #endif
@@ -4029,7 +4029,7 @@ CTPWA_KERNEL void resonanceGradientKernelRuntime(
     const int evt = CTPWA_TID();
     if (evt < nEvents) {
         int global_evt = evt + evt_off;
-        double acc[16];
+        double acc[kCustomMaxParams];
         for (int j = 0; j < Nfree; ++j) acc[j] = 0.0;
 
         size_t slamp_row = (size_t)nSLComb * nPolar * n_events_total;
@@ -4487,7 +4487,8 @@ void AmpCalc::computeUnifiedHessian(
                     ? blocks_[ow_bi].res_dF_count_ : blk.res_dF_count_;
                 for (int r = 0; r < Nres && r < (int)cnt_src.size(); ++r)
                     Npr += (int)cnt_src[r];
-                if (Npr > 16) Npr = 16;   // 标量内核栈数组上限
+                if (Npr > kCustomMaxHessianParams)
+                    throw std::runtime_error("Hessian path supports at most 16 free params (Custom F/dF cap is 32)");
                 if (Npr == 0) {
                     // 无自由参数（conjugate 块的 Npr 已覆盖为 owner 的值，
                     // 仍为 0 说明 owner 也无参数）→ 全量事件扫描纯浪费

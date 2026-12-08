@@ -1327,8 +1327,8 @@ std::vector<double> compileCustomExpr(
     const std::string& expr,
     const std::vector<std::string>& params)
 {
-    if (params.size() > 16)
-        throw std::runtime_error("CustomExpr: at most 16 free params supported");
+    if (params.size() > (size_t)kCustomMaxParams)
+        throw std::runtime_error("CustomExpr: at most 32 free params supported (F/dF path)");
 
     std::map<std::string, int> param_map;
     for (size_t i = 0; i < params.size(); ++i) param_map[params[i]] = (int)i;
