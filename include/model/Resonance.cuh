@@ -41,6 +41,8 @@ struct DeviceResonance
     int use_aux2_grad = 0;   // 梯度路径是否也走缩并版（CTPWA_LIFT_GRAD=1）
     int aux2_offset = 0;
     int aux2_size = 0;
+    // ---- forward AD 模型专用路径（CTPWA_AD=1；host 一次性判定）----
+    int ad_flag = 0;         // 1 = 走模型专用 forward AD F/dF（当前 Flatte）
     // ---- BWR 解析特化资格（host 一次性判定; 0=不可特化, 走字节码）----
     int bwr_flag = 0;        // 1 = 可特化（BWR, param_count==2, q0 链子质量非 M0Param）
     int bwr_lmin = 0;        // 烘焙 Lmin（γ 内部 Bf² 用）
