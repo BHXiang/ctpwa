@@ -2550,12 +2550,14 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
         dr.param_count = static_cast<int>(ordered_params.size());
         h_all_params.insert(h_all_params.end(),
             ordered_params.begin(), ordered_params.end());
-        // forward AD 模型专用路径（CTPWA_AD=1）：先只接 Flatte（P=1+n_ch, 2..5）。
-        // 默认关闭；非 Flatte/参数数越界保持原有字节码路径。
+        // forward AD 模型专用路径（默认开启；CTPWA_AD=0 关闭）：Flatte/GS。
+        // 非 Flatte/GS、参数数越界、L>3、自由子质量节点保持原有字节码路径。
         {
             static const bool s_ad = [] {
+                // 默认开启 forward AD（Flatte/GS）；CTPWA_AD=0 显式关闭，
+                // 用于 A/B 与回退。其它值/未设置 = 开启。
                 const char* e = getenv("CTPWA_AD");
-                return e && e[0] == '1';
+                return !(e && e[0] == '0');
             }();
             const bool ad_ok =
                 (dr.type == ResModelType::Flatte && dr.param_count >= 2 && dr.param_count <= 5) ||
