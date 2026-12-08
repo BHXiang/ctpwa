@@ -107,3 +107,15 @@ def test_custom_p17_hessian_rejected():
     p = _params(ana)
     with pytest.raises(RuntimeError, match="Hessian path supports at most 16"):
         ana.getHessian(p)
+
+
+@pytest.mark.parametrize("cfg,nt", [("flatte4.yml", 5), ("flatte8.yml", 9)])
+def test_flatte_multi_channel_hessian(cfg, nt):
+    """多通道 Flatte 的 Hessian 回归：P=5 / P=9，检查可启动、有限、形状正确。"""
+    ana = _make_analysis(cfg)
+    assert ana.getNFreeTheta() == nt
+    p = _params(ana)
+    H = ana.getHessian(p)
+    n = 2 * ana.getNVector() + nt
+    assert tuple(H.shape) == (n, n)
+    assert torch.isfinite(H).all()
