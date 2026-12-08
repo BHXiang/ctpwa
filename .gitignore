@@ -16,6 +16,7 @@ ctpwa/*.so
 !README.md
 !README.en.md
 !CHANGELOG.md
+!RELEASE_*.md
 !LICENSE
 !tests/
 !tests/**
