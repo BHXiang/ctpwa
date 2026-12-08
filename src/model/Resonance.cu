@@ -238,8 +238,8 @@ class CustomModel : public ResonanceModel
         if (expr_it == options.end())
             throw std::runtime_error("Custom model requires expr option");
         auto names = paramNamesFromOptions(options);
-        if (names.size() > 16)
-            throw std::runtime_error("Custom model supports at most 16 free params");
+        if (names.size() > (size_t)kCustomMaxParams)
+            throw std::runtime_error("Custom model supports at most 32 free params (F/dF path)");
         return compileCustomExpr(expr_it->second, names);
     }
 };
