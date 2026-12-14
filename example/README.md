@@ -579,7 +579,8 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 脚本基于上游 DIYMC（`ctpwa ≥ 0.3.15`）的 `PhaseSpaceGenerator` / `generateMC` / `getIntensity` /
 `writeMC`，产物与 `fit.py` 的读取约定一致：`.dat` **每事件 n_final 行**、每行 `E px py pz`
 （12 位小数、空格分隔），末态顺序 = config 的 `Data.order`；也支持 `.root`
-（`TTree "mc"`，TLorentzVector 分支）与 `.npy`（`(n, n_final, 4)`）。
+（`TTree "mc"`，TLorentzVector 分支）与 `.npy`（`(n, n_final, 4)`）。`gen_toy_mc.py` 还支持
+`.pdat`（BOSS/pdata 风格：每事件一行 `<n_final>` + `n_final` 行 `pdgid px py pz E`，见 §10.3）。
 
 > ⚠ **`.dat` 每行固定 4 个数，没有权重列**（C++ 读取端按「每事件 4×n_final 个数」解析，多一列会错位）。
 > 要带权重：写 `root`（权重分支）/`npy`（另存 `<path>.weights.npy`），或按 config 的
@@ -687,6 +688,14 @@ python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
 # 自洽性检查：生成分布 vs |M|² 加权平坦样本（多生成一份加权样本）
 python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
     -n 50000 --check-distribution -o toy.dat
+
+# 带 PDG ID 的 pdat（BOSS/pdata 风格：计数行 + 5 列 pdgid px py pz E）
+python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
+    -n 100000 --format pdat --pdgids 321 -321 333 -o toy.pdat
+
+# 同一次生成额外再写一份 pdat（复用 generateMC，不重跑）
+python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
+    -n 100000 -o toy.dat --pdat-output toy.pdat --pdgids 321 -321 333
 ```
 
 | 参数 | 说明 | 默认 |
@@ -694,7 +703,7 @@ python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
 | `--config` | `config.yml` 路径 | `config.yml` |
 | `--params-from` | 拟合参数 `best_params.pt`。支持 4 种存法：实数一维 `[Re.., Im.., θ]`（标准）、**复数向量**（`n_vec+θ`，前 `n_vec` 个复数振幅 + 后 `θ` 的实部，自动拆成 Re/Im/θ）、dict（`params`/`best_params`/`vector`/`amp_params`）、`(2,n_vec)` 的 (Re,Im) 矩阵（`θ=0` 时）。长度不符会报出「本 config 期望多少 / 文件是什么形状」；**自动搬到当前后端设备** | `results/best_params.pt` |
 | `-n`, `--nevents` | 目标事例数（`unweighted` 时为输出事件数）；`--poisson` 时**优先于 data 推断**（同时给 `-n` 和可读 data 会打印 NOTE） | None |
-| `-o`, `--output` | 输出文件（dat/root/npy） | — |
+| `-o`, `--output` | 输出文件（dat/pdat/root/npy） | — |
 | `--seed` | 随机种子；**默认取当前 Unix 时间戳（每次运行不同）**。同时喂给 `generateMC`（平坦相空间 + 舍选）和本地 RNG（Poisson 抽样 / 重抽样 / 本底 / 打乱，内部用 `seed+20260101`）；`--check-distribution` 的参照样本用 `seed+9999`；复现请传回启动打印的 seed | 当前时间 |
 | `--mode {unweighted,weighted}` | `unweighted`=平坦相空间 + `\|M\|²` **舍选（AR）** → **等权**；`weighted`=**全收** + 每事件权重 `I` → **快**（详见下方要点） | `unweighted` |
 | `--batch` | 每批平坦事例数（传给 `generateMC`）。默认**自动 = 目标事例数（一次到位）**——固定开销按批次数收取，切成多批会白付多次 phsp 归一化；显式给小值会打印提示 | 自动 |
@@ -704,7 +713,9 @@ python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
 | `--estimate` | 先用 `getIntensity` 量出单次调用固定开销与每事件耗时，打印总耗时预估，再继续生成 | False |
 | `--verify-output` | 写完后校验输出文件（dat 重数行数，root/npy 检查存在且非空） | False |
 | `--max-trials` | 平坦事例数上限（安全检查） | None（不限） |
-| `--format {dat,root,npy}` | 输出格式；默认按 `-o` 的扩展名 | 按扩展名 |
+| `--format {dat,root,npy,pdat}` | 输出格式；默认按 `-o` 的扩展名 | 按扩展名 |
+| `--pdgids` | 末态粒子的 PDG ID，顺序同 `Data.order`（如 `--pdgids 321 -321 333`）。**脚本不内置粒子表**，写 pdat 时必须给，缺了会报错 | None |
+| `--pdat-output` | 额外再写一份 pdat（复用同一次 `generateMC`，不重跑）；需要 `--pdgids` | None |
 | `--poisson` | 抽成等权 pseudo-data：`nobs ~ Poisson(目标事件数)`（等权无放回 / 带权按 w 有放回） | False |
 | `--nobs N` | `--poisson` 的目标事件数（信号部分） | None |
 | `--nobs-from-data` | 兼容旧参数：`--poisson` 未给 `--nobs`/`-n` 时，目标数取 config 的 `data` 事件数（**现在 `-n` 优先**） | 兼容 |
@@ -721,6 +732,7 @@ python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
 
 要点：
 
+- **`.pdat`（BOSS/pdata 风格）**：每个事件先一行 `<n_final>`，再 `n_final` 行 **`pdgid px py pz E`**（能量在最后一列），与 `.dat` 的 4 列 `E px py pz` **列序不同**；混用不会报错，只会产生下游读不出来的文件。`--pdgids` 必须与 config 的 `Data.order` 同序。
 - **`--mode unweighted`（默认）**：平坦相空间 → 按 `|M|²` **舍选（AR）** 得**等权**样本，可直接写
   `dat`。日志 `stats` 里的 `acceptance` = **接受率**（接受数 / 平坦事例数）、`max_weight` = 舍选上界
   `Imax`（判据 `u·Imax < I`；未给 `--max-weight` 时用首批 pilot 自适应）——**接受率越低越费时**
