@@ -1,59 +1,86 @@
 #!/usr/bin/env python3
-"""gen_toy_mc.py — DIYMC P2/P3：用**拟合后的振幅**产生 toy MC，可直接产出 pseudo-data。
+"""gen_toy_mc.py — 用拟合后的振幅产生 toy MC / pseudo-data（**不做拟合**）。
 
-用途
+生产上一律用 sbatch 提交（配套脚本 `job_toy.sh`），**不要在登录节点直接跑 python**：
+建模型要 26 GiB，登录节点会被 OOM killer 静默杀掉（无报错、无产物）。
+
+前置
 ----
-* 玩具研究（toy study）：拟合偏差 / 覆盖度 / 误差标定；
-* 生成与真实数据同分布（形状 = |M|²）的**信号 toy**，可加 Poisson 涨落、可叠加真本底
-  （按 config 的 `bkg` + `bkg_weights` 加权抽样）→ 直接当 `data` 用（配合 `--write-config`）；
-* `--mode weighted` 得到带权样本（快），`unweighted` 得到等权样本（AR 舍选）。
+ctpwa ≥0.3.15 + torch；config 的 `phsp`/`data`/`bkg` 文件必须存在。
+`--params-from` 用 fit.py 存的 `results/best_params.pt`（CPU 张量，脚本自动搬设备）。
+config 和参数文件都是**相对路径**，所以要在放它们的那层目录下运行
+（job_toy.sh 会自动 cd 到 sbatch 提交时所在目录）。
 
-⚠ 语义提醒
------------
-* 样本量必须能分辨**最窄的共振**，否则 toy 真值不是 NLL 极小（上游实测：4.5 MeV 的 φ 用
-  10k phsp 时拟合把宽度顶到边界，200k 才恢复）。本仓库共振宽度 MeV 级 → 建议**百万级**；
-* 本脚本**不做拟合**：`--check-distribution` 只验证"生成分布 = |M|² 加权分布"（自洽性）；
-  "toy 真值是否 NLL 极小"需要拿 `--write-config` 的派生 config 去跑 `fit.py`。
+用法：走 job_toy.sh（这是正常的跑法，先激活环境再 sbatch）
+----------------------------------------------
+    conda activate ctpwa
 
-前置条件
+    sbatch toyMC/job_toy.sh                        # 默认：100 万纯信号
+
+    # 1000 万（必须限批，否则 double free）
+    sbatch --export=ALL,NEV=10000000,BATCHMAX=1000000,OUT=toyMC/out/toy_10m job_toy.sh
+
+    # 信号 + 本底 → pseudo-data
+    sbatch --export=ALL,NEV=537738,BKG=1,OUT=toyMC/out/pseudo job_toy.sh
+
+    # 带 PDG ID 的 pdat
+    sbatch --export=ALL,NEV=100000,PDGIDS="321 -321 333",OUT=toyMC/out/toy_pdg job_toy.sh
+
+    # 换一套 config / 参数文件（别人的分析也这么用）
+    sbatch --export=ALL,CONFIG=cfg2/config.yml,PARAMS=res/p.pt,OUT=out/toy job_toy.sh
+
+    # 固定种子
+    sbatch --export=ALL,NEV=100000,SEED=100,OUT=out/rep job_toy.sh
+
+    squeue -u $USER                  # 排队/运行状态
+    tail -f slurm-toy-<JOBID>.out    # 进度（前 15 min 不动是正常的）
+
+job_toy.sh 的变量（不传就用默认值，完整说明见它文件头）
+    NEV / MODE / OUT        产额、抽样模式、输出前缀
+    BKG                     0=纯信号（自动补 --no-bkg）；1=叠加 config 的 bkg
+    PDGIDS                  非空则输出 pdat，如 "321 -321 333"
+    SEED                    固定种子；空=当前时间戳
+    BATCHMAX                单批上限；**1000 万必须给 1000000**
+    CONFIG / PARAMS         换配置、换参数文件
+    EXTRA                   追加任意参数，如 "--bkg-scale 17.566 --write-config c2.yml"
+
+日志落在提交目录的 slurm-<jobname>-<jobid>.out；要换位置用 sbatch -o。
+
+⚠ 本底默认是「叠加」——job_toy.sh 已默认 BKG=0 自动补 --no-bkg
+-------------------------------------------------------
+
+直接在计算节点调参时才手敲（job_toy.sh 里执行的就是这条）
+------------------------------
+    python toyMC/gen_toy_mc.py --config config.yml \\
+        --params-from results/best_params.pt \\
+        -n 1000000 --mode weighted --poisson --no-bkg -o toyMC/out/toy_1m.dat
+
+常用参数（完整列表见 --help）
+    -n / --nobs       目标事例数（-n 始终是**信号**数）
+    --mode            weighted / unweighted（默认 unweighted）
+    --poisson         抽 Poisson 涨落；不加则恰好 n 个
+    --bkg / --no-bkg  叠加 / 不叠加本底（**默认叠加**）
+    --bkg-scale       本底 Σw 的倍率
+    --seed            默认当前时间戳；复现就传回来
+    --batch-max       单批上限，默认 2e6；产 1000 万必须 1000000
+    --pdgids          末态 PDG ID，顺序同 Data.order，写 pdat 时必给
+    --pdat-output     额外再写一份 pdat（复用同一次 generateMC，不重跑）
+    --write-config    派生一份 config 给 fit.py 用
+    --check-distribution  自洽性检查（生成分布 vs |M|² 加权）
+    --estimate        只估耗时，不真跑
+
+输出格式
 --------
-`ctpwa`（≥0.3.15，含 `generateMC`/`getIntensity`/`writeMC`）+ backend（**GPU 推荐**；
-CPU 后端也能跑但慢 20–60×）。config 的 `data`/`phsp`/`bkg` 文件必须存在（构造 analysis 要读它们）。
-`--params-from` 的 `best_params.pt` 是 **CPU 张量**（fit.py 用 `.cpu()` 保存），脚本会按当前
-后端自动搬到 `cuda`/`cpu`（C++ 侧要求 `params` 与后端同设备）。
+    .dat   每事件 n_final 行 `E px py pz`          ← 可当 data 直接喂 fit.py
+    .pdat  每事件 1 行 `<n_final>` + n_final 行     ← 给 BOSS/pdata 用，ctpwa 读不了
+           `pdgid px py pz E`（**能量在最后一列**）
+    .root  TTree "mc"（weighted 时带权重分支）
+    .npy   (n, n_final, 4)（weighted 时另存 .weights.npy）
 
-输出
-----
-* `.dat`：每事件 n_final 行 `E px py pz`（与 fit.py 读取约定一致，可直接当 `data`）；
-* `.root`：`TTree "mc"`（weighted 时带权重分支）；
-* `.npy`：`(n, n_final, 4)`（weighted 时另存 `.weights.npy`）。
-* `--stats-json`：seed / 参数 md5 / 事件数 / bkg 产额 / generateMC 的 stats。
+`.pdat` 与 `.dat` 列序不同，混用不报错，只会静默产生读不出来的文件。
 
-用法
-----
-    # 5 万信号 toy + Poisson + 真本底 → pseudo-data（并派生 config、写 stats）
-    python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
-        -n 50000 --seed 42 --poisson --bkg \
-        -o toy_data.dat --write-config config_toy.yml --stats-json toy.json
 
-    # 纯信号、等权、10 万事件
-    python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
-        -n 100000 --seed 7 -o toy_sig.dat
-
-    # 带权样本（快）：保留权重，只能写 root/npy
-    python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
-        -n 500000 --mode weighted --format root -o toy_w.root
-
-    # 自洽性检查：生成分布 vs |M|² 加权平坦样本
-    python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
-        -n 50000 --check-distribution -o toy.dat
-
-随机性
-------
-`--seed` 默认取**当前 Unix 时间戳**（与 `fit.py` 一致）→ **每次运行都不同**，避免"忘了改 seed"
-导致重复 toy；要复现请把启动打印的 `[seed]`（或 `--stats-json` 里的 `seed`）用 `--seed N` 传回来。
-
-注意：不要在仓库根目录运行（本仓库自带的 `ctpwa/` 门面包会遮蔽已安装的 wheel）。
+本文件 = ctpwa 0.3.28 官方 example/gen_toy_mc.py + PDG 输出，以及提交到集群的 job_toy.sh脚本。
 """
 
 from __future__ import annotations
@@ -240,6 +267,52 @@ def write_dat(events, path, append=False):
     with open(path, "a" if append else "w", encoding="utf-8") as f:
         np.savetxt(f, ev.reshape(-1, 4), delimiter=" ", fmt="%.12f")
     return ev.shape[0] * ev.shape[1]
+
+
+def write_pdat(events, pdg_ids, path):
+    """写带 PDG ID 的事件文件（BOSS/pdata 风格）：
+
+        <n_final>
+        <pdgid> <px> <py> <pz> <E>      ← 共 n_final 行
+        <n_final>
+        ...
+
+    与 `write_dat` 的区别：5 列、列序是 `pdgid px py pz E`（能量在最后一列），
+    且每个事件前多一行末态数。`pdg_ids` 的顺序必须与 config 的 `Data.order` 一致。
+    """
+    from io import StringIO
+
+    ev = np.asarray(events, dtype=np.float64)
+    if ev.ndim != 3 or ev.shape[-1] != 4:
+        raise ValueError(f"events 形状应为 [N, n_final, 4]，实际 {ev.shape}")
+    n_ev, n_fin = ev.shape[0], ev.shape[1]
+    pdg = np.asarray(pdg_ids, dtype=np.int64).reshape(-1)
+    if pdg.size != n_fin:
+        raise ValueError(f"pdgid 个数 {pdg.size} != n_final {n_fin}")
+
+    part = np.empty((n_ev, n_fin, 5), dtype=np.float64)
+    part[:, :, 0] = pdg                      # 广播到所有事件
+    part[:, :, 1:] = ev[:, :, [1, 2, 3, 0]]  # px py pz E（能量挪到末列）
+    rows = part.reshape(-1, 5)
+
+    head = str(n_fin)                        # 每个事件前的那一行末态数
+    step = 20000                             # 每次 2 万事件，避免百万级行列表占内存
+    with open(path, "w", encoding="utf-8") as f:
+        for s in range(0, n_ev, step):
+            e = min(s + step, n_ev)
+            buf = StringIO()
+            np.savetxt(
+                buf,
+                rows[s * n_fin : e * n_fin],
+                fmt="%d %.12f %.12f %.12f %.12f",
+            )
+            pl = buf.getvalue().splitlines()
+            out = []
+            for k in range(e - s):           # 逐事件把末态数行插到粒子行前面
+                out.append(head)
+                out.extend(pl[k * n_fin : (k + 1) * n_fin])
+            f.write("\n".join(out) + "\n")
+    return n_ev * n_fin
 
 
 def m2_pair(events, i, j):
@@ -569,7 +642,22 @@ def build_parser():
         help="目标事例数（mode=unweighted 时为输出事件数；"
         "--poisson 且未给 -n 时默认 = nobs）",
     )
-    p.add_argument("-o", "--output", required=True, help="输出文件（dat/root/npy）")
+    p.add_argument(
+        "-o", "--output", required=True, help="输出文件（dat/pdat/root/npy）"
+    )
+    p.add_argument(
+        "--pdgids",
+        nargs="+",
+        default=None,
+        metavar="ID",
+        help="末态粒子的 PDG ID，顺序同 config 的 Data.order（如 `--pdgids 321 -321 333`）。"
+        "只在 --format pdat / --pdat-output 时需要；脚本不内置粒子表，不给就报错",
+    )
+    p.add_argument(
+        "--pdat-output",
+        default=None,
+        help="额外再写一份带 PDG ID 的 pdat（复用同一次 generateMC，不重跑）",
+    )
     p.add_argument(
         "--seed",
         type=int,
@@ -624,7 +712,7 @@ def build_parser():
     )
     p.add_argument(
         "--format",
-        choices=("dat", "root", "npy"),
+        choices=("dat", "root", "npy", "pdat"),
         default=None,
         help="输出格式；默认按 -o 的扩展名",
     )
@@ -707,7 +795,7 @@ def main():
     fmt = args.format
     if fmt is None:
         ext = os.path.splitext(args.output)[1].lower()
-        fmt = ext.lstrip(".") if ext in (".dat", ".root", ".npy") else "dat"
+        fmt = ext.lstrip(".") if ext in (".dat", ".root", ".npy", ".pdat") else "dat"
 
     # ---- torch 线程数（必须在 import torch / 初始化并行后端之前设置）----
     if args.threads is not None or args.auto_threads:
@@ -726,6 +814,24 @@ def main():
 
     order = load_data_order(args.config) or []
     nfinal_cfg = len(order) if order else None
+
+    # ---- PDG ID（只在要写带 ID 的格式时需要；必须手动给，脚本不内置粒子表）----
+    pdg_ids = None
+    if fmt == "pdat" or args.pdat_output:
+        if not args.pdgids:
+            hint = f"{order}（共 {len(order)} 个，按这个顺序给）" if order else "?"
+            sys.exit(
+                "[gen_toy_mc] 输出带 PDG ID 的格式必须手动给 --pdgids。\n"
+                f"[gen_toy_mc] Data.order = {hint}\n"
+                "[gen_toy_mc] 例：--pdgids 321 -321 333"
+            )
+        pdg_ids = [int(x) for x in args.pdgids]
+        if nfinal_cfg and len(pdg_ids) != nfinal_cfg:
+            sys.exit(
+                f"[gen_toy_mc] --pdgids 给了 {len(pdg_ids)} 个，"
+                f"但 Data.order 有 {nfinal_cfg} 个末态"
+            )
+        print(f"[gen_toy_mc] PDG ID（按 Data.order={order}）= {pdg_ids}")
 
     # ---- 便宜的前置检查（都在构造 analysis 之前，失败得快）----
     data_path = load_dat_path(args.config, "data")
@@ -978,6 +1084,19 @@ def main():
             f"（期望 {nlines} = {n_total}×{sig.shape[1]}）"
         )
         if n_check != nlines:
+            sys.exit("[gen_toy_mc] 行数不符")
+        if args.pdat_output:
+            write_pdat(sig, pdg_ids, args.pdat_output)
+            print(f"[gen_toy_mc] pdat 已写: {args.pdat_output}")
+    elif fmt == "pdat":
+        nlines = write_pdat(sig, pdg_ids, args.output)
+        with open(args.output, encoding="utf-8") as f:
+            n_check = sum(1 for _ in f)
+        print(
+            f"[gen_toy_mc] pdat 已写: {args.output} 行数={n_check}"
+            f"（期望 {nlines} + {n_total} 行末态数 = {nlines + n_total}）"
+        )
+        if n_check != nlines + n_total:
             sys.exit("[gen_toy_mc] 行数不符")
     elif fmt == "npy":
         np.save(
