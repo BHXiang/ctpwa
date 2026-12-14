@@ -763,6 +763,21 @@ python gen_toy_mc.py --config config.yml --params-from results/best_params.pt \
 > ⚠ `fit.py` **默认要求 CUDA**（检测不到可用 GPU 直接退出）；确需 CPU 时加 `--cpu`
 > （或 `CTPWA_DEVICE=cpu`），见 §1 / §9。
 
+**`job_toy.sh`（toy MC 的 sbatch 提交脚本）**：
+
+- 先 `conda activate ctpwa` 再 `sbatch`；脚本会 `cd "${SLURM_SUBMIT_DIR}"`，所以 `config.yml` / 参数用相对路径。
+- 环境变量（用 `--export=ALL,KEY=VAL` 传）：`NEV`（默认 100 万）、`MODE`（`weighted`）、`OUT`（`toyMC/out/toy`）、`BKG`（0=纯信号，1=叠加本底）、`PDGIDS`（非空则写 pdat）、`SEED`、`THREADS`（16）、`BATCHMAX`、`CONFIG`、`PARAMS`、`EXTRA`。
+
+```bash
+sbatch toyMC/job_toy.sh
+sbatch --export=ALL,NEV=10000000,BATCHMAX=1000000,OUT=toyMC/out/toy_10m toyMC/job_toy.sh
+sbatch --export=ALL,NEV=537738,BKG=1,OUT=toyMC/out/pseudo toyMC/job_toy.sh
+sbatch --export=ALL,NEV=100000,PDGIDS="321 -321 333",OUT=toyMC/out/tp toyMC/job_toy.sh
+```
+
+- ⚠ 脚本最后一行调用 `toyMC/gen_toy_mc.py`：需要把 `gen_toy_mc.py` 放在提交目录下的 `toyMC/` 子目录，或按自己的布局改这一行。
+- 1000 万事件必须 `BATCHMAX=1000000`（脚本注释：否则可能 double free）。
+
 ### 10.4 `read_interference.py`：读取 `weight_best.root` 里的干涉矩阵
 
 `writeResult` 会把两张**按本样本相干总额 `W` 归一**的对称矩阵（`interference_rec` /
