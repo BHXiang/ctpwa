@@ -139,8 +139,17 @@ def create_legend_column(
     # 定义线型列表，与绘图函数中的保持一致
     line_styles_list = ["-", "--", "-.", ":"]  # 实线、虚线、点划线、点线
 
-    # 如果提供了legend_list，直接使用
-    if legend_list is not None and len(legend_list) > 0:
+    # 有实际绘制出来的分量时优先用它们自己的 handle/label：
+    #   1) 颜色/线型与曲线逐条一致（legend_list 与分波数不一致时 proxy 颜色会错位）；
+    #   2) 万一 legends 树条数少于分波数（旧 config 常见），分量 curve 仍有
+    #      fallback 标签，不会像只用 legend_list 那样把后面的分波从图例里漏掉。
+    # 只有没有任何分量（如仅 hdata/hfit）时才退回 legend_list 的代理图例。
+    has_drawn_components = any(len(labels) > 0 for labels in all_component_labels)
+    if (
+        legend_list is not None
+        and len(legend_list) > 0
+        and not has_drawn_components
+    ):
         # 为每个图例项创建代理plot对象
         proxy_plots = []
         num_legends = len(legend_list)

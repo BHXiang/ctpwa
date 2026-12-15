@@ -12,6 +12,66 @@
 #include <RootResultWriter.h>
 #include <OutputWorkspace.h>
 
+// ---------------------------------------------------------------------------
+// phsp_weights: 逐事例权重进入写出的逐事件结果
+//
+// NLL 的归一化/梯度/Hessian 从一开始就用 phsp_weights，但 writeResult 的
+// computeResults 只算 |A|^2。于是带权 phsp（效率修正/加权 MC）时：
+//   * 模型直方图 hfit / h_<分波> 的**形状**是无权的；
+//   * h_phsp_integral 也是无权的，normFactor 虽仍把总面积归一到达 dataIntegral，
+//     但各 bin 的比例是错的；
+//   * saved_weight 树的 totalweight / weight_i 同样缺权。
+// 这里把权重乘进逐事件 total/partial（与 NLL 的 Σ w|A|² 同口径），后续
+// host 拷贝、saved_weight 树和 Plot 直方图都自动带权。
+// ---------------------------------------------------------------------------
+static CTPWA_KERNEL void applyPhspWeightToResultsKernel(
+    double* __restrict__ total, double* __restrict__ partials,
+    const double* __restrict__ weights, int n_events, int npartials)
+{
+    const int ev = CTPWA_TID();
+    if (ev >= n_events) return;
+    const double w = weights[ev];
+    if (total != nullptr) total[ev] *= w;
+    if (partials != nullptr) {
+        for (int p = 0; p < npartials; ++p)
+            partials[(size_t)p * (size_t)n_events + (size_t)ev] *= w;
+    }
+}
+
+static void applyPhspWeightToResults(double* d_total, double* d_partial,
+                                     const double* d_weights,
+                                     int n_events, int npartials)
+{
+    if (n_events <= 0 || d_weights == nullptr) return;
+    const int grid = (n_events + 255) / 256;
+    CTPWA_LAUNCH(applyPhspWeightToResultsKernel, grid, 256, 0,
+                 d_total, d_partial, d_weights, n_events, npartials);
+}
+
+// 把每卡 phsp 权重拷到 host（按全局 phsp 事件顺序拼接；无权重卡按 1.0）。
+// 空数组 = 没有配置 phsp_weights（调用方按"全部 w=1"处理）。
+static std::vector<double> loadPhspWeightsToHost(
+    const std::vector<double*>& weights,
+    const std::vector<std::vector<int>>& events)
+{
+    if (weights.empty()) return {};
+    size_t total = 0;
+    for (const auto& ev : events)
+        if (!ev.empty()) total += (size_t)ev[0];
+    std::vector<double> host(total, 1.0);
+    size_t off = 0;
+    for (size_t g = 0; g < events.size(); ++g) {
+        const int ne = events[g].empty() ? 0 : events[g][0];
+        if (ne > 0 && g < weights.size() && weights[g] != nullptr) {
+            ctpwa::ensure_device((int)g);
+            cudaMemcpy(host.data() + off, weights[g],
+                       (size_t)ne * sizeof(double), cudaMemcpyDeviceToHost);
+        }
+        off += (size_t)ne;
+    }
+    return host;
+}
+
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
                            const int is_saved_weight,
                            const std::vector<int>& waves,
@@ -278,19 +338,23 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                 }
             }
 
-            // 将单个GPU的结果累加到全局结果
-            double h_total_integral_gpu;
-            if (has_waves) {
-                cudaMemcpy(&h_total_integral_gpu, d_selected_integral_gpu,
-                    sizeof(double), cudaMemcpyDeviceToHost);
-            } else {
-                cudaMemcpy(&h_total_integral_gpu, d_total_integral_gpu,
-                    sizeof(double), cudaMemcpyDeviceToHost);
+            // phsp_weights: 逐事件 total/partial 乘权（与 NLL 的 w·|A|² 同口径）。
+            // 必须在 host 拷贝与直方图填充之前，这样 saved_weight 树和 Plot 都带权。
+            if (gpu < phsp_weights_.size() && phsp_weights_[gpu] != nullptr) {
+                const int ne_w = event_layout_.events[gpu][0];
+                if (ne_w > 0)
+                    applyPhspWeightToResults(d_final_result_vec[gpu],
+                        d_partial_result_vec[gpu], phsp_weights_[gpu],
+                        ne_w, npartials);
             }
-            h_phsp_integral += h_total_integral_gpu;
-            fit_result.phsp_integral = h_phsp_integral;
+
+            // 将单个GPU的结果累加到全局结果
             double* h_total_results_gpu = new double[event_layout_.events[gpu][0]];
             cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
+            for (int e = 0; e < event_layout_.events[gpu][0]; ++e)
+                h_phsp_integral += h_total_results_gpu[e];
+            fit_result.phsp_integral = h_phsp_integral;
             std::copy(h_total_results_gpu, h_total_results_gpu + event_layout_.events[gpu][0],
                       fit_result.total.begin() + ev_cumulative);
             // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
@@ -1018,6 +1082,25 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         }
         ctpwa::ensure_device(dev.index());
 
+        // 与 writeResult 同口径：phsp_weights 进入逐事件 total/partial/interf
+        // （saved_weight 树的总权重与逐分波权重都应带 phsp 权重）。
+        if (!phsp_weights_.empty()) {
+            const std::vector<double> w_host =
+                loadPhspWeightsToHost(phsp_weights_, event_layout_.events);
+            if (w_host.size() == (size_t)N_phsp) {
+                for (int i = 0; i < N_phsp; ++i) h_total[i] *= w_host[(size_t)i];
+                for (int p = 0; p < npartials; ++p)
+                    for (int i = 0; i < N_phsp; ++i)
+                        h_partial[(size_t)p * (size_t)N_phsp + (size_t)i] *=
+                            w_host[(size_t)i];
+                for (int q = 0; q < npairs; ++q)
+                    for (int i = 0; i < N_phsp; ++i)
+                        h_interf[(size_t)q * (size_t)N_phsp + (size_t)i] *=
+                            w_host[(size_t)i];
+            }
+            ctpwa::ensure_device(dev.index());
+        }
+
         double h_phsp_integral = 0.0;
         for (int i = 0; i < N_phsp; ++i) h_phsp_integral += h_total[i];
         double dataIntegral = data_total_weight_ - bkg_integral_;
@@ -1069,4 +1152,3 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         return;
     
 }
-

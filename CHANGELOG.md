@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [v0.3.30] - 2026-12-16
+
+### Fixed
+
+- **`writeResult` 的模型直方图与 `saved_weight` 树补上 `phsp_weights`**：
+  `hfit`、`h_<分波>`、`saved_weight` 的 `totalweight`/`weight_i` 以及
+  `writeInterfResult` 的逐事件量现在与 NLL 同口径（`w·|A|²`）。此前带权
+  phsp（效率修正/加权 MC）的模型谱形与逐事件权重都是无权的，而总面积仍被
+  `normFactor` 归一到达 `dataIntegral`，只看总数发现不了。
+- **`legends` 规则按中间态内容匹配**：`legends` 列表顺序与 `DecayChains`
+  下 channel 顺序不一致时，不再把规则错配给别的链、静默丢掉后续链的图例
+  （用户 config 中只有第一条 decay chain 有图例的问题）。`example/plot.py`
+  有实际分波曲线时直接用曲线自身的 handle 建图例，`legends` 条数不足也不会
+  把后面的分波从图例里漏掉。
+
 ## [v0.3.28] - 2026-12-03
 
 ### Fixed

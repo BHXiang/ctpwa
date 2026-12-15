@@ -1,6 +1,8 @@
 """legends 图例规则解析测试。
 
-config 的 legends 规则按"展开后的链"顺序逐条生成图例名（每个共振态一条）。
+config 的 legends 规则先按占位符（R_*）与展开链的实际中间态做内容匹配；
+同一中间态的多模式规则仍按原顺序取用，无匹配时回退到"展开链序号"。
+每个共振态生成一条图例名。
 
 回归: 单行 + 多模式中间态（如 psip→gamma+R_chic1, R_chic1 三种子衰变）此前
 按 mother 行分配规则，3 条规则全被第一行取走 → legends 只剩 1 条
@@ -30,6 +32,50 @@ def test_legends_multi_mode_intermediate(make_analysis):
         "f_{2}(1525)\\eta",
         "K_{1}(1410)^{-}K^{+}",
         "K_{1}(1410)^{+}K^{-}",
+    ]
+
+
+def test_legends_rules_match_intermediate_not_list_order(tmp_path):
+    """legends 列表顺序可以与 Jpsi 下的 channel 顺序不同。
+
+    用户 0.3.28 的 config: Jpsi 的 channel 顺序是
+      gamma+R_KpKm, Kp+R_Kmgamma, Km+R_Kpgamma
+    但 legends 写成 R_KpKm, R_Kpgamma, R_Kmgamma。旧实现按展开链序号取规则，
+    后两条链拿到指向别处的规则 → getLegends 只生成第一条链的图例（10 条而不是
+    16 条），legends 树与分波顺序对不上；看图时表现为只有第一个 decay chain
+    有图例。这里用 with_trans（三条 channel 各有唯一中间态）把 R_KK 规则挪到最后
+    来复现；修复后应按占位符匹配回各自链，输出仍与三类 channel 的顺序一致。
+    """
+    import ctpwa
+
+    from conftest import CONFIGS_DIR, TESTS_DIR
+
+    text = (CONFIGS_DIR / "with_trans.yml").read_text(encoding="utf-8")
+    text = text.replace('"./data/', f'"{TESTS_DIR / "data"}/')
+    old = (
+        "    legends:\n"
+        "      - ['R_KK', 'eta']\n"
+        "      - ['R_Keta', \"^{-}\", 'Kp']\n"
+        "      - ['R_Keta', \"^{+}\", 'Km']"
+    )
+    new = (
+        "    legends:\n"
+        "      - ['R_Keta', \"^{-}\", 'Kp']\n"
+        "      - ['R_Keta', \"^{+}\", 'Km']\n"
+        "      - ['R_KK', 'eta']"
+    )
+    assert old in text
+    cfg = tmp_path / "legend_order.yml"
+    cfg.write_text(text.replace(old, new), encoding="utf-8")
+
+    ana = ctpwa.analysis(str(cfg))
+    assert ana.getLegends() == [
+        "\\phi(1020)\\eta",
+        "\\phi(1680)\\eta",
+        "K_{1}(1410)^{-}K^{+}",
+        "K_{1}(1680)^{-}K^{+}",
+        "K_{1}(1410)^{+}K^{-}",
+        "K_{1}(1680)^{+}K^{-}",
     ]
 
 
