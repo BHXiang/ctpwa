@@ -613,11 +613,11 @@ python plot.py --nll 3        # 画第 3 个 run 的 NLL 历史
 | 对象 | 含义 |
 |---|---|
 | `hdata` | 原始数据计数 |
-| `hfit` | 信号模型（振幅²×phsp）× `normFactor`（即信号产额） |
+| `hfit` | 信号模型（振幅² × phsp 事件权重）× `normFactor`（即信号产额）；`phsp_weights` 生效 |
 | `hbkg` | 预期本底计数（本底事件 × `bkg_weights`，不 Scale） |
-| `h_<分波名>` | 各分波形状（`\|A_i\|²` 加权） |
+| `h_<分波名>` | 各分波形状（`w·\|A_i\|²`，同样使用 `phsp_weights`） |
 | `interference_rec` / `interference_gen` | 干涉矩阵（`TMatrixD`，完整对称矩阵）；`plot.py` 不读它，读法见 §10.4 |
-| `legends` | 分波图例 |
+| `legends` | 分波图例（规则按占位符中间态匹配；列表顺序不必与 channel 顺序一致） |
 
 #### 输出内容
 - **1D 页**：每个观测（质量 / cosβ / obs-1d）一组合图——上方：数据点 + 各分波形状 +

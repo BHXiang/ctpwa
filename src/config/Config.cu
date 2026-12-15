@@ -974,15 +974,83 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                 }
             }
 
-            // --- legends: one per channel, in order ---
+            // --- legends: one per channel ---
             std::vector<std::vector<std::string>> all_legends;
             if (chain_data["legends"] && chain_data["legends"].IsSequence()) {
                 for (const auto& leg : chain_data["legends"])
                     all_legends.push_back(leg.as<std::vector<std::string>>());
             }
 
+            // 规则选择：优先按占位符（R_*）与链上中间态做内容匹配，而不是只按
+            // "展开链序号"。否则 config 的 legends 列表顺序与 Jpsi 下的 channel
+            // 顺序不一致时（例如 legends 写成 R_KpKm, R_Kpgamma, R_Kmgamma，
+            // channel 却是 R_KpKm, R_Kmgamma, R_Kpgamma），后面的链会拿到
+            // 指向别的中间态的规则 → getLegends 静默生成 0 条图例，看起来像
+            // "只有第一个 decay chain 有图例/图"。
+            // 同一中间态的多模式规则（如两条 R_Keta）占位符相同，仍按原顺序取用。
+            std::vector<bool> legend_rule_used(all_legends.size(), false);
+            auto rule_placeholder_bases =
+                [](const std::vector<std::string>& rule) {
+                    std::vector<std::string> bases;
+                    for (const auto& item : rule) {
+                        if (item.find("R_") == std::string::npos) continue;
+                        const size_t b = item.find('[');
+                        const std::string base =
+                            (b != std::string::npos && !item.empty() &&
+                             item.back() == ']')
+                                ? item.substr(0, b) : item;
+                        if (std::find(bases.begin(), bases.end(), base) ==
+                            bases.end())
+                            bases.push_back(base);
+                    }
+                    return bases;
+                };
+            auto pick_legend_rule = [&](const DecayChainConfig& ch) -> int {
+                // 1) 占位符全部命中本链中间态的规则（内容匹配）
+                for (size_t i = 0; i < all_legends.size(); ++i) {
+                    if (legend_rule_used[i]) continue;
+                    const auto bases = rule_placeholder_bases(all_legends[i]);
+                    if (bases.empty()) continue;
+                    bool ok = true;
+                    for (const auto& base : bases) {
+                        bool found = false;
+                        for (const auto& rc : ch.resonance_chains)
+                            if (rc.intermediate == base) { found = true; break; }
+                        if (!found) { ok = false; break; }
+                    }
+                    if (ok) return (int)i;
+                }
+                // 2) 无占位符的纯文本规则（generic）
+                for (size_t i = 0; i < all_legends.size(); ++i) {
+                    if (legend_rule_used[i]) continue;
+                    if (rule_placeholder_bases(all_legends[i]).empty())
+                        return (int)i;
+                }
+                // 3) 都不匹配：按原顺序取第一条未用规则（兼容不写 R_ 的写法）
+                for (size_t i = 0; i < all_legends.size(); ++i)
+                    if (!legend_rule_used[i]) return (int)i;
+                return -1;
+            };
+            auto assign_legend = [&](DecayChainConfig& ch,
+                                     const std::vector<std::string>& ch_legend,
+                                     bool from_opts,
+                                     const std::string& intermediate,
+                                     const std::string& bachelor) {
+                if (from_opts) {
+                    ch.legend_template = ch_legend;
+                    return;
+                }
+                const int idx = pick_legend_rule(ch);
+                if (idx >= 0) {
+                    legend_rule_used[(size_t)idx] = true;
+                    ch.legend_template = all_legends[(size_t)idx];
+                } else {
+                    ch.legend_template =
+                        std::vector<std::string>{intermediate, " ", bachelor};
+                }
+            };
+
             // --- Expand each channel: for multi-mode intermediates, generate one chain per mode ---
-            size_t legend_rule_idx = 0;  // 展开后的链序号: 每条链按序取一条 legend 规则(该块共用的 legends 列表)
             for (const auto& ch : channels) {
                 std::string bachelor = ch[0].as<std::string>();
                 std::string intermediate = ch[1].as<std::string>();
@@ -1067,14 +1135,6 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                         }
                     }
 
-                    // Legend 规则分配: 无显式 opts 覆盖时, 每条展开链按顺序取一条 legend 规则,
-                    // 使多模式中间态(如 chic1→eta+R_KK / Kp+R_Keta / Km+R_Keta)各得其规则。
-                    if (!ch_legend_from_opts) {
-                        ch_legend = (legend_rule_idx < all_legends.size())
-                            ? all_legends[legend_rule_idx]
-                            : std::vector<std::string>{};
-                    }
-
                     DecayChainConfig chain;
                     chain.name = chain_name;  // 占位; 完整中间态路径名在块末统一生成
 
@@ -1101,9 +1161,8 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
 
                     // If neither daughter decays further, emit and finish
                     if (!intermediate_decays && !bachelor_decays) {
-                        chain.legend_template = ch_legend.empty()
-                            ? std::vector<std::string>{intermediate, " ", bachelor}
-                            : ch_legend;
+                        assign_legend(chain, ch_legend, ch_legend_from_opts,
+                                      intermediate, bachelor);
                         decay_chains_.push_back(chain);
                         continue;
                     }
@@ -1155,12 +1214,10 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                     dfs = [&](std::vector<BFSItem> its, size_t idx,
                               ChainState st, DecayChainConfig ch) {
                         if (idx >= its.size()) {
-                            // 链完成: legend 规则按展开链顺序分配
-                            ch.legend_template = ch_legend.empty()
-                                ? std::vector<std::string>{intermediate, " ", bachelor}
-                                : ch_legend;
+                            // 链完成: 按本链实际中间态匹配 legend 规则
+                            assign_legend(ch, ch_legend, ch_legend_from_opts,
+                                          intermediate, bachelor);
                             decay_chains_.push_back(ch);
-                            if (!ch_legend_from_opts) ++legend_rule_idx;
                             return;
                         }
                         const BFSItem& item = its[idx];

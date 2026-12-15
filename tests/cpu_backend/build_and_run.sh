@@ -34,6 +34,7 @@ echo "[build] ${CXX} -> ${OUT}/test_backend"
     -I"${ROOT}/include/output" \
     -I"${ROOT}/include/app" \
     -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
+    -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
     "${ROOT}/src/device/Backend.cpp" \
     "${ROOT}/tests/cpu_backend/test_backend.cpp" \
     -o "${OUT}/test_backend"
@@ -49,6 +50,7 @@ echo "[build] ${CXX} -> ${OUT}/test_dev_buffer"
     -I"${ROOT}/include/device" \
     -I"${ROOT}/include/fit" \
     -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
+    -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
     "${ROOT}/src/device/Backend.cpp" \
     "${ROOT}/tests/cpu_backend/test_dev_buffer.cpp" \
     -o "${OUT}/test_dev_buffer"
@@ -109,6 +111,7 @@ echo "[build] ${CXX} -> ${OUT}/test_result_writer"
         -I"${ROOT}/include/amplitude" -I"${ROOT}/include/cpu_shims" \
         -I"${ROOT_INC}" ${TORCH_INC} ${PY_INC} \
         -x c++ "${ROOT}/src/output/RootResultWriter.cu" -x none \
+        -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
         "${ROOT}/src/device/Backend.cpp" \
         "${ROOT}/tests/cpu_backend/test_result_writer.cpp" \
         $(root-config --libs) -lCore -lRIO -lHist -lTree -lMatrix -lPhysics \
@@ -125,6 +128,7 @@ echo "[build] ${CXX} -> ${OUT}/test_event_counts"
     -I"${ROOT}/include/cpu_shims" ${TORCH_INC} ${PY_INC} \
     "${ROOT}/tests/cpu_backend/test_event_counts.cpp" \
     -x c++ "${ROOT}/src/fit/EventCounts.cu" -x none \
+    -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
     "${ROOT}/src/device/Backend.cpp" \
     -o "${OUT}/test_event_counts"
 echo "[run] test_event_counts"
@@ -144,6 +148,7 @@ echo "[build] ${CXX} -> ${OUT}/test_output_window"
     -I"${ROOT}/include" -I"${ROOT}/include/device" -I"${ROOT}/include/output" \
     -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
     -x c++ "${ROOT}/src/output/OutputWorkspace.cu" -x none \
+    -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
     "${ROOT}/src/device/Backend.cpp" \
     "${ROOT}/tests/cpu_backend/test_output_window.cpp" \
     -o "${OUT}/test_output_window"
