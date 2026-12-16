@@ -9,6 +9,7 @@
 #pragma once
 
 #include <DevBuffer.h>
+#include <MultiGpuStorage.h>
 #include <ComplexType.h>
 #include <cublas_v2.h>
 
@@ -106,13 +107,12 @@ struct NLLPersistentWorkspace {
     //   if (buf.size() < n) buf.allocate(dev, n);   // 只在变大时分配
     // 这保住了原来 dX_alloc_sz 的"够用就不动"语义。
     std::vector<DevBuffer<ctComplex>> d_S_bufs;    // 每卡 S 缓冲（θ 段 CGEMV）
-    std::vector<DevBuffer<ctComplex>> d_P_part;    // 每卡 phsp P 部分和
-    DevBuffer<ctComplex> d_P_peer;                 // 对端归并缓冲
+    MultiGpuStorage<ctComplex> d_P_part;           // 每卡 phsp P 部分和
 
     DevBuffer<ctComplex> d_grad_global;
-    DevBuffer<ctComplex> d_grad_buf;
     DevBuffer<double> d_grad_res;
-    std::vector<DevBuffer<ctComplex>> d_grad_per_gpu;
+    MultiGpuStorage<ctComplex> d_grad_per_gpu;     // data 梯度
+    MultiGpuStorage<ctComplex> d_grad_bkg_per_gpu; // bkg 梯度（归并时取 -1）
     std::vector<DevBuffer<ctComplex>> d_w_bufs;
     std::vector<DevBuffer<ctComplex>> d_w_bkg_bufs;
     int alloc_n = 0;
@@ -144,15 +144,14 @@ struct NLLPersistentWorkspace {
         // DevBuffer 在自己的设备上释放，不需要调用方切设备
         d_S_bufs.clear();
         d_P_part.clear();
-        d_P_peer.reset();
 
         d_grad_per_gpu.clear();
+        d_grad_bkg_per_gpu.clear();
         d_w_bufs.clear();
         d_w_bkg_bufs.clear();
 
         ctpwa::ensure_device(0);
         d_grad_global.reset();
-        d_grad_buf.reset();
         d_grad_res.reset();
         alloc_n = 0;
         ctpwa::ensure_device(saved_dev);

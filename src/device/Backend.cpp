@@ -352,6 +352,12 @@ void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
     CUBLAS_CAXPY(handle(), (int)n, &alpha, x, 1, y, 1);
 }
 
+void axpy_z(idx_t n, cuDoubleComplex alpha, const cuDoubleComplex* x,
+            cuDoubleComplex* y)
+{
+    cublasZaxpy(handle(), (int)n, &alpha, x, 1, y, 1);
+}
+
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)
 {
     ctComplex out = ctMake(0.0, 0.0);
@@ -551,6 +557,19 @@ void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
 #endif
     for (idx_t i = 0; i < n; ++i)
         y[i] = cadd(y[i], cmul(alpha, x[i]));
+}
+
+void axpy_z(idx_t n, cuDoubleComplex alpha, const cuDoubleComplex* x,
+            cuDoubleComplex* y)
+{
+    // 不依赖 ctComplex 的编译档位（部分 host 单测不定义 CTPWA_DOUBLE_COMPLEX）。
+    for (idx_t i = 0; i < n; ++i) {
+        const double xr = x[i].x, xi = x[i].y;
+        const double yr = y[i].x, yi = y[i].y;
+        y[i] = make_cuDoubleComplex(
+            yr + alpha.x * xr - alpha.y * xi,
+            yi + alpha.x * xi + alpha.y * xr);
+    }
 }
 
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)

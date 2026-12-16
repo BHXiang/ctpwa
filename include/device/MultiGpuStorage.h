@@ -114,6 +114,12 @@ public:
     // 目前支持的 T：double / ctComplex。
     void reduce_sum_to(int dst_dev, T* dst, std::size_t n)
     {
+        reduce_scaled_to(dst_dev, dst, n, one_value());
+    }
+
+    // 同上，但每张卡贡献先乘 alpha（如 bkg 梯度取 -1）。
+    void reduce_scaled_to(int dst_dev, T* dst, std::size_t n, T alpha)
+    {
         if (n == 0) return;
         if (dst_dev < 0)
             throw std::invalid_argument("MultiGpuStorage::reduce_sum_to: bad dst device");
@@ -136,11 +142,11 @@ public:
             if (!bufs_[g] || bufs_[g].size() < n) continue;
             DeviceGuard guard(dst_dev);
             if (static_cast<int>(g) == dst_dev) {
-                add_inplace(dst, bufs_[g].data(), n);
+                add_scaled_inplace(dst, bufs_[g].data(), n, alpha);
             } else {
                 cudaMemcpyPeer(reduce_scratch_.data(), dst_dev, bufs_[g].data(),
                                static_cast<int>(g), n * sizeof(T));
-                add_inplace(dst, reduce_scratch_.data(), n);
+                add_scaled_inplace(dst, reduce_scratch_.data(), n, alpha);
             }
         }
     }
@@ -167,6 +173,22 @@ public:
     std::vector<T*>& data() { refreshViews(); return views_; }
     const std::vector<T*>& data() const { refreshViews(); return views_; }
 
+    // 对单块数组做 y += alpha*x（供外部归并 helper 复用；仍需由调用方保证
+    // 当前设备正确，本函数不切设备）。
+    static void add_scaled_inplace(T* y, const T* x, std::size_t n, T alpha)
+    {
+        if constexpr (std::is_same_v<T, double>) {
+            hw::daxpy(static_cast<hw::idx_t>(n), alpha, x, y);
+        } else if constexpr (std::is_same_v<T, ctComplex>) {
+            hw::axpy(static_cast<hw::idx_t>(n), alpha, x, y);
+        } else if constexpr (std::is_same_v<T, cuDoubleComplex>) {
+            hw::axpy_z(static_cast<hw::idx_t>(n), alpha, x, y);
+        } else {
+            static_assert(!std::is_same_v<T, T>,
+                "MultiGpuStorage::add_scaled_inplace supports only double / ctComplex / cuDoubleComplex");
+        }
+    }
+
 private:
     void refreshViews() const
     {
@@ -177,15 +199,17 @@ private:
 
     void clearViews() { views_.clear(); }
 
-    static void add_inplace(T* y, const T* x, std::size_t n)
+    static T one_value()
     {
         if constexpr (std::is_same_v<T, double>) {
-            hw::daxpy(static_cast<hw::idx_t>(n), 1.0, x, y);
+            return 1.0;
         } else if constexpr (std::is_same_v<T, ctComplex>) {
-            hw::axpy(static_cast<hw::idx_t>(n), ctMake(1.0, 0.0), x, y);
+            return ctMake(1.0, 0.0);
+        } else if constexpr (std::is_same_v<T, cuDoubleComplex>) {
+            return make_cuDoubleComplex(1.0, 0.0);
         } else {
             static_assert(!std::is_same_v<T, T>,
-                "MultiGpuStorage::reduce_sum_to supports only double / ctComplex");
+                "MultiGpuStorage::one_value supports only double / ctComplex / cuDoubleComplex");
         }
     }
 
@@ -193,5 +217,27 @@ private:
     mutable std::vector<T*> views_;
     DevBuffer<T> reduce_scratch_;
 };
+
+// 单块远端数据归并：dst(on dst_dev) += alpha * src(on src_dev)。
+// 用调用方持有的 scratch 中转（通常放在 workspace/调用外，反复复用），
+// 避免每次归并 cudaMalloc/cudaFree；src_dev == dst_dev 时直接本地加。
+template <class T>
+void multi_gpu_add_peer(int src_dev, const T* src, int dst_dev, T* dst,
+                        std::size_t n, T alpha, DevBuffer<T>& scratch)
+{
+    if (n == 0) return;
+    if (dst == nullptr || src == nullptr)
+        throw std::invalid_argument("multi_gpu_add_peer: null buffer");
+    if (src_dev == dst_dev) {
+        DeviceGuard guard(dst_dev);
+        MultiGpuStorage<T>::add_scaled_inplace(dst, src, n, alpha);
+        return;
+    }
+    if (!scratch || scratch.device() != dst_dev || scratch.size() < n)
+        scratch.allocate(dst_dev, n);
+    DeviceGuard guard(dst_dev);
+    cudaMemcpyPeer(scratch.data(), dst_dev, src, src_dev, n * sizeof(T));
+    MultiGpuStorage<T>::add_scaled_inplace(dst, scratch.data(), n, alpha);
+}
 
 }  // namespace ctpwa

@@ -4,6 +4,7 @@
 #include "BackendHelpers.h"
 #include "DeviceGuard.h"
 #include "HessianContrib.h"
+#include <MultiGpuStorage.h>
 
 #include <ComputeHessian.cuh>
 #include <ComputeNLL.cuh>
@@ -36,7 +37,7 @@ torch::Tensor computeCouplingHessian(const CouplingHessianCtx& ctx,
         const ctComplex* d_vec_conj = reinterpret_cast<const ctComplex*>(extended_vector_conj.data_ptr());
 
         // 计算phsp量 (与forward pass一致)
-        ctpwa::ensure_device(dev.index());
+        ctpwa::ensure_device(ctx.primary_dev);
         ctComplex* d_P_vec;
         cudaMalloc(&d_P_vec, ctx.n_amplitudes * sizeof(ctComplex));
         ctPhspReal* d_pr, * d_pi;
@@ -59,6 +60,7 @@ torch::Tensor computeCouplingHessian(const CouplingHessianCtx& ctx,
 
         // 多GPU: 累加data和bkg的Hessian贡献（每GPU独立分配，P2P累加到GPU 0）
         int hess_sz = (2 * n_ext) * (2 * n_ext);
+        ctpwa::DevBuffer<double> hess_peer_buf(ctx.primary_dev, (size_t)hess_sz);
         int totalDataEvents = 0;
         for (size_t gpu = 0; gpu < (*ctx.d_all_amplitudes).size(); ++gpu) {
             ctpwa::ensure_device(gpu);
@@ -87,33 +89,16 @@ torch::Tensor computeCouplingHessian(const CouplingHessianCtx& ctx,
                 ctx.n_amplitudes, ctx.n_polar, (int)gpu, 2,
                 d_v_gpu, d_hess_gpu, n_ext, ctpwa::hessianFastPathEnabled());
 
-            // P2P累加到GPU 0的主hessian
-            if (gpu == dev.index()) {
-                double one = 1.0;
-                cublasHandle_t h; cublasCreate(&h);
-                cublasDaxpy(h, hess_sz, &one, d_hess_gpu, 1, d_hessian, 1);
-                cublasDestroy(h);
-            } else {
-                double* d_hess_buf;
-                ctpwa::ensure_device(dev.index());
-                ctpwaCheckedMalloc((void**)&d_hess_buf, (size_t)hess_sz * sizeof(double), "d_hess_buf");
-                cudaMemcpyPeer(d_hess_buf, dev.index(), d_hess_gpu, gpu, hess_sz * sizeof(double));
-                double one = 1.0;
-                cublasHandle_t h; cublasCreate(&h);
-                cublasDaxpy(h, hess_sz, &one, d_hess_buf, 1, d_hessian, 1);
-                cublasDestroy(h);
-                cudaFree(d_hess_buf);
-                // d_hess_gpu 在副卡分配；P2P 后当前设备是主卡，
-                // 必须先切回其所属设备再释放。
-                ctpwa::ensure_device(gpu);
-            }
+            // P2P累加到主 GPU 的 hessian（scratch 在循环外复用）
+            ctpwa::multi_gpu_add_peer<double>((int)gpu, d_hess_gpu, ctx.primary_dev,
+                d_hessian, (size_t)hess_sz, 1.0, hess_peer_buf);
             cudaFree(d_hess_gpu);
         }
-        ctpwa::ensure_device(dev.index());
+        ctpwa::ensure_device(ctx.primary_dev);
 
         // phsp Hessian贡献
         double phsp_weight = ctx.data_total_weight - ctx.bkg_integral;
-        ctpwa::ensure_device(dev.index());
+        ctpwa::ensure_device(ctx.primary_dev);
         computePhspHessian(ctx.d_phsp_matrix, d_vec, phsp_factor, phsp_weight, d_hessian, n_ext);
 
         // std::cout << "n_ext: " << n_ext << ", n: " << n << ", totalDataEvents: " << totalDataEvents << std::endl;

@@ -288,6 +288,10 @@ void daxpy(idx_t n, double alpha, const double* x, double* y);
 // y = alpha * x + y（复数）
 void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y);
 
+// y = alpha * x + y（双精度复数；double 矩阵累加专用）
+void axpy_z(idx_t n, cuDoubleComplex alpha, const cuDoubleComplex* x,
+            cuDoubleComplex* y);
+
 // 共轭点积 sum_i conj(x_i) * y_i（等价 cublas?dotc）
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y);
 

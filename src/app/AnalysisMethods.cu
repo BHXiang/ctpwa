@@ -254,7 +254,7 @@ void analysis::reCalcAmp(torch::Tensor params)
         amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
             reinterpret_cast<const double*>(params.data_ptr()),
             amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
-            params.device().index());
+            primary_dev_);
         // θ 变了就要把 phsp 的 Gram 一起更新，否则常驻 B̄ 还是旧 θ 的
         //（此前只有 getHessian 会更新，reCalcAmp 之后矩阵/份额会拿到过期值）。
         if (!amplitudes_.phsp_freed) rebuildPhspGram();

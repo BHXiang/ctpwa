@@ -18,6 +18,12 @@
   广播、按卡归约（`reduce_sum_to`）和字节台账；`AmpGen` 的参数广播与每卡
   梯度缓冲迁移到该容器，梯度归并改为 P2P→`daxpy`（不再逐卡做 D2H/H2D
   往返）；`FullHessian` 的每卡 v 副本也改用广播接口。
+- **模块化收尾（第四阶段）**：`NLLPersistentWorkspace` 的 `d_P_part` /
+  `d_grad_per_gpu` 迁入 `MultiGpuStorage`（bkg 梯度独立归并，取 -1），
+  删除 `d_P_peer` / `d_grad_buf` 两个手工归并缓冲；`CouplingHessian`、
+  `FullHessian`、`PhspGram`、`PhspGramBuild`、`AmpGen` 的散落 peer 拷贝
+  全部走 `multi_gpu_add_peer` / `reduce_sum_to`，源码里不再有裸
+  `cudaMemcpyPeer`（除 `MultiGpuStorage` 内部）。
 
 ## [v0.3.30] - 2026-12-16
 

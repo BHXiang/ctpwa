@@ -130,16 +130,16 @@ int main() {
     // 不再有 dX_alloc_sz 这类与指针分离的大小变量（那类变量不同步正是
     // "每轮都重新 cudaMalloc" 的根源）。
     ctpwa::NLLPersistentWorkspace persistent;
-    persistent.d_P_peer.allocate(0, 1);
     persistent.d_grad_global.allocate(0, 1);
-    persistent.d_grad_buf.allocate(0, 1);
     persistent.d_grad_res.allocate(0, 1);
     persistent.d_P_part.resize(1);
-    persistent.d_P_part[0].allocate(0, 4);
+    persistent.d_P_part.at(0).allocate(0, 4);
     persistent.d_S_bufs.resize(1);
     persistent.d_S_bufs[0].allocate(0, 8);
     persistent.d_grad_per_gpu.resize(1);
-    persistent.d_grad_per_gpu[0].allocate(0, 2);
+    persistent.d_grad_per_gpu.at(0).allocate(0, 2);
+    persistent.d_grad_bkg_per_gpu.resize(1);
+    persistent.d_grad_bkg_per_gpu.at(0).allocate(0, 2);
     persistent.d_w_bufs.resize(1);
     persistent.d_w_bufs[0].allocate(0, 3);
     persistent.d_w_bkg_bufs.resize(1);
@@ -148,14 +148,17 @@ int main() {
 
     // 复用判据：size() 反映真实分配量（而不是另一份大小变量）
     assert(persistent.d_grad_global.size() == 1);
-    assert(persistent.d_P_part[0].size() == 4);
+    assert(persistent.d_P_part.at(0).size() == 4);
+    assert(persistent.d_grad_per_gpu.at(0).size() == 2);
+    assert(persistent.d_grad_bkg_per_gpu.at(0).size() == 2);
     assert(persistent.d_S_bufs[0].size() == 8);
 
     persistent.release();
-    assert(!persistent.d_P_peer && !persistent.d_grad_global && !persistent.d_grad_buf);
+    assert(!persistent.d_grad_global);
     assert(!persistent.d_grad_res);
     assert(persistent.d_P_part.empty() && persistent.d_S_bufs.empty());
-    assert(persistent.d_grad_per_gpu.empty() && persistent.d_w_bufs.empty());
+    assert(persistent.d_grad_per_gpu.empty() && persistent.d_grad_bkg_per_gpu.empty());
+    assert(persistent.d_w_bufs.empty());
     assert(persistent.d_w_bkg_bufs.empty() && persistent.alloc_n == 0);
     persistent.release();  // 重复释放应为空操作
 

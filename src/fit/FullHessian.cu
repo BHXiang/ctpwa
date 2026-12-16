@@ -131,7 +131,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         int hmem_n = 0;
         auto hmem_snap = [&]() {
             if (!hprof || hmem_n >= 5) return;
-            ctpwa::ensure_device(dev.index());
+            ctpwa::ensure_device(ctx.primary_dev);
             size_t free_b = 0, tot_b = 0;
             cudaMemGetInfo(&free_b, &tot_b);
             hmem[hmem_n++] = (tot_b - free_b) / 1048576ULL;
@@ -174,7 +174,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             auto hv1 = std::chrono::high_resolution_clock::now();
 
             // phsp factor
-            ctpwa::ensure_device(dev.index());
+            ctpwa::ensure_device(ctx.primary_dev);
             ctComplex* d_P_vec = ws.quadraticVec((size_t)ctx.n_amplitudes);
             ctPhspReal* d_pr = ws.quadraticReal();
             ctPhspReal* d_pi = ws.quadraticImag();
@@ -195,6 +195,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 std::fflush(stdout);
             }
             int hess_sz = (2 * n_ext) * (2 * n_ext);
+            ctpwa::DevBuffer<double> hess_peer_buf(ctx.primary_dev, (size_t)hess_sz);
+            TORCH_CHECK(hess_peer_buf.data() != nullptr, "hess_peer_buf 分配失败");
             int totalDataEvents = 0;
 
             // Multi-GPU: data + bkg Hessian contributions
@@ -244,28 +246,10 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     }
                 }
 
-                if (gpu == dev.index()) {
-                    double one = 1.0;
-                    cublasHandle_t h; cublasCreate(&h);
-                    cublasDaxpy(h, hess_sz, &one, d_hess_gpu, 1, d_hess_ext, 1);
-                    cublasDestroy(h);
-                } else {
-                    // P2P 拷贝和 DAXPY 的输入/输出都在主卡，整个归并段必须切到主卡。
-                    // DevBuffer 的 DeviceGuard 在分配结束时会恢复调用前的副卡，不能
-                    // 用它代替这里的设备作用域；否则 cuBLAS 在副卡读取主卡指针，
-                    // 产生异步 illegal memory access（常在后续 phsp kernel 才报告）。
-                    ctpwa::DeviceGuard merge_guard(dev.index());
-                    ctpwa::DevBuffer<double> hess_peer_buf(dev.index(), (size_t)hess_sz);
-                    double* d_hess_buf = hess_peer_buf.data();
-                    TORCH_CHECK(d_hess_buf != nullptr, "d_hess_buf 分配失败");
-                    cudaMemcpyPeer(d_hess_buf, dev.index(), d_hess_gpu, gpu, hess_sz * sizeof(double));
-                    double one = 1.0;
-                    cublasHandle_t h; cublasCreate(&h);
-                    cublasDaxpy(h, hess_sz, &one, d_hess_buf, 1, d_hess_ext, 1);
-                    cublasDestroy(h);
-                }
+                ctpwa::multi_gpu_add_peer<double>((int)gpu, d_hess_gpu,
+                    ctx.primary_dev, d_hess_ext, (size_t)hess_sz, 1.0, hess_peer_buf);
             }
-            ctpwa::ensure_device(dev.index());
+            ctpwa::ensure_device(ctx.primary_dev);
             hess_check("after_vv");
 
             // phsp Hessian contribution
@@ -334,8 +318,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         if (nt > 0 && theta.numel() > 0) {
             int P = nt;
             int n_gpu = static_cast<int>((*ctx.d_all_amplitudes).size());
-            // CPU 张量的 dev.index() 是 -1；归一化到 0（该值当设备号用）
-            int primary_dev = dev.is_cuda() ? dev.index() : 0;
+            int primary_dev = ctx.primary_dev;
 
             torch::Tensor extended_v = is_coupling ? vector : (*ctx.params).extendVector(vector, dev);
             int n_ext = extended_v.numel();
@@ -546,8 +529,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             double* d_g_v = nullptr;
             {
                 int n_gpu = static_cast<int>((*ctx.d_all_amplitudes).size());
-                // CPU 张量的 dev.index() 是 -1；归一化到 0（该值当设备号用）
-            int primary_dev = dev.is_cuda() ? dev.index() : 0;
+            int primary_dev = ctx.primary_dev;
                 const auto& cm = (*ctx.params).couplingMatrix();
                 int na = cm.n_amps;
 

@@ -14,10 +14,7 @@
 #include "BackendHelpers.h"
 #include "DeviceGuard.h"
 #include "MixedPrecision.h"
-
-#include <ComputeNLL.cuh>   // axpyComplex
-
-
+#include <MultiGpuStorage.h>
 
 #include <cmath>
 #include <complex>
@@ -109,6 +106,8 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
 
             ctpwa::ensure_device(primary_dev);
             cudaMemset(d_matrix_io, 0, n_amplitudes * n_amplitudes * sizeof(ctComplex));
+            ctpwa::DevBuffer<ctComplex> peer_scratch(
+                primary_dev, (std::size_t)n_amplitudes * n_amplitudes);
             // B̄ = Σ_ev,p (w/W)·A·A^H：分块构建（峰值 = 单块 scaled，而非整段 6.7GB 拷贝）。
             // 与构造期流式模式同法：scalePhspAmpsKernel 的 evt 从 0 计 → 权重指针偏移 d_w+c0。
             for (size_t gpu = 0; gpu < d_all_amplitudes.size(); ++gpu) {
@@ -221,24 +220,11 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     if (!fused_gram) cudaFree(d_phsp_scaled);
                     if (pgprof) { t_gemm += pgMs(p2, p3); }
 
-                    if (gpu == (size_t)primary_dev) {
-                        ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(d_matrix_io, d_phsp_gpu, one, n_amplitudes * n_amplitudes);
-                        cudaFree(d_phsp_gpu);
-                    } else {
-                        ctpwa::ensure_device(primary_dev);
-                        ctComplex* d_temp;
-                        cudaMalloc(&d_temp, n_amplitudes * n_amplitudes * sizeof(ctComplex));
-                        cudaMemcpyPeer(d_temp, primary_dev, d_phsp_gpu, gpu,
-                            n_amplitudes * n_amplitudes * sizeof(ctComplex));
-                        ctpwa::ensure_device(gpu);
-                        cudaFree(d_phsp_gpu);
-                        ctpwa::ensure_device(primary_dev);
-                        ctComplex one = ctMake(1.0f, 0.0f);
-                        axpyComplex(d_matrix_io, d_temp, one, n_amplitudes * n_amplitudes);
-                        cudaFree(d_temp);
-                        ctpwa::ensure_device(gpu);
-                    }
+                    ctpwa::multi_gpu_add_peer<ctComplex>(
+                        (int)gpu, d_phsp_gpu, primary_dev, d_matrix_io,
+                        (std::size_t)n_amplitudes * n_amplitudes,
+                        ctMake(1.0f, 0.0f), peer_scratch);
+                    cudaFree(d_phsp_gpu);
                 }
                 cublasDestroy(h);
                 if (pgprof) {

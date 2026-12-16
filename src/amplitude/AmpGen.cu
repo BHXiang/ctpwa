@@ -4807,53 +4807,38 @@ void AmpCalc::computeUnifiedHessian(
 
         // --- Accumulate remote GPU results to global buffers on primary_dev ---
         if (is_remote) {
-            double one = 1.0;
-            // d_hess: copy peer → daxpy on primary_dev
-            ctpwa::ensure_device(primary_dev);
-            double* d_tmp; cudaMalloc(&d_tmp, hess_sz * sizeof(double));
-            cudaMemcpyPeer(d_tmp, primary_dev, d_hess_g, gpu, hess_sz * sizeof(double));
-            cublasHandle_t h; cublasCreate(&h);
-            cublasDaxpy(h, hess_sz, &one, d_tmp, 1, d_hess, 1);
-            cublasDestroy(h); cudaFree(d_tmp);
-            // d_phsp_hessA
+            int mix_sz = 2 * n_amp_total * n_free;
+            int t3_sz = 2 * n_amp_total;
+            std::size_t max_sz = (std::size_t)hess_sz;
+            max_sz = std::max(max_sz, (std::size_t)mix_sz);
+            max_sz = std::max(max_sz, (std::size_t)t3_sz);
+            max_sz = std::max(max_sz, (std::size_t)n_free);
+            max_sz = std::max<std::size_t>(max_sz, 1);
+            ctpwa::DevBuffer<double> peer_scratch(primary_dev, max_sz);
+            // d_hess
+            ctpwa::multi_gpu_add_peer<double>(gpu, d_hess_g, primary_dev,
+                d_hess, (std::size_t)hess_sz, 1.0, peer_scratch);
+            // d_phsp_hessA / d_phsp_I / d_phsp_grad
             if (d_phsp_hessA) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, hess_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_phA_g, gpu, hess_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, hess_sz, &one, d_tmp, 1, d_phsp_hessA, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
-                // d_phsp_I: copy single value
-                double h_pI;
-                ctpwa::ensure_device(gpu); cudaMemcpy(&h_pI, d_pI_g, sizeof(double), cudaMemcpyDeviceToHost);
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, sizeof(double));
-                cudaMemcpy(d_tmp, &h_pI, sizeof(double), cudaMemcpyHostToDevice);
-                cublasCreate(&h); cublasDaxpy(h, 1, &one, d_tmp, 1, d_phsp_I, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
-                // d_phsp_grad
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, n_free * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_pg_g, gpu, n_free * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, n_free, &one, d_tmp, 1, d_phsp_grad, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_phA_g, primary_dev,
+                    d_phsp_hessA, (std::size_t)hess_sz, 1.0, peer_scratch);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_pI_g, primary_dev,
+                    d_phsp_I, 1, 1.0, peer_scratch);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_pg_g, primary_dev,
+                    d_phsp_grad, (std::size_t)n_free, 1.0, peer_scratch);
             }
             // d_mixed_out, d_phsp_mixed_sum
-            int mix_sz = 2 * n_amp_total * n_free;
             if (d_mixed_out) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, mix_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_mix_g, gpu, mix_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, mix_sz, &one, d_tmp, 1, d_mixed_out, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_mix_g, primary_dev,
+                    d_mixed_out, (std::size_t)mix_sz, 1.0, peer_scratch);
             }
             if (d_phsp_mixed_sum) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, mix_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_msum_g, gpu, mix_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, mix_sz, &one, d_tmp, 1, d_phsp_mixed_sum, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_msum_g, primary_dev,
+                    d_phsp_mixed_sum, (std::size_t)mix_sz, 1.0, peer_scratch);
             }
             if (d_phsp_mixed_t3) {
-                int t3_sz = 2 * n_amp_total;
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, t3_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_t3_g, gpu, t3_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, t3_sz, &one, d_tmp, 1, d_phsp_mixed_t3, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_t3_g, primary_dev,
+                    d_phsp_mixed_t3, (std::size_t)t3_sz, 1.0, peer_scratch);
             }
             ctpwa::ensure_device(gpu);
         }

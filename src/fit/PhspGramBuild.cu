@@ -4,11 +4,11 @@
 #include <Analysis.h>   // castPhspBatchToDoubleKernel / scalePhspAmpsDouble（static 工具）
 
 #include <ComputeHessian.cuh>   // scalePhspAmpsKernel / castF2ToDouble2Kernel
-#include <ComputeNLL.cuh>       // axpyComplex
 
 #include <BackendHelpers.h>
 #include <DeviceGuard.h>
 #include <MixedPrecision.h>
+#include <MultiGpuStorage.h>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -29,6 +29,8 @@ void buildPhspGramResident(const PhspGramBuildCtx& ctx)
     const int nP = ctx.n_polar;
 
     const auto& amp_ptrs = ctx.d_all_amplitudes->data();
+    ctpwa::DevBuffer<ctComplex> peer_scratch(
+        ctx.primary_dev, (std::size_t)nA * nA);
     for (std::size_t gpu = 0; gpu < amp_ptrs.size(); ++gpu) {
         const int nPhsp = events[gpu].empty() ? 0 : events[gpu][0];
         if (nPhsp == 0) continue;
@@ -68,23 +70,10 @@ void buildPhspGramResident(const PhspGramBuildCtx& ctx)
             cublasDestroy(h);
             cudaFree(d_phsp_scaled);
 
-            if (gpu == (std::size_t)ctx.primary_dev) {
-                axpyComplex(ctx.d_phsp_matrix->data(), d_phsp_gpu, ctMake(1.0f, 0.0f), nA * nA);
-                cudaFree(d_phsp_gpu);
-            } else {
-                // ⚠ 仅单卡验证：这条 P2P 分支在本机跑不到
-                ctpwa::ensure_device(ctx.primary_dev);
-                ctComplex* d_temp = nullptr;
-                cudaMalloc(&d_temp, nA * nA * sizeof(ctComplex));
-                cudaMemcpyPeer(d_temp, ctx.primary_dev, d_phsp_gpu, (int)gpu,
-                               nA * nA * sizeof(ctComplex));
-                ctpwa::ensure_device((int)gpu);
-                cudaFree(d_phsp_gpu);
-                ctpwa::ensure_device(ctx.primary_dev);
-                axpyComplex(ctx.d_phsp_matrix->data(), d_temp, ctMake(1.0f, 0.0f), nA * nA);
-                cudaFree(d_temp);
-                ctpwa::ensure_device((int)gpu);
-            }
+            ctpwa::multi_gpu_add_peer<ctComplex>(
+                (int)gpu, d_phsp_gpu, ctx.primary_dev, ctx.d_phsp_matrix->data(),
+                (std::size_t)nA * nA, ctMake(1.0f, 0.0f), peer_scratch);
+            cudaFree(d_phsp_gpu);
         }
     }
     ctpwa::ensure_device(ctx.primary_dev);
@@ -97,6 +86,10 @@ void buildPhspGramStreaming(const PhspGramStreamCtx& ctx,
     if (ctx.layout == nullptr || ctx.Vp4_all == nullptr ||
         ctx.d_phsp_matrix == nullptr || ctx.d_phsp_matrix_double == nullptr) return;
     auto& layout = *ctx.layout;
+    ctpwa::DevBuffer<ctComplex> peer_scratch(
+        ctx.primary_dev, (std::size_t)ctx.n_amplitudes * ctx.n_amplitudes);
+    ctpwa::DevBuffer<cuDoubleComplex> peer_scratch_d(
+        ctx.primary_dev, (std::size_t)ctx.n_amplitudes * ctx.n_amplitudes);
             auto saved_ev = ctx.layout->events_offsets, saved_amp = ctx.layout->amp_offsets;
             for (int gpu = 0; gpu < ctx.layout->n_gpus; ++gpu) {
                 int nPhsp = ctx.layout->events[gpu][0];
@@ -155,20 +148,10 @@ void buildPhspGramStreaming(const PhspGramStreamCtx& ctx,
                             ctx.n_amplitudes, ctx.n_amplitudes, nch * ctx.n_polar,
                             &alpha, d_scaled, ctx.n_amplitudes, d_scaled, ctx.n_amplitudes,
                             &beta, d_m, ctx.n_amplitudes);
-                        if (gpu == ctx.primary_dev) {
-                            axpyComplex(ctx.d_phsp_matrix->data(), d_m, ctMake(1.0f, 0.0f),
-                                        ctx.n_amplitudes * ctx.n_amplitudes);
-                        } else {
-                            ctpwa::ensure_device(ctx.primary_dev);
-                            ctComplex* d_temp;
-                            cudaMalloc(&d_temp, (size_t)ctx.n_amplitudes * ctx.n_amplitudes * sizeof(ctComplex));
-                            cudaMemcpyPeer(d_temp, ctx.primary_dev, d_m, gpu,
-                                (size_t)ctx.n_amplitudes * ctx.n_amplitudes * sizeof(ctComplex));
-                            axpyComplex(ctx.d_phsp_matrix->data(), d_temp, ctMake(1.0f, 0.0f),
-                                        ctx.n_amplitudes * ctx.n_amplitudes);
-                            cudaFree(d_temp);
-                            ctpwa::ensure_device(gpu);
-                        }
+                        ctpwa::multi_gpu_add_peer<ctComplex>(
+                            (int)gpu, d_m, ctx.primary_dev, ctx.d_phsp_matrix->data(),
+                            (std::size_t)ctx.n_amplitudes * ctx.n_amplitudes,
+                            ctMake(1.0f, 0.0f), peer_scratch);
                         cudaFree(d_scaled);
                         cudaFree(d_m);
                     }
@@ -205,20 +188,11 @@ void buildPhspGramStreaming(const PhspGramStreamCtx& ctx,
                             ctx.n_amplitudes, ctx.n_amplitudes, nch * ctx.n_polar,
                             &alpha, d_batch_d, ctx.n_amplitudes, d_batch_d, ctx.n_amplitudes,
                             &beta, d_md, ctx.n_amplitudes);
-                        if (gpu == ctx.primary_dev) {
-                            axpyZComplex(ctx.d_phsp_matrix_double->data(), d_md,
-                                         ctx.n_amplitudes * ctx.n_amplitudes);
-                        } else {
-                            ctpwa::ensure_device(ctx.primary_dev);
-                            cuDoubleComplex* d_temp;
-                            cudaMalloc(&d_temp, (size_t)ctx.n_amplitudes * ctx.n_amplitudes * sizeof(cuDoubleComplex));
-                            cudaMemcpyPeer(d_temp, ctx.primary_dev, d_md, gpu,
-                                (size_t)ctx.n_amplitudes * ctx.n_amplitudes * sizeof(cuDoubleComplex));
-                            axpyZComplex(ctx.d_phsp_matrix_double->data(), d_temp,
-                                         ctx.n_amplitudes * ctx.n_amplitudes);
-                            cudaFree(d_temp);
-                            ctpwa::ensure_device(gpu);
-                        }
+                        ctpwa::multi_gpu_add_peer<cuDoubleComplex>(
+                            (int)gpu, d_md, ctx.primary_dev,
+                            ctx.d_phsp_matrix_double->data(),
+                            (std::size_t)ctx.n_amplitudes * ctx.n_amplitudes,
+                            make_cuDoubleComplex(1.0, 0.0), peer_scratch_d);
                         cudaFree(d_batch_d);
                         cudaFree(d_md);
                     }

@@ -38,8 +38,7 @@ public:
         auto& persistent = *persistent_ws;
         auto& s_phsp_handle = persistent.phsp_handles;
         auto& s_d_S_bufs = persistent.d_S_bufs;
-        auto& s_d_P_part = persistent.d_P_part;   // vector<DevBuffer>：按 size() 判复用
-        auto& s_d_P_peer = persistent.d_P_peer;
+        auto& s_d_P_part = persistent.d_P_part;   // MultiGpuStorage：按 size() 判复用
 
         // 0. 拆分 params → vector + theta
         torch::Tensor vector, theta;
@@ -75,7 +74,8 @@ public:
         int extended_n_gls = extended_vector.numel();
         // torch 在 CPU 张量上返回 -1（没有设备索引）。这里统一归一化到 0：
         // 该值随后被当作设备号使用（ensure_device / cudaMemcpy / peer copy）。
-        const int primary_dev = ctpwa_is_cuda_like(vector) ? vector.get_device() : 0;
+        // CPU 张量的 get_device() 为 -1；CPU 后端只有设备 0，统一归一化。
+        const int primary_dev = vector.is_cuda() ? vector.get_device() : 0;
 
         // 2. 将extended_vector分发到每个GPU（实际拷贝）
         std::vector<torch::Tensor> extended_vec_per_gpu;
@@ -185,17 +185,23 @@ public:
             //（phsp_factor 语义与 computePhspMeanSum 一致: Σ w|S|²，下面除 W_total）
             ctpwa::ensure_device(primary_dev);
             if ((int)s_d_P_part.size() < num_gpus) s_d_P_part.resize(num_gpus);
-            if ((int)s_d_P_peer.size() < n_amplitudes_)
-                s_d_P_peer.allocate(primary_dev, (size_t)n_amplitudes_);
             for (int gpu = 0; gpu < num_gpus; ++gpu) {
                 int nP = events_list[gpu][0];
-                if (nP == 0) continue;
+                if (nP == 0) {
+                    // 该卡本轮无贡献；旧缓冲若存在必须清零，否则 reduce 会带入上轮残值。
+                    if (s_d_P_part.at(gpu).size() >= (std::size_t)n_amplitudes_) {
+                        ctpwa::ensure_device(gpu);
+                        cudaMemset(s_d_P_part[gpu], 0,
+                                   n_amplitudes_ * sizeof(ctComplex));
+                    }
+                    continue;
+                }
                 ctpwa::ensure_device(gpu);
                 if ((int)s_phsp_handle.size() < num_gpus) s_phsp_handle.resize(num_gpus, nullptr);
                 if (!s_phsp_handle[gpu]) cublasCreate(&s_phsp_handle[gpu]);   // θ 段 S CGEMV 共用
                 // 够用就不重新分配（拟合内循环每次都分配会直接拖慢）
-                if ((int)s_d_P_part[gpu].size() < n_amplitudes_)
-                    s_d_P_part[gpu].allocate(gpu, (size_t)n_amplitudes_);
+                if ((int)s_d_P_part.at(gpu).size() < n_amplitudes_)
+                    s_d_P_part.at(gpu).allocate(gpu, (size_t)n_amplitudes_);
                 const ctComplex* d_v_gpu = reinterpret_cast<const ctComplex*>(
                     extended_vec_per_gpu[gpu].data_ptr());
                 const double* d_w = (gpu < (int)d_phsp_weights_list.size())
@@ -205,31 +211,18 @@ public:
                     const float2* d_ampF = reinterpret_cast<const float2*>(d_all_amplitudes_list[gpu]);
                     phsp_sum += computePhspMeanSumAndGradPF(d_ampF, d_v_gpu,
                         d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total,
-                        s_d_P_part[gpu].data(), &persistent.scratch(gpu));
+                        s_d_P_part[gpu], &persistent.scratch(gpu));
                 } else {
                     phsp_sum += computePhspMeanSumAndGradP(d_all_amplitudes_list[gpu], d_v_gpu,
                         d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total,
-                        s_d_P_part[gpu].data(), &persistent.scratch(gpu));
+                        s_d_P_part[gpu], &persistent.scratch(gpu));
                 }
             }
             // 跨 GPU 规约局部 d_P_vec → 主 GPU d_P_vec
             ctpwa::ensure_device(primary_dev);
             cudaMemset(d_P_vec, 0, n_amplitudes_ * sizeof(ctComplex));
-            {
-                ctComplex one = ctMake(1.0f, 0.0f);
-                for (int gpu = 0; gpu < num_gpus; ++gpu) {
-                    int nP = events_list[gpu][0];
-                    if (nP == 0) continue;
-                    if (gpu == primary_dev) {
-                        axpyComplex(d_P_vec, s_d_P_part[gpu].data(), one, n_amplitudes_);
-                    } else {
-                        cudaMemcpyPeer(s_d_P_peer.data(), primary_dev, s_d_P_part[gpu].data(), gpu,
-                            n_amplitudes_ * sizeof(ctComplex));
-                        ctpwa::ensure_device(primary_dev);
-                        axpyComplex(d_P_vec, s_d_P_peer.data(), one, n_amplitudes_);
-                    }
-                }
-            }
+            s_d_P_part.reduce_sum_to(primary_dev, d_P_vec, (std::size_t)n_amplitudes_);
+            ctpwa::ensure_device(primary_dev);
         } else {
             // fixed-θ 常驻: B̄ 构造期预建（forward 不重建）→ matvec（快速路径）
             // W_total 的逐 GPU 权重归约把 current device 留在最后一张卡。
@@ -298,39 +291,43 @@ public:
 
         // 预分配持久化buffer（首次分配，之后复用）
         auto& s_d_grad_global = persistent.d_grad_global;
-        auto& s_d_grad_buf = persistent.d_grad_buf;
         auto& s_d_grad_per_gpu = persistent.d_grad_per_gpu;
+        auto& s_d_grad_bkg_per_gpu = persistent.d_grad_bkg_per_gpu;
         auto& s_d_w_bufs = persistent.d_w_bufs;
         auto& s_d_w_bkg_bufs = persistent.d_w_bkg_bufs;
         auto& s_alloc_n = persistent.alloc_n;
 
         // 只在"变大"时重新分配（persistent 复用是拟合内循环的性能前提）
-        if (s_alloc_n < extended_n_gls || s_d_grad_per_gpu.size() < (size_t)num_gpus) {
-            s_d_grad_per_gpu.clear();
+        if (s_alloc_n < extended_n_gls
+            || s_d_grad_per_gpu.size() < (size_t)num_gpus
+            || s_d_grad_bkg_per_gpu.size() < (size_t)num_gpus) {
             s_d_w_bufs.clear();
             s_d_w_bkg_bufs.clear();
             s_d_grad_global.allocate(primary_dev, (size_t)extended_n_gls);
-            s_d_grad_buf.allocate(primary_dev, (size_t)extended_n_gls);
             s_d_grad_per_gpu.resize(num_gpus);
+            s_d_grad_bkg_per_gpu.resize(num_gpus);
+            s_d_grad_per_gpu.allocate_each((size_t)extended_n_gls);
+            s_d_grad_bkg_per_gpu.allocate_each((size_t)extended_n_gls);
             s_d_w_bufs.resize(num_gpus);
             s_d_w_bkg_bufs.resize(num_gpus);
-            for (int g = 0; g < num_gpus; ++g) {
-                ctpwa::ensure_device(g);
-                s_d_grad_per_gpu[g].allocate(g, (size_t)extended_n_gls);
-            }
             s_alloc_n = extended_n_gls;
         }
 
         ctComplex* d_grad_global = s_d_grad_global.data();
-        ctComplex* d_grad_buf = s_d_grad_buf.data();
         ctpwa::ensure_device(primary_dev);
         cudaMemset(d_grad_global, 0, extended_n_gls * sizeof(ctComplex));
+        // 每轮清零（含无 data/bkg 的卡），避免上轮残值进入归并。
+        for (int gpu = 0; gpu < num_gpus; ++gpu) {
+            ctpwa::ensure_device(gpu);
+            cudaMemset(s_d_grad_per_gpu[gpu], 0, extended_n_gls * sizeof(ctComplex));
+            cudaMemset(s_d_grad_bkg_per_gpu[gpu], 0, extended_n_gls * sizeof(ctComplex));
+        }
 
         for (int gpu = 0; gpu < num_gpus; ++gpu) {
             ctpwa::ensure_device(gpu);
             const ctComplex* d_vec_gpu = reinterpret_cast<const ctComplex*>(
                 extended_vec_per_gpu[gpu].data_ptr());
-            ctComplex* d_grad = s_d_grad_per_gpu[gpu].data();
+            ctComplex* d_grad = s_d_grad_per_gpu[gpu];
 
             // --- data ---
             int nData_gpu = events_list[gpu][1];
@@ -401,15 +398,6 @@ public:
                 auto t1_nll = std::chrono::high_resolution_clock::now();
                 if (getenv("CTPWA_PROF")) printf("[PROF] computeFactorNLL(data): %.2f ms\n",
                     std::chrono::duration<double, std::milli>(t1_nll - t0_nll).count());
-                // P2P累加到global (正号)
-                if (gpu == primary_dev) {
-                    axpyComplex(d_grad_global, d_grad, ctMake(1.0f, 0.0f), extended_n_gls);
-                }
-                else {
-                    cudaMemcpyPeer(d_grad_buf, primary_dev, d_grad, gpu, extended_n_gls * sizeof(ctComplex));
-                    ctpwa::ensure_device(primary_dev);
-                    axpyComplex(d_grad_global, d_grad_buf, ctMake(1.0f, 0.0f), extended_n_gls);
-                }
             }
 
             // --- bkg ---
@@ -417,6 +405,7 @@ public:
             if (nBkg_gpu > 0) {
                 ctpwa::ensure_device(gpu);
                 ctComplex* d_amp = d_all_amplitudes_list[gpu] + amp_offsets_list[gpu][2];
+                ctComplex* d_grad_bkg = s_d_grad_bkg_per_gpu[gpu];
                 const double* d_w = d_bkg_weights_list[gpu];
 
                 // 分配/检查 bkg  w buffer
@@ -439,7 +428,7 @@ public:
                         cudaMalloc(&d_w_f, (size_t)nBkg_gpu * n_polar_ * sizeof(float2));
                     }
                     nll = computeFactorNLLF(d_ampF, d_vec_gpu,
-                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_,
+                        d_grad_bkg, nBkg_gpu, n_polar_, n_amplitudes_,
                         &persistent.scratch(gpu), d_w, d_w_f);
                     if (d_w_f) {
                         int nW = nBkg_gpu * n_polar_;
@@ -454,7 +443,7 @@ public:
                     }
                 } else {
                     nll = computeFactorNLL(d_amp, d_vec_gpu,
-                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_,
+                        d_grad_bkg, nBkg_gpu, n_polar_, n_amplitudes_,
                         &persistent.scratch(gpu), d_w, d_w_bkg_out);
                 }
 
@@ -463,16 +452,17 @@ public:
                 auto t1_nllb = std::chrono::high_resolution_clock::now();
                 if (getenv("CTPWA_PROF")) printf("[PROF] computeFactorNLL(bkg): %.2f ms\n",
                     std::chrono::duration<double, std::milli>(t1_nllb - t0_nllb).count());
-                if (gpu == primary_dev) {
-                    axpyComplex(d_grad_global, d_grad, ctMake(-1.0f, 0.0f), extended_n_gls);
-                }
-                else {
-                    cudaMemcpyPeer(d_grad_buf, primary_dev, d_grad, gpu, extended_n_gls * sizeof(ctComplex));
-                    ctpwa::ensure_device(primary_dev);
-                    axpyComplex(d_grad_global, d_grad_buf, ctMake(-1.0f, 0.0f), extended_n_gls);
-                }
             }
         }
+
+        // 跨 GPU 归并：data 梯度 +1，bkg 梯度 -1；归并后 d_grad_global = g_data - g_bkg。
+        ctpwa::ensure_device(primary_dev);
+        s_d_grad_per_gpu.reduce_sum_to(primary_dev, d_grad_global,
+                                       (std::size_t)extended_n_gls);
+        s_d_grad_bkg_per_gpu.reduce_scaled_to(primary_dev, d_grad_global,
+                                              (std::size_t)extended_n_gls,
+                                              ctMake(-1.0f, 0.0f));
+        ctpwa::ensure_device(primary_dev);
 
         t6_nll = std::chrono::high_resolution_clock::now();  // computeFactorNLL data+bkg 完成
 
