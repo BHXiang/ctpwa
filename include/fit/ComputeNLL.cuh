@@ -4,6 +4,8 @@
 #include "ComplexType.h"
 #include <cuda_runtime.h>
 
+namespace ctpwa { struct NLLDeviceScratch; }
+
 // void computeWeightResult(const ctComplex *d_matrix, const ctComplex
 // *d_vector, double *d_final_result, double *d_row_results, int M, int N); void
 // computeWeightResult(const ctComplex *d_matrix, const ctComplex *d_vector,
@@ -24,7 +26,7 @@ void computePHSPfactor(const ctComplex *d_matrix, const ctComplex *d_vector,
 // d_P_vec: n_amplitudes, phsp投影向量
 // d_grad_out: n_amplitudes, 输出梯度 ∂NLL/∂v
 // 返回: NLL = -Σlog(|A_k·v|²) + nEvents·log(phsp_factor)
-double computeFactorNLL(const ctComplex* d_amp, const ctComplex* d_vector, ctComplex* d_grad_out, int nEvents, int n_polar, int n_amplitudes, const double* d_weights = nullptr, ctComplex* d_w_out = nullptr);
+double computeFactorNLL(const ctComplex* d_amp, const ctComplex* d_vector, ctComplex* d_grad_out, int nEvents, int n_polar, int n_amplitudes, ctpwa::NLLDeviceScratch* scratch, const double* d_weights = nullptr, ctComplex* d_w_out = nullptr);
 
 // 就地共轭复数数组
 void conjugateComplexArray(ctComplex* data, int N);
@@ -35,7 +37,7 @@ void axpyComplex(ctComplex* y, const ctComplex* x, ctComplex alpha, int64_t n);
 // 返回 Σ_ev w_ev·f_ev = Σ w |A·v|²（double 累加）——phsp 均值的高精度来源
 // d_w=nullptr 时为单位权重（旧行为）。调用方用 Σw 归一化。
 double computePhspMeanSum(const ctComplex* d_amp, const ctComplex* d_vector,
-    int nEvents, int n_polar, int n_amplitudes,
+    int nEvents, int n_polar, int n_amplitudes, ctpwa::NLLDeviceScratch* scratch,
     const double* d_w = nullptr);
 
 // free-θ 常驻模式: 一次 phsp 扫描同时给出 phsp_sum（Σ w|S|²，语义同 computePhspMeanSum）
@@ -44,7 +46,7 @@ double computePhspMeanSum(const ctComplex* d_amp, const ctComplex* d_vector,
 // 免去 free-θ 下每 forward 的 7.2GB B̄ 加权副本重建。
 double computePhspMeanSumAndGradP(const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_w, int nEvents, int n_polar, int n_amplitudes,
-    double inv_W_total, ctComplex* d_P_out);
+    double inv_W_total, ctComplex* d_P_out, ctpwa::NLLDeviceScratch* scratch);
 
 // 自定义核计算二次型 v^H·M·v，同时输出d_P_vec = M * v
 // M: n×n Hermitian矩阵(行主序), v: n维向量(已共轭), n: 维度(<~200)
@@ -53,7 +55,8 @@ void computeQuadraticForm(const ctComplex* d_M, const ctComplex* d_v,
 
 // 双精度 phsp 归一化因子: Re(v^H · M_double · v)（M_double 为 cuDoubleComplex n×n，
 // 由流式分块构建，替代 computePhspMeanSum 的原始振幅扫描）。当前设备须为调用方指定。
-double computeDoublePhspSum(const cuDoubleComplex* d_M, const ctComplex* d_v, int n);
+double computeDoublePhspSum(const cuDoubleComplex* d_M, const ctComplex* d_v, int n,
+    ctpwa::NLLDeviceScratch* scratch);
 
 // ===========================================================================
 // 混合精度（config precision:float，double .so 内）float 变体:
@@ -67,17 +70,18 @@ double computeDoublePhspSum(const cuDoubleComplex* d_M, const ctComplex* d_v, in
 // d_w_out（float2，仅共振梯度消费方需要）为 null 表示不输出。
 double computeFactorNLLF(const float2* d_amp, const ctComplex* d_vector,
     ctComplex* d_grad_out, int nEvents, int n_polar, int n_amplitudes,
+    ctpwa::NLLDeviceScratch* scratch,
     const double* d_weights = nullptr, float2* d_w_out = nullptr);
 
 // 语义同 computePhspMeanSum（Σ w|A·v|² double 累加）；d_amp 为 float2 布局。
 double computePhspMeanSumF(const float2* d_amp, const ctComplex* d_vector,
-    int nEvents, int n_polar, int n_amplitudes,
+    int nEvents, int n_polar, int n_amplitudes, ctpwa::NLLDeviceScratch* scratch,
     const double* d_w = nullptr);
 
 // 语义同 computePhspMeanSumAndGradP；d_amp 为 float2 布局。
 // d_P_out 仍为 double（ctComplex）输出——float matvec 局部和 → double 累加。
 double computePhspMeanSumAndGradPF(const float2* d_amp, const ctComplex* d_vector,
     const double* d_w, int nEvents, int n_polar, int n_amplitudes,
-    double inv_W_total, ctComplex* d_P_out);
+    double inv_W_total, ctComplex* d_P_out, ctpwa::NLLDeviceScratch* scratch);
 
 #endif

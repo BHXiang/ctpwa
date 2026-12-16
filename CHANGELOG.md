@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **模块化收尾（第一阶段）**：`HessianWorkspace` 已真正接入
+  `analysis::getHessian` 并按容量跨调用复用；`ComputeNLL.cu` 的函数级
+  `static` 设备缓存迁入按 analysis 持有的
+  `NLLPersistentWorkspace::device_scratch`，随 `analysis::release()` 释放。
+  新增 host 端工作区复用测试与 release 后设备分配归零回归。
+
 ## [v0.3.30] - 2026-12-16
 
 ### Fixed

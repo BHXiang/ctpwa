@@ -1,6 +1,7 @@
 #include <DevBuffer.h>
 #include <MultiGpuStorage.h>
 #include <FitWorkspace.h>
+#include <HessianWorkspace.h>
 
 #include <cassert>
 #include <cstddef>
@@ -102,6 +103,29 @@ int main() {
     assert(persistent.d_grad_per_gpu.empty() && persistent.d_w_bufs.empty());
     assert(persistent.d_w_bkg_bufs.empty() && persistent.alloc_n == 0);
     persistent.release();  // 重复释放应为空操作
+
+    // Hessian 工作区：容量够就复用（不再每次 getHessian 重新分配），
+    // 变大才扩容，变小继续用大缓冲；零长度也保持非空占位语义。
+    ctpwa::HessianWorkspace hw(0);
+    double* h1 = hw.hessian(10);
+    assert(h1 != nullptr);
+    const std::size_t bytes10 = hw.totalBytes();
+    double* h1_again = hw.hessian(10);
+    assert(h1_again == h1);
+    assert(hw.totalBytes() == bytes10);
+    double* h20 = hw.hessian(20);
+    assert(h20 != nullptr);
+    assert(h20 != h1);
+    assert(hw.totalBytes() > bytes10);
+    double* h5 = hw.hessian(5);
+    assert(h5 == h20);  // 变小不重新分配
+    int* c0 = hw.consOids(0);
+    assert(c0 != nullptr);
+    assert(hw.consOids(0) == c0);
+    hw.clear();
+    assert(hw.hessian(0) != nullptr);  // 重新分配后仍是有效占位
+    hw.clear();
+    assert(hw.totalBytes() == 0);
 
     return 0;
 }

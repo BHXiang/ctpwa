@@ -1,4 +1,5 @@
 #include <ComputeNLL.cuh>
+#include <FitWorkspace.h>
 #include "Backend.h"     // CTPWA_KERNEL / CTPWA_LAUNCH(_SERIAL) / 双后端
 #include <complex>
 #include <chrono>
@@ -13,6 +14,25 @@
 constexpr int kWarpSize = 32;
 constexpr int kBlockSize = 256;
 constexpr int kWPBlock = kBlockSize / kWarpSize;
+
+namespace {
+
+// scratch 的容量复用：只有没分配/设备变了/容量不够才重新分配。
+template <class T>
+T* ensure_scratch(ctpwa::DevBuffer<T>& buf, int dev, std::size_t n)
+{
+    if (!buf || buf.device() != dev || buf.size() < n)
+        buf.allocate(dev, n);
+    return buf.data();
+}
+
+cublasHandle_t& ensure_scratch_handle(cublasHandle_t& h)
+{
+    if (!h) cublasCreate(&h);
+    return h;
+}
+
+}  // namespace
 
 //////////////////////////
 /////// 快速似然值+梯度：CUBLAS_CGEMV + 简单kernel + CUB规约 ///////
@@ -284,9 +304,6 @@ static void launch_fused_fwd(int nP, int nA, int nE,
 // -----------------------------------------------------------------------------
 static int tuneChunkCount(cublasHandle_t h, int nA, int nT,
                            const ctComplex* dA, const ctComplex* dv, ctComplex* dS) {
-    static int s_best_nch = 0;
-    if (s_best_nch != 0) return s_best_nch;
-
     ctComplex a1 = ctMake(1,0), b0 = ctMake(0,0);
     float best = 1e9f; int best_nch = 1;
     for (int nch : {1, 2, 4, 8, 16, 32, 64}) {
@@ -314,7 +331,6 @@ static int tuneChunkCount(cublasHandle_t h, int nA, int nT,
         float t = std::chrono::duration<float, std::milli>(t1 - t0).count() / 10.0f;
         if (t < best) { best = t; best_nch = nch; }
     }
-    s_best_nch = best_nch;
     return best_nch;
 }
 
@@ -401,45 +417,30 @@ CTPWA_KERNEL void computePhspMeanKernel(
 // 仅 free-θ 常驻模式调用（fixed-θ 用构造期预建 B̄ 的 computeQuadraticForm 快速路径）。
 double computePhspMeanSumAndGradP(const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_w, int nEvents, int n_polar, int n_amplitudes,
-    double inv_W_total, ctComplex* d_P_out)
+    double inv_W_total, ctComplex* d_P_out, ctpwa::NLLDeviceScratch* scratch)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;
-    static std::vector<ctComplex*> s_dS;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_sum;
-    static std::vector<int> s_alloc_n;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_dS.size() <= dev) {
-        s_dS.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr);
-        s_d_sum.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < nTotal || s_handle[dev] == nullptr) {
-        if (s_dS[dev]) cudaFree(s_dS[dev]);
-        if (s_d_sum[dev]) cudaFree(s_d_sum[dev]);
-        if (s_handle[dev]) cublasDestroy(s_handle[dev]);
-        cudaMalloc(&s_dS[dev], nTotal * sizeof(ctComplex));
-        cudaMalloc(&s_d_sum[dev], sizeof(double));
-        cublasCreate(&s_handle[dev]);
-        s_alloc_n[dev] = nTotal;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = ensure_scratch_handle(s.gradp_handle);
+    ctComplex* dS = ensure_scratch(s.gradp_s, dev, (std::size_t)nTotal);
+    double* d_sum = ensure_scratch(s.gradp_sum, dev, 1);
     ctComplex a1 = ctMake(1, 0), b0 = ctMake(0, 0);
     // S = A^T·v（phsp 段；与 computePhspMeanSum 相同的 CGEMV）
-    CUBLAS_CGEMV(s_handle[dev], CUBLAS_OP_T, n_amplitudes, nTotal, &a1,
-                 d_amp, strideA, d_vector, 1, &b0, s_dS[dev], 1);
+    CUBLAS_CGEMV(h, CUBLAS_OP_T, n_amplitudes, nTotal, &a1,
+                 d_amp, strideA, d_vector, 1, &b0, dS, 1);
     // phsp_sum = Σ|S|² double 累加
-    cudaMemset(s_d_sum[dev], 0, sizeof(double));
+    cudaMemset(d_sum, 0, sizeof(double));
     int gridBlocks = (nEvents + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH_SERIAL(computePhspMeanKernel, gridBlocks, kBlockSize, 0, s_dS[dev], s_d_sum[dev], nEvents, n_polar, d_w);
+    CTPWA_LAUNCH_SERIAL(computePhspMeanKernel, gridBlocks, kBlockSize, 0, dS, d_sum, nEvents, n_polar, d_w);
     // x = conj(S)·(w/W) 就地（S 已用完）
     int gridX = (nTotal + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH(scaleConjForGradPKernel, gridX, kBlockSize, 0, s_dS[dev], d_w, nEvents, n_polar, inv_W_total);
+    CTPWA_LAUNCH(scaleConjForGradPKernel, gridX, kBlockSize, 0, dS, d_w, nEvents, n_polar, inv_W_total);
     // d_P_out = A·x（每 GPU 局部和；n_amplitudes 输出）
-    CUBLAS_CGEMV(s_handle[dev], CUBLAS_OP_N, n_amplitudes, nTotal, &a1,
-                 d_amp, strideA, s_dS[dev], 1, &b0, d_P_out, 1);
+    CUBLAS_CGEMV(h, CUBLAS_OP_N, n_amplitudes, nTotal, &a1,
+                 d_amp, strideA, dS, 1, &b0, d_P_out, 1);
     // 共轭约定: 梯度按 ∂L/∂conj(v)（torch complex 约定）→ phsp 项须为 conj(A)·S 方向。
     // 上面 A·conj(S) = conj(conj(A)·S)，故对输出再取共轭得 conj(A)·S（与 data 梯度同向）。
     {
@@ -447,44 +448,30 @@ double computePhspMeanSumAndGradP(const ctComplex* d_amp, const ctComplex* d_vec
         CTPWA_LAUNCH(conjugateKernel, gOut, kBlockSize, 0, d_P_out, n_amplitudes);
     }
     double h_sum = 0.0;
-    cudaMemcpy(&h_sum, s_d_sum[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost);
     return h_sum;
 }
 
 double computePhspMeanSum(const ctComplex* d_amp, const ctComplex* d_vector,
-    int nEvents, int n_polar, int n_amplitudes, const double* d_w)
+    int nEvents, int n_polar, int n_amplitudes, ctpwa::NLLDeviceScratch* scratch,
+    const double* d_w)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;
-    static std::vector<ctComplex*> s_dS;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_sum;
-    static std::vector<int> s_alloc_n;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_dS.size() <= dev) {
-        s_dS.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr);
-        s_d_sum.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < nTotal || s_handle[dev] == nullptr) {
-        if (s_dS[dev]) cudaFree(s_dS[dev]);
-        if (s_d_sum[dev]) cudaFree(s_d_sum[dev]);
-        if (s_handle[dev]) cublasDestroy(s_handle[dev]);
-        cudaMalloc(&s_dS[dev], nTotal * sizeof(ctComplex));
-        cudaMalloc(&s_d_sum[dev], sizeof(double));
-        cublasCreate(&s_handle[dev]);
-        s_alloc_n[dev] = nTotal;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = ensure_scratch_handle(s.phsp_handle);
+    ctComplex* dS = ensure_scratch(s.phsp_s, dev, (std::size_t)nTotal);
+    double* d_sum = ensure_scratch(s.phsp_sum, dev, 1);
     ctComplex a1 = ctMake(1, 0), b0 = ctMake(0, 0);
-    CUBLAS_CGEMV(s_handle[dev], CUBLAS_OP_T, n_amplitudes, nTotal, &a1,
-                 d_amp, strideA, d_vector, 1, &b0, s_dS[dev], 1);
-    cudaMemset(s_d_sum[dev], 0, sizeof(double));
+    CUBLAS_CGEMV(h, CUBLAS_OP_T, n_amplitudes, nTotal, &a1,
+                 d_amp, strideA, d_vector, 1, &b0, dS, 1);
+    cudaMemset(d_sum, 0, sizeof(double));
     int gridBlocks = (nEvents + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH_SERIAL(computePhspMeanKernel, gridBlocks, kBlockSize, 0, s_dS[dev], s_d_sum[dev], nEvents, n_polar, d_w);
+    CTPWA_LAUNCH_SERIAL(computePhspMeanKernel, gridBlocks, kBlockSize, 0, dS, d_sum, nEvents, n_polar, d_w);
     double h_sum = 0.0;
-    cudaMemcpy(&h_sum, s_d_sum[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost);
     return h_sum;
 }
 
@@ -494,44 +481,32 @@ double computePhspMeanSum(const ctComplex* d_amp, const ctComplex* d_vector,
 double computeFactorNLL(const ctComplex* d_amp, const ctComplex* d_vector,
     ctComplex* d_grad_out,
     int nEvents, int n_polar, int n_amplitudes,
+    ctpwa::NLLDeviceScratch* scratch,
     const double* d_weights,
     ctComplex* d_w_out)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;  // column stride for A
 
-    // ----- 静态缓冲区和 cublas handle：按设备索引维护一套 -----
-    // 多 GPU 下每个设备必须有独立的缓冲和 cublas handle——否则第二张卡的调用
-    // 会复用 device-0 的指针/句柄 → cudaErrorIllegalAddress（实测 2×A100 必现）。
-    static std::vector<ctComplex*> s_d_S;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_nll;
-    static std::vector<int> s_alloc_n, s_nchunks;
+    // 每个 GPU 一份 scratch（由 analysis 持有）；多卡下来自各自的 scratch，
+    // 不再共用进程级 static 缓冲/handle。
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_d_S.size() <= dev) {
-        s_d_S.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr);
-        s_d_nll.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0);
-        s_nchunks.resize(dev + 1, 0);
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = s.factor_handle;
+    const bool need_buffer = !s.factor_s || s.factor_s.device() != dev ||
+        s.factor_s.size() < (std::size_t)nTotal || h == nullptr;
+    if (need_buffer) {
+        if (!h) cublasCreate(&h);
+        ensure_scratch(s.factor_s, dev, (std::size_t)nTotal);
+        ensure_scratch(s.factor_nll, dev, 1);
+        s.factor_nchunks = 0;  // 尺寸变化/首次调用 → 重新 tune
+    } else {
+        ensure_scratch(s.factor_nll, dev, 1);
     }
-    ctComplex*& dS = s_d_S[dev];
-    cublasHandle_t& h = s_handle[dev];
-    double*& dnll = s_d_nll[dev];
-    int& alloc_n = s_alloc_n[dev];
-    int& nchunks = s_nchunks[dev];
-
-    if (alloc_n < nTotal || h == nullptr) {
-        if (dS) cudaFree(dS);
-        if (dnll) cudaFree(dnll);
-        if (h) cublasDestroy(h);
-        cudaMalloc(&dS, nTotal * sizeof(ctComplex));
-        cudaMalloc(&dnll, sizeof(double));
-        cublasCreate(&h);
-        alloc_n = nTotal;
-        nchunks = 0;  // trigger re-tune
-    }
+    ctComplex* dS = s.factor_s.data();
+    double* dnll = s.factor_nll.data();
+    int& nchunks = s.factor_nchunks;
 
     // ----- Auto-tune chunk count (first call per device) -----
     if (nchunks == 0) {
@@ -922,39 +897,25 @@ CTPWA_KERNEL void doublePhspSumKernel(
 }
 #endif
 
-double computeDoublePhspSum(const cuDoubleComplex* d_M, const ctComplex* d_v, int n)
+double computeDoublePhspSum(const cuDoubleComplex* d_M, const ctComplex* d_v, int n,
+    ctpwa::NLLDeviceScratch* scratch)
 {
-    static std::vector<double*> s_vr;
-    static std::vector<double*> s_vi;
-    static std::vector<double*> s_out;
-    static std::vector<int> s_alloc_n;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_vr.size() <= dev) {
-        s_vr.resize(dev + 1, nullptr);
-        s_vi.resize(dev + 1, nullptr);
-        s_out.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < n) {
-        if (s_vr[dev]) cudaFree(s_vr[dev]);
-        if (s_vi[dev]) cudaFree(s_vi[dev]);
-        if (s_out[dev]) cudaFree(s_out[dev]);
-        cudaMalloc(&s_vr[dev], (size_t)std::max(1, n) * sizeof(double));
-        cudaMalloc(&s_vi[dev], (size_t)std::max(1, n) * sizeof(double));
-        cudaMalloc(&s_out[dev], sizeof(double));
-        s_alloc_n[dev] = n;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    double* vr = ensure_scratch(s.double_vr, dev, (std::size_t)std::max(1, n));
+    double* vi = ensure_scratch(s.double_vi, dev, (std::size_t)std::max(1, n));
+    double* out = ensure_scratch(s.double_out, dev, 1);
     int grid = (n + 255) / 256;
     if (grid > 64) grid = 64;
-    CTPWA_LAUNCH(castComplexSplitKernel, grid, 256, 0, d_v, s_vr[dev], s_vi[dev], n);
-    cudaMemset(s_out[dev], 0, sizeof(double));
+    CTPWA_LAUNCH(castComplexSplitKernel, grid, 256, 0, d_v, vr, vi, n);
+    cudaMemset(out, 0, sizeof(double));
     size_t shm = (size_t)2 * n * sizeof(double);
     cudaFuncSetAttribute(doublePhspSumKernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm);
-    CTPWA_LAUNCH_SERIAL(doublePhspSumKernel, grid, 256, shm, d_M, s_vr[dev], s_vi[dev], n, s_out[dev]);
+    CTPWA_LAUNCH_SERIAL(doublePhspSumKernel, grid, 256, shm, d_M, vr, vi, n, out);
     double h = 0.0;
-    cudaMemcpy(&h, s_out[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h, out, sizeof(double), cudaMemcpyDeviceToHost);
     return h;
 }
 
@@ -1113,121 +1074,78 @@ static void cgemvF2(cublasHandle_t h, cublasOperation_t op, int m, int n,
 
 // ---- phsp 均值 float 变体: Σ_ev |A·v|²（double 累加），A float2 ----
 double computePhspMeanSumF(const float2* d_amp, const ctComplex* d_vector,
-    int nEvents, int n_polar, int n_amplitudes, const double* d_w)
+    int nEvents, int n_polar, int n_amplitudes, ctpwa::NLLDeviceScratch* scratch,
+    const double* d_w)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;
-    static std::vector<float2*> s_dS;
-    static std::vector<float2*> s_dv;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_sum;
-    static std::vector<int> s_alloc_n, s_alloc_v;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_dS.size() <= dev) {
-        s_dS.resize(dev + 1, nullptr); s_dv.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr); s_d_sum.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0); s_alloc_v.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < nTotal || s_handle[dev] == nullptr) {
-        if (s_dS[dev]) cudaFree(s_dS[dev]);
-        if (s_d_sum[dev]) cudaFree(s_d_sum[dev]);
-        if (s_handle[dev]) cublasDestroy(s_handle[dev]);
-        cudaMalloc(&s_dS[dev], (size_t)std::max(1, nTotal) * sizeof(float2));
-        cudaMalloc(&s_d_sum[dev], sizeof(double));
-        cublasCreate(&s_handle[dev]);
-        s_alloc_n[dev] = nTotal;
-    }
-    if (s_alloc_v[dev] < n_amplitudes) {
-        if (s_dv[dev]) cudaFree(s_dv[dev]);
-        cudaMalloc(&s_dv[dev], (size_t)std::max(1, n_amplitudes) * sizeof(float2));
-        s_alloc_v[dev] = n_amplitudes;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = ensure_scratch_handle(s.phspf_handle);
+    float2* dS = ensure_scratch(s.phspf_s, dev, (std::size_t)std::max(1, nTotal));
+    float2* dv = ensure_scratch(s.phspf_v, dev, (std::size_t)std::max(1, n_amplitudes));
+    double* d_sum = ensure_scratch(s.phspf_sum, dev, 1);
     {
         int gv = (n_amplitudes + kBlockSize - 1) / kBlockSize;
-        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, s_dv[dev], n_amplitudes);
+        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, dv, n_amplitudes);
     }
     // S = A^T·v（float Cgemv；A float2 列主序）
-    cgemvF2(s_handle[dev], CUBLAS_OP_T, n_amplitudes, nTotal,
-        d_amp, (int)strideA, s_dv[dev], s_dS[dev], 0.0f);
-    cudaMemset(s_d_sum[dev], 0, sizeof(double));
+    cgemvF2(h, CUBLAS_OP_T, n_amplitudes, nTotal,
+        d_amp, (int)strideA, dv, dS, 0.0f);
+    cudaMemset(d_sum, 0, sizeof(double));
     int gridBlocks = (nEvents + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH(computePhspMeanF2Kernel, gridBlocks, kBlockSize, 0, s_dS[dev], s_d_sum[dev], nEvents, n_polar, d_w);
+    CTPWA_LAUNCH(computePhspMeanF2Kernel, gridBlocks, kBlockSize, 0, dS, d_sum, nEvents, n_polar, d_w);
     double h_sum = 0.0;
-    cudaMemcpy(&h_sum, s_d_sum[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost);
     return h_sum;
 }
 
 // ---- free-θ 常驻融合扫描 float 变体（语义同 computePhspMeanSumAndGradP）----
 double computePhspMeanSumAndGradPF(const float2* d_amp, const ctComplex* d_vector,
     const double* d_w, int nEvents, int n_polar, int n_amplitudes,
-    double inv_W_total, ctComplex* d_P_out)
+    double inv_W_total, ctComplex* d_P_out, ctpwa::NLLDeviceScratch* scratch)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;
-    static std::vector<float2*> s_dS;
-    static std::vector<float2*> s_dv;
-    static std::vector<float2*> s_dPtmp;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_sum;
-    static std::vector<int> s_alloc_n, s_alloc_v, s_alloc_p;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_dS.size() <= dev) {
-        s_dS.resize(dev + 1, nullptr); s_dv.resize(dev + 1, nullptr);
-        s_dPtmp.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr); s_d_sum.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0); s_alloc_v.resize(dev + 1, 0); s_alloc_p.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < nTotal || s_handle[dev] == nullptr) {
-        if (s_dS[dev]) cudaFree(s_dS[dev]);
-        if (s_d_sum[dev]) cudaFree(s_d_sum[dev]);
-        if (s_handle[dev]) cublasDestroy(s_handle[dev]);
-        cudaMalloc(&s_dS[dev], (size_t)std::max(1, nTotal) * sizeof(float2));
-        cudaMalloc(&s_d_sum[dev], sizeof(double));
-        cublasCreate(&s_handle[dev]);
-        s_alloc_n[dev] = nTotal;
-    }
-    if (s_alloc_v[dev] < n_amplitudes) {
-        if (s_dv[dev]) cudaFree(s_dv[dev]);
-        cudaMalloc(&s_dv[dev], (size_t)std::max(1, n_amplitudes) * sizeof(float2));
-        s_alloc_v[dev] = n_amplitudes;
-    }
-    if (s_alloc_p[dev] < n_amplitudes) {
-        if (s_dPtmp[dev]) cudaFree(s_dPtmp[dev]);
-        cudaMalloc(&s_dPtmp[dev], (size_t)std::max(1, n_amplitudes) * sizeof(float2));
-        s_alloc_p[dev] = n_amplitudes;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = ensure_scratch_handle(s.gradpf_handle);
+    float2* dS = ensure_scratch(s.gradpf_s, dev, (std::size_t)std::max(1, nTotal));
+    float2* dv = ensure_scratch(s.gradpf_v, dev, (std::size_t)std::max(1, n_amplitudes));
+    float2* dPtmp = ensure_scratch(s.gradpf_p, dev, (std::size_t)std::max(1, n_amplitudes));
+    double* d_sum = ensure_scratch(s.gradpf_sum, dev, 1);
     {
         int gv = (n_amplitudes + kBlockSize - 1) / kBlockSize;
-        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, s_dv[dev], n_amplitudes);
+        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, dv, n_amplitudes);
     }
     // S = A^T·v（phsp 段 float Cgemv）
-    cgemvF2(s_handle[dev], CUBLAS_OP_T, n_amplitudes, nTotal,
-        d_amp, (int)strideA, s_dv[dev], s_dS[dev], 0.0f);
+    cgemvF2(h, CUBLAS_OP_T, n_amplitudes, nTotal,
+        d_amp, (int)strideA, dv, dS, 0.0f);
     // phsp_sum = Σ|S|² double 累加
-    cudaMemset(s_d_sum[dev], 0, sizeof(double));
+    cudaMemset(d_sum, 0, sizeof(double));
     int gridBlocks = (nEvents + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH(computePhspMeanF2Kernel, gridBlocks, kBlockSize, 0, s_dS[dev], s_d_sum[dev], nEvents, n_polar, d_w);
+    CTPWA_LAUNCH(computePhspMeanF2Kernel, gridBlocks, kBlockSize, 0, dS, d_sum, nEvents, n_polar, d_w);
     // x = conj(S)·(w/W) 就地（S float2 已用完）
     int gridX = (nTotal + kBlockSize - 1) / kBlockSize;
-    CTPWA_LAUNCH(scaleConjForGradPF2Kernel, gridX, kBlockSize, 0, s_dS[dev], d_w, nEvents, n_polar, inv_W_total);
+    CTPWA_LAUNCH(scaleConjForGradPF2Kernel, gridX, kBlockSize, 0, dS, d_w, nEvents, n_polar, inv_W_total);
     // d_P_tmp = A·x（float matvec；float2 部分和）
-    cgemvF2(s_handle[dev], CUBLAS_OP_N, n_amplitudes, nTotal,
-        d_amp, (int)strideA, s_dS[dev], s_dPtmp[dev], 0.0f);
+    cgemvF2(h, CUBLAS_OP_N, n_amplitudes, nTotal,
+        d_amp, (int)strideA, dS, dPtmp, 0.0f);
     // 累加进 double d_P_out 并整体共轭（与 double 版 conjugateKernel 收尾一致）。
     // d_P_out 调用方未预清零（double 版靠 CGEMV beta=0 覆盖）→ 此处先清零保证覆盖语义
     cudaMemset(d_P_out, 0, (size_t)std::max(1, n_amplitudes) * sizeof(ctComplex));
     {
         int gOut = (n_amplitudes + kBlockSize - 1) / kBlockSize;
-        CTPWA_LAUNCH(addF2ToComplexKernel, gOut, kBlockSize, 0, s_dPtmp[dev], d_P_out, n_amplitudes);
+        CTPWA_LAUNCH(addF2ToComplexKernel, gOut, kBlockSize, 0, dPtmp, d_P_out, n_amplitudes);
     }
     {
         int gC = (n_amplitudes + kBlockSize - 1) / kBlockSize;
         CTPWA_LAUNCH(conjugateKernel, gC, kBlockSize, 0, d_P_out, n_amplitudes);
     }
     double h_sum = 0.0;
-    cudaMemcpy(&h_sum, s_d_sum[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost);
     return h_sum;
 }
 
@@ -1238,73 +1156,49 @@ double computePhspMeanSumAndGradPF(const float2* d_amp, const ctComplex* d_vecto
 double computeFactorNLLF(const float2* d_amp, const ctComplex* d_vector,
     ctComplex* d_grad_out,
     int nEvents, int n_polar, int n_amplitudes,
+    ctpwa::NLLDeviceScratch* scratch,
     const double* d_weights, float2* d_w_out)
 {
     const int nTotal = nEvents * n_polar;
     const long long strideA = (long long)n_amplitudes;
-    static std::vector<float2*> s_dS;
-    static std::vector<float2*> s_dv;
-    static std::vector<float2*> s_dGtmp;
-    static std::vector<cublasHandle_t> s_handle;
-    static std::vector<double*> s_d_nll;
-    static std::vector<int> s_alloc_n, s_alloc_v, s_alloc_g;
     int dev = 0;
     cudaGetDevice(&dev);
-    if ((int)s_dS.size() <= dev) {
-        s_dS.resize(dev + 1, nullptr); s_dv.resize(dev + 1, nullptr);
-        s_dGtmp.resize(dev + 1, nullptr);
-        s_handle.resize(dev + 1, nullptr); s_d_nll.resize(dev + 1, nullptr);
-        s_alloc_n.resize(dev + 1, 0); s_alloc_v.resize(dev + 1, 0); s_alloc_g.resize(dev + 1, 0);
-    }
-    if (s_alloc_n[dev] < nTotal || s_handle[dev] == nullptr) {
-        if (s_dS[dev]) cudaFree(s_dS[dev]);
-        if (s_d_nll[dev]) cudaFree(s_d_nll[dev]);
-        if (s_handle[dev]) cublasDestroy(s_handle[dev]);
-        cudaMalloc(&s_dS[dev], (size_t)std::max(1, nTotal) * sizeof(float2));
-        cudaMalloc(&s_d_nll[dev], sizeof(double));
-        cublasCreate(&s_handle[dev]);
-        s_alloc_n[dev] = nTotal;
-    }
-    if (s_alloc_v[dev] < n_amplitudes) {
-        if (s_dv[dev]) cudaFree(s_dv[dev]);
-        cudaMalloc(&s_dv[dev], (size_t)std::max(1, n_amplitudes) * sizeof(float2));
-        s_alloc_v[dev] = n_amplitudes;
-    }
-    if (s_alloc_g[dev] < n_amplitudes) {
-        if (s_dGtmp[dev]) cudaFree(s_dGtmp[dev]);
-        cudaMalloc(&s_dGtmp[dev], (size_t)std::max(1, n_amplitudes) * sizeof(float2));
-        s_alloc_g[dev] = n_amplitudes;
-    }
+    ctpwa::NLLDeviceScratch& s = *scratch;
+    cublasHandle_t& h = ensure_scratch_handle(s.factorf_handle);
+    float2* dS = ensure_scratch(s.factorf_s, dev, (std::size_t)std::max(1, nTotal));
+    float2* dv = ensure_scratch(s.factorf_v, dev, (std::size_t)std::max(1, n_amplitudes));
+    float2* dGtmp = ensure_scratch(s.factorf_g, dev, (std::size_t)std::max(1, n_amplitudes));
+    double* dnll = ensure_scratch(s.factorf_nll, dev, 1);
     {
         int gv = (n_amplitudes + kBlockSize - 1) / kBlockSize;
-        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, s_dv[dev], n_amplitudes);
+        CTPWA_LAUNCH(downcastV2F2Kernel, gv, kBlockSize, 0, d_vector, dv, n_amplitudes);
     }
     // S = A^T·v（float Cgemv）
-    cgemvF2(s_handle[dev], CUBLAS_OP_T, n_amplitudes, nTotal,
-        d_amp, (int)strideA, s_dv[dev], s_dS[dev], 0.0f);
+    cgemvF2(h, CUBLAS_OP_T, n_amplitudes, nTotal,
+        d_amp, (int)strideA, dv, dS, 0.0f);
     // factor + w + NLL
-    cudaMemset(s_d_nll[dev], 0, sizeof(double));
+    cudaMemset(dnll, 0, sizeof(double));
     int gridBlocks = (nEvents + kBlockSize - 1) / kBlockSize;
     CTPWA_LAUNCH(computeFactorsAndWeightsF2Kernel, gridBlocks, kBlockSize, 0, 
-        s_dS[dev], s_d_nll[dev], d_weights, nEvents, n_polar);
+        dS, dnll, d_weights, nEvents, n_polar);
     double raw_nll;
-    cudaMemcpy(&raw_nll, s_d_nll[dev], sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&raw_nll, dnll, sizeof(double), cudaMemcpyDeviceToHost);
 
     if (d_w_out != nullptr) {
-        cudaMemcpy(d_w_out, s_dS[dev], (size_t)nTotal * sizeof(float2), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(d_w_out, dS, (size_t)nTotal * sizeof(float2), cudaMemcpyDeviceToDevice);
     }
 
     // 梯度: grad = -A·conj(w)（float 反向 matvec → float2 部分和 → double 累加）
     {
         int gradConj = (nTotal + kBlockSize - 1) / kBlockSize;
-        CTPWA_LAUNCH(conjugateF2Kernel, gradConj, kBlockSize, 0, s_dS[dev], nTotal);   // w → conj(w)
-        // A·conj(w)：beta=0 覆盖写 s_dGtmp（float matvec 单次，无需 chunk）
-        cgemvF2(s_handle[dev], CUBLAS_OP_N, n_amplitudes, nTotal,
-            d_amp, (int)strideA, s_dS[dev], s_dGtmp[dev], 0.0f);
+        CTPWA_LAUNCH(conjugateF2Kernel, gradConj, kBlockSize, 0, dS, nTotal);   // w → conj(w)
+        // A·conj(w)：beta=0 覆盖写 dGtmp（float matvec 单次，无需 chunk）
+        cgemvF2(h, CUBLAS_OP_N, n_amplitudes, nTotal,
+            d_amp, (int)strideA, dS, dGtmp, 0.0f);
         // grad_out = -tmp（覆盖语义: double 版首 chunk beta=0 覆盖，调用方不预清零）
         int gOut = (n_amplitudes + kBlockSize - 1) / kBlockSize;
         cudaMemset(d_grad_out, 0, (size_t)std::max(1, n_amplitudes) * sizeof(ctComplex));
-        CTPWA_LAUNCH(negateAddF2ToComplexKernel, gOut, kBlockSize, 0, s_dGtmp[dev], d_grad_out, n_amplitudes);
+        CTPWA_LAUNCH(negateAddF2ToComplexKernel, gOut, kBlockSize, 0, dGtmp, d_grad_out, n_amplitudes);
         // 共轭约定（与 double 版收尾一致）: 输出再 conj
         CTPWA_LAUNCH(conjugateKernel, gOut, kBlockSize, 0, d_grad_out, n_amplitudes);
     }

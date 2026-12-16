@@ -10,8 +10,9 @@
 // DevBuffer 已经保证"在哪张卡分配、就在哪张卡释放"。这里把一整套缓冲按用途
 // 聚成一个对象，作用域结束自动回收。
 //
-// 说明：本类**不做跨调用复用**（每次 getHessian 新建）。复用要在 analysis 层做
-// ——那是阶段 3 的后半段，需要同时处理"多 analysis 交替调用不互相影响"。
+// 说明：本类按"容量够了就复用"管理缓冲；analysis 持有一份实例，因此可在
+// 多次 getHessian 之间复用（多 analysis 仍各自独立）。每次调用只保证
+// [0, n) 范围被调用方初始化/覆盖，超出本次 n 的旧内容不读取。
 #pragma once
 
 #include <DevBuffer.h>
@@ -31,30 +32,30 @@ public:
     int device() const { return dev_; }
 
     // 全 Hessian 累加区 [(2n+P)²]
-    double* hessian(std::size_t n) { hess_.allocate(dev_, n); return hess_.data(); }
+    double* hessian(std::size_t n) { return ensure(hess_, n); }
     // 混合块 (2·n_amp×P)
-    double* mixed(std::size_t n) { mixed_.allocate(dev_, n); return mixed_.data(); }
+    double* mixed(std::size_t n) { return ensure(mixed_, n); }
     // phsp 混合块累加器
-    double* phspMixedSum(std::size_t n) { phsp_mixed_sum_.allocate(dev_, n); return phsp_mixed_sum_.data(); }
-    double* phspMixedT3(std::size_t n) { phsp_mixed_t3_.allocate(dev_, n); return phsp_mixed_t3_.data(); }
+    double* phspMixedSum(std::size_t n) { return ensure(phsp_mixed_sum_, n); }
+    double* phspMixedT3(std::size_t n) { return ensure(phsp_mixed_t3_, n); }
     // phsp 归一化积分：标量 / 梯度 / Hessian
-    double* phspI() { phsp_I_.allocate(dev_, 1); return phsp_I_.data(); }
-    double* phspGrad(std::size_t n) { phsp_grad_.allocate(dev_, n); return phsp_grad_.data(); }
-    double* phspHess(std::size_t n) { phsp_hess_.allocate(dev_, n); return phsp_hess_.data(); }
+    double* phspI() { return ensure(phsp_I_, 1); }
+    double* phspGrad(std::size_t n) { return ensure(phsp_grad_, n); }
+    double* phspHess(std::size_t n) { return ensure(phsp_hess_, n); }
 
     // 二次型 matvec：P_vec(n_amp) + 两个标量（phsp_factor 的实部/虚部）
-    ctComplex* quadraticVec(std::size_t n) { quad_vec_.allocate(dev_, n); return quad_vec_.data(); }
-    ctPhspReal* quadraticReal() { quad_pr_.allocate(dev_, 1); return quad_pr_.data(); }
-    ctPhspReal* quadraticImag() { quad_pi_.allocate(dev_, 1); return quad_pi_.data(); }
+    ctComplex* quadraticVec(std::size_t n) { return ensure(quad_vec_, n); }
+    ctPhspReal* quadraticReal() { return ensure(quad_pr_, 1); }
+    ctPhspReal* quadraticImag() { return ensure(quad_pi_, 1); }
 
     // 耦合分支的梯度累加器（2·n_amp）
-    double* gradVec(std::size_t n) { grad_vec_.allocate(dev_, n); return grad_vec_.data(); }
+    double* gradVec(std::size_t n) { return ensure(grad_vec_, n); }
 
     // 约束投影（trans 约束的 id/实部/虚部）
-    int* consOids(std::size_t n) { cons_oids_.allocate(dev_, n); return cons_oids_.data(); }
-    int* consEids(std::size_t n) { cons_eids_.allocate(dev_, n); return cons_eids_.data(); }
-    double* consRe(std::size_t n) { cons_re_.allocate(dev_, n); return cons_re_.data(); }
-    double* consIm(std::size_t n) { cons_im_.allocate(dev_, n); return cons_im_.data(); }
+    int* consOids(std::size_t n) { return ensure(cons_oids_, n); }
+    int* consEids(std::size_t n) { return ensure(cons_eids_, n); }
+    double* consRe(std::size_t n) { return ensure(cons_re_, n); }
+    double* consIm(std::size_t n) { return ensure(cons_im_, n); }
 
     // 显式清空（一般不需要：析构即释放）
     void clear()
@@ -76,6 +77,16 @@ public:
     }
 
 private:
+    // 容量复用：只有"没分配/设备变了/容量不够"才重新分配。
+    // 注意 n==0 时也会分配一个占位元素，保持旧行为（返回非空指针）。
+    template <class T>
+    T* ensure(DevBuffer<T>& buf, std::size_t n)
+    {
+        if (buf.device() != dev_ || buf.size() < n)
+            buf.allocate(dev_, n);
+        return buf.data();
+    }
+
     int dev_ = 0;
     DevBuffer<double> hess_;
     DevBuffer<double> mixed_;

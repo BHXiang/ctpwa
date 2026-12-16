@@ -10,18 +10,6 @@
 class NLLFunction : public torch::autograd::Function<NLLFunction>
 {
 public:
-    // 持久工作区**不再**是函数内静态单例：那会让两个 analysis 对象共享同一批
-    // 设备缓冲（尺寸/设备互相对不上），正是方案 §4.4 点名的
-    // "没有明确所有者的进程级静态设备缓冲"。现在由 analysis 持有并逐次传入；
-    // 为空时退回一个进程级临时对象（仅为兼容单测/一次性调用）。
-    static ctpwa::NLLPersistentWorkspace& fallbackWorkspace()
-    {
-        static ctpwa::NLLPersistentWorkspace ws;
-        return ws;
-    }
-
-    static void releaseWorkspace() { fallbackWorkspace().release(); }
-
     // 多 GPU 前向传播：输入统一 params = [real(v_0..n-1), imag(v_0..n-1), θ_0..P-1] float64
     static torch::Tensor forward(
         torch::autograd::AutogradContext* ctx,
@@ -40,12 +28,14 @@ public:
         double bkg_integral_,
         int n_amplitudes_,
         int n_polar_,
-        ctpwa::NLLPersistentWorkspace* persistent_ws = nullptr)
+        ctpwa::NLLPersistentWorkspace* persistent_ws)
     {
         TORCH_CHECK(params_mgr && params_mgr->initialized(), "Parameters not initialized");
+        TORCH_CHECK(persistent_ws != nullptr,
+            "NLLFunction::forward: 需要由 analysis 持有的 NLLPersistentWorkspace");
         bool tprof = getenv("CTPWA_PROF") != nullptr;
         auto tF0 = std::chrono::high_resolution_clock::now();
-        auto& persistent = (persistent_ws != nullptr) ? *persistent_ws : fallbackWorkspace();
+        auto& persistent = *persistent_ws;
         auto& s_phsp_handle = persistent.phsp_handles;
         auto& s_d_S_bufs = persistent.d_S_bufs;
         auto& s_d_P_part = persistent.d_P_part;   // vector<DevBuffer>：按 size() 判复用
@@ -175,7 +165,8 @@ public:
             const ctComplex* d_v_primary = reinterpret_cast<const ctComplex*>(
                 extended_vector.data_ptr());
             phsp_sum = computeDoublePhspSum(d_phsp_matrix_double_, d_v_primary,
-                                            n_amplitudes_);
+                                            n_amplitudes_,
+                                            &persistent.scratch(primary_dev));
             phsp_stream_normalized = true;
             // fixed-θ（n_free_res==0 必成立）: 构造期预建 B̄ → matvec
             workspace.d_phsp_r.allocate(primary_dev, 1);
@@ -213,10 +204,12 @@ public:
                 if (fA) {
                     const float2* d_ampF = reinterpret_cast<const float2*>(d_all_amplitudes_list[gpu]);
                     phsp_sum += computePhspMeanSumAndGradPF(d_ampF, d_v_gpu,
-                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu].data());
+                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total,
+                        s_d_P_part[gpu].data(), &persistent.scratch(gpu));
                 } else {
                     phsp_sum += computePhspMeanSumAndGradP(d_all_amplitudes_list[gpu], d_v_gpu,
-                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total, s_d_P_part[gpu].data());
+                        d_w, nP, n_polar_, n_amplitudes_, 1.0 / W_total,
+                        s_d_P_part[gpu].data(), &persistent.scratch(gpu));
                 }
             }
             // 跨 GPU 规约局部 d_P_vec → 主 GPU d_P_vec
@@ -268,10 +261,12 @@ public:
                 if (fA) {
                     const float2* d_ampF = reinterpret_cast<const float2*>(d_all_amplitudes_list[gpu]);
                     phsp_sum += computePhspMeanSumF(d_ampF, d_v_gpu,
-                                                   nP, n_polar_, n_amplitudes_, d_w);
+                                                   nP, n_polar_, n_amplitudes_,
+                                                   &persistent.scratch(gpu), d_w);
                 } else {
                     phsp_sum += computePhspMeanSum(d_all_amplitudes_list[gpu], d_v_gpu,
-                                                   nP, n_polar_, n_amplitudes_, d_w);
+                                                   nP, n_polar_, n_amplitudes_,
+                                                   &persistent.scratch(gpu), d_w);
                 }
             }
         }
@@ -366,7 +361,8 @@ public:
                         cudaMalloc(&d_w_f, (size_t)nData_gpu * n_polar_ * sizeof(float2));
                     }
                     nll = computeFactorNLLF(d_ampF, d_vec_gpu,
-                        d_grad, nData_gpu, n_polar_, n_amplitudes_, d_w_data, d_w_f);
+                        d_grad, nData_gpu, n_polar_, n_amplitudes_,
+                        &persistent.scratch(gpu), d_w_data, d_w_f);
                     if (d_w_f) {
                         int nW = nData_gpu * n_polar_;
                         if (ctIsFloatComplex) {
@@ -382,7 +378,8 @@ public:
                     }
                 } else {
                     nll = computeFactorNLL(d_amp, d_vec_gpu,
-                        d_grad, nData_gpu, n_polar_, n_amplitudes_, d_w_data, d_w_out);
+                        d_grad, nData_gpu, n_polar_, n_amplitudes_,
+                        &persistent.scratch(gpu), d_w_data, d_w_out);
                 }
 
 #if defined(CTPWA_BACKEND_CPU)
@@ -442,7 +439,8 @@ public:
                         cudaMalloc(&d_w_f, (size_t)nBkg_gpu * n_polar_ * sizeof(float2));
                     }
                     nll = computeFactorNLLF(d_ampF, d_vec_gpu,
-                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_, d_w, d_w_f);
+                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_,
+                        &persistent.scratch(gpu), d_w, d_w_f);
                     if (d_w_f) {
                         int nW = nBkg_gpu * n_polar_;
                         if (ctIsFloatComplex) {
@@ -456,7 +454,8 @@ public:
                     }
                 } else {
                     nll = computeFactorNLL(d_amp, d_vec_gpu,
-                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_, d_w, d_w_bkg_out);
+                        d_grad, nBkg_gpu, n_polar_, n_amplitudes_,
+                        &persistent.scratch(gpu), d_w, d_w_bkg_out);
                 }
 
                 total_bkg_nll += nll;

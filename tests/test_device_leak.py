@@ -15,6 +15,10 @@
   * 不受缓存、碎片、分配器噪声影响；
   * 不需要大统计量，测试跑得很快。
 """
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -101,3 +105,37 @@ def test_write_result_does_not_leak(ana, dev, tmp_path):
     _check_growth("writeResult",
                   lambda: ana.writeResult(params, str(out), 0, []),
                   warmup=1, reps=3)
+
+
+def test_release_frees_analysis_owned_workspaces():
+    """analysis::release() 必须把 NLL/Hessian 按 analysis 持有的缓冲全部释放。
+
+    回归：旧版 ComputeNLL 的函数级 static 设备缓存不随 analysis 释放，
+    release 后仍会留下 live_count；这里在台账打开的状态下完整走一遍
+    NLL + Hessian → release。
+
+    放在子进程里跑，避免同进程其它测试遗留的分配/GC 干扰绝对 live_count。
+    """
+    code = """
+import torch, ctpwa
+from conftest import CONFIGS_DIR, make_params
+ctpwa.analysis._alloc_ledger(True)
+a = ctpwa.analysis(str(CONFIGS_DIR / "flatte.yml"))
+dev = torch.device("cuda:0") if ctpwa.backend() == "cuda" else torch.device("cpu")
+p = make_params(a, dev)
+a.getNLL(p)
+a.getHessian(p)
+a.release()
+print(ctpwa.analysis._alloc_ledger()["live_count"])
+"""
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(TESTS_DIR),
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert r.returncode == 0, f"子进程失败:\n{r.stderr[-1200:]}"
+    live = int(r.stdout.strip().splitlines()[-1])
+    assert live == 0, f"release 后仍有存活设备分配: {live}"

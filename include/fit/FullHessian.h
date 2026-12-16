@@ -22,6 +22,8 @@
 
 namespace ctpwa {
 
+struct NLLPersistentWorkspace;
+
 struct FullHessianCtx {
     // ---- 布局/设备 ----
     std::vector<ctComplex*>* d_all_amplitudes = nullptr;
@@ -46,6 +48,8 @@ struct FullHessianCtx {
     // 调用方的 Hessian 临时缓冲（由 analysis 持有 → 跨调用复用、按对象隔离）。
     // 为 nullptr 时 getHessian 会退回"本次调用新建"的行为，便于测试/一次性调用。
     HessianWorkspace* hess_ws = nullptr;
+    // NLL 低层 kernel 的按 GPU scratch（仍由 analysis 持有；getHessian 必须提供）。
+    NLLPersistentWorkspace* nll_ws = nullptr;
 
     // ---- 唯一剩下的算法回调（乘法链映射）----
     std::function<torch::Tensor(const torch::Tensor&)> free_params_to_amplitudes;

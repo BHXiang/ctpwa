@@ -5,6 +5,7 @@
 #include "CouplingHessian.h"
 #include "DeviceGuard.h"
 #include <DevBuffer.h>   // 每卡 Hessian 累加缓冲的所有权
+#include <FitWorkspace.h>  // NLLDeviceScratch：低层 NLL kernel 的按 GPU 缓冲
 #include <HessianWorkspace.h>
 #include "HessianContrib.h"
 
@@ -44,6 +45,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             ws_local = std::make_unique<ctpwa::HessianWorkspace>(ctx.primary_dev);
         }
         ctpwa::HessianWorkspace& ws = (ctx.hess_ws != nullptr) ? *ctx.hess_ws : *ws_local;
+        TORCH_CHECK(ctx.nll_ws != nullptr,
+            "getHessian: 缺少 NLL workspace（由 analysis 提供；内部错误）");
 
         // ---- 1. Setup: determine nv, vector, theta ----
         bool is_coupling = (*ctx.params).hasCouplingMatrix();
@@ -576,10 +579,12 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     if (ctx.float_amps) {
                         const float2* d_ampF = reinterpret_cast<const float2*>((*ctx.d_all_amplitudes)[gpu])
                             + (*ctx.amp_offsets)[gpu][1];
-                        computeFactorNLLF(d_ampF, d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_w_data, nullptr);
+                        computeFactorNLLF(d_ampF, d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na,
+                            &ctx.nll_ws->scratch(gpu), d_w_data, nullptr);
                     } else {
                         computeFactorNLL((*ctx.d_all_amplitudes)[gpu] + (*ctx.amp_offsets)[gpu][1],
-                            d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_w_data, nullptr);
+                            d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na,
+                            &ctx.nll_ws->scratch(gpu), d_w_data, nullptr);
                     }
                     // Convert ctComplex [Re,Im,Re,Im,...] → double [Re...,Im...] layout
                     std::vector<ctComplex> h_g_tmp(na);
@@ -622,10 +627,12 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     if (ctx.float_amps) {
                         const float2* d_ampF = reinterpret_cast<const float2*>((*ctx.d_all_amplitudes)[gpu])
                             + (*ctx.amp_offsets)[gpu][2];
-                        computeFactorNLLF(d_ampF, d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_neg_w, nullptr);
+                        computeFactorNLLF(d_ampF, d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na,
+                            &ctx.nll_ws->scratch(gpu), d_neg_w, nullptr);
                     } else {
                         computeFactorNLL((*ctx.d_all_amplitudes)[gpu] + (*ctx.amp_offsets)[gpu][2],
-                            d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na, d_neg_w, nullptr);
+                            d_v_gpu, d_g_gpu, nEv, ctx.n_polar, na,
+                            &ctx.nll_ws->scratch(gpu), d_neg_w, nullptr);
                     }
                     // Convert ctComplex [Re,Im,Re,Im,...] → double [Re...,Im...] layout
                     std::vector<ctComplex> h_g_tmp(na);

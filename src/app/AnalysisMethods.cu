@@ -35,7 +35,6 @@ void analysis::release()
         params_.freeCouplingData();
         // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
         // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
-        NLLFunction::releaseWorkspace();   // 兼容路径（未传 workspace 的一次性调用）
         if (nll_ws_) { nll_ws_->release(); nll_ws_.reset(); }
         // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
         hess_ws_.reset();
@@ -183,6 +182,9 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
         ctx.phsp_freed = amplitudes_.phsp_freed;
         ctx.data_total_weight = data_total_weight_;
         ctx.bkg_integral = bkg_integral_;
+        // 跨调用复用 Hessian 临时缓冲；workspace 由 analysis 持有，多对象互不影响。
+        ctx.hess_ws = &hessWorkspace(primary_dev_);
+        ctx.nll_ws = &nllWorkspace();
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
         return ctpwa::getHessian(ctx, params);
@@ -258,4 +260,3 @@ void analysis::reCalcAmp(torch::Tensor params)
         if (!amplitudes_.phsp_freed) rebuildPhspGram();
     
 }
-
