@@ -215,17 +215,22 @@ void analysis::initialize(std::string config_file)
             memory_layout_.amplitude_element_bytes = device_mgr_.amplitudeBytes();
             memory_layout_.complex_element_bytes = device_mgr_.complexSize();
             memory_layout_.resident_events = resident_events;
+            memory_layout_.has_double_phsp_matrix = phsp_streamed;
             int n_slcombs_total = 0;
             int n_slcombs_retained = 0;
             for (const auto& chain_info : chains_info_) {
                 TORCH_CHECK(chain_info.slcombs_per_jp.size() == chain_info.intermediate_combs.size(),
                     "ChainInfo ", chain_info.name, " 的 SL 计数与 JP 组合数不一致");
+                TORCH_CHECK(chain_info.nsigma_per_jp.size() == chain_info.slcombs_per_jp.size(),
+                    "ChainInfo ", chain_info.name, " 的 nSigma 计数与 JP 组合数不一致");
                 for (size_t ci = 0; ci < chain_info.intermediate_combs.size(); ++ci) {
                     const int nsl = chain_info.slcombs_per_jp[ci];
+                    const int nsigma = chain_info.nsigma_per_jp[ci];
+                    const int n_sl_rows = nsl * nsigma;
                     memory_layout_.slcombs_per_jp.push_back(nsl);
-                    memory_layout_.nsigma_per_jp.push_back(1);  // 现有预检尚未展开 σ；精确分配仍由 AmpGen 检查
+                    memory_layout_.nsigma_per_jp.push_back(nsigma);
                     if (!early_sl_release) {
-                        n_slcombs_total += nsl;
+                        n_slcombs_total += n_sl_rows;
                         continue;
                     }
                     // 同一 cas 下只要有一个共振态组合含自由参数，整张 SL 表都要保留。
@@ -242,8 +247,8 @@ void analysis::initialize(std::string config_file)
                                 keep_cas = true;
                         }
                     }
-                    n_slcombs_total = std::max(n_slcombs_total, n_slcombs_retained + nsl);
-                    if (keep_cas) n_slcombs_retained += nsl;
+                    n_slcombs_total = std::max(n_slcombs_total, n_slcombs_retained + n_sl_rows);
+                    if (keep_cas) n_slcombs_retained += n_sl_rows;
                 }
             }
             memory_layout_.sl_peak_count = n_slcombs_total;
@@ -820,4 +825,3 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
         throw;
     }
 }
-

@@ -37,4 +37,23 @@ struct PermTopologyInputs {
 
 PermTopology buildPermTopology(const PermTopologyInputs& in);
 
+// 只依赖“链上母/子粒子名”的轻量输入：显存预检阶段（还没有 AmpCasDecay /
+// Amp2BD）也能算出 nSigma。算法与上面完全相同，quiet=true 时不打印
+// "Identical group ..." 诊断（该信息由后续真正的 computeSLAmps 再打印一次）。
+struct PermChainNode {
+    std::string mother;
+    std::string daug1;
+    std::string daug2;
+};
+
+struct PermTopologyNameInputs {
+    const std::vector<PermChainNode>& decayChain;
+    const std::map<std::string, int>& particleToIndex;
+    const std::vector<std::pair<std::vector<std::string>, bool>>& identicalGroups;
+    const std::string& chainName;
+    bool quiet = false;
+};
+
+PermTopology buildPermTopology(const PermTopologyNameInputs& in);
+
 }  // namespace ctpwa

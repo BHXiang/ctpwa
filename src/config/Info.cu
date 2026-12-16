@@ -1,5 +1,7 @@
 #include <Info.cuh>
 #include <AmpGen.cuh>
+#include <PermTopology.h>
+#include <algorithm>
 #include <complex>
 #include <cstdlib>
 #include <iostream>
@@ -149,6 +151,48 @@ void DecayInfo::buildDecayChains(
         }
         info.intermediate_combs = intermediate_combs;
 
+        // 全同粒子置换拓扑数只依赖链结构与 Constraints.identical，与 JP 无关；
+        // 在 Info 阶段先算出来，供显存预检的 SL 表大小（nSigma × nSL）使用。
+        // 逻辑与 Analysis::calculateAmplitudes 中的 identical_groups 收集保持一致。
+        int nsigma_for_chain = 1;
+        {
+            std::set<std::string> chain_particles;
+            for (const auto& step : chain.decay_steps) {
+                chain_particles.insert(step.mother);
+                for (const auto& d : step.daughters) chain_particles.insert(d);
+            }
+            std::map<std::string, std::vector<std::string>> groups_by_name;
+            std::map<std::string, bool> group_boson;
+            for (const auto& p : particles_) {
+                if (p.identical_group.empty() ||
+                    chain_particles.find(p.name) == chain_particles.end())
+                    continue;
+                groups_by_name[p.identical_group].push_back(p.name);
+                group_boson[p.identical_group] = !p.is_fermion();
+            }
+            std::vector<std::pair<std::vector<std::string>, bool>> identical_groups;
+            for (const auto& [gname, members] : groups_by_name) {
+                if (members.size() >= 2)
+                    identical_groups.push_back({members, group_boson[gname]});
+            }
+            if (!identical_groups.empty()) {
+                std::vector<ctpwa::PermChainNode> nodes;
+                std::map<std::string, int> particle_to_index;
+                int next_index = 0;
+                for (const auto& step : chain.decay_steps) {
+                    if (step.daughters.size() < 2) continue;
+                    nodes.push_back({step.mother, step.daughters[0], step.daughters[1]});
+                    for (const auto& nm : {step.mother, step.daughters[0], step.daughters[1]})
+                        if (particle_to_index.count(nm) == 0)
+                            particle_to_index[nm] = next_index++;
+                }
+                ctpwa::PermTopology topo = ctpwa::buildPermTopology(
+                    ctpwa::PermTopologyNameInputs{ nodes, particle_to_index,
+                                                   identical_groups, chain.name, true });
+                nsigma_for_chain = std::max(1, topo.nSigma());
+            }
+        }
+
         // --- Process each intermediate J^P combination ---
         std::map<std::string, std::vector<int>> chain_step_map;
 
@@ -205,6 +249,7 @@ void DecayInfo::buildDecayChains(
             // 一张 cas/JP 的 SL 表会被下面所有 resonance_combinations 共享。
             // 保存未按共振态重复展开的计数，供 Analysis 的逐卡显存预检使用。
             info.slcombs_per_jp.push_back(static_cast<int>(slcombs.size()));
+            info.nsigma_per_jp.push_back(nsigma_for_chain);
 
             // Print decay chain structure for this J^P combination
             // （默认关闭, 5 体全模型会刷屏; CTPWA_VERBOSE_CHAINS=1 打开调试）

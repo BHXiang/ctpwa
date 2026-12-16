@@ -7,7 +7,7 @@
 
 namespace ctpwa {
 
-PermTopology buildPermTopology(const PermTopologyInputs& in)
+PermTopology buildPermTopology(const PermTopologyNameInputs& in)
 {
     PermTopology out;
     out.maps.clear();
@@ -206,12 +206,14 @@ PermTopology buildPermTopology(const PermTopologyInputs& in)
         // （注意：纯稳定子组的换位项仍会叠加进 out.maps 参与求和——tf-pwa 约定
         //   Σ_σ 对全置换群求和，A(x) 加倍项必须保留，这里只控制输出。）
         if (reps.size() <= 1) continue;
-        std::cout << "Identical group (" << (is_boson ? "boson" : "fermion") << "): [";
-        for (size_t i = 0; i < subs.size(); ++i) {
-            if (i) std::cout << ", ";
-            std::cout << subs[i].name;
+        if (!in.quiet) {
+            std::cout << "Identical group (" << (is_boson ? "boson" : "fermion") << "): [";
+            for (size_t i = 0; i < subs.size(); ++i) {
+                if (i) std::cout << ", ";
+                std::cout << subs[i].name;
+            }
+            std::cout << "] in chain " << in.chainName << std::endl;
         }
-        std::cout << "] in chain " << in.chainName << std::endl;
     }
 
     if (out.signs.size() > 33)
@@ -219,6 +221,17 @@ PermTopology buildPermTopology(const PermTopologyInputs& in)
                   << " permutation topologies — memory usage scales with this!" << std::endl;
 
     return out;
+}
+
+PermTopology buildPermTopology(const PermTopologyInputs& in)
+{
+    std::vector<PermChainNode> nodes;
+    nodes.reserve(in.decayChain.size());
+    for (const auto& node : in.decayChain)
+        nodes.push_back({node.mother, node.daug1, node.daug2});
+    PermTopologyNameInputs name_in{
+        nodes, in.particleToIndex, in.identicalGroups, in.chainName, false};
+    return buildPermTopology(name_in);
 }
 
 }  // namespace ctpwa

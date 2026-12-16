@@ -17,6 +17,8 @@ struct ChainInfo {
     // 每个 JP 组合对应一张由全部共振态组合共享的 SL 表；逐项为 nSLCombs。
     // 显存预检应累计这里的值，不能用包含共振态重复展开的总振幅数。
     std::vector<int> slcombs_per_jp;
+    // 与 slcombs_per_jp 对齐：全同粒子置换拓扑数（含恒等）；无全同粒子为 1。
+    std::vector<int> nsigma_per_jp;
     std::vector<std::string> amplitude_names;  // 该链的振幅名(_LS 格式)
 };
 

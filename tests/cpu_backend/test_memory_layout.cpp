@@ -20,6 +20,19 @@ int main() {
     assert(layout.slTableBytes(0) == (std::size_t)10 * 16 * 14 * 16);
     assert(layout.amplitudeBytes(1) == (std::size_t)20 * 137 * 16 * 8);
     assert(layout.residentBytes(0) == layout.amplitudeBytes(0) + layout.slTableBytes(0));
+    assert(layout.momentaBytes(0) == (std::size_t)10 * 5 * 32);
+    assert(layout.TBytes(0) == (std::size_t)10 * 16 * 16);
+    assert(layout.weightBufferBytes(0, false) == (std::size_t)10 * 16 * 16);
+    assert(layout.weightBufferBytes(0, true) == (std::size_t)2 * 10 * 16 * 16);
+    assert(layout.weightsBytes(0) == (std::size_t)10 * 3 * 8);
+    assert(layout.gradientBytes(3) == (std::size_t)137 * 16 + (std::size_t)3 * 8);
+    assert(layout.phspMatrixBytes() == (std::size_t)137 * 137 * 16);
+    layout.has_double_phsp_matrix = true;
+    assert(layout.phspMatrixDoubleBytes() == (std::size_t)137 * 137 * 16);
+    assert(layout.workspaceBytes(0, true, 3) ==
+           layout.momentaBytes(0) + layout.TBytes(0)
+           + layout.weightBufferBytes(0, true) + layout.weightsBytes(0)
+           + layout.gradientBytes(3));
 
     // 提前释放只改变构造期峰值，不改 A 的字节数。
     layout.sl_peak_count = 7;

@@ -233,51 +233,18 @@ DeviceManager::MemEstimate DeviceManager::estimate(
     int n_polar, int n_slcombs, int n_particles,
     bool has_bkg, int n_theta) const
 {
-    MemEstimate m;
-    m.total_bytes_gpu = 0.0;
-    m.total_bytes_other = 0.0;
-
-    const double ne = (double)n_events_per_gpu;
-    const double cs = (double)complexSize();       // complex 值大小 (8/16)
-    const double amp_cs = (double)amplitudeBytes(); // A 的运行时存储大小
-    const double sl = 16.0;                        // thrust::complex<double> 固定 16B
-    const double db = 8.0;                         // double
-
-    auto add = [&](const char* name, double bytes) {
-        m.breakdown.emplace_back(name, bytes);
-    };
-
-    // ---- 事件相关（per GPU）：A 用本卡全部常驻事件，其他临时缓冲以此作保守上界 ----
-    double amp = ne * n_amplitudes * n_polar * amp_cs;   // d_all_amplitudes（运行时档位）
-    double slamp = ne * n_polar * n_slcombs * sl;        // d_slamps
-    double mom = ne * n_particles * 32.0;                // d_momenta (LorentzVector = 4×double)
-    double T = ne * n_polar * cs;                        // d_T
-    double w_data = ne * n_polar * cs;                   // data w buffer
-    double w_bkg = has_bkg ? ne * n_polar * cs : 0.0;    // bkg w buffer
-    double weights = ne * db * 3.0;                      // data/phsp/bkg 权重
-
-    add("d_all_amplitudes", amp);
-    add("d_slamps", slamp);
-    add("d_momenta", mom);
-    add("d_T", T);
-    add("data w buffer", w_data);
-    if (has_bkg) add("bkg w buffer", w_bkg);
-    add("weights x3", weights);
-
-    m.total_bytes_gpu = amp + slamp + mom + T + w_data + w_bkg + weights;
-
-    // ---- 固定部分（每 GPU 一份的小 buffer + 主 GPU 独有）----
-    double grad_buf = n_amplitudes * cs;                 // d_grad_global / d_grad_buf
-    double grad_res = n_theta * db;                      // d_grad_res
-    add("grad buffers", grad_buf + grad_res);
-    m.total_bytes_gpu += grad_buf + grad_res;
-
-    // ---- 仅主 GPU（跨 GPU 分配）----
-    double phsp_mat = (double)n_amplitudes * n_amplitudes * cs;  // d_phsp_matrix
-    add("d_phsp_matrix (主 GPU)", phsp_mat);
-    m.total_bytes_other = phsp_mat;
-
-    return m;
+    // 旧签名保留给外部/单测；内部构造一份最小布局并委托给新实现，
+    // 避免与 MemoryLayout 里的公式发生漂移。
+    ctpwa::MemoryLayout layout;
+    layout.n_amplitudes = n_amplitudes;
+    layout.n_polar = n_polar;
+    layout.n_particles = n_particles;
+    layout.amplitude_element_bytes = amplitudeBytes();
+    layout.complex_element_bytes = complexSize();
+    layout.resident_events = {n_events_per_gpu};
+    layout.slcombs_per_jp = {n_slcombs};
+    layout.nsigma_per_jp = {1};
+    return estimate(layout, 0, has_bkg, n_theta);
 }
 
 DeviceManager::MemEstimate DeviceManager::estimate(
@@ -287,19 +254,16 @@ DeviceManager::MemEstimate DeviceManager::estimate(
     m.total_bytes_gpu = 0.0;
     m.total_bytes_other = 0.0;
 
-    const double ne = (double)layout.residentEvents((std::size_t)gpu);
-    const double cs = (double)layout.complex_element_bytes;
-    const double db = 8.0;
     auto add = [&](const char* name, double bytes) { m.breakdown.emplace_back(name, bytes); };
 
-    // A/SL 来自统一布局，其他临时 buffer 保持旧预检的保守上界。
     const double amp = (double)layout.amplitudeBytes((std::size_t)gpu);
     const double slamp = (double)layout.slTableBytes((std::size_t)gpu);
-    const double mom = ne * layout.n_particles * 32.0;
-    const double T = ne * layout.n_polar * cs;
-    const double w_data = ne * layout.n_polar * cs;
-    const double w_bkg = has_bkg ? ne * layout.n_polar * cs : 0.0;
-    const double weights = ne * db * 3.0;
+    const double mom = (double)layout.momentaBytes((std::size_t)gpu);
+    const double T = (double)layout.TBytes((std::size_t)gpu);
+    const double w_data = (double)layout.weightBufferBytes((std::size_t)gpu, false);
+    const double w_bkg = has_bkg ? w_data : 0.0;
+    const double weights = (double)layout.weightsBytes((std::size_t)gpu);
+    const double workspace = (double)layout.workspaceBytes((std::size_t)gpu, has_bkg, n_theta);
 
     add("d_all_amplitudes", amp);
     add("d_slamps", slamp);
@@ -308,16 +272,17 @@ DeviceManager::MemEstimate DeviceManager::estimate(
     add("data w buffer", w_data);
     if (has_bkg) add("bkg w buffer", w_bkg);
     add("weights x3", weights);
-    m.total_bytes_gpu = amp + slamp + mom + T + w_data + w_bkg + weights;
+    m.total_bytes_gpu = amp + slamp + workspace;
 
-    const double grad_buf = layout.n_amplitudes * cs;
-    const double grad_res = n_theta * db;
-    add("grad buffers", grad_buf + grad_res);
-    m.total_bytes_gpu += grad_buf + grad_res;
+    const double grad = (double)layout.gradientBytes(n_theta);
+    add("grad buffers", grad);
 
-    const double phsp_mat = (double)layout.n_amplitudes * layout.n_amplitudes * cs;
+    const double phsp_mat = (double)layout.phspMatrixBytes();
     add("d_phsp_matrix (主 GPU)", phsp_mat);
-    m.total_bytes_other = phsp_mat;
+    const double phsp_mat_double = (double)layout.phspMatrixDoubleBytes();
+    if (phsp_mat_double > 0.0)
+        add("d_phsp_matrix_double (主 GPU)", phsp_mat_double);
+    m.total_bytes_other = phsp_mat + phsp_mat_double;
     return m;
 }
 

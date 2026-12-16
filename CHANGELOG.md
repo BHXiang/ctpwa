@@ -9,6 +9,11 @@
   `static` 设备缓存迁入按 analysis 持有的
   `NLLPersistentWorkspace::device_scratch`，随 `analysis::release()` 释放。
   新增 host 端工作区复用测试与 release 后设备分配归零回归。
+- **模块化收尾（第二阶段）**：`ChainInfo` / `MemoryLayout` 现在携带真实的
+  链×JP `nSigma`（由 `PermTopology` 在模型构建期算出），预检的 SL 表
+  峰值计入置换拓扑；`MemoryLayout` 统一给出 momenta/T/权重/梯度/phsp 矩阵
+  （含流式 double 矩阵）的字节计算，`DeviceManager::estimate` 全部走该布局，
+  旧签名委托到同一实现。
 
 ## [v0.3.30] - 2026-12-16
 

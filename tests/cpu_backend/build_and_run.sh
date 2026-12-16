@@ -157,3 +157,17 @@ echo "[run] test_output_window"
 
 echo "[run] test_decay_desc"
 "${OUT}/test_decay_desc"
+
+# ---- 全同粒子置换拓扑（P3/P5）：纯 host 单测，供显存预检的 nSigma ----
+echo "[build] ${CXX} -> ${OUT}/test_perm_topology"
+"${CXX}" -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+    -I"${ROOT}/include" \
+    -I"${ROOT}/include/config" \
+    -I"${ROOT}/include/amplitude" \
+    -I"${ROOT}/include/device" \
+    -x c++ "${ROOT}/src/amplitude/PermTopology.cu" -x none \
+    "${ROOT}/tests/cpu_backend/test_perm_topology.cpp" \
+    -o "${OUT}/test_perm_topology"
+
+echo "[run] test_perm_topology"
+"${OUT}/test_perm_topology"

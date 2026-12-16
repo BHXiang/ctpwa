@@ -19,6 +19,8 @@ struct MemoryLayout {
 
     // 每卡实际常驻事件数；流式 phsp 时调用方只放 data+bkg。
     std::vector<int> resident_events;
+    // 流式 phsp 模式会额外分配一份 double phsp 矩阵（d_phsp_matrix_double）。
+    bool has_double_phsp_matrix = false;
 
     // 独立 chain×JP/cas 的 SL 组合数；同一 JP 下的共振组合不重复展开。
     std::vector<int> slcombs_per_jp;
@@ -68,6 +70,54 @@ struct MemoryLayout {
     std::size_t residentBytes(std::size_t gpu) const
     {
         return amplitudeBytes(gpu) + slTableBytes(gpu);
+    }
+
+    // 其余预检项也由布局统一给出；DeviceManager 只负责收集/显示。
+    std::size_t momentaBytes(std::size_t gpu) const
+    {
+        return (std::size_t)residentEvents(gpu) * n_particles * 4 * sizeof(double);
+    }
+
+    std::size_t TBytes(std::size_t gpu) const
+    {
+        return (std::size_t)residentEvents(gpu) * n_polar * complex_element_bytes;
+    }
+
+    std::size_t weightBufferBytes(std::size_t gpu, bool has_bkg) const
+    {
+        const std::size_t one = (std::size_t)residentEvents(gpu) * n_polar
+                              * complex_element_bytes;
+        return has_bkg ? 2 * one : one;
+    }
+
+    std::size_t weightsBytes(std::size_t gpu) const
+    {
+        return (std::size_t)residentEvents(gpu) * 3 * sizeof(double);
+    }
+
+    std::size_t gradientBytes(int n_theta) const
+    {
+        return (std::size_t)n_amplitudes * complex_element_bytes
+             + (std::size_t)n_theta * sizeof(double);
+    }
+
+    std::size_t phspMatrixBytes() const
+    {
+        return (std::size_t)n_amplitudes * n_amplitudes * complex_element_bytes;
+    }
+
+    std::size_t phspMatrixDoubleBytes() const
+    {
+        return has_double_phsp_matrix
+            ? (std::size_t)n_amplitudes * n_amplitudes * sizeof(double) * 2
+            : 0;
+    }
+
+    // 事件相关临时 buffer 的总上界（不含 A/SL 与跨 GPU 的 phsp 矩阵）。
+    std::size_t workspaceBytes(std::size_t gpu, bool has_bkg, int n_theta) const
+    {
+        return momentaBytes(gpu) + TBytes(gpu) + weightBufferBytes(gpu, has_bkg)
+             + weightsBytes(gpu) + gradientBytes(n_theta);
     }
 };
 
