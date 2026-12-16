@@ -1,0 +1,612 @@
+// src/app/ResultBuilder.cu — 结果构建（逐事件强度、归一化、观测直方图）
+//
+// 本文件由 AnalysisWrite.cu 中原 writeResult 的结果构建/直方图填充段抽出。
+// 只依赖 AnalysisContext 与两个回调（OutputWorkspace、流式振幅重建），
+// 不直接写 ROOT 文件；ROOT 写出仍由 writeResult / RootResultWriter 完成。
+#include <ResultBuilder.h>
+
+#include <Analysis.h>       // convertToLorentzVectors / sanitizeROOTName 等 app helper
+#include <EventCounts.h>
+#include <Figure.cuh>
+#include <MixedPrecision.h>
+#include <ComputeResults.cuh>
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ctpwa {
+
+// ---------------------------------------------------------------------------
+// phsp_weights: 逐事例权重进入写出的逐事件结果
+//
+// NLL 的归一化/梯度/Hessian 从一开始就用 phsp_weights，但 computeResults
+// 只算 |A|^2。于是带权 phsp（效率修正/加权 MC）时：
+//   * 模型直方图 hfit / h_<分波> 的形状是无权的；
+//   * h_phsp_integral 也是无权的，normFactor 虽仍把总面积归一到达 dataIntegral，
+//     但各 bin 的比例是错的；
+//   * saved_weight 树的 totalweight / weight_i 同样缺权。
+// 这里把权重乘进逐事件 total/partial（与 NLL 的 Σ w|A|² 同口径），后续
+// host 拷贝、saved_weight 树和 Plot 直方图都自动带权。
+// ---------------------------------------------------------------------------
+static CTPWA_KERNEL void applyPhspWeightToResultsKernel(
+    double* __restrict__ total, double* __restrict__ partials,
+    const double* __restrict__ weights, int n_events, int npartials)
+{
+    const int ev = CTPWA_TID();
+    if (ev >= n_events) return;
+    const double w = weights[ev];
+    if (total != nullptr) total[ev] *= w;
+    if (partials != nullptr) {
+        for (int p = 0; p < npartials; ++p)
+            partials[(size_t)p * (size_t)n_events + (size_t)ev] *= w;
+    }
+}
+
+static void applyPhspWeightToResults(double* d_total, double* d_partial,
+                                     const double* d_weights,
+                                     int n_events, int npartials)
+{
+    if (n_events <= 0 || d_weights == nullptr) return;
+    const int grid = (n_events + 255) / 256;
+    CTPWA_LAUNCH(applyPhspWeightToResultsKernel, grid, 256, 0,
+                 d_total, d_partial, d_weights, n_events, npartials);
+}
+
+FitResult buildFitResult(const AnalysisContext& ctx,
+                         const ResultBuilderOps& ops,
+                         const torch::Tensor& extended_vector,
+                         const std::vector<int>& wave_mask_host,
+                         bool has_waves)
+{
+    ctpwa::ensure_device(ctx.primary_dev);
+
+        // 将extended_vector分配到多个GPU
+        std::vector<torch::Tensor> extended_vec_per_gpu;
+        for (int i = 0; i < ctx.amplitudes->d_all_amplitudes.size(); ++i) {
+            extended_vec_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
+        }
+
+        const int target_dev = ctx.primary_dev;
+
+        int npartials = ctx.amplitudes->nSLvectors.size();
+        // 每个GPU在自己的设备上分配输出缓冲区
+        std::vector<double*> d_final_result_vec;
+        std::vector<double*> d_partial_result_vec;
+        for (int i = 0; i < ctx.amplitudes->d_all_amplitudes.size(); ++i) {
+            ctpwa::ensure_device(i);
+            double* d_final_result;
+            cudaMalloc(&d_final_result, ctx.event_layout->events[i][0] * sizeof(double));
+            d_final_result_vec.push_back(d_final_result);
+            double* d_partial_result;
+            cudaMalloc(&d_partial_result, ctx.event_layout->events[i][0] * npartials * sizeof(double));
+            // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
+            // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
+            cudaMemset(d_partial_result, 0,
+                ctx.event_layout->events[i][0] * npartials * sizeof(double));
+            d_partial_result_vec.push_back(d_partial_result);
+        }
+        ctpwa::ensure_device(target_dev);
+
+        // 分配nSLvectors_的设备内存
+        // int* d_nSLvectors;
+        // cudaMalloc(&d_nSLvectors, amplitudes_.nSLvectors.size() * sizeof(int));
+        // cudaMemcpy(d_nSLvectors, amplitudes_.nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
+
+        // 分配干涉矩阵和事件干涉项的设备内存
+        // 干涉矩阵不再由 computeResults 累加（改由 computeFileBatchIntegrals 出
+        // interference_rec/gen），这里传 nullptr 省掉每事例 n² 次原子操作。
+
+        // 阶段 4.3：跨卡计数走 ctpwa::countEvents（纯 host，不再在 app 层写 per-GPU 循环）
+        const ctpwa::EventCounts counts = ctpwa::countEvents(ctx.event_layout->events);
+        const int N_phsp = counts.phsp;
+        const int N_data = counts.data;
+        const int N_bkg = counts.bkg;
+
+        double h_phsp_integral = 0.0;
+        // 阶段 4.4：逐事件结果收进 FitResult（std::vector 自动释放，
+        // 不再需要 h_guard 手工 delete[]；大样本下 N_phsp×npartials×8B 可达 GB 级）
+        ctpwa::FitResult fit_result;
+        fit_result.resize(N_phsp, npartials);
+        fit_result.legends = (*ctx.legends);
+        int ev_cumulative = 0;  // 多GPU累加偏移
+        for (size_t gpu = 0; gpu < ctx.amplitudes->d_all_amplitudes.size(); ++gpu) {
+            ctpwa::ensure_device(gpu);
+            int* d_nSLvectors;
+            cudaMalloc(&d_nSLvectors, ctx.amplitudes->nSLvectors.size() * sizeof(int));
+            cudaMemcpy(d_nSLvectors, ctx.amplitudes->nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
+            // 单个GPU integral
+            double* d_total_integral_gpu;
+            cudaMalloc(&d_total_integral_gpu, sizeof(double));
+            cudaMemset(d_total_integral_gpu, 0, sizeof(double));
+            // 单个GPU event interference（本函数不用, 传 nullptr; writeInterfResult 使用）
+            // 子集选择（waves 非空时）: mask + 子集积分缓冲
+            int* d_wave_mask_gpu = nullptr;
+            double* d_selected_integral_gpu = nullptr;
+            if (has_waves) {
+                cudaMalloc(&d_wave_mask_gpu, npartials * sizeof(int));
+                cudaMemcpy(d_wave_mask_gpu, wave_mask_host.data(),
+                    npartials * sizeof(int), cudaMemcpyHostToDevice);
+                cudaMalloc(&d_selected_integral_gpu, sizeof(double));
+                cudaMemset(d_selected_integral_gpu, 0, sizeof(double));
+            }
+
+            /////////////////////////
+            /////////////////////////
+            // 分块临时缓冲（两分支共用；按"够用就复用"分配）
+            // 每卡一份、按 analysis 持有：跨调用复用（批大小不变时零分配）
+            ctpwa::OutputWorkspace& outWs = ops.output_workspace((int)gpu);
+
+            if (!ctx.amplitudes->phsp_freed) {
+                // phsp 驻留模式: 逐批上转 + computeResults 累加。原实现整表
+                // upcast(double 副本) + computeResults 内部整段临时, 大 phsp 下
+                // 峰值 = 2×PA×nEv×16B(可达 7GB+), A100-40GB 实测 OOM →
+                // 改按批（峰值 ~批内 2×PA×16B, 默认 100k 事件 ≈ 0.3GB）。
+                int ne = ctx.event_layout->events[gpu][0];
+                if (ne > 0) {
+                    // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
+                    //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
+                    long long per_ev_bytes = (long long)ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes * 8;
+                    int batch_cap = ctpwa::writeResultWindowEvents(
+                        (int)gpu, per_ev_bytes, npartials);
+                    const ctComplex* d_amp_base = ctx.amplitudes->d_all_amplitudes[gpu];
+                    for (int c0 = 0; c0 < ne; c0 += batch_cap) {
+                        int nch = std::min(batch_cap, ne - c0);
+                        const ctComplex* d_amp_seg = d_amp_base;
+                        if (ctx.amplitudes->float_amps && !ctIsFloatComplex) {
+                            // 注意: A 表为 float2(8B) 存储而 d_amp_base 是
+                            // ctComplex*(16B 语义) —— 段偏移必须按 float2 算术,
+                            // 否则 c0>0 的批指针翻倍错位（分批后 hfit 全 nan）
+                            const float2* f2 =
+                                reinterpret_cast<const float2*>(d_amp_base)
+                                + (size_t)c0 * ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes;
+                            const std::size_t nElem =
+                                (size_t)nch * ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes;
+                            d_amp_seg = upcastAmpSegToDouble(
+                                reinterpret_cast<const ctComplex*>(f2), nElem,
+                                outWs.ampUpcast(nElem));
+                        } else {
+                            d_amp_seg =
+                                d_amp_base + (size_t)c0 * ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes;
+                        }
+                        // 批缓冲由 OutputWorkspace 复用：批大小在一轮内恒定，
+                        // 因此只会在第一批真正分配（原来是每批 malloc 三块）。
+                        double* d_ct = outWs.chunkTotal((size_t)nch);
+                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
+                        cudaMemset(d_cp, 0,
+                                   (size_t)nch * npartials * sizeof(double));
+                        computeResults(d_amp_seg,
+                            reinterpret_cast<const ctComplex*>(
+                                extended_vec_per_gpu[gpu].data_ptr()),
+                            d_ct, d_total_integral_gpu, d_cp,
+                            nullptr, nullptr,
+                            d_wave_mask_gpu, d_selected_integral_gpu,
+                            d_ct,
+                            nullptr, 0,
+                            d_nSLvectors, npartials, nch, ctx.amplitudes->n_amplitudes,
+                            ctx.amplitudes->n_polar);
+                        // 批结果拷回全尺寸缓冲偏移（total 段 = 赋值, partial
+                        // 段 [p][ev] 主序）
+                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
+                                   (size_t)nch * sizeof(double),
+                                   cudaMemcpyDeviceToDevice);
+                        for (int p = 0; p < npartials; ++p)
+                            cudaMemcpy(d_partial_result_vec[gpu]
+                                           + (size_t)p * ne + c0,
+                                       d_cp + (size_t)p * nch,
+                                       (size_t)nch * sizeof(double),
+                                       cudaMemcpyDeviceToDevice);
+                    }
+                }
+            } else {
+                // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
+                int ne = ctx.event_layout->events[gpu][0];
+                if (ne > 0) {
+                    const int PHSP_BATCH = 100000;
+                    long long per_ev_bytes = (long long)ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes * 8;
+                    int batch_cap = PHSP_BATCH;
+                    if (per_ev_bytes > 0) {
+                        long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
+                        if (cap < 2000) cap = 2000;
+                        if (cap < batch_cap) batch_cap = (int)cap;
+                    }
+                    auto saved_ev = ctx.event_layout->events_offsets, saved_amp = ctx.event_layout->amp_offsets;
+                    for (int c0 = 0; c0 < ne; c0 += batch_cap) {
+                        int nch = std::min(batch_cap, ne - c0);
+                        std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(ctx.event_layout->n_gpus);
+                        for (int g = 0; g < ctx.event_layout->n_gpus; ++g) {
+                            if (g == (int)gpu) {
+                                for (const auto& [k, v] : (*ctx.Vp4_all)[gpu])
+                                    Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
+                                ctx.event_layout->events_offsets[g] = {0, nch};
+                                ctx.event_layout->amp_offsets[g] = {0, nch * ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes};
+                            } else {
+                                for (const auto& [k, v] : (*ctx.Vp4_all)[g])
+                                    Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
+                                ctx.event_layout->events_offsets[g] = {0, 1};
+                                ctx.event_layout->amp_offsets[g] = {0, ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes};
+                            }
+                        }
+                        ctpwa::MultiGpuStorage<ctComplex> d_chunk = ops.calculate_amplitudes(Vp4_chunk);
+                        ctpwa::ensure_device(gpu);
+                        double* d_ct = outWs.chunkTotal((size_t)nch);
+                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
+                        cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
+                        {
+                        const ctComplex* d_chunk_res = d_chunk[gpu];
+                        if (ctx.amplitudes->float_amps && !ctIsFloatComplex) {
+                            size_t nElem = (size_t)nch * ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes;
+                            d_chunk_res = upcastAmpSegToDouble(
+                                d_chunk_res, nElem, outWs.ampUpcast(nElem));
+                        }
+                        computeResults(d_chunk_res,
+                            reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[gpu].data_ptr()),
+                            d_ct, d_total_integral_gpu, d_cp,
+                            nullptr, nullptr,
+                            d_wave_mask_gpu, d_selected_integral_gpu,
+                            d_ct,
+                            nullptr, 0,
+                            d_nSLvectors, npartials, nch, ctx.amplitudes->n_amplitudes, ctx.amplitudes->n_polar);
+                        }
+                        // 拷贝进全尺寸结果缓冲（chunk 结果 → 偏移 c0）
+                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
+                                   nch * sizeof(double), cudaMemcpyDeviceToDevice);
+                        for (int p = 0; p < npartials; ++p)
+                            cudaMemcpy(d_partial_result_vec[gpu] + (size_t)p * ne + c0,
+                                       d_cp + (size_t)p * nch, nch * sizeof(double),
+                                       cudaMemcpyDeviceToDevice);
+                        d_chunk.clear();
+                        ctpwa::ensure_device(gpu);
+                    }
+                    ctx.event_layout->events_offsets = saved_ev;
+                    ctx.event_layout->amp_offsets = saved_amp;
+                }
+            }
+
+            // phsp_weights: 逐事件 total/partial 乘权（与 NLL 的 w·|A|² 同口径）。
+            // 必须在 host 拷贝与直方图填充之前，这样 saved_weight 树和 Plot 都带权。
+            if (gpu < (*ctx.phsp_weights).size() && (*ctx.phsp_weights)[gpu] != nullptr) {
+                const int ne_w = ctx.event_layout->events[gpu][0];
+                if (ne_w > 0)
+                    applyPhspWeightToResults(d_final_result_vec[gpu],
+                        d_partial_result_vec[gpu], (*ctx.phsp_weights)[gpu],
+                        ne_w, npartials);
+            }
+
+            // 将单个GPU的结果累加到全局结果
+            double* h_total_results_gpu = new double[ctx.event_layout->events[gpu][0]];
+            cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], ctx.event_layout->events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
+            for (int e = 0; e < ctx.event_layout->events[gpu][0]; ++e)
+                h_phsp_integral += h_total_results_gpu[e];
+            fit_result.phsp_integral = h_phsp_integral;
+            std::copy(h_total_results_gpu, h_total_results_gpu + ctx.event_layout->events[gpu][0],
+                      fit_result.total.begin() + ev_cumulative);
+            // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
+            for (int p = 0; p < npartials; ++p)
+                cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
+                    d_partial_result_vec[gpu] + (size_t)p * ctx.event_layout->events[gpu][0],
+                    ctx.event_layout->events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            ev_cumulative += ctx.event_layout->events[gpu][0];
+            cudaFree(d_total_integral_gpu);
+            cudaFree(d_nSLvectors);
+            if (d_wave_mask_gpu) cudaFree(d_wave_mask_gpu);
+            if (d_selected_integral_gpu) cudaFree(d_selected_integral_gpu);
+            delete[] h_total_results_gpu;
+
+        }
+
+        // bkg weights积分
+        double h_bkg_integral = 0.0;
+        // if (bkg_weights_ != nullptr && bkg_length > 0)
+        if (!(*ctx.bkg_weights).empty() && N_bkg > 0)
+        {
+            h_bkg_integral = *ctx.bkg_integral;
+            // // thrust::device_ptr<double> d_ptr(bkg_weights_);
+            // // std::cout << "Calculating background integral with " << event_layout_.events[2] << " events..." << std::endl;
+            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + event_layout_.events[2]);
+            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + bkg_length /
+            // // amplitudes_.n_polar, 0.0, thrust::plus<double>());
+            // for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
+            //     ctpwa::ensure_device(gpu);
+            //     if (event_layout_.events[gpu][2] > 0) {
+            //         // double* d_bkg_weights_gpu;
+            //         // cudaMalloc(&d_bkg_weights_gpu, event_layout_.events[gpu][2] * sizeof(double));
+            //         // cudaMemcpy(d_bkg_weights_gpu, bkg_weights_[gpu], event_layout_.events[gpu][2] * sizeof(double), cudaMemcpyDeviceToDevice);
+            //         thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
+            //         h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + event_layout_.events[gpu][2]);
+            //         // cudaFree(d_bkg_weights_gpu);
+            //     }
+            // }
+        }
+
+        // int dataIntegral = data_length / amplitudes_.n_polar;
+        // if (bkg_fix_ != nullptr && bkg_length > 0)
+        // data 加权时用总权重（无权重时 = 事件数），与 NLL 的 N_eff 一致
+        double dataIntegral = *ctx.data_total_weight;
+        if (N_bkg > 0)
+        {
+            if (h_bkg_integral > 0)
+            {
+                dataIntegral -= h_bkg_integral;
+            }
+            else
+            {
+                dataIntegral -= N_bkg;
+            }
+        }
+        // 空 phsp（N_phsp=0）时 h_phsp_integral=0；inf 会把所有 plot 直方图
+        // scale 成 inf。没有 phsp 就没有可画的拟合分布，保持 1.0 即可。
+        double normFactor = (h_phsp_integral > 0.0)
+            ? static_cast<double>(dataIntegral) / h_phsp_integral : 1.0;
+
+        // 阶段 4.4：归一化量也进 FitResult（writer 只吃它，不再读局部变量）
+        fit_result.phsp_integral = h_phsp_integral;
+        fit_result.data_integral = static_cast<double>(dataIntegral);
+        fit_result.norm_factor = normFactor;
+
+        auto plotconfig = ctx.config->getPlotConfigs();
+
+        // 四动量index
+        std::map<std::string, int> particleToIndex;
+        for (int i = 0; i < (*ctx.particles).size(); ++i)
+        {
+            particleToIndex[(*ctx.particles)[i].name] = i;
+        }
+
+        std::vector<LorentzVector*> device_momenta_list = convertToLorentzVectors((*ctx.Vp4_all), particleToIndex);
+        int n_particles = particleToIndex.size();
+
+        // 计算并保存data直方图
+        // data_weights_ 为空/该 GPU 无权重时返回 nullptr，填充 kernel 按权重 1 处理。
+        auto data_weights_for_gpu = [&ctx](size_t gpu) -> double* {
+            return gpu < (*ctx.data_weights).size() ? (*ctx.data_weights)[gpu] : nullptr;
+        };
+        // =====================================================================
+        // 统一观测直方图 (Plot 序列 form, type=="obs"): 1d/2d 自动区分
+        //   数据 hdata: data_weights_（无权重时按 1）;  模型 hfit: phsp 权重
+        //   d_final_result_vec (全模型或 waves 子集) × normFactor
+        // =====================================================================
+        {
+            std::vector<PlotConfig> obshists;
+            for (const auto& pc : plotconfig)
+                if (pc.type == "obs") obshists.push_back(pc);
+
+            // 阶段 4.4b：1D 观测直方图改成"计算侧填 bin 数组，writer 建 TH1F"。
+            // 2D 暂留原路径（下一轮再改）。
+            fit_result.plots.clear();
+            fit_result.plots.resize(obshists.size());
+            for (size_t j = 0; j < obshists.size(); ++j) {
+                auto& fp = fit_result.plots[j];
+                fp.name = obshists[j].name;
+                fp.is2d = (obshists[j].obs.size() == 2);
+                fp.nbins = obshists[j].bins[0];
+                fp.lo = obshists[j].ranges[0][0];
+                fp.hi = obshists[j].ranges[0][1];
+                if (fp.is2d) {
+                    fp.nbins_y = obshists[j].bins[1];
+                    fp.lo_y = obshists[j].ranges[1][0];
+                    fp.hi_y = obshists[j].ranges[1][1];
+                }
+                const size_t ncell = fp.nCells();
+                fp.data.assign(ncell, 0.0);
+                fp.bkg.assign(ncell, 0.0);
+                fp.fit.assign(ncell, 0.0);
+            }
+            // 从临时 TH1F/TH2F 把 bin 内容累加进向量（计算仍走原设备路径）
+            auto acc1d = [](std::vector<double>& dst, TH1F* src) {
+                if (!src) return;
+                for (int b = 0; b < (int)dst.size(); ++b)
+                    dst[(size_t)b] += src->GetBinContent(b + 1);
+            };
+            auto acc2d = [](std::vector<double>& dst, TH2F* src, int nb_y) {
+                if (!src) return;
+                const int nb_x = nb_y > 0 ? (int)(dst.size() / (size_t)nb_y) : 0;
+                for (int bx = 0; bx < nb_x; ++bx)
+                    for (int by = 0; by < nb_y; ++by)
+                        dst[(size_t)bx * (size_t)nb_y + (size_t)by] += src->GetBinContent(bx + 1, by + 1);
+            };
+            if (!obshists.empty()) {
+                // 防御: 过滤 bins/ranges 维度不足的项(正常解析不会发生; 兜底手写/旧 .so)
+                std::vector<PlotConfig> valid;
+                for (const auto& cfg : obshists) {
+                    bool ok = (int)cfg.bins.size() >= (int)cfg.obs.size()
+                           && (int)cfg.ranges.size() >= (int)cfg.obs.size();
+                    for (int d = 0; ok && d < (int)cfg.obs.size(); ++d)
+                        if (cfg.ranges[d].size() < 2) ok = false;
+                    if (ok) valid.push_back(cfg);
+                    else std::cerr << "Warning: 跳过格式不完整的 obs 项 '"
+                                   << cfg.name << "' (bins/ranges 维度不足)" << std::endl;
+                }
+                obshists.swap(valid);
+                // 顶层母粒子 index（Angle/CosAngle 的轴; 取第一个链的第一步母粒子）
+                int motherIdx = -1;
+                {
+                    const auto& chains = ctx.config->getDecayChains();
+                    if (!chains.empty() && !chains[0].decay_steps.empty()) {
+                        auto it = particleToIndex.find(chains[0].decay_steps[0].mother);
+                        if (it != particleToIndex.end()) motherIdx = it->second;
+                    }
+                }
+
+                // ---- 数据直方图（1D/2D 都直接累加进 FitPlot 的 bin 数组）----
+                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
+                    if (ctx.event_layout->events[gpu][1] == 0) continue;
+                    ctpwa::ensure_device(gpu);
+                    std::vector<TH1F*> t1(obshists.size(), nullptr);
+                    std::vector<TH2F*> t2(obshists.size(), nullptr);
+                    for (size_t j = 0; j < obshists.size(); ++j) {
+                        const auto& cfg = obshists[j];
+                        if (cfg.obs.size() == 1)
+                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                        else
+                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
+                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
+                    }
+                    CalculateObsHist(
+                        device_momenta_list[gpu] + ctx.event_layout->events_offsets[gpu][1] * n_particles,
+                        particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
+                        ctx.event_layout->events[gpu][1], n_particles, motherIdx);
+                    for (size_t j = 0; j < obshists.size(); ++j) {
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].data, t1[j]);
+                    }
+                    for (auto* h : t1) if (h) delete h;
+                    for (auto* h : t2) if (h) delete h;
+                }
+
+                // ---- 本底直方图 hbkg (与旧格式一致: bkg 事件 × bkg_weights_, 不 Scale) ----
+                if (N_bkg > 0) {
+                    std::vector<TH1F*> obs1d_bkg(obshists.size(), nullptr);
+                    std::vector<TH2F*> obs2d_bkg(obshists.size(), nullptr);
+                    for (size_t j = 0; j < obshists.size(); ++j) {
+                        const auto& cfg = obshists[j];
+                        if (cfg.obs.size() == 1)
+                            obs1d_bkg[j] = new TH1F((cfg.name + "_bkg").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                        else
+                            obs2d_bkg[j] = new TH2F((cfg.name + "_bkg").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
+                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
+                    }
+                    for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
+                        if (ctx.event_layout->events[gpu][2] == 0) continue;
+                        ctpwa::ensure_device(gpu);
+                        std::vector<TH1F*> t1(obshists.size(), nullptr);
+                        std::vector<TH2F*> t2(obshists.size(), nullptr);
+                        for (size_t j = 0; j < obshists.size(); ++j) {
+                            const auto& cfg = obshists[j];
+                            if (cfg.obs.size() == 1)
+                                t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
+                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                            else
+                                t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
+                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
+                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
+                        }
+                        CalculateObsHist(
+                            device_momenta_list[gpu] + ctx.event_layout->events_offsets[gpu][2] * n_particles,
+                            particleToIndex, obshists, (*ctx.bkg_weights)[gpu], t1, t2,
+                            ctx.event_layout->events[gpu][2], n_particles, motherIdx);
+                        for (size_t j = 0; j < obshists.size(); ++j) {
+                            if (fit_result.plots[j].nbins > 0)
+                                acc1d(fit_result.plots[j].bkg, t1[j]);
+                            if (fit_result.plots[j].is2d && t2[j])
+                                acc2d(fit_result.plots[j].bkg, t2[j], fit_result.plots[j].nbins_y);
+                            else if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
+                        }
+                        for (auto* h : t1) if (h) delete h;
+                        for (auto* h : t2) if (h) delete h;
+                    }
+                }
+
+                // ---- 模型直方图（同样直接累加进 FitPlot）----
+                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
+                    if (ctx.event_layout->events[gpu][0] == 0) continue;
+                    ctpwa::ensure_device(gpu);
+                    std::vector<TH1F*> t1(obshists.size(), nullptr);
+                    std::vector<TH2F*> t2(obshists.size(), nullptr);
+                    for (size_t j = 0; j < obshists.size(); ++j) {
+                        const auto& cfg = obshists[j];
+                        if (cfg.obs.size() == 1)
+                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                        else
+                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
+                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
+                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
+                    }
+                    CalculateObsHist(device_momenta_list[gpu], particleToIndex,
+                        obshists, d_final_result_vec[gpu], t1, t2,
+                        ctx.event_layout->events[gpu][0], n_particles, motherIdx);
+                    for (size_t j = 0; j < obshists.size(); ++j) {
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].fit, t1[j]);
+                    }
+                    for (auto* h : t1) if (h) delete h;
+                    for (auto* h : t2) if (h) delete h;
+                }
+                for (size_t j = 0; j < obshists.size(); ++j) {
+                    // 先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
+                    for (double& v : fit_result.plots[j].fit) v *= normFactor;
+                }
+
+                // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> ----
+                // 阶段 4.4b：同样只填 bin 数组，writer 统一写（writePlotFit 里已有该路径）
+                for (size_t j = 0; j < obshists.size(); ++j) {
+                    auto& fp = fit_result.plots[j];
+                    if (fp.nbins <= 0) continue;
+                    const auto& cfg = obshists[j];
+                    const bool is2 = cfg.obs.size() == 2;
+                    const size_t ncell = fp.nCells();
+                    fp.partial_names.assign((size_t)npartials, std::string());
+                    fp.partials.assign((size_t)npartials, std::vector<double>(ncell, 0.0));
+                    for (int p = 0; p < npartials; ++p)
+                        fp.partial_names[(size_t)p] = sanitizeROOTName((*ctx.resonance_names)[p]);
+
+                    for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
+                        if (ctx.event_layout->events[gpu][0] == 0) continue;
+                        ctpwa::ensure_device(gpu);
+                        for (int p = 0; p < npartials; ++p) {
+                            std::vector<PlotConfig> one = {cfg};
+                            std::vector<TH1F*> t1(is2 ? 0 : 1, nullptr);
+                            std::vector<TH2F*> t2(is2 ? 1 : 0, nullptr);
+                            std::string tn = cfg.name + "_t" + std::to_string(p);
+                            if (is2)
+                                t2[0] = new TH2F(tn.c_str(), "",
+                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
+                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
+                            else
+                                t1[0] = new TH1F(tn.c_str(), "",
+                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                            double* partial_weight_ptr =
+                                d_partial_result_vec[gpu] + (size_t)p * ctx.event_layout->events[gpu][0];
+                            CalculateObsHist(device_momenta_list[gpu], particleToIndex,
+                                one, partial_weight_ptr, t1, t2,
+                                ctx.event_layout->events[gpu][0], n_particles, motherIdx);
+                            if (is2) acc2d(fp.partials[(size_t)p], t2[0], fp.nbins_y);
+                            else acc1d(fp.partials[(size_t)p], t1[0]);
+                            if (!t1.empty() && t1[0]) delete t1[0];
+                            if (!t2.empty() && t2[0]) delete t2[0];
+                        }
+                    }
+                    // 与原实现一致：分波形状按 normFactor 缩放后再写
+                    for (auto& pv : fp.partials)
+                        for (double& v : pv) v *= normFactor;
+                }
+            }
+        }
+
+        // 直方图都写完之后，先释放逐事例设备缓冲，再跑矩阵/误差的全样本扫描。
+        // 大统计量下这些缓冲非常占显存（每卡）：
+        //   d_partial_result_vec = N_phsp × npartials × 8 B   （15M×20 → 2.4 GB）
+        //   d_final_result_vec   = N_phsp × 8 B
+        //   device_momenta_list  = N_phsp × n_final × sizeof(LorentzVector)
+        // 不先放掉，后面每张矩阵/每个误差方向都要再分配批 workspace → 多卡 OOM。
+        for (size_t i = 0; i < d_final_result_vec.size(); ++i)
+            if (d_final_result_vec[i]) {
+                ctpwa::ensure_device((int)i);
+                cudaFree(d_final_result_vec[i]);
+                d_final_result_vec[i] = nullptr;
+            }
+        for (size_t i = 0; i < d_partial_result_vec.size(); ++i)
+            if (d_partial_result_vec[i]) {
+                ctpwa::ensure_device((int)i);
+                cudaFree(d_partial_result_vec[i]);
+                d_partial_result_vec[i] = nullptr;
+            }
+        for (size_t i = 0; i < device_momenta_list.size(); ++i)
+            if (device_momenta_list[i]) {
+                ctpwa::ensure_device((int)i);
+                cudaFree(device_momenta_list[i]);
+                device_momenta_list[i] = nullptr;
+            }
+        ctpwa::ensure_device(target_dev);
+    return fit_result;
+}
+
+}  // namespace ctpwa

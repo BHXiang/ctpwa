@@ -27,6 +27,11 @@
 - **模块化收尾（第五阶段）**：`phspGramPartKernel` 模板化输入振幅类型；
   double `.so` + hybrid float2 A 的 `nA==1` 路径恢复 fused kernel（直接读
   float2，不再先上转再 CGEMM），原生 float/double 路径不变。
+- **模块化收尾（第六阶段）**：抽出 `AnalysisContext`（共享状态视图）、
+  `ResultBuilder`（writeResult 的逐事件结果/归一化/观测直方图构建）与
+  `MatrixIntegrator`（干涉矩阵积分）；`writeResult` 现在只负责参数展开、
+  `RootResultWriter` 写出与误差/积分汇总，`AnalysisWrite.cu` 从 1154 行
+  降到约 580 行。
 
 ## [v0.3.30] - 2026-12-16
 

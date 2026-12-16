@@ -48,6 +48,7 @@
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
 #include <RejectionSampler.h>  // 阶段6：舍选抽样（从 generateMC 抽出）
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
+#include <AnalysisContext.h>    // 阶段4：新模块共享状态视图
 
 // ---------------------------------------------------------------------------
 // 后端无关的设备 helper：CPU 后端下所有张量都在 CPU 上，CUDA 后端保持原语义。
@@ -456,6 +457,30 @@ public:
     ~analysis() { release(); }
 
     bool isValid() const { return fit_state_.initialized; }
+
+    // 供 ResultBuilder / MatrixIntegrator 等新模块使用的统一状态视图。
+    ctpwa::AnalysisContext context()
+    {
+        ctpwa::AnalysisContext c;
+        c.config = &config_parser_;
+        c.params = &params_;
+        c.device_mgr = &device_mgr_;
+        c.amp_calc = &amp_calc_;
+        c.amplitudes = &amplitudes_;
+        c.event_layout = &event_layout_;
+        c.fit_state = &fit_state_;
+        c.primary_dev = primary_dev_;
+        c.legends = &legends_;
+        c.resonance_names = &resonance_names_;
+        c.data_weights = &data_weights_;
+        c.phsp_weights = &phsp_weights_;
+        c.bkg_weights = &bkg_weights_;
+        c.data_total_weight = &data_total_weight_;
+        c.bkg_integral = &bkg_integral_;
+        c.particles = &particles_;
+        c.Vp4_all = &Vp4_all_;
+        return c;
+    }
 
     torch::Tensor getNLL(torch::Tensor params);
 
