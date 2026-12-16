@@ -8,6 +8,7 @@
 #include <Resonance.cuh>
 #include <SymbolicDiff.cuh>  // Q0MassDep（getDaughterMassDep 签名）
 #include <DevBuffer.h>       // AmpCasDecay 四动量缓冲的唯一所有者
+#include <MultiGpuStorage.h>
 #include <DecayChainDesc.h>  // 衰变链描述（P3：从本类抽出）
 
 #include <array>
@@ -447,8 +448,8 @@ private:
     // Track which (block_idx, res_idx) first registered each resonance name
     std::map<std::string, std::pair<int,int>> resonance_owners_;
     // ---- 持久化跨调用缓冲（懒分配；避免每次调用 cudaMalloc/cudaFree + 隐含同步）----
-    std::vector<double*> d_params_per_gpu_;           // 每 GPU：d_params 广播副本（n_free 固定）
-    std::vector<double*> d_grad_per_gpu_;             // computeResonanceGradient 的每 GPU 临时梯度
+    ctpwa::MultiGpuStorage<double> d_params_per_gpu_; // 每 GPU：d_params 广播副本（n_free 固定）
+    ctpwa::MultiGpuStorage<double> d_grad_per_gpu_;   // computeResonanceGradient 的每 GPU 临时梯度
     // amp/event offsets 内容缓存（fit 循环中内容不变，内容变化时自动重传）
     std::vector<std::vector<int>> cached_ev_off_;     // 每 GPU 上次上传的 event_offsets 副本
     std::vector<std::vector<int>> cached_amp_off_;    // 每 GPU 上次上传的 amp_offsets 副本

@@ -347,6 +347,11 @@ void daxpy(idx_t n, double alpha, const double* x, double* y)
     cublasDaxpy(handle(), (int)n, &alpha, x, 1, y, 1);
 }
 
+void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
+{
+    CUBLAS_CAXPY(handle(), (int)n, &alpha, x, 1, y, 1);
+}
+
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)
 {
     ctComplex out = ctMake(0.0, 0.0);
@@ -529,6 +534,23 @@ void daxpy(idx_t n, double alpha, const double* x, double* y)
 #endif
     for (idx_t i = 0; i < n; ++i)
         y[i] += alpha * x[i];
+}
+
+void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
+{
+    if (alpha.x == 1.0 && alpha.y == 0.0) {
+#ifdef _OPENMP
+#      pragma omp parallel for schedule(static)
+#endif
+        for (idx_t i = 0; i < n; ++i)
+            y[i] = cadd(y[i], x[i]);
+        return;
+    }
+#ifdef _OPENMP
+#  pragma omp parallel for schedule(static)
+#endif
+    for (idx_t i = 0; i < n; ++i)
+        y[i] = cadd(y[i], cmul(alpha, x[i]));
 }
 
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)

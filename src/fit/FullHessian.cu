@@ -5,6 +5,7 @@
 #include "CouplingHessian.h"
 #include "DeviceGuard.h"
 #include <DevBuffer.h>   // 每卡 Hessian 累加缓冲的所有权
+#include <MultiGpuStorage.h>
 #include <FitWorkspace.h>  // NLLDeviceScratch：低层 NLL kernel 的按 GPU 缓冲
 #include <HessianWorkspace.h>
 #include "HessianContrib.h"
@@ -96,7 +97,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                                 ": ", cudaGetErrorString(e));
                 }
             }
-            ctpwa::ensure_device(dev.index());
+            ctpwa::ensure_device(ctx.primary_dev);
         };
         hess_check("entry");
 
@@ -111,7 +112,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             ctx.amp_calc->reComputeAmps((*ctx.d_all_amplitudes),
                 reinterpret_cast<const double*>(theta.data_ptr()),
                 ctx.n_amplitudes, (*ctx.events_offsets), (*ctx.amp_offsets), ctx.n_polar,
-                dev.index());
+                ctx.primary_dev);
             if (hprof) {
                 cudaDeviceSynchronize();   // reComputeAmps 是异步的，不同步会少记时间
                 auto hRe1 = std::chrono::high_resolution_clock::now();
@@ -556,6 +557,13 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     reinterpret_cast<ctComplex*>(v_ext_tensor.data_ptr()));
                 const ctComplex* d_v_ext = reinterpret_cast<const ctComplex*>(v_ext_tensor.data_ptr());
 
+                // d_v_ext 在主 GPU，需每 GPU 副本——跨设备传入 computeFactorNLL
+                // 的 cublas gemv 会非法访问（实测 2×A100 getHessian 必现）。
+                ctpwa::MultiGpuStorage<ctComplex> d_v_per_gpu;
+                d_v_per_gpu.resize(static_cast<std::size_t>(n_gpu));
+                d_v_per_gpu.broadcast_from_pointer(primary_dev, d_v_ext,
+                                                   static_cast<std::size_t>(na));
+
                 // ⚠ 这里必须用**外层**已声明的 d_g_v（它在块外被后续代码使用）：
                 // 写成 `double* d_g_v = ...` 会遮蔽外层变量，块外仍是 nullptr。
                 d_g_v = ws.gradVec((size_t)2 * na);
@@ -570,11 +578,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     // ensure_device 配对（原来这里 malloc 在副卡、free 前要切回去）
                     ctpwa::DevBuffer<ctComplex> d_g_gpu_buf(gpu, (size_t)na);
                     ctComplex* d_g_gpu = d_g_gpu_buf.data();
-                    // d_v_ext 在主 GPU，需每 GPU 副本——跨设备传入 computeFactorNLL
-                    // 的 cublas gemv 会非法访问（实测 2×A100 getHessian 必现）
-                    ctpwa::DevBuffer<ctComplex> d_v_gpu_buf(gpu, (size_t)na);
-                    ctComplex* d_v_gpu = d_v_gpu_buf.data();
-                    cudaMemcpyPeer(d_v_gpu, gpu, d_v_ext, primary_dev, na * sizeof(ctComplex));
+                    ctComplex* d_v_gpu = d_v_per_gpu[static_cast<std::size_t>(gpu)];
                     const double* d_w_data = (gpu < (int)(*ctx.data_weights).size()) ? (*ctx.data_weights)[gpu] : nullptr;
                     if (ctx.float_amps) {
                         const float2* d_ampF = reinterpret_cast<const float2*>((*ctx.d_all_amplitudes)[gpu])
@@ -620,10 +624,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                         int grid = (nEv + 255) / 256;
                         CTPWA_LAUNCH(negateWeightsKernel, grid, 256, 0, d_neg_w, (*ctx.bkg_weights)[gpu], nEv);
                     }
-                    // 同 data：v 每 GPU 副本（d_v_ext 在主 GPU，跨设备 gemv 非法访问）
-                    ctpwa::DevBuffer<ctComplex> d_v_gpu_buf(gpu, (size_t)na);
-                    ctComplex* d_v_gpu = d_v_gpu_buf.data();
-                    cudaMemcpyPeer(d_v_gpu, gpu, d_v_ext, primary_dev, na * sizeof(ctComplex));
+                    ctComplex* d_v_gpu = d_v_per_gpu[static_cast<std::size_t>(gpu)];
                     if (ctx.float_amps) {
                         const float2* d_ampF = reinterpret_cast<const float2*>((*ctx.d_all_amplitudes)[gpu])
                             + (*ctx.amp_offsets)[gpu][2];

@@ -2410,12 +2410,6 @@ void AmpCalc::release()
         b.jit = JitBlockState{};
     }
 
-    auto free_double_vec = [](std::vector<double*>& v) {
-        for (size_t g = 0; g < v.size(); ++g) {
-            if (v[g]) { ctpwa::ensure_device(static_cast<int>(g)); cudaFree(v[g]); }
-        }
-        v.clear();
-    };
     auto free_int_vec = [](std::vector<int*>& v) {
         for (size_t g = 0; g < v.size(); ++g) {
             if (v[g]) { ctpwa::ensure_device(static_cast<int>(g)); cudaFree(v[g]); }
@@ -2429,8 +2423,8 @@ void AmpCalc::release()
         v.clear();
     };
 
-    free_double_vec(d_params_per_gpu_);
-    free_double_vec(d_grad_per_gpu_);
+    d_params_per_gpu_.clear();
+    d_grad_per_gpu_.clear();
     free_int_vec(d_ev_off_cache_);
     free_int_vec(d_amp_off_cache_);
     free_ad_vec(d_ad_desc_);
@@ -3050,6 +3044,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
     int n_gpu = static_cast<int>(d_amplitudes.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
     std::vector<std::string> plan_blocks;   // CTPWA_PLAN_DUMP：收集各 block 的 FactorPlan
 
     // CTPWA_PROF: 分段时间（含 sync），定位 reComputeAmps 的瓶颈段
@@ -3068,27 +3063,12 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
     // 不能在此 cudaGetDevice——torch 的 .to() 会把运行时当前设备切走，
     // 用当前设备做广播源会读到错误内存（双卡下 theta 变零 → BF 除零 → NaN）。
 
-    // 1. 把 d_params 广播到所有 GPU（缓冲持久化，仅首次分配）
-    if (d_params_per_gpu_.size() != (size_t)n_gpu) {
-        d_params_per_gpu_.assign(n_gpu, nullptr);
-        for (int gpu = 0; gpu < n_gpu; ++gpu) {
-            ctpwa::ensure_device(gpu);
-            cudaMalloc(&d_params_per_gpu_[gpu], n_free * sizeof(double));
-        }
-        // 恢复 primary，保持函数内后续逻辑的当前设备语义一致
-        ctpwa::ensure_device(primary_dev);
-    }
-    for (int gpu = 0; gpu < n_gpu; ++gpu) {
-        if (gpu == primary_dev) {
-            ctpwa::ensure_device(primary_dev);
-            cudaMemcpy(d_params_per_gpu_[primary_dev], d_params,
-                       n_free * sizeof(double), cudaMemcpyDeviceToDevice);
-        } else {
-            cudaMemcpyPeer(d_params_per_gpu_[gpu], gpu,
-                           d_params, primary_dev,
-                           n_free * sizeof(double));
-        }
-    }
+    // 1. 把 d_params 广播到所有 GPU（缓冲持久化，仅首次分配/扩容）
+    if (d_params_per_gpu_.size() != (size_t)n_gpu)
+        d_params_per_gpu_.resize(n_gpu);
+    d_params_per_gpu_.broadcast_from_pointer(primary_dev, d_params, n_free);
+    // 保持函数内后续逻辑的当前设备语义一致（broadcast 内部用 DeviceGuard 会还原）
+    ctpwa::ensure_device(primary_dev);
 
     // 2. amp/event offsets 设备缓冲：内容不变则复用（fit 循环中内容固定）
     if (cached_ev_off_.size() != (size_t)n_gpu) {
@@ -4173,6 +4153,7 @@ void AmpCalc::computeResonanceGradient(
     int n_gpu = static_cast<int>(d_w.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
     bool has_offset = (t_offset.size() == d_w.size());
     bool has_dv = (d_v_per_gpu.size() == d_w.size());
     // primary_dev 由调用方显式传入（P0）：这里**不能** cudaGetDevice ——
@@ -4181,13 +4162,9 @@ void AmpCalc::computeResonanceGradient(
     constexpr int kBlockSize = 256;
 
     // 每 GPU 的临时梯度 buffer：持久化懒分配，每次清零（避免每次 malloc/free 隐含同步）
-    if (d_grad_per_gpu_.size() != (size_t)n_gpu) {
-        d_grad_per_gpu_.assign(n_gpu, nullptr);
-        for (int gpu = 0; gpu < n_gpu; ++gpu) {
-            ctpwa::ensure_device(gpu);
-            cudaMalloc(&d_grad_per_gpu_[gpu], n_free * sizeof(double));
-        }
-    }
+    if (d_grad_per_gpu_.size() != (size_t)n_gpu)
+        d_grad_per_gpu_.resize(n_gpu);
+    d_grad_per_gpu_.allocate_each((size_t)n_free);
     for (int gpu = 0; gpu < n_gpu; ++gpu) {
         ctpwa::ensure_device(gpu);
         cudaMemset(d_grad_per_gpu_[gpu], 0, n_free * sizeof(double));
@@ -4271,30 +4248,11 @@ void AmpCalc::computeResonanceGradient(
         launch_block(cj_block, ow_block.free_global_idx);
     }
 
-    // 将各 GPU 结果通过 daxpy 累加到 d_grad_res（在 primary_dev 上）
-    for (int gpu = 0; gpu < n_gpu; ++gpu) {
-        if (gpu == primary_dev) {
-            ctpwa::ensure_device(primary_dev);
-            int grid = (n_free + 255) / 256;
-            CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_grad_res, d_grad_per_gpu_[primary_dev], 1.0, n_free);
-            cudaDeviceSynchronize();
-        } else {
-            std::vector<double> h_temp(n_free);
-            ctpwa::ensure_device(gpu);
-            cudaMemcpy(h_temp.data(), d_grad_per_gpu_[gpu],
-                       n_free * sizeof(double), cudaMemcpyDeviceToHost);
-            ctpwa::ensure_device(primary_dev);
-            double* d_temp;
-            cudaMalloc(&d_temp, n_free * sizeof(double));
-            cudaMemcpy(d_temp, h_temp.data(), n_free * sizeof(double), cudaMemcpyHostToDevice);
-            int grid = (n_free + 255) / 256;
-            CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_grad_res, d_temp, 1.0, n_free);
-            cudaDeviceSynchronize();
-            cudaFree(d_temp);
-        }
-    }
-
+    // 将各 GPU 结果累加到 d_grad_res（在 primary_dev 上）。reduce_sum_to 内部
+    // 用一块惰性复用 buffer 做 P2P→daxpy，不再每张副卡做 D2H/H2D 往返。
+    d_grad_per_gpu_.reduce_sum_to(primary_dev, d_grad_res, (size_t)n_free);
     ctpwa::ensure_device(primary_dev);
+    cudaDeviceSynchronize();
 }
 
 void AmpCalc::computeUnifiedHessian(
@@ -4317,6 +4275,7 @@ void AmpCalc::computeUnifiedHessian(
     int n_gpu = static_cast<int>(n_events.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
     bool has_offset = (t_offset.size() == (size_t)n_gpu);
     constexpr int kBlockSize = 256;
 

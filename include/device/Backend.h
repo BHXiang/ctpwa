@@ -285,6 +285,9 @@ void dgmm_real(bool left, int m, int n,
 // y = alpha * x + y（实数）
 void daxpy(idx_t n, double alpha, const double* x, double* y);
 
+// y = alpha * x + y（复数）
+void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y);
+
 // 共轭点积 sum_i conj(x_i) * y_i（等价 cublas?dotc）
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y);
 

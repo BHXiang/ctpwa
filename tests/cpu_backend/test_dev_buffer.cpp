@@ -2,10 +2,12 @@
 #include <MultiGpuStorage.h>
 #include <FitWorkspace.h>
 #include <HessianWorkspace.h>
+#include <cuda_runtime.h>
 
 #include <cassert>
 #include <cstddef>
 #include <utility>
+#include <vector>
 
 int main() {
     // allocate_bytes 可能不是元素宽度的整数倍；move 后必须保留原始分配字节数。
@@ -60,6 +62,59 @@ int main() {
     moved.clear();
     assert(moved.empty());
     assert(moved.data().empty());
+
+    // broadcast / reduce 的 CPU 后端验证：同地址空间下 peer 拷贝退化为 memcpy。
+    ctpwa::MultiGpuStorage<double> comm;
+    comm.resize(2);
+    std::vector<double> bsrc = {1.0, 2.0, 3.0, 4.0};
+    ctpwa::DevBuffer<double> src_dev(1, bsrc.size());
+    cudaMemcpy(src_dev.data(), bsrc.data(), bsrc.size() * sizeof(double),
+               cudaMemcpyHostToDevice);
+    comm.broadcast_from_pointer(1, src_dev.data(), bsrc.size());
+    assert(comm.bytes() == 2 * bsrc.size() * sizeof(double));
+    assert(comm.bytesPerDevice().size() == 2);
+    double b0[4], b1[4];
+    cudaMemcpy(b0, comm[0], sizeof(b0), cudaMemcpyDeviceToHost);
+    cudaMemcpy(b1, comm[1], sizeof(b1), cudaMemcpyDeviceToHost);
+    for (int i = 0; i < 4; ++i) {
+        assert(b0[i] == bsrc[i]);
+        assert(b1[i] == bsrc[i]);
+    }
+
+    std::vector<double> a0 = {1.0, 2.0, 3.0, 4.0};
+    std::vector<double> a1 = {10.0, 20.0, 30.0, 40.0};
+    cudaMemcpy(comm[0], a0.data(), a0.size() * sizeof(double),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(comm[1], a1.data(), a1.size() * sizeof(double),
+               cudaMemcpyHostToDevice);
+    ctpwa::DevBuffer<double> dst_dev(0, 4);
+    double zero[4] = {0.0, 0.0, 0.0, 0.0};
+    cudaMemcpy(dst_dev.data(), zero, sizeof(zero), cudaMemcpyHostToDevice);
+    comm.reduce_sum_to(0, dst_dev.data(), 4);
+    double out[4];
+    cudaMemcpy(out, dst_dev.data(), sizeof(out), cudaMemcpyDeviceToHost);
+    for (int i = 0; i < 4; ++i)
+        assert(out[i] == a0[i] + a1[i]);
+    assert(comm.scratchBytes() == 4 * sizeof(double));
+
+    // 复数 reduce 走 hw::axpy（CUBLAS_CAXPY / CPU 循环）。
+    ctpwa::MultiGpuStorage<ctComplex> ccomm;
+    ccomm.resize(2);
+    ccomm.allocate_each(2);
+    ctComplex cx0[2] = {ctMake(1.0, 2.0), ctMake(3.0, 4.0)};
+    ctComplex cx1[2] = {ctMake(10.0, 20.0), ctMake(30.0, 40.0)};
+    cudaMemcpy(ccomm[0], cx0, sizeof(cx0), cudaMemcpyHostToDevice);
+    cudaMemcpy(ccomm[1], cx1, sizeof(cx1), cudaMemcpyHostToDevice);
+    ctpwa::DevBuffer<ctComplex> cdst(0, 2);
+    ctComplex cz[2] = {ctMake(0.0, 0.0), ctMake(0.0, 0.0)};
+    cudaMemcpy(cdst.data(), cz, sizeof(cz), cudaMemcpyHostToDevice);
+    ccomm.reduce_sum_to(0, cdst.data(), 2);
+    ctComplex cout[2];
+    cudaMemcpy(cout, cdst.data(), sizeof(cout), cudaMemcpyDeviceToHost);
+    for (int i = 0; i < 2; ++i)
+        assert(cout[i].x == cx0[i].x + cx1[i].x);
+    for (int i = 0; i < 2; ++i)
+        assert(cout[i].y == cx0[i].y + cx1[i].y);
 
     ctpwa::FitWorkspace fw;
     fw.d_P_vec.allocate(0, 4);

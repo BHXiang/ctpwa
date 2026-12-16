@@ -14,6 +14,10 @@
   峰值计入置换拓扑；`MemoryLayout` 统一给出 momenta/T/权重/梯度/phsp 矩阵
   （含流式 double 矩阵）的字节计算，`DeviceManager::estimate` 全部走该布局，
   旧签名委托到同一实现。
+- **模块化收尾（第三阶段）**：`MultiGpuStorage` 增加每卡统一分配、从指针
+  广播、按卡归约（`reduce_sum_to`）和字节台账；`AmpGen` 的参数广播与每卡
+  梯度缓冲迁移到该容器，梯度归并改为 P2P→`daxpy`（不再逐卡做 D2H/H2D
+  往返）；`FullHessian` 的每卡 v 副本也改用广播接口。
 
 ## [v0.3.30] - 2026-12-16
 

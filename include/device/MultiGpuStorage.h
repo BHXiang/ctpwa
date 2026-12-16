@@ -7,8 +7,11 @@
 #pragma once
 
 #include "DevBuffer.h"
+#include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,7 +23,8 @@ public:
     MultiGpuStorage() = default;
 
     MultiGpuStorage(MultiGpuStorage&& other) noexcept
-        : bufs_(std::move(other.bufs_))
+        : bufs_(std::move(other.bufs_)),
+          reduce_scratch_(std::move(other.reduce_scratch_))
     {
         refreshViews();
         other.clearViews();
@@ -30,6 +34,7 @@ public:
     {
         if (this != &other) {
             bufs_ = std::move(other.bufs_);
+            reduce_scratch_ = std::move(other.reduce_scratch_);
             refreshViews();
             other.clearViews();
         }
@@ -48,6 +53,7 @@ public:
     void clear()
     {
         bufs_.clear();       // 每个 DevBuffer 在自己的设备上 reset
+        reduce_scratch_.reset();
         views_.clear();
     }
 
@@ -61,6 +67,101 @@ public:
 
     DevBuffer<T>& at(std::size_t i) { refreshViews(); return bufs_[i]; }
     const DevBuffer<T>& at(std::size_t i) const { refreshViews(); return bufs_[i]; }
+
+    // 保证每张卡都有至少 n 个元素；容量足够时复用（不缩小也不重建）。
+    void allocate_each(std::size_t n)
+    {
+        for (std::size_t g = 0; g < bufs_.size(); ++g) {
+            if (!bufs_[g] || bufs_[g].device() != static_cast<int>(g)
+                || bufs_[g].size() < n)
+                bufs_[g].allocate(static_cast<int>(g), n);
+        }
+        refreshViews();
+    }
+
+    // 从 src_dev 上的 src 指针向每张卡广播 n 个元素。
+    // src 不得指向本对象内部的 buffer（扩容可能使其失效）；n == 0 时仍会
+    // 为每张卡保留空表（DevBuffer 的 0 长度非空约定）。
+    void broadcast_from_pointer(int src_dev, const T* src, std::size_t n)
+    {
+        if (src_dev < 0)
+            throw std::invalid_argument("MultiGpuStorage::broadcast_from_pointer: bad src device");
+        if (n > 0 && src == nullptr)
+            throw std::invalid_argument("MultiGpuStorage::broadcast_from_pointer: null src");
+        for (std::size_t g = 0; g < bufs_.size(); ++g) {
+            if (!bufs_[g] || bufs_[g].device() != static_cast<int>(g)
+                || bufs_[g].size() < n)
+                bufs_[g].allocate(static_cast<int>(g), n);
+        }
+        if (n > 0) {
+            const std::size_t bytes = n * sizeof(T);
+            for (std::size_t g = 0; g < bufs_.size(); ++g) {
+                DeviceGuard guard(static_cast<int>(g));
+                if (static_cast<int>(g) == src_dev) {
+                    cudaMemcpy(bufs_[g].data(), src, bytes, cudaMemcpyDeviceToDevice);
+                } else {
+                    cudaMemcpyPeer(bufs_[g].data(), static_cast<int>(g),
+                                   src, src_dev, bytes);
+                }
+            }
+        }
+        refreshViews();
+    }
+
+    // 把本对象每张卡上的 n 元素缓冲全部累加到 dst（dst 可在任意 dst_dev 上，
+    // 原有内容保留）。缺失或长度不足 n 的卡视为 0。内部用一块惰性复用的
+    // 中转 buffer 做 P2P→dst 累加，避免每张卡 malloc 临时缓冲。
+    // 目前支持的 T：double / ctComplex。
+    void reduce_sum_to(int dst_dev, T* dst, std::size_t n)
+    {
+        if (n == 0) return;
+        if (dst_dev < 0)
+            throw std::invalid_argument("MultiGpuStorage::reduce_sum_to: bad dst device");
+        if (dst == nullptr)
+            throw std::invalid_argument("MultiGpuStorage::reduce_sum_to: null dst");
+
+        bool need_scratch = false;
+        for (std::size_t g = 0; g < bufs_.size(); ++g) {
+            if (static_cast<int>(g) != dst_dev && bufs_[g] && bufs_[g].size() >= n) {
+                need_scratch = true;
+                break;
+            }
+        }
+        if (need_scratch && (!reduce_scratch_
+                             || reduce_scratch_.device() != dst_dev
+                             || reduce_scratch_.size() < n))
+            reduce_scratch_.allocate(dst_dev, n);
+
+        for (std::size_t g = 0; g < bufs_.size(); ++g) {
+            if (!bufs_[g] || bufs_[g].size() < n) continue;
+            DeviceGuard guard(dst_dev);
+            if (static_cast<int>(g) == dst_dev) {
+                add_inplace(dst, bufs_[g].data(), n);
+            } else {
+                cudaMemcpyPeer(reduce_scratch_.data(), dst_dev, bufs_[g].data(),
+                               static_cast<int>(g), n * sizeof(T));
+                add_inplace(dst, reduce_scratch_.data(), n);
+            }
+        }
+    }
+
+    // 显存台账：只统计每卡数据本身；reduce 中转 buffer 单独给出。
+    std::size_t bytes() const
+    {
+        std::size_t total = 0;
+        for (const auto& b : bufs_) total += b.bytes();
+        return total;
+    }
+
+    std::vector<std::size_t> bytesPerDevice() const
+    {
+        std::vector<std::size_t> out;
+        out.reserve(bufs_.size());
+        for (const auto& b : bufs_) out.push_back(b.bytes());
+        return out;
+    }
+
+    std::size_t scratchBytes() const { return reduce_scratch_.bytes(); }
 
     // 既有 kernel 的只读视图：不转移所有权；本对象 clear/resize/move 后需重新获取。
     std::vector<T*>& data() { refreshViews(); return views_; }
@@ -76,8 +177,21 @@ private:
 
     void clearViews() { views_.clear(); }
 
+    static void add_inplace(T* y, const T* x, std::size_t n)
+    {
+        if constexpr (std::is_same_v<T, double>) {
+            hw::daxpy(static_cast<hw::idx_t>(n), 1.0, x, y);
+        } else if constexpr (std::is_same_v<T, ctComplex>) {
+            hw::axpy(static_cast<hw::idx_t>(n), ctMake(1.0, 0.0), x, y);
+        } else {
+            static_assert(!std::is_same_v<T, T>,
+                "MultiGpuStorage::reduce_sum_to supports only double / ctComplex");
+        }
+    }
+
     std::vector<DevBuffer<T>> bufs_;
     mutable std::vector<T*> views_;
+    DevBuffer<T> reduce_scratch_;
 };
 
 }  // namespace ctpwa
