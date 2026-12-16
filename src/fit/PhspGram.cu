@@ -28,7 +28,8 @@
 // 为什么不用 blockIdx/shared mem：CPU 垫片没有 block 概念，只有扁平 tid。
 constexpr int kPhspGramThreads = 256;
 
-CTPWA_KERNEL void phspGramPartKernel(const ctComplex* __restrict__ A,
+template <typename AmpT>
+CTPWA_KERNEL void phspGramPartKernel(const AmpT* __restrict__ A,
                                      int n_rows, int nA, int n_polar,
                                      const double* __restrict__ d_w,
                                      double inv_W_total, int nThreads,
@@ -45,8 +46,8 @@ CTPWA_KERNEL void phspGramPartKernel(const ctComplex* __restrict__ A,
     const int j = pair % nA;
     double sr = 0.0, si = 0.0;
     for (int r = lane; r < n_rows; r += nThreads) {
-        const ctComplex a = A[(size_t)r * nA + i];
-        const ctComplex b = A[(size_t)r * nA + j];
+        const AmpT a = A[(size_t)r * nA + i];
+        const AmpT b = A[(size_t)r * nA + j];
         // 权重直接在这里乘：省掉"拷到 scratch + 逐元素 scale"两遍搬运。
         // 原来对两个因子各乘 sqrt(w/W)，乘积就是 w/W —— 这里等价地只乘一次。
         const int evt = (n_polar > 0) ? (r / n_polar) : 0;
@@ -149,13 +150,10 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                     int nch = std::min(kPhspBatch, nPhsp - c0);
                     int nTot = nch * n_polar * n_amplitudes;
                     // 自建 Gram 路径（nA==1）不需要 scratch：权重直接在累加时乘，
-                    // 省掉"拷一份 + 逐元素 scale"两遍搬运。
-                    // 但 double .so + float2 振幅的 hybrid 模式下，fused kernel
-                    // 的输入是 ctComplex(double2)，不能把 float2 原缓冲区直接传入。
-                    // 此时走下方已有的非 fused 分支，先上转再 scale+CGEMM；原生
-                    // float .so 与全 double 路径仍可使用 fused kernel。
-                    const bool upcast_float = float_amps && !ctIsFloatComplex;
-                    const bool fused_gram = (n_amplitudes == 1) && !upcast_float;
+                    // 省掉"拷一份 + 逐元素 scale"两遍搬运。hybrid 下 A 是 float2，
+                    // 由模板 kernel 直接读 float2（不再先上转再 CGEMM）。
+                    const bool hybrid_float_input = float_amps && !ctIsFloatComplex;
+                    const bool fused_gram = (n_amplitudes == 1);
                     ctComplex* d_phsp_scaled;
                     auto pc0 = pgTick();
                     const ctComplex* d_amp_src = d_all_amplitudes[gpu]
@@ -164,7 +162,7 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                         ctpwaCheckedMalloc((void**)&d_phsp_scaled,
                             (size_t)nTot * sizeof(ctComplex), "phsp Gram scaled batch");
                         // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
-                        if (float_amps && !ctIsFloatComplex) {
+                        if (hybrid_float_input) {
                             const float2* srcF = reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
                                 + (size_t)c0 * n_polar * n_amplitudes;
                             CTPWA_LAUNCH(castF2ToDouble2Kernel, (nTot + 255) / 256, 256, 0,
@@ -204,10 +202,20 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                         const int nPart = nPairGram * kPhspGramThreads;
                         ctpwa::DevBuffer<double> part_r((int)gpu, (size_t)nPart);
                         ctpwa::DevBuffer<double> part_i((int)gpu, (size_t)nPart);
-                        CTPWA_LAUNCH(phspGramPartKernel, nPart, 1, 0,
-                                     d_amp_src, nch * n_polar, n_amplitudes, n_polar,
-                                     d_w ? d_w + c0 : nullptr, 1.0 / W_total,
-                                     kPhspGramThreads, part_r.data(), part_i.data());
+                        if (hybrid_float_input) {
+                            const float2* d_ampF =
+                                reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
+                                + (size_t)c0 * n_polar * n_amplitudes;
+                            CTPWA_LAUNCH(phspGramPartKernel<float2>, nPart, 1, 0,
+                                         d_ampF, nch * n_polar, n_amplitudes, n_polar,
+                                         d_w ? d_w + c0 : nullptr, 1.0 / W_total,
+                                         kPhspGramThreads, part_r.data(), part_i.data());
+                        } else {
+                            CTPWA_LAUNCH(phspGramPartKernel<ctComplex>, nPart, 1, 0,
+                                         d_amp_src, nch * n_polar, n_amplitudes, n_polar,
+                                         d_w ? d_w + c0 : nullptr, 1.0 / W_total,
+                                         kPhspGramThreads, part_r.data(), part_i.data());
+                        }
                         CTPWA_LAUNCH(phspGramSumKernel, nPairGram, 1, 0,
                                      kPhspGramThreads, part_r.data(), part_i.data(),
                                      n_amplitudes, d_phsp_gpu);

@@ -24,6 +24,9 @@
   `FullHessian`、`PhspGram`、`PhspGramBuild`、`AmpGen` 的散落 peer 拷贝
   全部走 `multi_gpu_add_peer` / `reduce_sum_to`，源码里不再有裸
   `cudaMemcpyPeer`（除 `MultiGpuStorage` 内部）。
+- **模块化收尾（第五阶段）**：`phspGramPartKernel` 模板化输入振幅类型；
+  double `.so` + hybrid float2 A 的 `nA==1` 路径恢复 fused kernel（直接读
+  float2，不再先上转再 CGEMM），原生 float/double 路径不变。
 
 ## [v0.3.30] - 2026-12-16
 
