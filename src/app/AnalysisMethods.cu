@@ -3,6 +3,7 @@
 // 这些方法此时都已经是"装配"形态（填 ctx + 调自由函数），搬出来只是为了让头文件
 // 只留声明。方法体一字未改。
 #include <Analysis.h>
+#include <ToyMC.h>
 
 void analysis::release()
 {
@@ -259,4 +260,26 @@ void analysis::reCalcAmp(torch::Tensor params)
         //（此前只有 getHessian 会更新，reCalcAmp 之后矩阵/份额会拿到过期值）。
         if (!amplitudes_.phsp_freed) rebuildPhspGram();
     
+}
+
+pybind11::dict analysis::generateMC(int64_t n, torch::Tensor params,
+    uint64_t seed, std::string mode, int64_t batch,
+    pybind11::object max_weight, pybind11::object max_trials)
+{
+    ctpwa::AnalysisContext actx = context();
+    ctpwa::ToyMCContext tc;
+    tc.config = actx.config;
+    tc.n_params = getNParams();
+    tc.initialized = (actx.fit_state != nullptr) && actx.fit_state->initialized;
+    tc.intensity = [this, &params](const torch::Tensor& ev) {
+        return getIntensity(ev, params);
+    };
+    return ctpwa::generateMC(tc, n, params, seed, mode, batch,
+                             max_weight, max_trials);
+}
+
+void analysis::writeMC(torch::Tensor events, const std::string& filename,
+    pybind11::object weights) const
+{
+    ctpwa::writeMC(config_parser_, events, filename, weights);
 }

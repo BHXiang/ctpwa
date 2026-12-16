@@ -216,6 +216,7 @@ SOURCES_CORE = [
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
     "src/io/RejectionSampler.cu",
+    "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
     "src/io/IntensityEvaluator.cu",
     "src/io/PhaseSpace.cu",
     "src/config/Info.cu",

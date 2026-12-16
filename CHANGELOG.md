@@ -32,6 +32,10 @@
   `MatrixIntegrator`（干涉矩阵积分）；`writeResult` 现在只负责参数展开、
   `RootResultWriter` 写出与误差/积分汇总，`AnalysisWrite.cu` 从 1154 行
   降到约 580 行。
+- **模块化收尾（第七阶段）**：`generateMC` / `writeMC` 的生成循环下沉到
+  `ctpwa::ToyMCContext` / `generateMC` / `writeMC`（`io/ToyMC`），analysis
+  只保留兼容包装；`Analysis.h` 去掉对 `RejectionSampler` / `PhaseSpace`
+  的直接包含，ToyMC 模块可只凭 `ConfigParser` + intensity 回调运行。
 
 ## [v0.3.30] - 2026-12-16
 

@@ -46,7 +46,6 @@
 #include <EventLayout.h>   // 阶段4.1：事件布局分组
 #include <FitState.h>       // 阶段4.1：运行期拟合状态
 #include <HessianWorkspace.h>   // 阶段3：Hessian 临时缓冲所有权
-#include <RejectionSampler.h>  // 阶段6：舍选抽样（从 generateMC 抽出）
 #include <OutputWorkspace.h>    // 阶段3：写出分块缓冲所有权
 #include <AnalysisContext.h>    // 阶段4：新模块共享状态视图
 
@@ -67,7 +66,6 @@
 // #include <ComputeGrad.cuh>
 #include <ComputeNLL.cuh>
 #include <ComputeResults.cuh>
-#include <PhaseSpace.cuh>
 #include <Config.cuh>
 #include <Figure.cuh>
 #include <ComputeHessian.cuh>
@@ -1061,95 +1059,19 @@ public:
 
     // ---- DIYMC: 用当前模型参数产生振幅加权 MC ----
     //
-    // mode="unweighted": 平坦相空间 → I=getIntensity → u*Imax < I 舍选；
-    //                    返回等权事件。
-    // mode="weighted":   返回全部平坦事例 + I 权重（不做舍选）。
-    // batch: 每次产生/计算的平坦事例数；max_weight=None 时用首批 pilot 自适应；
-    // max_trials: 平坦事例数上限（None=不设）。
+    // mode="unweighted" / "weighted"；batch/max_weight/max_trials 语义见
+    // include/io/ToyMC.h。实现已下沉到 ctpwa::generateMC（io/ToyMC），
+    // analysis 只保留兼容入口；本方法仍使用 analysis 的 getIntensity。
     // 返回 {"events": [N,n_final,4], "weights": [N] 或空, "stats": {...}}。
     pybind11::dict generateMC(int64_t n, torch::Tensor params,
         uint64_t seed = 0, std::string mode = "unweighted",
         int64_t batch = 100000, pybind11::object max_weight = pybind11::none(),
-        pybind11::object max_trials = pybind11::none())
-    {
-        // 阶段 6.3：舍选循环已下沉到 ctpwa::runRejectionSampler，这里只剩
-        // "准备两个回调 + 组统计字典"——即兼容包装。
-        TORCH_CHECK(fit_state_.initialized, "generateMC: analysis not initialized");
-        TORCH_CHECK(n > 0, "generateMC: n must be positive");
-        TORCH_CHECK(ctpwa_is_cuda_like(params),
-            "generateMC: params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
-        TORCH_CHECK(params.dtype() == torch::kFloat64 && params.dim() == 1,
-            "generateMC: params must be 1-D float64");
-        TORCH_CHECK(params.numel() == getNParams(),
-            "generateMC: params size mismatch: got ", params.numel(),
-            ", expected ", getNParams());
-        TORCH_CHECK(mode == "unweighted" || mode == "weighted",
-            "generateMC: mode must be 'unweighted' or 'weighted'");
-
-        auto ps = std::make_shared<PhaseSpaceGenerator>(config_parser_);
-        int64_t total_genbod = 0;
-
-        ctpwa::RejectionSamplerCtx sctx;
-        sctx.batch = batch;
-        sctx.seed = seed;
-        sctx.weighted = (mode == "weighted");
-        if (!max_weight.is_none()) sctx.max_weight = max_weight.cast<double>();
-        if (!max_trials.is_none()) sctx.max_trials = max_trials.cast<int64_t>();
-
-        sctx.generate_flat = [ps, &total_genbod](int64_t want, uint64_t s) {
-            torch::Tensor flat = ps->generate(want, s);
-            total_genbod += ps->lastTrials();
-            return flat;
-        };
-        sctx.intensity = [this, &params](const torch::Tensor& ev) {
-            return getIntensity(ev, params);
-        };
-
-        const ctpwa::RejectionSamplerResult r = ctpwa::runRejectionSampler(sctx, n);
-
-        torch::Tensor events = r.events;
-        torch::Tensor weights = r.weights;
-        const int64_t n_events = events.size(0);
-
-        double max_w = r.max_weight;
-        if (sctx.weighted && weights.numel() > 0)
-            max_w = weights.max().item<double>();
-
-        pybind11::dict stats;
-        stats["mode"] = mode;
-        stats["n_requested"] = n;
-        stats["n_events"] = n_events;
-        stats["n_flat"] = r.n_flat;
-        stats["n_genbod_trials"] = total_genbod;
-        stats["n_accepted"] = n_events;
-        stats["acceptance"] = r.n_flat > 0
-            ? static_cast<double>(n_events) / static_cast<double>(r.n_flat)
-            : 0.0;
-        stats["flat_acceptance"] = total_genbod > 0
-            ? static_cast<double>(r.n_flat) / static_cast<double>(total_genbod)
-            : 0.0;
-        stats["max_weight"] = max_w;
-        stats["truncated"] = r.truncated;
-        stats["seed"] = seed;
-
-        pybind11::dict out;
-        out["events"] = events;
-        out["weights"] = weights;
-        out["stats"] = stats;
-        return out;
-    }
+        pybind11::object max_trials = pybind11::none());
 
     // 把 generateMC 的结果写成 DAT/ROOT（末态顺序 = Data.order；ROOT 分支 =
     // 粒子名，与 readMomentaFromDat 的约定一致）。weights 为空 = unweighted。
     void writeMC(torch::Tensor events, const std::string& filename,
-        pybind11::object weights = pybind11::none()) const
-    {
-        PhaseSpaceGenerator ps(config_parser_);
-        if (weights.is_none())
-            ps.write(events, filename);
-        else
-            ps.write(events, filename, weights.cast<torch::Tensor>());
-    }
+        pybind11::object weights = pybind11::none()) const;
 
     torch::Tensor getFreeResParams() const
     {

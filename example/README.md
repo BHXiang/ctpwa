@@ -556,10 +556,11 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 其它相关接口/环境变量：
 
 - `ctpwa.backend()` → `'cuda'` / `'cpu'`；`ctpwa.build_info()` →
-  `{'backend','precision','complex_bytes','has_cuda'}`；`ctpwa.BACKEND`、
-  `ctpwa.FALLBACK_REASON`（auto 模式下的回退原因）。
+  `{'backend','precision','complex_bytes','has_cuda','git_revision','build_time'}`；
+  `ctpwa.BACKEND`、`ctpwa.FALLBACK_REASON`（auto 模式下的回退原因）。
 - `CTPWA_QUIET=1` 抑制导入期的提示（不影响 `ctpwa.backend()` 的返回值）。
-- `fit.py` 启动 dump 会打印 `backend=… precision=… complex_bytes=… has_cuda=…`；
+- `fit.py` 启动 dump 会打印 `ctpwa=<加载的 .so 路径>`、
+  `backend=… precision=… complex_bytes=… has_cuda=… revision=… build_time=…`；
   非 `cuda` 时额外 `log.warning`，方便在 `.log` 里一眼看出是否跑错后端。
 - **dtype**：`getFitFractions`/`getEfficiency` 的 C++ 入口要求 vector 的复数 dtype 与
   `.so` 编译精度一致，`fit.py` 按 `build_info()['complex_bytes']`（16→complex128 /
