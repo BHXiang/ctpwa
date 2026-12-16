@@ -64,6 +64,8 @@ def test_backend_string():
 def test_build_info_dict():
     info = ctpwa.build_info()
     assert set(["backend", "precision", "complex_bytes", "has_cuda"]) <= set(info)
+    assert info["git_revision"]
+    assert info["build_time"]
     assert info["backend"] == "cpu" and info["has_cuda"] is False
 
 

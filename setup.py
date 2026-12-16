@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
+import datetime
 import os
 import subprocess
 
@@ -9,6 +10,42 @@ conda_prefix = os.environ.get("CONDA_PREFIX")
 root_dir = os.environ.get("ROOTSYS")  # 默认使用 /usr
 cuda_dir = os.environ.get("CUDA_HOME")
 project_dir = os.path.dirname(os.path.abspath(__file__))
+
+
+def _write_build_info_header():
+    """生成编译期构建标识（git 短哈希 + UTC 构建时间）。
+
+    用生成头而不是 -D 宏，避免 ninja/nvcc 对字符串宏引号的转义差异；该目录
+    只加入 include_dirs，不进入源码树。
+    """
+    rev = "unknown"
+    try:
+        rev = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=project_dir, stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=project_dir, stderr=subprocess.DEVNULL, text=True).strip()
+        if dirty:
+            rev += "-dirty"
+    except Exception:
+        pass
+    build_time = os.environ.get("CTPWA_BUILD_TIME")
+    if not build_time:
+        build_time = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    gen_dir = os.path.join(project_dir, "build", "generated")
+    os.makedirs(gen_dir, exist_ok=True)
+    path = os.path.join(gen_dir, "ctpwa_build_info.h")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("// 自动生成：setup.py；不要手改。\n")
+        f.write("#pragma once\n")
+        f.write(f'#define CTPWA_GIT_REVISION "{rev}"\n')
+        f.write(f'#define CTPWA_BUILD_TIME "{build_time}"\n')
+    return gen_dir
+
+
+_BUILD_INFO_DIR = _write_build_info_header()
 
 
 class ForceBuildExtension(BuildExtension):
@@ -284,6 +321,7 @@ def make_cuda_extension():
         name="ctpwa._cuda",
         sources=SOURCES_CORE + SOURCES_BACKEND,
         include_dirs=[
+            _BUILD_INFO_DIR,
             os.path.join(project_dir, "include"),
             os.path.join(project_dir, "include", "config"),
             os.path.join(project_dir, "include", "model"),
@@ -353,6 +391,7 @@ def make_cpu_extension():
         name="ctpwa._cpu",
         sources=make_cpu_shadow_sources(SOURCES_CPU + SOURCES_BACKEND),
         include_dirs=[
+            _BUILD_INFO_DIR,
             # CUDA Runtime / cuBLAS / thrust / cub 的 CPU 垫片。必须排在 include/ 之前。
             os.path.join(project_dir, "include", "cpu_shims"),
             os.path.join(project_dir, "include"),

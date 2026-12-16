@@ -3899,8 +3899,11 @@ def main():
     try:
         _bi = ctpwa.build_info()
         print(
-            f"  backend={ctpwa.backend()}, precision={_bi.get('precision')}, "
-            f"complex_bytes={_bi.get('complex_bytes')}, has_cuda={_bi.get('has_cuda')}"
+            f"  ctpwa={ctpwa.__file__}, backend={ctpwa.backend()}, "
+            f"precision={_bi.get('precision')}, "
+            f"complex_bytes={_bi.get('complex_bytes')}, has_cuda={_bi.get('has_cuda')}, "
+            f"revision={_bi.get('git_revision', '?')}, "
+            f"build_time={_bi.get('build_time', '?')}"
         )
         if str(ctpwa.backend()).lower() != "cuda":
             log.warning(
