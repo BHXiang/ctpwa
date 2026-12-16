@@ -322,9 +322,13 @@ void DecayInfo::buildDecayChains(
                 // res_name = topology (human-readable amplitude prefix)
                 std::string res_name = topo_name;
 
-                // chain_key: chain.name + simplified key for sharing/trans
-                // Same intermediate+resonance in different CP channels share chain param
-                std::string chain_key = chain.name;
+                // chain_key: 原始链名 + simplified key for sharing/trans
+                // Same intermediate+resonance in different CP channels share chain param.
+                // chains_exact 多命中实例的 name 带共振态签名，但耦合/步分组必须
+                // 用原始链名，否则 trans 约束无法把实例配对折叠。
+                const std::string& chain_struct_name =
+                    chain.base_name.empty() ? chain.name : chain.base_name;
+                std::string chain_key = chain_struct_name;
                 for (const auto& rp : res_combos[ki])
                     chain_key += "_" + rp.first + "[" + rp.second + "]";
 
@@ -341,7 +345,7 @@ void DecayInfo::buildDecayChains(
                             rname_for_step = rp.second; break;
                         }
                     }
-                    std::string step_key = chain.name + "___"  // chain identity
+                    std::string step_key = chain_struct_name + "___"  // chain identity
                         + info.mother + ">" + info.d1 + "," + info.d2
                         + "_J" + std::to_string(info.spins[0]) + "-" + std::to_string(info.spins[1]) + "-" + std::to_string(info.spins[2])
                         + "_P" + std::to_string(info.parities[0]) + "-" + std::to_string(info.parities[1]) + "-" + std::to_string(info.parities[2])

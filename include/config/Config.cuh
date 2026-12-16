@@ -63,6 +63,10 @@ struct DecayStep {
 
 struct DecayChainConfig {
   std::string name;
+  // Constraints.chains_exact 多命中复制实例时的原始链名（name 会追加共振态签名
+  // 以保持唯一）。耦合/步参数分组仍按原始链名进行，确保 trans 约束与未过滤
+  // 模型一致；空 = 直接用 name。
+  std::string base_name;
   std::vector<DecayStep> decay_steps;
   std::vector<ResonanceChainConfig> resonance_chains;
   std::vector<std::string> legend_template;

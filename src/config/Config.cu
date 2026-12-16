@@ -447,6 +447,9 @@ ConfigParser::ConfigParser(const std::string &config_file)
                     // 多命中: 每个命中组合复制一个独立链实例
                     for (const auto& combo : hits) {
                         DecayChainConfig inst = dc;
+                        // 保留原始链名用于耦合/步分组（Constraints.trans 等按它
+                        // 配对）；name 只负责实例唯一标识。
+                        inst.base_name = dc.name;
                         std::map<std::string, std::set<std::string>> kp;
                         for (const auto& [iname, r] : combo)
                             kp[iname].insert(r);
