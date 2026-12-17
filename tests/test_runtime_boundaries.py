@@ -1,0 +1,663 @@
+"""M2 / G2A — 运行时边界验收：依赖方向、owning 契约、无单例、DecayInfo 共享不可变。
+
+对应 ARCHITECTURE_REFACTOR_PLAN.md：
+- §1.3（决定 2/4/5/6/13）：ParameterizationSpec/ParameterPlan 不属于 RuntimeSpec；
+  RuntimeBuilder 持不可变 AmpProgram、每次调用新建 runtime、不设进程级单例；
+  AmpEvaluator 为 owning move-only facade（PImpl/unique_ptr 独占一个 runtime，不用
+  shared_ptr<AmplitudeRuntime>）；AmpProgram 只存不可变 host 元数据；
+- §3.2 / §3.3.2 / §3.3.3：模型层 / 运行时层 / analysis-app 层的依赖方向；
+  AmpEvaluator 不暴露 workspace；AmpProgram 是内部实现细节；
+- §5 Phase 2A（P2A.1/P2A.2/P2A.3/P2A.5）与 Gate G2A；
+- §7.1 运行时层测试（无数据构建、owning/move-only、最小 plan、无全局单例）。
+
+静态审计复用 test_architecture_boundaries.py 的本地 include 依赖图思路（独立实现，
+不修改既有测试文件）：
+- 模型层（config / model）不得依赖 runtime 或 analysis/app；
+- runtime 公共头与实现不得依赖 analysis/app、EventLayout 或数据读取（DataReader）；
+- ResultBuilder / PhspGramBuild 不得反向依赖 runtime 或 Analysis.h；
+- runtime 公共头不暴露设备/workspace 句柄；AmpEvaluator 为 unique_ptr<Impl> owning；
+  不出现 shared_ptr<AmplitudeRuntime>；
+- runtime 源码实际消费 BatchExecutionPlan 的字节/偏移字段。
+
+行为测试（不构造 analysis、不读 data）：RuntimeBuilder 非单例、两次构造/两组 runtime
+结果一致；同一 DecayInfo 被多 runtime 共享且保持不可变；Python 只暴露公共窄接口，
+不导出 AmpProgram/AmpCalc 等内部实现类型。
+
+运行：
+    PYTHONPATH=.. CTPWA_QUIET=1 python3 -m pytest tests/test_runtime_boundaries.py -v
+"""
+
+from __future__ import annotations
+
+import gc
+import re
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import ctpwa
+
+TESTS_DIR = Path(__file__).resolve().parent
+CONFIGS_DIR = TESTS_DIR / "configs"
+DATA_DIR = TESTS_DIR / "data"
+REPO = TESTS_DIR.parent
+INCLUDE = REPO / "include"
+SRC = REPO / "src"
+
+FINAL_STATE_ORDER = ["Kp", "Km", "eta"]
+
+
+# ---------------------------------------------------------------------------
+# 静态 include 图 helpers（与 test_architecture_boundaries.py 同思路，独立实现）
+# ---------------------------------------------------------------------------
+
+def _rel(path: Path) -> str:
+    return path.relative_to(REPO).as_posix()
+
+
+def _strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _code(path: Path) -> str:
+    return _strip_comments(path.read_text(encoding="utf-8"))
+
+
+def _includes(path: Path) -> list[str]:
+    text = _strip_comments(path.read_text(encoding="utf-8"))
+    return re.findall(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', text, flags=re.M)
+
+
+def _norm(inc: str) -> str:
+    return inc.replace("\\", "/")
+
+
+@lru_cache(maxsize=1)
+def _local_index():
+    files: dict[str, Path] = {}
+    for root in (INCLUDE, SRC):
+        for p in root.rglob("*"):
+            if p.is_file() and p.suffix in (".h", ".hpp", ".cuh", ".cu", ".cpp"):
+                files[_rel(p)] = p
+    by_name: dict[str, list[str]] = {}
+    for rel, p in files.items():
+        by_name.setdefault(p.name, []).append(rel)
+    return files, by_name
+
+
+def _resolve_include(inc: str, files, by_name) -> list[str]:
+    n = _norm(inc)
+    if n in files:
+        return [n]
+    return list(by_name.get(Path(n).name, []))
+
+
+def _transitive_reaches(start_rel: str, target_rel: str) -> list[str] | None:
+    """本地头文件依赖图中 start→target 的 include 链（无则 None）。"""
+    files, by_name = _local_index()
+    if start_rel not in files:
+        raise KeyError(f"找不到源文件 {start_rel}")
+    parent: dict[str, str | None] = {start_rel: None}
+    stack = [start_rel]
+    while stack:
+        cur = stack.pop()
+        for inc in _includes(files[cur]):
+            for nxt in _resolve_include(inc, files, by_name):
+                if nxt == target_rel:
+                    chain = [nxt]
+                    x: str | None = cur
+                    while x is not None:
+                        chain.append(x)
+                        x = parent[x]
+                    return list(reversed(chain))
+                if nxt not in parent:
+                    parent[nxt] = cur
+                    stack.append(nxt)
+    return None
+
+
+def _runtime_sources() -> list[str]:
+    out: list[str] = []
+    rdir = SRC / "runtime"
+    if rdir.is_dir():
+        for p in sorted(rdir.rglob("*")):
+            if p.is_file() and p.suffix in (".cu", ".cpp"):
+                out.append(_rel(p))
+    return out
+
+
+def _runtime_all_files() -> list[str]:
+    out = [
+        "include/runtime/ExecutionPlan.h",
+        "include/runtime/AmpProgram.h",
+        "include/runtime/Runtime.h",
+    ]
+    out.extend(_runtime_sources())
+    return out
+
+
+# 应用/数据读取层（runtime 与模型层都不得反向依赖）。
+_APP_DATA_TARGETS = (
+    "include/app/Analysis.h",
+    "include/app/EventLayout.h",
+    "include/io/DataReader.h",
+)
+# AmpGen/设备资源属于 runtime 实现内部；公共 runtime 头不得依赖它们。
+_RUNTIME_HEADER_FORBIDDEN_TARGETS = _APP_DATA_TARGETS + (
+    "include/amplitude/AmpGen.cuh",
+    "include/device/DevBuffer.h",
+    "include/device/MultiGpuStorage.h",
+    "include/device/DeviceManager.cuh",
+)
+_RUNTIME_HEADER_FORBIDDEN_BASENAMES = {
+    "Analysis.h",
+    "EventLayout.h",
+    "DataReader.h",
+    "IntensityEvaluator.h",
+    "AmpGen.cuh",
+    "DevBuffer.h",
+    "MultiGpuStorage.h",
+    "DeviceManager.cuh",
+    "ToyMC.h",
+    "PhaseSpace.cuh",
+}
+_RUNTIME_SOURCE_FORBIDDEN_TARGETS = _APP_DATA_TARGETS
+_RUNTIME_SOURCE_FORBIDDEN_BASENAMES = {
+    "Analysis.h",
+    "AnalysisMethods.cu",
+    "Initialize.cu",
+    "EventLayout.h",
+    "DataReader.h",
+}
+_RUNTIME_SOURCE_FORBIDDEN_TEXT = (
+    r"\banalysis\s*::",
+    r"\breadMomentaFromDat\b",
+    r"\breadMomentaFromRoot\b",
+    r"\breadWeightsFromFile\b",
+    r"\bDataReader\b",
+    r"\bEventLayout\b",
+    r"\bVp4_all\b",
+    r"\bdata_files\b",
+)
+
+_MODEL_FILES = [
+    "include/config/Info.cuh",
+    "include/config/ParameterPlan.cuh",
+    "include/config/Config.cuh",
+    "include/model/Resonance.cuh",
+    "include/model/CustomExpr.cuh",
+    "src/config/Info.cu",
+    "src/config/ParameterPlan.cu",
+    "src/config/Config.cu",
+    "src/model/Resonance.cu",
+    "src/model/CustomExpr.cu",
+]
+_RUNTIME_HEADER_RELS = (
+    "include/runtime/ExecutionPlan.h",
+    "include/runtime/AmpProgram.h",
+    "include/runtime/Runtime.h",
+)
+_MODEL_FORBIDDEN_TARGETS = _RUNTIME_HEADER_RELS + ("include/app/Analysis.h",)
+_MODEL_FORBIDDEN_TEXT = (
+    r"\bRuntimeBuilder\b",
+    r"\bAmpEvaluator\b",
+    r"\bAmplitudeRuntime\b",
+    r"\bRuntimeSpec\b",
+    r"\bBatchExecutionPlan\b",
+    r"\bAmpProgram\b",
+    r"\bExecutionPlan\b",
+)
+_HELPER_FILES = [
+    "include/app/ResultBuilder.h",
+    "include/fit/PhspGramBuild.h",
+    "src/app/ResultBuilder.cu",
+    "src/fit/PhspGramBuild.cu",
+]
+_HELPER_FORBIDDEN_TARGETS = _RUNTIME_HEADER_RELS + ("include/app/Analysis.h",)
+
+
+# ---------------------------------------------------------------------------
+# 1) runtime 公共头：host-only，不依赖 analysis/app/数据读取/设备资源
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rel", _RUNTIME_HEADER_RELS)
+def test_runtime_headers_do_not_depend_on_analysis_app_or_data_io(rel):
+    path = REPO / rel
+    assert path.exists(), f"缺少 {rel}"
+    incs = _includes(path)
+    assert incs, f"{rel} 没有任何 include，扫描失败"
+    bad_direct = [
+        i for i in incs
+        if Path(_norm(i)).name in _RUNTIME_HEADER_FORBIDDEN_BASENAMES
+        or _norm(i).startswith("app/")
+        or _norm(i).startswith("analysis/")
+    ]
+    assert not bad_direct, f"{rel} 直接依赖了应用/数据/设备实现头: {bad_direct}"
+    for target in _RUNTIME_HEADER_FORBIDDEN_TARGETS:
+        chain = _transitive_reaches(rel, target)
+        assert chain is None, f"{rel} 传递依赖到 {target}: {' -> '.join(chain or [])}"
+
+
+# ---------------------------------------------------------------------------
+# 2) runtime 实现：不依赖 analysis/app、不读数据、不复用 Analysis 编排
+# ---------------------------------------------------------------------------
+
+def test_runtime_sources_do_not_depend_on_analysis_or_data_io():
+    sources = _runtime_sources()
+    assert sources, "缺少 src/runtime/*.cu 实现（Phase 2A runtime）"
+    for rel in sources:
+        incs = _includes(REPO / rel)
+        assert incs, f"{rel} 没有任何 include，扫描失败"
+        bad_direct = [
+            i for i in incs
+            if Path(_norm(i)).name in _RUNTIME_SOURCE_FORBIDDEN_BASENAMES
+            or _norm(i).startswith("app/")
+            or _norm(i).startswith("analysis/")
+        ]
+        assert not bad_direct, f"{rel} 依赖了 analysis/app/数据读取层: {bad_direct}"
+        for target in _RUNTIME_SOURCE_FORBIDDEN_TARGETS:
+            chain = _transitive_reaches(rel, target)
+            assert chain is None, f"{rel} 传递依赖到 {target}: {' -> '.join(chain or [])}"
+        code = _code(REPO / rel)
+        hits = [pat for pat in _RUNTIME_SOURCE_FORBIDDEN_TEXT if re.search(pat, code)]
+        assert not hits, f"{rel} 含 analysis/数据读取符号: {hits}"
+
+
+def test_runtime_sources_consume_batch_execution_plan():
+    """P2A.1/P2A.5：runtime 的 batch 尺寸/字节数来自 BatchExecutionPlan，不另算一套。"""
+    sources = _runtime_sources()
+    assert sources, "缺少 src/runtime/*.cu 实现"
+    all_code = "\n".join(_code(REPO / rel) for rel in sources)
+    assert "resolveRuntimeSpec" in all_code, "runtime 未通过 resolveRuntimeSpec 解析 RuntimeSpec"
+    assert "buildBatchExecutionPlan" in all_code, "runtime 未使用 buildBatchExecutionPlan"
+
+    runtime_impl_code = "\n".join(
+        _code(REPO / rel) for rel in sources if "AmplitudeRuntime" in _code(REPO / rel)
+    )
+    assert runtime_impl_code, "找不到 AmplitudeRuntime 实现"
+    assert "buildBatchExecutionPlan" in runtime_impl_code, (
+        "AmplitudeRuntime 实现未调用 buildBatchExecutionPlan"
+    )
+    # A/强度/workspace 的尺寸字段必须来自计划结构。
+    assert re.search(r"\b(amp_table_bytes|amp_bytes_per_gpu)\b", runtime_impl_code), (
+        "runtime 未使用 plan 的 A 表字节字段"
+    )
+    assert re.search(r"\b(intensity_bytes|intensity_bytes_per_gpu)\b", runtime_impl_code), (
+        "runtime 未使用 plan 的强度输出字节字段"
+    )
+    assert re.search(r"\b(workspace_bytes|workspace_bytes_per_gpu)\b", runtime_impl_code), (
+        "runtime 未使用 plan 的 workspace 预算字段"
+    )
+    assert re.search(r"\b(events_offsets|amp_offsets)\b", runtime_impl_code), (
+        "runtime 未使用 plan 的 batch 偏移字段"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3) 模型层 / ResultBuilder / PhspGramBuild：不反向依赖 runtime 上层
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rel", _MODEL_FILES)
+def test_model_layer_does_not_depend_on_runtime_or_analysis(rel):
+    path = REPO / rel
+    assert path.exists(), f"缺少 {rel}"
+    incs = _includes(path)
+    assert incs, f"{rel} 没有任何 include，扫描失败"
+    bad_direct = [
+        i for i in incs
+        if _norm(i).startswith("runtime/")
+        or Path(_norm(i)).name in {"Runtime.h", "AmpProgram.h", "ExecutionPlan.h", "Analysis.h"}
+        or _norm(i).startswith("app/")
+        or _norm(i).startswith("analysis/")
+    ]
+    assert not bad_direct, f"{rel} 模型层不得依赖 runtime/analysis/app: {bad_direct}"
+    for target in _MODEL_FORBIDDEN_TARGETS:
+        chain = _transitive_reaches(rel, target)
+        assert chain is None, f"{rel} 传递依赖到 {target}: {' -> '.join(chain or [])}"
+    code = _code(path)
+    hits = [pat for pat in _MODEL_FORBIDDEN_TEXT if re.search(pat, code)]
+    assert not hits, f"{rel} 模型层出现 runtime 符号: {hits}"
+
+
+@pytest.mark.parametrize("rel", _HELPER_FILES)
+def test_result_builder_and_phsp_gram_build_do_not_depend_on_runtime(rel):
+    path = REPO / rel
+    assert path.exists(), f"缺少 {rel}"
+    incs = _includes(path)
+    assert incs, f"{rel} 没有任何 include，扫描失败"
+    bad_direct = [
+        i for i in incs
+        if _norm(i).startswith("runtime/")
+        or Path(_norm(i)).name in {"Runtime.h", "AmpProgram.h", "ExecutionPlan.h"}
+    ]
+    assert not bad_direct, f"{rel} 不得直接依赖 runtime: {bad_direct}"
+    for target in _HELPER_FORBIDDEN_TARGETS:
+        chain = _transitive_reaches(rel, target)
+        assert chain is None, f"{rel} 传递依赖到 {target}: {' -> '.join(chain or [])}"
+    code = _code(path)
+    hits = [pat for pat in _MODEL_FORBIDDEN_TEXT if re.search(pat, code)]
+    assert not hits, f"{rel} 出现 runtime 符号（应通过 FitSnapshot/host FitResult 协作）: {hits}"
+
+
+# ---------------------------------------------------------------------------
+# 4) owning / move-only / workspace 不进公共头；AmpProgram host-only
+# ---------------------------------------------------------------------------
+
+def test_runtime_headers_do_not_expose_device_or_workspace_handles():
+    runtime_h = _code(INCLUDE / "runtime" / "Runtime.h")
+    plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
+    program_h = _code(INCLUDE / "runtime" / "AmpProgram.h")
+
+    # 设备/缓冲句柄与 workspace 数据指针的语义黑名单（允许计划元数据
+    # is_cuda / workspace_bytes* / amp_bytes* —— 它们是预算与策略字段）。
+    handle_patterns = (
+        r"\bcudaMalloc\b", r"\bcudaFree\b", r"\bcudaMemcpy\b", r"\bcudaSetDevice\b",
+        r"\bcudaDeviceSynchronize\b", r"\bcudaStream\w*", r"\bcuda_runtime\b",
+        r"\b__global__\b", r"\bDevBuffer\b", r"\bMultiGpuStorage\b",
+        r"\bDeviceGuard\b", r"\bd_all_amplitudes\b", r"\bworkspace_data\b",
+        r"\bworkspace_ptr\b", r"\bworkspace_handle\b", r"\bvoid\s*\*",
+    )
+
+    # AmpProgram：纯 host 不可变程序；不得出现设备缓冲/求值器/workspace 状态。
+    assert re.search(r"\bclass\s+AmpProgram\b", program_h)
+    assert re.search(r"static\s+std::shared_ptr\s*<\s*const\s+AmpProgram\s*>\s+build\s*\(", program_h)
+    for bad_pat in handle_patterns + (r"\bAmpCalc\b", r"\bworkspace"):
+        assert not re.search(bad_pat, program_h), (
+            f"AmpProgram.h 不应出现设备/可变状态句柄（模式 {bad_pat}）"
+        )
+    assert re.search(r"std::shared_ptr\s*<\s*const\s+AmpProgram\s*>\s+program_", runtime_h), (
+        "RuntimeBuilder 应只持有一份不可变 shared_ptr<const AmpProgram>"
+    )
+
+    # ExecutionPlan：只描述策略与字节/偏移预算，不持有设备/workspace 指针。
+    # 注意：ResolvedRuntimeSpec::is_cuda 与 BatchExecutionPlan::workspace_bytes* 是
+    # 合法的策略/账本字段，不是设备句柄；只禁止 API 调用/设备类型/裸指针。
+    for field in ("amp_table_bytes", "intensity_bytes", "workspace_bytes",
+                  "events_offsets", "amp_offsets", "events_per_gpu"):
+        assert field in plan_h, f"BatchExecutionPlan 缺少字段 {field}"
+    for bad_pat in handle_patterns + (r"\bAmpCalc\b",):
+        assert not re.search(bad_pat, plan_h), (
+            f"ExecutionPlan.h 不应出现设备/求值器状态句柄（模式 {bad_pat}）"
+        )
+    # 冻结合同：ExecutionPlan.h 只含策略/计划结构声明与该层公开函数声明，
+    # 不含 AmpProgram/AmpCalc/EventLayout 等其它类型，也不含函数实现。
+    declared = set(re.findall(
+        r"\b(?:struct|class|enum\s+class)\s+([A-Za-z_]\w*)", plan_h
+    ))
+    assert declared <= {
+        "RuntimeBackend", "RuntimePrecision", "RuntimeSpec",
+        "ResolvedRuntimeSpec", "BatchExecutionPlan",
+    }, f"ExecutionPlan.h 出现计划层之外的公共类型: {sorted(declared)}"
+    assert not re.search(r"\)\s*(?:const\s*)?\{", plan_h), (
+        "ExecutionPlan.h 应只声明接口，不应包含函数实现"
+    )
+
+    # AmpEvaluator：opaque Impl + unique_ptr 独占 runtime；无 shared_ptr/workspace 访问器。
+    m_eval = re.search(r"class\s+AmpEvaluator\s*\{(.*?)\n\};", runtime_h, flags=re.S)
+    assert m_eval, "Runtime.h 中找不到 class AmpEvaluator 定义"
+    eval_block = m_eval.group(1)
+    assert re.search(r"\bstruct\s+Impl\s*;", eval_block)
+    assert re.search(r"std::unique_ptr\s*<\s*Impl\s*>\s+impl_\s*;", eval_block)
+    assert re.search(r"AmpEvaluator\s*\(\s*const\s+AmpEvaluator\s*&\s*\)\s*=\s*delete", eval_block)
+    assert re.search(r"AmpEvaluator\s*\(\s*AmpEvaluator\s*&&\s*\)", eval_block)
+    assert "shared_ptr" not in eval_block, "AmpEvaluator 不得通过 shared_ptr 共享 runtime"
+    assert not re.search(r"\b(workspace|ampCalc|getRuntime)\s*\(", eval_block), (
+        "AmpEvaluator 公共/私有接口不得暴露 workspace/ampCalc/runtime 访问器（只读 program 查询允许）"
+    )
+    assert re.search(r"std::vector\s*<\s*double\s*>\s+intensity\s*\(", eval_block), (
+        "AmpEvaluator 应暴露 CPU double intensity 窄接口"
+    )
+
+    # AmplitudeRuntime：不可 copy/move；workspace 不暴露为公共访问器
+    # （C++ 内部的 ampCalc() 拟合访问器允许存在，但不进入 Python 公共窄接口）。
+    m_rt = re.search(r"class\s+AmplitudeRuntime\s*\{(.*?)\n\};", runtime_h, flags=re.S)
+    assert m_rt, "Runtime.h 中找不到 class AmplitudeRuntime 定义"
+    rt_block = m_rt.group(1)
+    assert re.search(r"AmplitudeRuntime\s*\(\s*const\s+AmplitudeRuntime\s*&\s*\)\s*=\s*delete", rt_block)
+    assert re.search(r"AmplitudeRuntime\s*\(\s*AmplitudeRuntime\s*&&\s*\)\s*=\s*delete", rt_block)
+    assert re.search(r"std::unique_ptr\s*<\s*Impl\s*>\s+impl_\s*;", rt_block)
+    assert not re.search(r"\bworkspace\b", rt_block), "Runtime.h 不得暴露 workspace 成员/接口"
+    for required in ("intensity", "evaluateAmplitudes", "amplitudeDerivatives", "lastPlan"):
+        assert required in rt_block, f"AmplitudeRuntime 缺少接口 {required}"
+
+    # 整个 runtime 头/实现中不得出现 shared_ptr<AmplitudeRuntime> 或 shared_ptr<AmpEvaluator>。
+    for rel in _runtime_all_files():
+        code = _code(REPO / rel)
+        assert not re.search(
+            r"shared_ptr\s*<\s*(?:const\s+)?AmplitudeRuntime\s*>", code
+        ), f"{rel} 出现 shared_ptr<AmplitudeRuntime>（违反 INV-03 owning 契约）"
+        assert not re.search(
+            r"shared_ptr\s*<\s*(?:const\s+)?AmpEvaluator\s*>", code
+        ), f"{rel} 出现 shared_ptr<AmpEvaluator>"
+
+
+def test_runtime_headers_and_sources_have_no_singleton_or_global_registry():
+    runtime_h = _code(INCLUDE / "runtime" / "Runtime.h")
+    m_builder = re.search(r"class\s+RuntimeBuilder\s*\{(.*?)\n\};", runtime_h, flags=re.S)
+    assert m_builder, "Runtime.h 中找不到 class RuntimeBuilder 定义"
+    builder_block = m_builder.group(1)
+    # 构造器公开、成员只应有不可变 program_；无单例访问器/静态实例。
+    assert re.search(r"std::shared_ptr\s*<\s*const\s+AmpProgram\s*>\s+program_\s*;", builder_block)
+    for bad in (r"\binstance\s*\(", r"\bgetInstance\b", r"\bsingleton\b",
+                r"\bglobal\b", r"\bstatic\s+RuntimeBuilder\b"):
+        assert not re.search(bad, builder_block, flags=re.I), (
+            f"RuntimeBuilder 不应有单例/全局入口: {bad}"
+        )
+
+    for rel in _runtime_all_files():
+        code = _code(REPO / rel)
+        assert not re.search(r"\bgetInstance\b|\bsingleton\b", code, flags=re.I), (
+            f"{rel} 出现单例入口"
+        )
+        # 函数级/文件级 static 缓存不得缓存可变 runtime/evaluator/program 实例。
+        assert not re.search(
+            r"\bstatic\s+(?:std::)?(?:unique_ptr|shared_ptr)\s*<\s*(?:const\s+)?"
+            r"(?:AmplitudeRuntime|AmpEvaluator)\b", code
+        ), f"{rel} 出现 static 缓存 mutable runtime/evaluator"
+        assert not re.search(
+            r"\bstatic\s+(?:std::)?(?:map|unordered_map|vector)\s*<[^;>]*"
+            r"(?:Runtime|AmpProgram|AmpEvaluator)[^;>]*>", code
+        ), f"{rel} 出现全局/静态 runtime/program 注册表"
+
+
+# ---------------------------------------------------------------------------
+# 5) Python 公共 API 面：只暴露窄接口与内部测试接口，不导出内部实现类型
+# ---------------------------------------------------------------------------
+
+def test_python_runtime_api_surface_is_narrow():
+    for name in ("RuntimeSpec", "RuntimeBuilder", "AmpEvaluator",
+                 "AmplitudeRuntime", "AmplitudeDerivativeBlock",
+                 "ParameterizationSpec", "DecayInfo", "ParameterPlan"):
+        assert hasattr(ctpwa, name), f"ctpwa 缺少公共类型 {name}"
+    # AmpProgram / AmpCalc / 设备缓冲 / 状态快照不属于公共 Python API。
+    for internal in ("AmpProgram", "AmpCalc", "DevBuffer", "MultiGpuStorage",
+                     "FitSnapshot", "ExecutionBackend"):
+        assert not hasattr(ctpwa, internal), f"内部实现类型 {internal} 不应暴露为公共 API"
+    # RuntimeBuilder 无单例类属性/方法。
+    rb_public = {n for n in dir(ctpwa.RuntimeBuilder) if not n.startswith("_")}
+    leaked = [n for n in rb_public if re.search(r"instance|singleton|global", n, flags=re.I)]
+    assert not leaked, f"RuntimeBuilder 暴露单例式入口: {leaked}"
+    # AmpEvaluator 是窄 facade；AmplitudeRuntime 仅供内部隔离测试。
+    ev_public = {n for n in dir(ctpwa.AmpEvaluator) if not n.startswith("_")}
+    assert "intensity" in ev_public
+    assert "evaluateAmplitudes" not in ev_public
+    assert "amplitudeDerivatives" not in ev_public
+
+
+# ---------------------------------------------------------------------------
+# 6) 行为：RuntimeBuilder 非单例；同一 DecayInfo 共享不可变
+# ---------------------------------------------------------------------------
+
+CASE_FILES = {"simple": "simple.yml"}
+
+
+def _runtime_backend() -> str:
+    return "cpu" if ctpwa.backend() == "cpu" else "cuda"
+
+
+def _requested_spec():
+    return ctpwa.RuntimeSpec(backend=_runtime_backend(), device=0, precision="auto",
+                             batch_size=0, n_gpus=1)
+
+
+def _load_momenta(n: int) -> torch.Tensor:
+    raw = np.loadtxt(DATA_DIR / "test_phsp.dat", dtype=np.float64)
+    assert raw.shape[0] % 3 == 0
+    mom = torch.from_numpy(raw.reshape(-1, 3, 4)[:n].copy())
+    assert mom.dtype == torch.float64 and mom.shape == (n, 3, 4)
+    return mom
+
+
+def _make_params(plan, *, seed: int, theta_shift: float = 0.0,
+                 v0: complex = 1.0 + 0.0j) -> torch.Tensor:
+    nv, nt = plan.nVector(), plan.nTheta()
+    p = torch.zeros(2 * nv + nt, dtype=torch.float64)
+    if nv:
+        p[0] = float(v0.real)
+        p[nv] = float(v0.imag)
+        if nv > 1:
+            g = torch.Generator().manual_seed(seed)
+            p[1:nv] = torch.rand(nv - 1, generator=g) * 0.35
+            p[nv + 1:2 * nv] = (torch.rand(nv - 1, generator=g) - 0.5) * 0.35
+    for i, slot in enumerate(plan.theta.slots):
+        span = float(slot.upper) - float(slot.lower)
+        p[2 * nv + i] = float(slot.initValue) + theta_shift * span
+    return p
+
+
+def _assert_same(got: torch.Tensor, ref: torch.Tensor, precision: str, ctx: str) -> None:
+    assert got.dtype == torch.float64 and got.device.type == "cpu"
+    assert got.shape == ref.shape, f"{ctx}: shape {got.shape} != {ref.shape}"
+    assert torch.isfinite(got).all()
+    assert (got >= -1e-12).all()
+    rel = 1e-12 if precision in ("double", "hybrid") else 1e-5
+    scale = max(1.0, float(ref.abs().max())) if ref.numel() else 1.0
+    torch.testing.assert_close(got, ref, rtol=rel, atol=rel * scale)
+
+
+def test_runtime_builder_is_not_a_singleton_and_instances_are_independent():
+    info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
+    assert info.isValid(), info.errors()
+    plan = info.parameterPlan(0)
+    spec = _requested_spec()
+
+    b1 = ctpwa.RuntimeBuilder(info)
+    b2 = ctpwa.RuntimeBuilder(info)
+    assert b1 is not b2, "RuntimeBuilder 每次构造应为独立对象（非单例）"
+    assert b1.programSummary == b2.programSummary, "同一模型的 program 内容应一致"
+
+    ev1 = b1.makeEvaluator(spec)
+    rt1 = b1.makeRuntime(spec)
+    ev2 = b2.makeEvaluator(spec)
+    rt2 = b2.makeRuntime(spec)
+    assert ev1 is not ev2 and rt1 is not rt2 and ev1 is not rt1
+    assert ev1.programSummary == b1.programSummary
+
+    mom = _load_momenta(5)
+    params = _make_params(plan, seed=701, theta_shift=0.04, v0=0.9 - 0.1j)
+    precision = ev1.resolvedSpec["precision"]
+    I1 = ev1.intensity(mom, params)
+    I_rt1 = rt1.intensity(mom, params)
+    I2 = ev2.intensity(mom, params)
+    I_rt2 = rt2.intensity(mom, params)
+    for got, ctx in ((I_rt1, "rt1"), (I2, "ev2"), (I_rt2, "rt2")):
+        _assert_same(got, I1, precision, f"independent builder/runtime {ctx}")
+
+    # 后建实例/后建 builder 不得改变既有实例结果（无全局缓存污染）。
+    b3 = ctpwa.RuntimeBuilder(info)
+    _ = b3.makeEvaluator(spec).intensity(mom, params)
+    I1_again = ev1.intensity(mom, params)
+    _assert_same(I1_again, I1, precision, "ev1 after later builder/evaluator creation")
+    assert ev1.lastPlan["nEvents"] == 5
+
+
+def test_decay_info_shared_by_multiple_runtimes_is_immutable():
+    cfg = str(CONFIGS_DIR / CASE_FILES["simple"])
+    info = ctpwa.DecayInfo(cfg)
+    assert info.isValid(), info.errors()
+    plan0 = info.parameterPlan(0)
+    plan1 = info.parameterPlan(1)
+    assert plan0.nVector() == plan1.nVector() and plan0.nTheta() == plan1.nTheta()
+
+    snap = {
+        "paramNames": list(info.paramNames()),
+        "resonanceParamNames": list(info.resonanceParamNames()),
+        "amplitudeNames": list(info.amplitudeNames()),
+        "exactchains": list(info.exactchains()),
+        "nChains": info.profile().nChains,
+        "nAmplitudes": info.profile().nAmplitudes,
+        "nTheta": info.profile().nTheta,
+        "plan0_paramNames": plan0.paramNames(),
+        "plan1_paramNames": plan1.paramNames(),
+        "theta0": [(s.name, s.blockIndex, s.initValue, s.lower, s.upper)
+                   for s in plan0.theta.slots],
+        "theta1": [(s.name, s.blockIndex, s.initValue, s.lower, s.upper)
+                   for s in plan1.theta.slots],
+    }
+    assert plan0.paramNames()[:plan0.nVector()] == plan0.couplingParamNames()
+    assert snap["theta0"] == snap["theta1"], "VSPACE 不应改变 theta 绑定"
+    assert snap["plan0_paramNames"] != snap["plan1_paramNames"], (
+        "simple 的 FREEPARAMS/VSPACE 耦合参数名应不同（VSPACE 为逐振幅名）"
+    )
+
+    # DecayInfo 对外只读：不能赋值覆盖；返回列表是副本；Plan/Profile 只读。
+    with pytest.raises(AttributeError):
+        info.paramNames = lambda: []
+    with pytest.raises(AttributeError):
+        info.parameters = []
+    names = info.paramNames()
+    names.append("__mutated__")
+    assert "__mutated__" not in info.paramNames()
+    with pytest.raises(AttributeError):
+        plan0.profile.nChains = 99
+    with pytest.raises(AttributeError):
+        plan0.theta.slots[0].name = "hacked"
+    slots = list(plan0.theta.slots)
+    slots.clear()
+    assert len(plan0.theta.slots) == len(snap["theta0"])
+
+    # 同一 DecayInfo 构造不同参数计划的两个 runtime（FREEPARAMS / VSPACE），共享静态模型。
+    spec = _requested_spec()
+    b_fp = ctpwa.RuntimeBuilder(info, 0)
+    b_vs = ctpwa.RuntimeBuilder(info, 1)
+    assert b_fp.programSummary["paramNames"] == snap["plan0_paramNames"]
+    assert b_vs.programSummary["paramNames"] == snap["plan1_paramNames"]
+    assert b_fp.programSummary["nAmplitudes"] == b_vs.programSummary["nAmplitudes"]
+    assert b_fp.programSummary["nTheta"] == b_vs.programSummary["nTheta"]
+
+    ev_fp = b_fp.makeEvaluator(spec)
+    ev_vs = b_vs.makeEvaluator(spec)
+    mom = _load_momenta(5)
+    params = _make_params(plan0, seed=801, theta_shift=0.05, v0=0.9 - 0.1j)
+    precision = ev_fp.resolvedSpec["precision"]
+    I_fp = ev_fp.intensity(mom, params)
+    I_vs = ev_vs.intensity(mom, params)
+    assert torch.isfinite(I_fp).all() and torch.isfinite(I_vs).all()
+    _assert_same(I_vs, I_fp, precision, "shared DecayInfo FREEPARAMS vs VSPACE")
+
+    # 销毁其中一个 runtime/builder 不影响另一个，也不修改 DecayInfo。
+    del ev_fp, b_fp
+    gc.collect()
+    I_vs_again = ev_vs.intensity(mom, params)
+    _assert_same(I_vs_again, I_vs, precision, "survivor after shared-info sibling destroyed")
+    assert ev_vs.lastPlan["nEvents"] == 5
+
+    # 共享静态模型全程未被运行期改写。
+    assert list(info.paramNames()) == snap["paramNames"]
+    assert list(info.resonanceParamNames()) == snap["resonanceParamNames"]
+    assert list(info.amplitudeNames()) == snap["amplitudeNames"]
+    assert list(info.exactchains()) == snap["exactchains"]
+    assert info.profile().nChains == snap["nChains"]
+    assert info.profile().nAmplitudes == snap["nAmplitudes"]
+    assert info.profile().nTheta == snap["nTheta"]
+    assert info.parameterPlan(0).paramNames() == snap["plan0_paramNames"]
+    assert info.parameterPlan(1).paramNames() == snap["plan1_paramNames"]
+    assert [(s.name, s.blockIndex, s.initValue, s.lower, s.upper)
+            for s in info.parameterPlan(0).theta.slots] == snap["theta0"]
+    assert [(s.name, s.blockIndex, s.initValue, s.lower, s.upper)
+            for s in info.parameterPlan(1).theta.slots] == snap["theta1"]

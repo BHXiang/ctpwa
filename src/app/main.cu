@@ -35,6 +35,11 @@
 #include <ResModel.cuh>
 #include <CustomExpr.cuh>
 #include <Resonance.cuh>
+#include <runtime/Runtime.h>
+
+#include <cstddef>
+#include <cstring>
+#include <torch/csrc/autograd/python_variable.h>
 
 
 // ---------------------------------------------------------------------------
@@ -57,6 +62,129 @@ namespace {
 struct ParameterizationSpecPy {
     int value = 0;
 };
+
+// ---- M2/2A runtime Python 绑定辅助 ----
+
+ctpwa::RuntimeSpec parse_runtime_spec_arg(pybind11::object obj)
+{
+    if (obj.is_none()) return ctpwa::RuntimeSpec{};
+    if (pybind11::isinstance<ctpwa::RuntimeSpec>(obj))
+        return obj.cast<ctpwa::RuntimeSpec>();
+    throw pybind11::type_error("expected RuntimeSpec or None");
+}
+
+ctpwa::MomentaBatch to_momenta_batch(pybind11::object obj)
+{
+    ctpwa::MomentaBatch out;
+    // torch.Tensor 在 pybind11 里走自定义 type_caster，不是注册的 class type_info；
+    // 不能用 pybind11::isinstance<torch::Tensor>（会恒 false）。用 THPVariable_Check。
+    if (THPVariable_Check(obj.ptr())) {
+        auto t = obj.cast<torch::Tensor>();
+        TORCH_CHECK(t.device().is_cpu(), "momenta must be a CPU tensor");
+        TORCH_CHECK(t.scalar_type() == torch::kFloat64, "momenta must be float64");
+        TORCH_CHECK(t.dim() == 3 && t.size(2) == 4,
+                    "momenta must have shape [N, n_final, 4]");
+        auto tc = t.contiguous();
+        out.n_events = static_cast<int>(tc.size(0));
+        out.n_final = static_cast<int>(tc.size(1));
+        const double* p = tc.data_ptr<double>();
+        out.data.assign(p, p + tc.numel());
+        return out;
+    }
+    auto rows = obj.cast<std::vector<std::vector<std::vector<double>>>>();
+    out.n_events = static_cast<int>(rows.size());
+    if (!rows.empty()) {
+        out.n_final = static_cast<int>(rows[0].size());
+        for (const auto& ev : rows) {
+            if (static_cast<int>(ev.size()) != out.n_final)
+                throw std::invalid_argument("momenta: ragged nested list");
+            for (const auto& p : ev) {
+                if (p.size() != 4)
+                    throw std::invalid_argument(
+                        "momenta: each particle must have 4 components");
+                out.data.insert(out.data.end(), p.begin(), p.end());
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<double> to_param_vector(pybind11::object obj)
+{
+    if (THPVariable_Check(obj.ptr())) {
+        auto t = obj.cast<torch::Tensor>();
+        TORCH_CHECK(t.device().is_cpu(), "params must be a CPU tensor");
+        TORCH_CHECK(t.scalar_type() == torch::kFloat64, "params must be float64");
+        TORCH_CHECK(t.dim() == 1, "params must be 1-D");
+        auto tc = t.contiguous();
+        const double* p = tc.data_ptr<double>();
+        return std::vector<double>(p, p + tc.numel());
+    }
+    return obj.cast<std::vector<double>>();
+}
+
+torch::Tensor vector_to_cpu_tensor(const std::vector<double>& v)
+{
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU);
+    torch::Tensor t = torch::empty({static_cast<int64_t>(v.size())}, opts);
+    if (!v.empty())
+        std::memcpy(t.data_ptr<double>(), v.data(), v.size() * sizeof(double));
+    return t;
+}
+
+pybind11::dict resolved_spec_dict(const ctpwa::ResolvedRuntimeSpec& r)
+{
+    pybind11::dict d;
+    d["isCuda"] = r.is_cuda;
+    d["backend"] = std::string(r.is_cuda ? "cuda" : "cpu");
+    d["device"] = r.device;
+    d["nGpus"] = r.n_gpus;
+    d["floatAmps"] = r.float_amps;
+    d["dFFloat"] = r.d_f_float;
+    d["precision"] = r.precision;
+    return d;
+}
+
+pybind11::dict plan_info_dict(const ctpwa::BatchExecutionPlan& p)
+{
+    pybind11::dict d;
+    d["spec"] = p.spec;
+    d["resolved"] = resolved_spec_dict(p.resolved);
+    d["nEvents"] = p.n_events;
+    d["nGpus"] = p.n_gpus;
+    d["nAmplitudes"] = p.n_amplitudes;
+    d["nPolar"] = p.n_polar;
+    d["nTheta"] = p.n_theta;
+    d["ampElemBytes"] = p.amp_elem_bytes;
+    d["eventsPerGpu"] = p.events_per_gpu;
+    d["eventsOffsets"] = p.events_offsets;
+    d["ampOffsets"] = p.amp_offsets;
+    d["ampBytesPerGpu"] = p.amp_bytes_per_gpu;
+    d["ampTableBytes"] = p.amp_table_bytes;
+    d["intensityBytesPerGpu"] = p.intensity_bytes_per_gpu;
+    d["intensityBytes"] = p.intensity_bytes;
+    d["workspaceBytesPerGpu"] = p.workspace_bytes_per_gpu;
+    d["workspaceBytes"] = p.workspace_bytes;
+    d["floatAmps"] = p.resolved.float_amps;
+    d["dFFloat"] = p.resolved.d_f_float;
+    d["precision"] = p.resolved.precision;
+    return d;
+}
+
+pybind11::dict program_summary_dict(const ctpwa::AmpProgram& p)
+{
+    pybind11::dict d;
+    d["nVector"] = p.nVector();
+    d["nTheta"] = p.nTheta();
+    d["nAmplitudes"] = p.nAmplitudes();
+    d["nPolarizations"] = p.nPolarizations();
+    d["nPolarizationsTotal"] = p.nPolarizationsTotal();
+    d["nChains"] = static_cast<int>(p.chains().size());
+    d["nBlocks"] = static_cast<int>(p.blocks().size());
+    d["finalStateOrder"] = p.finalStateOrder();
+    d["paramNames"] = p.parameterPlan().paramNames();
+    return d;
+}
 
 }  // namespace
 
@@ -349,6 +477,175 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("amplitudes", &DecayInfo::amplitudes,
              pybind11::arg("chain") = -1, pybind11::arg("resonance") = "",
              "波名(_LS 格式); chain<0=全部链, resonance 非空时按名字子串过滤");
+
+    // ---- M2/2A：运行期（RuntimeSpec/RuntimeBuilder/AmpEvaluator/AmplitudeRuntime） ----
+    pybind11::class_<ctpwa::RuntimeSpec>(m, "RuntimeSpec")
+        // 注意：nvcc + pybind11 3 下 pybind11::init(factory) 存在模板二义性；
+        // 这里用真实 C++ 构造函数绑定，避免 factory 特化。
+        .def(pybind11::init<const std::string&, int, const std::string&,
+                            int64_t, int>(),
+             pybind11::arg("backend") = "auto",
+             pybind11::arg("device") = 0,
+             pybind11::arg("precision") = "auto",
+             pybind11::arg("batch_size") = 0,
+             pybind11::arg("n_gpus") = 1,
+             "RuntimeSpec(backend='auto', device=0, precision='auto', "
+             "batch_size=0, n_gpus=1)：运行期策略；Phase 2A 仅单设备 batch 模式。")
+        .def_property_readonly("backend", [](const ctpwa::RuntimeSpec& s) {
+            return std::string(ctpwa::runtimeBackendName(s.backend));
+        })
+        .def_property_readonly("precision", [](const ctpwa::RuntimeSpec& s) {
+            return std::string(ctpwa::runtimePrecisionName(s.precision));
+        })
+        .def_readonly("device", &ctpwa::RuntimeSpec::device)
+        .def_property_readonly("nGpus", [](const ctpwa::RuntimeSpec& s) {
+            return s.n_gpus;
+        })
+        .def_property_readonly("n_gpus", [](const ctpwa::RuntimeSpec& s) {
+            return s.n_gpus;
+        })
+        .def_property_readonly("batchSize", [](const ctpwa::RuntimeSpec& s) {
+            return s.batch_size;
+        })
+        .def_property_readonly("batch_size", [](const ctpwa::RuntimeSpec& s) {
+            return s.batch_size;
+        })
+        .def_property_readonly("batchMode", [](const ctpwa::RuntimeSpec& s) {
+            return s.batch_mode;
+        })
+        .def("__repr__", [](const ctpwa::RuntimeSpec& s) {
+            return std::string("RuntimeSpec(backend=") +
+                   ctpwa::runtimeBackendName(s.backend) + ", precision=" +
+                   ctpwa::runtimePrecisionName(s.precision) +
+                   ", device=" + std::to_string(s.device) +
+                   ", n_gpus=" + std::to_string(s.n_gpus) +
+                   ", batch_size=" + std::to_string(s.batch_size) + ")";
+        });
+
+    pybind11::class_<ctpwa::AmplitudeDerivativeBlock>(m, "AmplitudeDerivativeBlock")
+        .def_readonly("blockIndex", &ctpwa::AmplitudeDerivativeBlock::block_index)
+        .def_readonly("site", &ctpwa::AmplitudeDerivativeBlock::site)
+        .def_readonly("nSl", &ctpwa::AmplitudeDerivativeBlock::n_sl)
+        .def_readonly("nFree", &ctpwa::AmplitudeDerivativeBlock::n_free)
+        .def_property_readonly("freeGlobalIndices",
+            [](const ctpwa::AmplitudeDerivativeBlock& b) {
+                return b.free_global_indices;
+            });
+
+    pybind11::class_<ctpwa::AmpEvaluator>(m, "AmpEvaluator")
+        .def("intensity",
+             [](ctpwa::AmpEvaluator& e, pybind11::object momenta,
+                pybind11::object params) {
+                 return vector_to_cpu_tensor(
+                     e.intensity(to_momenta_batch(momenta), to_param_vector(params)));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "intensity(momenta, params) -> CPU float64 [N]：独立 runtime 的窄接口；\n"
+             "momenta=[N,n_final,4] CPU float64（顺序=finalStateOrder），"
+             "params=[2*nVector+nTheta] CPU float64。")
+        .def("nVector", &ctpwa::AmpEvaluator::nVector)
+        .def("nTheta", &ctpwa::AmpEvaluator::nTheta)
+        .def_property_readonly("spec", [](const ctpwa::AmpEvaluator& e) {
+            return e.spec();
+        })
+        .def_property_readonly("resolvedSpec", [](const ctpwa::AmpEvaluator& e) {
+            return resolved_spec_dict(e.resolvedSpec());
+        })
+        .def_property_readonly("lastPlan", [](const ctpwa::AmpEvaluator& e) {
+            return plan_info_dict(e.lastPlan());
+        })
+        .def_property_readonly("programSummary", [](const ctpwa::AmpEvaluator& e) {
+            return program_summary_dict(e.program());
+        });
+
+    pybind11::class_<ctpwa::AmplitudeRuntime>(m, "AmplitudeRuntime")
+        .def("intensity",
+             [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
+                pybind11::object params) {
+                 return vector_to_cpu_tensor(
+                     r.intensity(to_momenta_batch(momenta), to_param_vector(params)));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "内部/测试用：返回 CPU float64 [N]（公共窄接口请用 AmpEvaluator）。")
+        .def("evaluateAmplitudes",
+             [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
+                pybind11::object params) {
+                 r.evaluateAmplitudes(to_momenta_batch(momenta),
+                                      to_param_vector(params));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "内部拟合接口：计算并将 A 表保留在本 runtime workspace（不返回指针）。")
+        .def("amplitudeDerivatives",
+             [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
+                pybind11::object params) {
+                 return r.amplitudeDerivatives(to_momenta_batch(momenta),
+                                               to_param_vector(params));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "内部拟合接口：触发 ∂A/∂θ 并返回各 block 的布局描述（数值留在 workspace）。")
+        .def("nVector", &ctpwa::AmplitudeRuntime::nVector)
+        .def("nTheta", &ctpwa::AmplitudeRuntime::nTheta)
+        .def_property_readonly("spec", [](const ctpwa::AmplitudeRuntime& r) {
+            return r.spec();
+        })
+        .def_property_readonly("resolvedSpec", [](const ctpwa::AmplitudeRuntime& r) {
+            return resolved_spec_dict(r.resolvedSpec());
+        })
+        .def_property_readonly("lastPlan", [](const ctpwa::AmplitudeRuntime& r) {
+            return plan_info_dict(r.lastPlan());
+        })
+        .def_property_readonly("programSummary", [](const ctpwa::AmplitudeRuntime& r) {
+            return program_summary_dict(r.program());
+        });
+
+    pybind11::class_<ctpwa::RuntimeBuilder>(m, "RuntimeBuilder")
+        // 同上：用重载构造函数而非 pybind11::init(factory)，兼容 nvcc 编译。
+        .def(pybind11::init<const DecayInfo&>(), pybind11::arg("decay_info"),
+             "RuntimeBuilder(decay_info)：plan 缺省 = FREEPARAMS。")
+        .def(pybind11::init<const DecayInfo&, int>(),
+             pybind11::arg("decay_info"), pybind11::arg("fit_mode"),
+             "RuntimeBuilder(decay_info, fit_mode)：fit_mode 0=FREEPARAMS, 1=VSPACE。")
+        .def(pybind11::init<const DecayInfo&, const ctpwa::ParameterPlan&>(),
+             pybind11::arg("decay_info"), pybind11::arg("plan"),
+             "RuntimeBuilder(decay_info, plan)：从显式 ParameterPlan 构建。")
+        .def(pybind11::init<const DecayInfo&, std::nullptr_t>(),
+             pybind11::arg("decay_info"), pybind11::arg("plan"),
+             "RuntimeBuilder(decay_info, None)：plan=None 等价于 FREEPARAMS。")
+        .def("makeEvaluator",
+             [](const ctpwa::RuntimeBuilder& rb, pybind11::object spec_obj) {
+                 const auto spec = parse_runtime_spec_arg(spec_obj);
+                 return std::make_unique<ctpwa::AmpEvaluator>(
+                     rb.makeEvaluator(spec));
+             },
+             pybind11::arg("spec") = pybind11::none(),
+             "创建独立的 owning AmpEvaluator（move-only；每次调用新 runtime/workspace）。")
+        .def("makeRuntime",
+             [](const ctpwa::RuntimeBuilder& rb, pybind11::object spec_obj) {
+                 return rb.makeRuntime(parse_runtime_spec_arg(spec_obj));
+             },
+             pybind11::arg("spec") = pybind11::none(),
+             "创建独立 AmplitudeRuntime（每次调用新实例；不共享可变状态）。")
+        .def_property_readonly("profile", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().profile();
+        })
+        .def_property_readonly("finalStateOrder", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().finalStateOrder();
+        })
+        .def_property_readonly("nVector", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().nVector();
+        })
+        .def_property_readonly("nTheta", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().nTheta();
+        })
+        .def_property_readonly("nAmplitudes", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().nAmplitudes();
+        })
+        .def_property_readonly("nPolarizations", [](const ctpwa::RuntimeBuilder& rb) {
+            return rb.program().nPolarizations();
+        })
+        .def_property_readonly("programSummary", [](const ctpwa::RuntimeBuilder& rb) {
+            return program_summary_dict(rb.program());
+        });
 
     pybind11::class_<DeviceManager>(m, "DeviceManager")
         .def(pybind11::init<>())

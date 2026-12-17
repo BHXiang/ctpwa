@@ -64,6 +64,12 @@ public:
     // 构造期收集的解析/校验错误（ConfigParser + 模型级校验）。
     const std::vector<std::string>& errors() const;
 
+    // 只读配置视图（供 RuntimeBuilder/AmpProgram 等读取模型构建所需元数据；
+    // 不暴露可变配置，也不要求读取任何数据文件）。
+    const ConfigParser& configParser() const;
+    const std::vector<std::string>& dataOrder() const;
+    int globalMaxL() const;
+
     // Particles
     const std::vector<Particle>& particles() const;
 

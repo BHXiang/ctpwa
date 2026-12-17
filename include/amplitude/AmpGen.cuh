@@ -112,6 +112,13 @@ private:
 
     std::vector<size_t> nEvents_;
     size_t nPolarizations_;
+    // M2/2A：运行期在无 momenta 时预注册模型 block 所需的提示/索引状态。
+    // n_gpu_hint_ > 0 时 nGpuTables() 返回该值（AmpCalc::addBlock 在 computeSLAmps
+    // 之前就要按卡分配持久缓冲）；0 = 旧行为（= d_slamp_tab_.size()）。
+    int n_gpu_hint_ = 0;
+    // prepareModelIndices 已建立权威 particleToIndex_/置换拓扑：computeSLAmps 会
+    // 校验其与本次最终态一致（不一致显式抛错，避免 addBlock 的 particle_idx 失配）。
+    bool model_indices_prepared_ = false;
 
     void addParticleIfNotExists(const std::string& name, int spin, int parity, double mass);
     // 释放本实例此前分配的每-GPU 四动量缓冲（一批 computeSLAmps 开头调用一次）
@@ -137,6 +144,15 @@ public:
     void setNPolarizations(const int nPolarizations) { nPolarizations_ = nPolarizations; }
     void setNPolarizationsTotal(const int nTotal) { nPolarizations_total_ = nTotal; }
     void setChainName(const std::string& name) { chain_name_ = name; }
+    // M2/2A：声明本 cas 期望的每卡表数量（供 computeSLAmps 之前的 nGpuTables()；
+    // computeSLAmps 仍按 finalMomenta.size() 建表并校验与提示一致）。
+    void setNGpuTables(int n);
+    // M2/2A：在 computeSLAmps 之前（无 momenta 时）按与 computeSLAmps 完全相同的
+    // 字母序索引空间建立 particleToIndex_ 并生成置换拓扑，供 AmpCalc::addBlock
+    // 的 getParticleIndex/getDaughterMassDep 使用。须在 addDecay 与
+    // setChainName/setIdenticalGroups 之后调用；final_state_order 必须与之后
+    // computeSLAmps 收到的 finalMomenta 键集合一致（否则 computeSLAmps 抛错）。
+    void prepareModelIndices(const std::vector<std::string>& final_state_order);
     void setPolarizationMap(const std::vector<int>& map);
     // 全同粒子组：(成员名, is_boson)；computeSLAmps 时生成置换拓扑（coset）
     void setIdenticalGroups(const std::vector<std::pair<std::vector<std::string>, bool>>& groups);
@@ -180,8 +196,11 @@ public:
     const std::vector<DeviceMomenta*>& getMomenta() const { return d_momenta_; }
     DecayNode* getDecayNodes(int gpu) const { return (gpu >= 0 && gpu < static_cast<int>(d_decayNodes_.size())) ? d_decayNodes_[gpu].data() : nullptr; }
     SL* getDeviceSLCombs(int gpu) const { return (gpu >= 0 && gpu < static_cast<int>(d_slCombination_.size())) ? d_slCombination_[gpu].data() : nullptr; }
-    // 表按 GPU 数：d_slamp_tab_ 的长度（每 GPU 一行表）
-    int nGpuTables() const { return static_cast<int>(d_slamp_tab_.size()); }
+    // 表按 GPU 数：setNGpuTables 提示优先；否则 d_slamp_tab_ 的长度（每 GPU 一行表）
+    int nGpuTables() const
+    {
+        return n_gpu_hint_ > 0 ? n_gpu_hint_ : static_cast<int>(d_slamp_tab_.size());
+    }
     int* getPolarizationMap(int gpu) const { return (gpu >= 0 && gpu < static_cast<int>(d_polarization_map_.size())) ? d_polarization_map_[gpu].data() : nullptr; }
     int getParticleIndex(const std::string& tag) const {
         auto it = particleToIndex_.find(tag);
@@ -352,6 +371,12 @@ public:
     // （进程退出期 CUDA 上下文已销毁，裸 cudaFree 会段错误），长进程必须显式 release。
     // 调用后实例可再次 addBlock 复用。
     void release();
+    // M2/2A：清空与“当前 batch 的事件数/四动量”绑定的懒缓存表
+    // （d_dF / d_prop6 / d_T / d_kin / d_static 及 kin_ready / static_ready），
+    // 保留 block 注册、slots、resonance 模板、cas 与 JIT 计划（与 batch 无关）。
+    // 运行期每次 evaluate 更换 momenta / 事件数前调用；旧 analysis resident 路径
+    // 固定同一批 momenta，不调用时行为不变。
+    void invalidateBatchCaches();
 
     // 用新参数重算所有振幅
     // params_dev: d_params 所在设备（调用方的主 GPU）。不能依赖运行时当前设备——

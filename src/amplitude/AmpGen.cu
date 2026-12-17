@@ -119,6 +119,41 @@ void AmpCasDecay::setIdenticalGroups(const std::vector<std::pair<std::vector<std
     identical_groups_ = groups;
 }
 
+// M2/2A：运行期 block 模板注册发生在 computeSLAmps 之前，此时还没有 SL 表。
+// setNGpuTables 让 nGpuTables() 提前给出每卡表数量（AmpCalc::addBlock 用它决定
+// 每卡持久缓冲）；computeSLAmps 仍按 finalMomenta.size() 建表并校验一致。
+void AmpCasDecay::setNGpuTables(int n)
+{
+    if (n < 0)
+        throw std::invalid_argument("AmpCasDecay::setNGpuTables: n must be >= 0");
+    n_gpu_hint_ = n;
+}
+
+// M2/2A：无 momenta 时建立与 computeSLAmps 完全一致的粒子索引空间（字母序 union：
+// 全部衰变节点粒子 ∪ final_state_order）并生成置换拓扑。AmpCalc::addBlock 需要
+// getParticleIndex/getDaughterMassDep 立即可用，且它写入的 DeviceResonance.
+// particle_idx 必须与之后 computeSLAmps 重建的索引空间一致——computeSLAmps 在
+// model_indices_prepared_ 时校验本次 finalMomenta 的粒子集合，不一致显式抛错。
+void AmpCasDecay::prepareModelIndices(const std::vector<std::string>& final_state_order)
+{
+    if (desc_.empty())
+        throw std::runtime_error(
+            "AmpCasDecay::prepareModelIndices: no decay nodes registered yet "
+            "(call addDecay before prepareModelIndices)");
+    std::set<std::string> allParticles;
+    for (const auto& node : desc_.nodes()) {
+        allParticles.insert(node.mother);
+        allParticles.insert(node.daug1);
+        allParticles.insert(node.daug2);
+    }
+    for (const auto& name : final_state_order) allParticles.insert(name);
+    particleToIndex_.clear();
+    int index = 0;
+    for (const auto& name : allParticles) particleToIndex_[name] = index++;
+    buildPermTopologies();
+    model_indices_prepared_ = true;
+}
+
 // ============================================================================
 // 全同粒子置换拓扑生成（coset of S_n / 稳定子）
 //
@@ -420,6 +455,23 @@ std::vector<DeviceMomenta*> AmpCasDecay::convertToDeviceMomenta(
 
 void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta)
 {
+    // M2/2A：运行期会多次复用同一 cas（每次 evaluate 一批新 momenta）。先校验输入，
+    // 避免半途抛错留下不一致的表；nEvents_ 必须按本次调用清空重建（旧实现只
+    // push_back，复用 cas 时会累积陈旧事件数）。
+    if (finalMomenta.empty())
+        throw std::runtime_error("AmpCasDecay::computeSLAmps: finalMomenta is empty");
+    if (n_gpu_hint_ > 0 && static_cast<int>(finalMomenta.size()) != n_gpu_hint_)
+        throw std::runtime_error(
+            "AmpCasDecay::computeSLAmps: finalMomenta size (" +
+            std::to_string(finalMomenta.size()) + ") != nGpuTables hint (" +
+            std::to_string(n_gpu_hint_) + ")");
+    for (size_t i = 0; i < finalMomenta.size(); ++i) {
+        if (finalMomenta[i].empty())
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: finalMomenta[" + std::to_string(i) +
+                "] is empty (expected at least one entry per final-state particle)");
+    }
+    nEvents_.clear();
     // ⚠ 释放上一次调用留下的表：下面是"resize 后直接 cudaMalloc 覆盖成员指针"的写法，
     //   旧分配只在析构函数里释放 → 每调用一次就泄漏一整组表（issue #3 的根因：
     //   getFitFractions/getEfficiency 每个 batch 调用一次 computeSLAmps，
@@ -452,10 +504,24 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
     {
         allParticles.insert(pair.first);
     }
-    int index = 0;
-    for (const auto& name : allParticles)
-    {
-        particleToIndex_[name] = index++;
+    if (model_indices_prepared_) {
+        // 与 prepareModelIndices 建立的权威索引空间逐项核对：addBlock 已按那份
+        // 索引写入 DeviceResonance.particle_idx，若这里悄悄改序会造成运行期错位。
+        std::map<std::string, int> check;
+        int index = 0;
+        for (const auto& name : allParticles) check[name] = index++;
+        if (check != particleToIndex_) {
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: final momenta particle set/order does "
+                "not match prepareModelIndices() index space (pass the same "
+                "final-state order used for prepareModelIndices)");
+        }
+    } else {
+        int index = 0;
+        for (const auto& name : allParticles)
+        {
+            particleToIndex_[name] = index++;
+        }
     }
     {
         const auto& f0 = finalMomenta[0];
@@ -2446,6 +2512,28 @@ void AmpCalc::release()
     ctpwa::ensure_device(saved_dev);
 }
 
+// M2/2A：清空与当前 batch 的事件数/四动量绑定的懒缓存表。
+// reComputeAmps 里的 d_dF / d_prop6 / d_kin / d_static 都按“首批 batch 的 nEv×
+// nSL×nSigma”懒分配并缓存（旧 analysis resident 路径 momenta 固定，缓存成立）。
+// 运行期会复用同一 AmpCalc 连续求值不同 N / 不同 momenta 的 batch：更换 batch 前
+// 调用本方法，令这些表按当前 batch 重新分配/重建。blocks_/slots_/模板/cas/JIT
+// 计划与 batch 无关，保持不变。
+void AmpCalc::invalidateBatchCaches()
+{
+    for (auto& b : blocks_) {
+        // ⚠ 保留各 vector 的长度（d_dF/d_prop6/d_T 的 size 在 addBlock 里已定为
+        // n_gpu，下游 computeResonanceGradient/computeEffectiveCoupling 直接按 [gpu]
+        // 访问）；只重置元素，令其在下一次 reComputeAmps 按当前 batch 重分配。
+        for (auto& x : b.d_dF) x.reset();        // DevBuffer 在各自设备上释放
+        for (auto& x : b.d_prop6) x.reset();
+        for (auto& x : b.d_T) x.reset();         // 有效耦合表按当前 nEv×nPol 分配
+        for (auto& x : b.d_kin) x.reset();
+        for (auto& x : b.d_static) x.reset();
+        for (auto& r : b.kin_ready) r = 0;
+        for (auto& r : b.static_ready) r = 0;
+    }
+}
+
 // 辅助：根据 free_indices 将自由参数的 params[] 下标展开
 // free_indices: {-1}=全扫, {0,1}=扫params[0]和[1], 空=不拟合
 static std::vector<int> expandFreeIndices(
@@ -3275,17 +3363,21 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             // ctComplex(16B)——hybrid 的 dF 必须 double，勿用 float_out_）。
             // 分配在懒分配首帧，档位构造期固定。
             size_t dF_bytes = dF_size * (dF_float_ ? sizeof(float2) : sizeof(ctComplex));
-            if (!block.d_dF[gpu])
+            // 容量不足时重分配：runtime 会复用同一 AmpCalc 求不同 N 的 batch；
+            // 旧 resident 路径 N 固定，不触发重分配，行为不变。
+            if (!block.d_dF[gpu] || block.d_dF[gpu].bytes() < dF_bytes)
                 block.d_dF[gpu].allocate_bytes(gpu, dF_bytes);
             // SL 复用表（仅当块内有 BWR 共振态才分配）：
             // [res][nSigma][nEv][8] doubles，传播子每事例每共振态一份。
-            if (block.d_prop6.empty()) { block.d_prop6.clear(); block.d_prop6.resize(n_gpu); }
+            if (static_cast<int>(block.d_prop6.size()) != n_gpu)
+                block.d_prop6.resize(n_gpu);
             bool has_bwr = false;
             for (const auto& dr : h_templates_[bi])
                 if (dr.bwr_flag && dr.param_count == 2) { has_bwr = true; break; }
-            if (has_bwr && prop6Enabled() && !block.d_prop6[gpu]) {
-                size_t prop_bytes = (size_t)std::max(1, block.resonance_count)
-                                  * (size_t)nSigma * (size_t)nEv * 8 * sizeof(double);
+            size_t prop_bytes = (size_t)std::max(1, block.resonance_count)
+                              * (size_t)nSigma * (size_t)nEv * 8 * sizeof(double);
+            if (has_bwr && prop6Enabled() &&
+                (!block.d_prop6[gpu] || block.d_prop6[gpu].bytes() < prop_bytes)) {
                 block.d_prop6[gpu].allocate_bytes(gpu, prop_bytes);
             }
             // 运动学标量表（Step 2）：[sigma][evt][node][4] = (mm,q,md1,md2)

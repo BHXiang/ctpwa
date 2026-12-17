@@ -842,6 +842,22 @@ const std::vector<std::string>& DecayInfo::errors() const
     return plan_ ? plan_->data.errors : kEmpty;
 }
 
+const ConfigParser& DecayInfo::configParser() const
+{
+    static const ConfigParser kEmpty;
+    return plan_ ? plan_->data.config_parser : kEmpty;
+}
+
+const std::vector<std::string>& DecayInfo::dataOrder() const
+{
+    return configParser().getDataOrder();
+}
+
+int DecayInfo::globalMaxL() const
+{
+    return configParser().getGlobalMaxL();
+}
+
 const std::vector<Particle>& DecayInfo::particles() const
 {
     static const std::vector<Particle> kEmpty;

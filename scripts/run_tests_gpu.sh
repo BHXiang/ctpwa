@@ -53,6 +53,7 @@ BATCHES=(
   "端到端/其它:test_endtoend.py test_ownership.py test_structure.py test_reparam.py test_fit_mode.py test_theta_propagation.py test_fd_utils.py test_mod_kernel_local_mem.py test_trans_host.py test_deep_chains.py test_mc.py test_mc_amplitude.py test_read_interference_example.py"
   "M1 模型/计划:test_parameter_plan.py test_architecture_boundaries.py test_model_host_only.py test_config_validation.py"
   "M1 基线/状态:test_state_interleaving.py test_sampling_math.py test_static_model_baseline.py"
+  "M2 运行期:test_runtime_evaluator.py test_runtime_isolation.py test_runtime_boundaries.py test_runtime_core.py test_runtime_program.py"
 )
 
 fails=0

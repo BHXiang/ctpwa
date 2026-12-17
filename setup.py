@@ -216,6 +216,9 @@ SOURCES_CORE = [
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
     "src/config/ParameterPlan.cu",  # M1：ParameterPlan 纯 host 派生算法
+    "src/runtime/ExecutionPlan.cu", # M2/2A：RuntimeSpec/BatchExecutionPlan
+    "src/runtime/AmpProgram.cu",    # M2/2A：不可变 host 振幅程序
+    "src/runtime/Runtime.cu",       # M2/2A：AmplitudeRuntime/AmpEvaluator/RuntimeBuilder
     "src/io/RejectionSampler.cu",
     "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
     "src/io/IntensityEvaluator.cu",
@@ -328,6 +331,7 @@ def make_cuda_extension():
             _BUILD_INFO_DIR,
             os.path.join(project_dir, "include"),
             os.path.join(project_dir, "include", "config"),
+            os.path.join(project_dir, "include", "runtime"),
             os.path.join(project_dir, "include", "model"),
             os.path.join(project_dir, "include", "device"),
             os.path.join(project_dir, "include", "amplitude"),
@@ -400,6 +404,7 @@ def make_cpu_extension():
             os.path.join(project_dir, "include", "cpu_shims"),
             os.path.join(project_dir, "include"),
             os.path.join(project_dir, "include", "config"),
+            os.path.join(project_dir, "include", "runtime"),
             os.path.join(project_dir, "include", "model"),
             os.path.join(project_dir, "include", "device"),
             os.path.join(project_dir, "include", "amplitude"),

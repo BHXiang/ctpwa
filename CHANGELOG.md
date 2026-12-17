@@ -4,6 +4,22 @@
 
 ### Changed
 
+- **模型-运行期架构 M2 / Phase 2A（G2A）**：
+  - 新增独立于数据与 `analysis` 的振幅运行时：`RuntimeBuilder`（`DecayInfo + ParameterPlan` →
+    不可变 host `AmpProgram`）、`AmplitudeRuntime`（独占 AmpCalc/AmpCasDecay/A 表/batch workspace）、
+    公共 move-only owning `AmpEvaluator`（PImpl，窄接口仅 `intensity`）；不暴露 workspace，
+    `RuntimeBuilder` 无单例，每次 `makeRuntime/makeEvaluator` 创建独立 runtime。
+  - 新增最小 `RuntimeSpec`/`ResolvedRuntimeSpec`/`BatchExecutionPlan` 与 `resolveRuntimeSpec()`/
+    `buildBatchExecutionPlan()`；A 表、强度输出与 workspace 分配按计划字节/偏移；Phase 2A 限
+    `device=0, n_gpus=1`、batch 模式；`batch_size` 超限显式报错，空 batch 合法。
+  - `AmpGen` 支撑接口：`AmpCasDecay::setNGpuTables()`/`prepareModelIndices()`、
+    `AmpCalc::invalidateBatchCaches()`（跨 batch 复用前清 d_dF/d_prop6/d_T/d_kin/d_static 并保留
+    blocks/slots/JIT 计划）、`reComputeAmps` 容量不足重分配。
+  - Python 绑定：`RuntimeSpec`/`RuntimeBuilder`/`AmpEvaluator`/`AmplitudeRuntime`/
+    `AmplitudeDerivativeBlock`；torch.Tensor 与 nested list 均可作为 momenta/params 入参。
+  - `DecayInfo` 新增只读 `configParser()/dataOrder()/globalMaxL()` 供宿主构建 runtime。
+  - 新增 `tests/test_runtime_{evaluator,isolation,boundaries,core,program}.py`；CPU/GPU 各 121 passed。
+  - 详见 `doc/architecture-m2-notes.md` §1（运行期接口、验证与限制）。
 - **模型-运行期架构 M1（Phase 0 + Phase 1 / G0 + G1）**：
   - `DecayInfo` 改为不可变 PImpl 静态模型（`shared_ptr<const Plan>`），物理链/共振/JP/SL/
     全同组/nSigma/振幅名与耦合映射只在构造期展开一次；新增 `Profile` 静态计数。
