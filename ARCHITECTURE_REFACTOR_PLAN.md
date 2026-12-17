@@ -34,6 +34,8 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 - `CouplingMap` 第一版只允许复线性映射；显式外部文件缺失/非法一律失败；
   `writeInterfResult` 重构期间保留并标记 deprecated；设备编译/JIT 缓存与 Runtime 资源归属明确；
   TGenPhaseSpace RNG 状态显式推进。
+- 在 §3.4 补充国产 GPU 等新加速后端（主要是 Fit）的接入边界：以 `ExecutionBackend` + fit 主链路
+  kernel 集接入，不在 `AmplitudeRuntime` 里新增 `xxFit` 分支或第二套模型/runtime。
 
 ---
 
@@ -63,6 +65,8 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 - 不在本计划中顺便修改物理模型、默认精度策略或参数默认语义。
 - 不承诺第一版支持 CPU 与 GPU **同时执行** kernel；第一阶段只做 host 存储 + 分块送 GPU 计算。
 - 不立即把 helicity/multipole 等物理形式化作为公共一等接口；先保留扩展点，真实需求出现时单独立 ADR。
+- 国产 GPU 等新加速器不在 M1–M4 的验收范围内；如要做，按 §3.4.1 单独立 ADR/feature track，先在
+  目标平台上做最小 kernel 集和 parity/性能 spike。
 - 不承诺在同一 `AmplitudeRuntime` 中动态切换参数化模式；不同 `ParameterizationSpec` 使用各自的
   `ParameterPlan`/runtime，跨模式切换需要新构建。
 - 不用放宽测试容差、自动更新 golden 或跳过失败用例来替代根因分析。
@@ -416,10 +420,41 @@ public:
 | 条件似然、profile likelihood、nuisance 参数 | `Objective`/`LikelihoodTerm`、拟合参数层；必要的 `EventData` 特征列 | `DecayInfo` 的物理参数、`AmplitudeRuntime` 的模型语义 | 与参考公式/旧 NLL 对照、梯度/Hessian 检查 |
 | 新的 fit_mode/参数化模式 | `ParameterizationSpec` + `DecayInfo::parameterPlan(spec)` 派生新 `ParameterPlan`；不重展开物理模型 | 物理链/共振/JP/SL、runtime 模型语义、设备计划 | FREEPARAMS/VSPACE 对照、参数数/名字/顺序/导数测试；跨模式需 ADR |
 | CPU-GPU 内存分级/张量放置 | `ExecutionPlan`、`RuntimeSpec`、后续 ADR；第一阶段 host 存储 + 分块 GPU | `DecayInfo`、`Objective`、`ToyMC` 接口 | 数值 parity、内存峰值、放置/fake backend 测试 |
+| 国产 GPU / 其他加速器（首版聚焦 Fit） | 新增 `ExecutionBackend` 实现（`XxBackend`）；移植 fit 主链路 kernel（amplitude、NLL/梯度、Hessian、Gram/归约等）；`RuntimeSpec.backend`/`ExecutionPlan` 按后端构建；通常独立 `_xx.so` | `DecayInfo`/`ParameterizationSpec`、`AmpEvaluator` 公共接口、`Objective`/fit 语义、输出 schema；不新增第二套模型/runtime，不在 `Analysis` 内按厂商分支 | CPU/vendor 的 amplitude/NLL/梯度/Hessian parity；小 config 全流程 fit；精度/确定性；设备/内存/失败路径；性能 benchmark |
 | 辐射衰变等特殊振幅/较少独立参数 | `CouplingMap` 的线性参数映射、内部 `AmplitudeStrategy` 扩展；必要时新增 ADR | `AnalysisState`、fit 驱动、输出层 | 通用 LS 与专用策略对照、参数数/导数/性能测试 |
 | 用 TGenPhaseSpace 或自定义生成器 | `PhaseSpaceSource` 适配器 | 模型、runtime、analysis | 无 data 文件、无 analysis、权重/分布测试 |
 | 新数据格式/权重列 | `DataSource`/reader；`EventData` 扩展 | 模型、拟合目标、ToyMC 采样 | reader 单测、集成回归 |
 | 新输出格式 | `ResultComputer` 之外的 writer | 模型、runtime、ToyMC | 既有 ROOT 对象名/内容兼容 |
+
+### 3.4.1 新加速后端（如国产 GPU）的接入边界
+
+- **不是“在 runtime 里加一个 `xxFit`”**。若 `xxFit` 指厂商 fit kernel 包，可以作为内部
+  backend-specific 实现；它不应该是 `AmplitudeRuntime` 的公共分支、第二套模型或第二套 runtime。
+  fit 语义仍由 `Objective`/拟合驱动层定义，振幅语义仍由 `AmplitudeRuntime`/`AmpProgram` 定义。
+- 推荐结构：
+  - `XxBackend` 实现 `ExecutionBackend` 原语：device guard、alloc/copy/query、launch/sync、
+    reduction/scan、peer transfer、placement；显式声明 FP64/混合精度/多卡能力。
+  - fit 主链路的设备 kernel 放在 `amplitude`/`fit` 模块或其 `backend_xx` 子目录，经统一
+    backend primitives 启动；`Objective`/`Analysis` 不写 `#if XX` 分支；设备 module/handle/
+    workspace 归 runtime/backend，`AmpProgram` 仍只保存 host 不可变 block/slot/模板。
+  - `RuntimeSpec.backend = "xx"`；`RuntimeBuilder`/`ExecutionPlan` 生成该后端的分配、workspace
+    和 launch 策略；现有 `AmpEvaluator`/`ParameterizationSpec`/输出接口不变。
+- **Fit 不是孤立的一类 kernel**：按当前 fit 路径至少涉及 amplitude 与振幅导数、NLL+梯度、
+  Gram/phsp/积分、Hessian/fit fraction、归约以及设备内存/同步。若只移植其中几个 kernel
+  而 amplitude 留在 CPU/CUDA，需要跨后端复制/布局转换，建议另立 ADR，不作为第一版。
+  第一版若做，推荐“fit 主链路在同一个后端上跑通”，ToyMC/输出可稍后再 port。
+- 当前代码是 compile-time CPU/CUDA 宏，且 fit 路径仍有多处直接 cuBLAS/CUB/CUDA 调用；
+  在 backend 原语和 kernel 边界真正建立前直接 fork 一套 `xx` 源码会变成长期维护分支。
+  建议先在目标平台做小 config 的 spike/ADR（kernel 数量、FP64/归约/共享内存/多卡能力、
+  性能与构建依赖），再决定是否进入正式 feature track。
+- 现有 CPU/CUDA 双后端宏允许同一份 kernel 源码被 g++/nvcc 编译；国产 GPU 若使用不同
+  programming model（如 Ascend C、HIP/ROCm、SYCL 等）可能需要独立的 kernel 源文件或
+  vendor library 封装。不要把“所有后端共享同一份 kernel 源码”当成硬约束；硬约束是物理
+  语义、公开接口和数值 parity。
+- 当前 Python 门面一个进程只加载一个后端 `.so`；新后端通常构建独立 `_xx.so`，与 CUDA
+  同进程共存需要另立 ADR。未验证能力不得默默 fallback；不接受只在 `Analysis` 中特判。
+- 验收：小规模 CPU/vendor 的 amplitude/NLL/梯度/Hessian parity；一次全流程 fit；设备查询
+  失败显式失败；内存、确定性和性能基准。
 
 ---
 
@@ -670,6 +705,9 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
   扩展；当前只实现 LS；helicity/multipole 等物理形式化必须另立 ADR。
 - **F4 旧接口清理**：`writeInterfResult` 在重构期间保留并标记 deprecated，删除另开兼容性
   PR，不与 Runtime 重构混在一起；helper 清理和 AmpGen 拆分已分别并入 Phase 1/Phase 2A。
+- **F5 新加速后端（如国产 GPU，首版聚焦 Fit）**：在 G2C/Objective 接口稳定后单独立 ADR；
+  按 §3.4.1 以 `ExecutionBackend` + fit 主链路 kernel 接入，不新增第二套模型/runtime；
+  不纳入 M1–M4 验收。
 
 ---
 
@@ -688,7 +726,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语 | G2B | `src/device/`、`include/device/`、分配点 |
 | W7 | Phase 3 / G3 | 独立 ToyMC、`PhaseSpaceSource`、TGenPhaseSpace 适配器 | G2A + G2C | `src/io/ToyMC.cu`、`PhaseSpace.cuh`、`RejectionSampler.*`、bindings |
 | W8 | Phase 4 / G4 | `Objective`/`LikelihoodTerm` 抽取 | G2B + G2C | `include/fit/NLLFunction.h`、fit/统计相关文件 |
-| W9 | 后续 | F1–F4 ADR/feature track | 各自 gate | 按 feature 拆分 |
+| W9 | 后续 | F1–F5 ADR/feature track | 各自 gate | 按 feature 拆分 |
 
 ### 6.2 并行规则
 
@@ -821,6 +859,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | 测试环境显存不足、session cache 干扰 | GPU 测试按文件/批次隔离；避免跨测试长生命周期 analysis 缓存；记录实际可用设备 |
 | 抽象过度、开发变慢 | 只保留 `DecayInfo`、`ParameterizationSpec/ParameterPlan`、`AmpProgram`/`AmplitudeRuntime`、`Objective`、`ExecutionPlan` 等必要边界；先静态工厂后 registry |
 | 共享设备编译/JIT 状态 | `AmpProgram` 只存不可变 host block/slot/模板；设备 module/handle/workspace 逐 runtime；仅内容寻址、不可变的磁盘缓存可共享；逐实例测试 |
+| 新加速器工具链/精度/生态差异 | 先做目标平台小 config spike 与 ADR；以 CPU 为参考做 parity；显式声明 FP64/归约/多卡支持；独立 `_xx.so`；不把 CUDA API 当成通用接口 |
 | 兼容性清理混入重构 | `writeInterfResult` 重构期间保留并标记 deprecated；删除另开兼容性 PR，不阻塞 Runtime gate |
 | 公共命名再次分裂 | 公共静态模型只叫 DecayInfo；内部 Plan/ModelPlan 不导出；接口评审按本计划术语 |
 
@@ -842,6 +881,9 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
    它们不应同时占用同一批关键文件。
 6. **参数化元数据的持久化**：拟合输出/最佳拟合参数文件是否需要记录 `ParameterizationSpec`
    和 `ParameterPlan` 版本，以便后续 ToyMC 自动校验；第一版如何要求调用方显式指定？
+7. **国产/新加速后端范围**（F5）：目标平台/API 是什么（Ascend CANN、HIP/ROCm、SYCL、OpenCL
+   等）？首版是否只做 fit 主链路（含 amplitude/Hessian/Gram），还是也要 ToyMC/输出？
+   是否需要多卡、是否要求与 CUDA 同进程共存？先做 ADR/spike 再进计划。
 
 ---
 
@@ -906,7 +948,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 2. 通用拟合目标接口；
 3. nuisance/profile 参数归属拟合层。
 
-后续 feature track（F1/F2/F3/F4）在对应接口稳定后另立 ADR；不阻塞 M1–M4。
+后续 feature track（F1–F5）在对应接口稳定后另立 ADR；不阻塞 M1–M4。
 
 ---
 
