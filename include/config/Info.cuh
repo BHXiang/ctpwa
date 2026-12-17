@@ -2,9 +2,11 @@
 #define INFO_CUH
 
 #include <Config.cuh>
+#include <ParameterPlan.cuh>
 #include <Parameters.cuh>
 #include <Resonance.cuh>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,42 +42,66 @@ struct ChainView {
     void print() const;
 };
 
+// DecayInfo 是唯一公共静态物理模型入口（M1 / Phase 1）。
+//
+// 内部用不可变 PImpl `Plan` 持有物理链、共振态、JP/SL、全同组/nSigma、
+// 模式无关参数元数据、默认 FREEPARAMS ParameterPlan、VSPACE 派生计划与 Profile。
+// 物理链只在构造期展开一次；`parameterPlan(spec)` 只做参数映射派生（VSPACE
+// 不重新展开物理模型）。共享 DecayInfo 是安全的：所有消费者看到的都是同一份
+// 不可变模型；可变 AmplitudeRuntime/workspace 不属于 DecayInfo。
 class DecayInfo {
 public:
-    DecayInfo(const std::string& config_file = "config.yml");
-    DecayInfo(const ConfigParser& parser);  // share existing parser
+    using ParameterizationSpec = ctpwa::ParameterizationSpec;
+    using CouplingMap = ctpwa::CouplingMap;
+    using ThetaBindings = ctpwa::ThetaBindings;
+    using ParameterPlan = ctpwa::ParameterPlan;
+    using Profile = ctpwa::Profile;
 
-    bool isValid() const { return initialized_; }
+    DecayInfo(const std::string& config_file = "config.yml");
+    DecayInfo(const ConfigParser& parser);  // 复用已解析的 parser
+
+    bool isValid() const;
+    // 构造期收集的解析/校验错误（ConfigParser + 模型级校验）。
+    const std::vector<std::string>& errors() const;
 
     // Particles
-    const std::vector<Particle>& particles() const { return particles_; }
+    const std::vector<Particle>& particles() const;
 
     // Decay chains
-    const std::vector<ChainInfo>& chainInfos() const { return chains_info_; }
+    const std::vector<ChainInfo>& chainInfos() const;
 
     // Amplitude names (old-style, per-resonance×SL)
-    const std::vector<std::string>& amplitudeNames() const { return amplitude_names_; }
-    int nAmplitudes() const { return static_cast<int>(amplitude_names_.size()); }
+    const std::vector<std::string>& amplitudeNames() const;
+    int nAmplitudes() const;
 
     // Resonance names
-    const std::vector<std::string>& resonanceNames() const { return resonance_names_; }
+    const std::vector<std::string>& resonanceNames() const;
 
-    // Coupling matrix parameter names (chain + step params)
-    const std::vector<std::string>& paramNames() const { return param_names_; }
-    int nFreeParams() const { return static_cast<int>(param_names_.size()); }
+    // Coupling matrix parameter names (chain + step params, FREEPARAMS 默认)
+    const std::vector<std::string>& paramNames() const;
+    int nFreeParams() const;
 
-    // Coupling matrix details
-    const CouplingMatrixResult& couplingMatrix() const { return coupling_matrix_; }
-    bool hasCouplingMatrix() const { return use_coupling_matrix_; }
+    // Coupling matrix details (FREEPARAMS 默认)
+    const CouplingMatrixResult& couplingMatrix() const;
+    bool hasCouplingMatrix() const;
 
     // Constraints
-    const std::vector<ConstraintConfig>& constraints() const { return constraints_; }
+    const std::vector<ConstraintConfig>& constraints() const;
 
-    // Resonance param info: {init_value, lower, upper} per free theta param
-    const std::vector<std::string>& resonanceParamNames() const { return resonance_param_names_; }
+    // 真实自由 theta 参数名（按实际 AmpCalc slots 顺序；修正 Custom/fix_var/
+    // var_equal/trans 下的旧偏差）。
+    const std::vector<std::string>& resonanceParamNames() const;
 
     // Number of SL combinations per partial wave
-    const std::vector<int>& nSLvectors() const { return nsl_vectors_; }
+    const std::vector<int>& nSLvectors() const;
+
+    // 静态模型计数（与参数化无关）
+    const Profile& profile() const;
+
+    // 参数计划：FREEPARAMS（默认）/ VSPACE；派生一次、之后只读。
+    const ParameterPlan& parameterPlan(ParameterizationSpec spec) const;
+    const ParameterPlan& parameterPlan(int fit_mode) const;  // 0/1；非法值抛异常
+    const ParameterPlan& defaultParameterPlan() const;       // FREEPARAMS
 
     // Print summary
     void print(int level = 1) const;   // 0=总览 1=链概览(默认) 2=链明细+完整链串 3=全部振幅
@@ -97,26 +123,9 @@ public:
                                         const std::string &resonance = "") const;
 
 private:
-    void initialize(const std::string& config_file);
-    void buildDecayChains(const std::vector<DecayChainConfig>& chains,
-                          const std::map<std::string, ResonanceConfig>& config_resonances,
-                          int global_max_l);
-
-    ConfigParser config_parser_;
-    std::vector<Particle> particles_;
-    std::vector<ChainInfo> chains_info_;
-    std::vector<std::string> amplitude_names_;
-    std::vector<std::string> resonance_names_;
-    std::vector<std::string> param_names_;
-    std::vector<std::string> resonance_param_names_;
-    std::vector<int> nsl_vectors_;
-    std::vector<ConstraintConfig> constraints_;
-    CouplingMatrixResult coupling_matrix_;
-    CouplingMatrixBuilder coupling_matrix_builder_;
-    std::map<std::string, std::string> chain_display_map_;
-    bool use_coupling_matrix_ = false;
-    int n_chain_free_after_trans_ = 0;
-    bool initialized_ = false;
+    struct Plan;  // 定义于 src/config/Info.cu；外部不可见、不可变
+    static std::shared_ptr<const Plan> makePlan(const ConfigParser& parser);
+    std::shared_ptr<const Plan> plan_;
 };
 
 #endif // INFO_CUH

@@ -87,11 +87,18 @@ def test_chain_filter_file(make_analysis):
 
 
 def test_config_load_nonexistent_fails():
-    """不存在的 config 不应崩溃。"""
+    """不存在的 config：analysis 构造期显式失败；DecayInfo 可查询无效原因。
+
+    M1 / P1.1（INV-06）：配置解析/模型校验失败必须显式失败，不能生成“有效但空”的
+    分析对象。DecayInfo 仍允许构造为 isValid()==False（host-only 诊断/打印）。
+    """
     import ctpwa
 
-    ana = ctpwa.analysis("./configs/does_not_exist.yml")
-    # 允许失败但不崩溃（isValid() == False 或抛异常都可接受）
+    with pytest.raises(RuntimeError, match="invalid config/model"):
+        ctpwa.analysis("./configs/does_not_exist.yml")
+    di = ctpwa.DecayInfo("./configs/does_not_exist.yml")
+    assert not di.isValid()
+    assert di.errors(), "无效配置应带可诊断的 errors()"
 
 
 # ============================================================

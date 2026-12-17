@@ -147,9 +147,152 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("counts", &ChainView::counts, "返回 [中间态数, 共振态总数, 完整链串数, 振幅数]")
         .def("print", &ChainView::print);
 
+    // ---- 参数计划（M1 / Phase 1）：ParameterizationSpec / ParameterPlan ----
+    pybind11::enum_<ctpwa::ParameterizationSpec>(m, "ParameterizationSpec")
+        .value("FREEPARAMS", ctpwa::ParameterizationSpec::FREEPARAMS)
+        .value("VSPACE", ctpwa::ParameterizationSpec::VSPACE);
+
+    pybind11::class_<ctpwa::ThetaSlot>(m, "ThetaSlot")
+        .def_readonly("name", &ctpwa::ThetaSlot::name)
+        .def_readonly("blockIndex", &ctpwa::ThetaSlot::block_index)
+        .def_readonly("resonanceIndex", &ctpwa::ThetaSlot::resonance_index)
+        .def_readonly("paramIndex", &ctpwa::ThetaSlot::param_index)
+        .def_readonly("initValue", &ctpwa::ThetaSlot::init_value)
+        .def_readonly("lower", &ctpwa::ThetaSlot::lower)
+        .def_readonly("upper", &ctpwa::ThetaSlot::upper);
+
+    pybind11::class_<ctpwa::ThetaGhost>(m, "ThetaGhost")
+        .def_readonly("memberBlock", &ctpwa::ThetaGhost::member_block)
+        .def_readonly("memberResonance", &ctpwa::ThetaGhost::member_resonance)
+        .def_readonly("memberParam", &ctpwa::ThetaGhost::member_param)
+        .def_readonly("ownerSlot", &ctpwa::ThetaGhost::owner_slot);
+
+    pybind11::class_<ctpwa::ThetaConjugateBroadcast>(m, "ThetaConjugateBroadcast")
+        .def_readonly("memberBlock", &ctpwa::ThetaConjugateBroadcast::member_block)
+        .def_readonly("memberResonance", &ctpwa::ThetaConjugateBroadcast::member_resonance)
+        .def_readonly("ownerBlock", &ctpwa::ThetaConjugateBroadcast::owner_block)
+        .def_readonly("ownerResonance", &ctpwa::ThetaConjugateBroadcast::owner_resonance);
+
+    pybind11::class_<ctpwa::ThetaBindings>(m, "ThetaBindings")
+        .def_property_readonly("slots", [](const ctpwa::ThetaBindings& t) {
+            return t.slots;
+        })
+        .def("names", &ctpwa::ThetaBindings::names, "自由 theta 参数名（按槽顺序）")
+        .def("nFree", &ctpwa::ThetaBindings::nFree)
+        .def_property_readonly("varEqualGhosts", [](const ctpwa::ThetaBindings& t) {
+            return t.var_equal_ghosts;
+        })
+        .def_property_readonly("conjugateBroadcasts", [](const ctpwa::ThetaBindings& t) {
+            return t.conjugate_broadcasts;
+        });
+
+    pybind11::class_<ctpwa::CouplingMap>(m, "CouplingMap")
+        .def_property_readonly("nAmps", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.n_amps;
+        })
+        .def_property_readonly("nFree", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.n_free;
+        })
+        .def_property_readonly("nChainFree", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.n_chain_free;
+        })
+        .def_property_readonly("nStepFree", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.n_step_free;
+        })
+        .def_property_readonly("isComplexLinear", [](const ctpwa::CouplingMap& c) {
+            return c.isComplexLinear();
+        }, "是否复线性映射（VSPACE 或 n_step_free==0）；否则为 chain×step 乘法因子分解")
+        .def_property_readonly("kind", [](const ctpwa::CouplingMap& c) {
+            return std::string(c.kind());
+        })
+        .def_property_readonly("paramNames", [](const ctpwa::CouplingMap& c) {
+            return c.param_names;
+        })
+        .def_property_readonly("ampChain", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.amp_chain;
+        })
+        .def_property_readonly("ampChainRatio", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.amp_chain_ratio;
+        })
+        .def_property_readonly("ampStepParams", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.amp_step_params;
+        })
+        .def_property_readonly("chainNames", [](const ctpwa::CouplingMap& c) {
+            return c.matrix.chain_names;
+        });
+
+    pybind11::class_<ctpwa::Profile>(m, "Profile")
+        .def_readonly("nChains", &ctpwa::Profile::n_chains)
+        .def_readonly("nWaves", &ctpwa::Profile::n_waves)
+        .def_readonly("nBlocks", &ctpwa::Profile::n_blocks)
+        .def_readonly("nAmplitudes", &ctpwa::Profile::n_amplitudes)
+        .def_readonly("nSlGroups", &ctpwa::Profile::n_sl_groups)
+        .def_readonly("nPartialWaves", &ctpwa::Profile::n_partial_waves)
+        .def_readonly("nSlTotal", &ctpwa::Profile::n_sl_total)
+        .def_readonly("nSigmaTotal", &ctpwa::Profile::n_sigma_total)
+        .def_readonly("nTheta", &ctpwa::Profile::n_theta)
+        .def_property_readonly("slcombsPerJp", [](const ctpwa::Profile& p) {
+            return p.slcombs_per_jp;
+        })
+        .def_property_readonly("nsigmaPerJp", [](const ctpwa::Profile& p) {
+            return p.nsigma_per_jp;
+        });
+
+    pybind11::class_<ctpwa::ParameterPlan>(m, "ParameterPlan")
+        .def_property_readonly("spec", [](const ctpwa::ParameterPlan& p) {
+            return p.spec;
+        })
+        .def_property_readonly("specName", [](const ctpwa::ParameterPlan& p) {
+            return std::string(ctpwa::parameterizationSpecName(p.spec));
+        })
+        .def("nVector", &ctpwa::ParameterPlan::nVector)
+        .def("nTheta", &ctpwa::ParameterPlan::nTheta)
+        .def("nParams", &ctpwa::ParameterPlan::nParams)
+        .def("paramNames", &ctpwa::ParameterPlan::paramNames,
+             "完整拟合参数名（耦合名 + theta 名，与 analysis.getParamNames() 同序）")
+        .def("couplingParamNames", &ctpwa::ParameterPlan::couplingParamNames)
+        .def("thetaParamNames", &ctpwa::ParameterPlan::thetaParamNames)
+        .def_property_readonly("coupling", [](const ctpwa::ParameterPlan& p) {
+            return p.coupling;
+        })
+        .def_property_readonly("theta", [](const ctpwa::ParameterPlan& p) {
+            return p.theta;
+        })
+        .def_property_readonly("profile", [](const ctpwa::ParameterPlan& p) {
+            return p.profile;
+        });
+
     pybind11::class_<DecayInfo>(m, "DecayInfo")
         .def(pybind11::init<const std::string&>(), pybind11::arg("config_file") = "config.yml")
         .def("isValid", &DecayInfo::isValid)
+        .def("errors", [](const DecayInfo& d) { return d.errors(); },
+             "构造期收集的解析/校验错误（ConfigParser + 模型级校验）")
+        .def("profile", [](const DecayInfo& d) { return d.profile(); },
+             "静态模型计数 Profile（与参数化无关）")
+        .def("parameterPlan",
+             [](const DecayInfo& d, pybind11::object spec_obj) -> ctpwa::ParameterPlan {
+                 ctpwa::ParameterizationSpec spec =
+                     ctpwa::ParameterizationSpec::FREEPARAMS;
+                 if (!spec_obj.is_none()) {
+                     if (pybind11::isinstance<ctpwa::ParameterizationSpec>(spec_obj)) {
+                         spec = spec_obj.cast<ctpwa::ParameterizationSpec>();
+                     } else if (pybind11::isinstance<pybind11::int_>(spec_obj)) {
+                         int mode = spec_obj.cast<int>();
+                         if (!ctpwa::parameterizationSpecFromInt(mode, &spec))
+                             throw std::invalid_argument(
+                                 "DecayInfo.parameterPlan: invalid fit_mode " +
+                                 std::to_string(mode) +
+                                 " (expected 0=FREEPARAMS, 1=VSPACE)");
+                     } else {
+                         throw pybind11::type_error(
+                             "parameterPlan(spec): expected None, int or ParameterizationSpec");
+                     }
+                 }
+                 return d.parameterPlan(spec);
+             },
+             pybind11::arg("spec") = pybind11::none(),
+             "返回指定参数化的不可变 ParameterPlan（默认 FREEPARAMS）；"
+             "spec 可为 None、0/1 或 ParameterizationSpec。")
         .def("nAmplitudes", &DecayInfo::nAmplitudes)
         .def("nFreeParams", &DecayInfo::nFreeParams)
         .def("amplitudeNames", &DecayInfo::amplitudeNames)
@@ -221,7 +364,9 @@ static void bind_ctpwa(pybind11::module_& m)
              pybind11::arg("fit_mode") = 0,
              "analysis(config_file='config.yml', fit_mode=0): fit_mode 0=FREEPARAMS "
              "(chain×step, 默认), 1=VSPACE (逐振幅)。参数化在构造期决定，"
-             "需要 VSPACE 必须在此处传 1。")
+             "需要 VSPACE 必须在此处传 1。无效配置/模型或非法 fit_mode 在构造期抛 RuntimeError。")
+        .def("getDecayInfo", [](const analysis& a) { return a.getDecayInfo(); },
+             "返回本 analysis 共享的不可变静态模型 DecayInfo")
         .def("getNLL", &analysis::getNLL, pybind11::arg("params"),
              "Compute NLL. params: [real(v), imag(v), theta] float64")
         .def("release", &analysis::release,

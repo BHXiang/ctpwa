@@ -52,6 +52,13 @@ void PhaseSpaceGenerator::initialize(const ConfigParser& parser,
     const std::string& mother)
 {
     parser_ = parser;
+    // P1.1：ConfigParser 解析/显式外部文件错误显式失败，不留下半配置。
+    if (!parser_.isValid()) {
+        std::string msg = "PhaseSpaceGenerator: invalid config";
+        for (const auto& e : parser_.errors())
+            msg += "\n  - " + e;
+        throw std::runtime_error(msg);
+    }
 
     final_states_ = parser_.getDataOrder();
     if (final_states_.empty()) {

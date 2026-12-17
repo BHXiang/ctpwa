@@ -1,10 +1,12 @@
 // src/fit/PhspGramBuild.cu — 见 include/fit/PhspGramBuild.h
+// P1.5 / INV-09：phsp 流式设备 helper 来自 PhspStreaming.h，不再反向 include 上层编排头。
 #include <PhspGramBuild.h>
 
-#include <Analysis.h>   // castPhspBatchToDoubleKernel / scalePhspAmpsDouble（static 工具）
+#include <PhspStreaming.h>      // castPhspBatchToDoubleKernel / scalePhspAmpsDouble（static 工具）
 
 #include <ComputeHessian.cuh>   // scalePhspAmpsKernel / castF2ToDouble2Kernel
 
+#include <Backend.h>            // CTPWA_LAUNCH
 #include <BackendHelpers.h>
 #include <DeviceGuard.h>
 #include <MixedPrecision.h>

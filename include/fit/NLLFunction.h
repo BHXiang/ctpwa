@@ -7,6 +7,28 @@
 
 #include <FitWorkspace.h>
 
+#include <torch/extension.h>
+
+#include <PhspStreaming.h>      // scalePhspSByWeightKernel（P1.5：从 app 层 helper 区迁出）
+#include <ComputeHessian.cuh>   // castF2ToDouble2Kernel / computeSFromFloatAmpsKernel
+#include <ComputeNLL.cuh>       // computeFactorNLL* / computePhspMeanSum* / computeQuadraticForm / computeDoublePhspSum
+#include <AmpGen.cuh>           // AmpCalc
+#include <Parameters.cuh>       // Parameters
+#include <BackendHelpers.h>     // ctpwa_dev / ctpwa_is_cuda_like
+#include <DeviceGuard.h>        // ctpwa::ensure_device
+
+#include <thrust/device_ptr.h>
+#include <thrust/execution_policy.h>
+#include <thrust/reduce.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <tuple>
+#include <vector>
+
 class NLLFunction : public torch::autograd::Function<NLLFunction>
 {
 public:

@@ -215,6 +215,7 @@ SOURCES_CORE = [
     "src/device/AllocLedger.cu",
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
+    "src/config/ParameterPlan.cu",  # M1：ParameterPlan 纯 host 派生算法
     "src/io/RejectionSampler.cu",
     "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
     "src/io/IntensityEvaluator.cu",

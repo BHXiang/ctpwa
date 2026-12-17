@@ -9,8 +9,9 @@
 //   * 可以脱离 GPU 单独测（返回值是 STL 容器）；
 //   * `Analysis.cu` 少 330 行（7624 行）。
 //
-// 注意：把权重**上传到设备**的 `readWeightsFromFile` 仍留在 Analysis.cu——
-// 它返回 `std::vector<double*>`（设备指针），属于 loader/device 层，不是纯 io。
+// 注意：把权重**上传到设备**的 `readWeightsFromFile` 位于 AppSupport.h（P1.5 从
+// Analysis.h 迁出）——它返回 `std::vector<double*>`（设备指针），属于 loader/device
+// 层，不是纯 io；本模块只保留纯 host 的 `readWeightValuesFromFile`。
 #pragma once
 
 #include <Amplitude.cuh>   // LorentzVector

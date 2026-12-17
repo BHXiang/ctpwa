@@ -4,13 +4,17 @@
 // 类内内联定义，而且没有头文件——main.cu 只能靠 `#include "Analysis.cu"` 把整个
 // god class 文本内联进来，任何方法都无法拆到别的翻译单元去。
 //
-// P4 的第一步是**让它成为可被单独包含的类型**：本头保留原文件全部内容（工具函数 +
-// 类定义），`src/Analysis.cu` 只剩一行 include。因为仍是同一个 TU、同一份代码，
-// 行为完全不变；换来的是：
+// P4 的第一步是**让它成为可被单独包含的类型**：本头保留类定义与必要工具，
+// `src/Analysis.cu` 只剩一行 include。因为仍是同一个 TU、同一份代码，行为完全不变；
+// 换来的是：
 //
 //   * 新模块可以 `#include <Analysis.h>` 看到 `analysis` 的声明；
 //   * 后续每搬走一个方法，就把它从"类内定义"改成"类内声明 + 新 TU 定义"，
 //     god class 可以**逐方法**缩小，而不必一次性重写 6000 行。
+//
+// P1.5 / INV-09：原先住在本头的 host support helper 已迁到 AppSupport.h，
+// phsp 流式设备 helper 已迁到 PhspStreaming.h；本头 include 这两个头以保持
+// 既有调用者的可见性，ResultBuilder.cu / PhspGramBuild.cu 不再反向 include 本头。
 //
 // 目标态（P4 完成时）：本文件只剩成员声明与少量 inline，实现分散到 io/ fit/ output/。
 #pragma once
@@ -26,6 +30,7 @@
 #include <map>
 #include <omp.h>
 #include <random>
+#include <stdexcept>
 #include <torch/extension.h>
 #include "Backend.h"  // CTPWA_KERNEL / CTPWA_LAUNCH / ctpwa:: 原语
 #include <DataReader.h>  // 数据文件读取（P4：从本文件抽出）
@@ -82,334 +87,13 @@
 #include <utility>
 
 
-//////////////////////////////////////////////
-////////////////////////////////////////
-// 诊断辅助：2J+1 记号 -> "J^P" 字符串（如 "3/2+"）
-static std::string jpLabel(int two_j_plus_1, int parity)
-{
-    int two_j = two_j_plus_1 - 1;
-    std::string j;
-    if (two_j % 2 == 0)
-        j = std::to_string(two_j / 2);
-    else
-        j = std::to_string(two_j) + "/2";
-    return j + (parity > 0 ? "+" : "-");
-}
-
-
-
-// 读取权重文件的全部数值到主机内存（不做 GPU 切分）。
-// 支持三种写法（与 data_weights / bkg_weights / phsp_weights 一致）:
-//   [<常数>]                          → 展开成 expected 个相同权重
-//   [dat, <file>]                     → 每行一个权重
-//   [ROOT, <file>, <tree>, <branch>]  → 每事件一个权重
-// expected < 0 表示长度未知（仅 dat/ROOT 可省略；常数形式必须给）。
-// 失败返回空 vector，由调用方决定是报错还是降级。
-
-
-inline std::vector<double*> readWeightsFromFile(const std::vector<std::string>& fileinfo, const std::vector<int>& events_per_gpu)
-{
-    int total_weights = 0;
-    for (int ev : events_per_gpu)
-    {
-        total_weights += ev;
-    }
-
-    // 读取所有权重到主机内存
-    std::vector<double> weights = readWeightValuesFromFile(fileinfo, total_weights);
-    if (weights.empty() && total_weights > 0) {
-        // 读取失败（文件缺失/类型未知/空文件）: 保持旧行为——调用方按"无权重"
-        // 处理。绝不在这里补零：全零权重会让 NLL 恒为 0，拟合看起来"收敛"。
-        std::cerr << "Warning: failed to read weights; falling back to equal weights."
-                  << std::endl;
-        return {};
-    }
-
-    // 检查权重数量是否匹配
-    if (weights.size() != static_cast<size_t>(total_weights))
-    {
-        std::cerr << "Error: Weights size " << weights.size() << " does not match total events " << total_weights << std::endl;
-        // 不足补零，多余截断（保持旧行为：权重文件长度错位时不静默换布局）
-        if (weights.size() < static_cast<size_t>(total_weights))
-        {
-            std::cerr << "Warning: Not enough weights in file. Padding with zeros." << std::endl;
-            weights.resize(total_weights, 0.0);
-        }
-        else
-        {
-            std::cerr << "Warning: Too many weights in file. Truncating." << std::endl;
-            weights.resize(total_weights);
-        }
-    }
-
-    // 为每个GPU分配设备内存并复制数据
-    std::vector<double*> d_weights_ptrs(events_per_gpu.size(), nullptr);
-    size_t offset = 0;
-    for (size_t i = 0; i < events_per_gpu.size(); ++i)
-    {
-        int n_weights = events_per_gpu[i];
-        if (n_weights <= 0)
-        {
-            // 该GPU没有权重，保持nullptr
-            continue;
-        }
-
-        // 设置当前GPU设备
-        // 用带检查的入口：失败时 device_set 内部会打印设备号与原因
-        if (!ctpwa::device_set((int)i))
-        {
-            std::cerr << "Error: 切到 GPU " << i << " 失败" << std::endl;
-            // 清理已分配的内存
-            for (size_t j = 0; j < i; ++j)
-            {
-                if (d_weights_ptrs[j] != nullptr)
-                {
-                    ctpwa::ensure_device(j);
-                    cudaFree(d_weights_ptrs[j]);
-                }
-            }
-            return {};
-        }
-
-        // 分配设备内存
-        double* d_weights_i = nullptr;
-        cudaError_t cudaStatus = cudaMalloc(&d_weights_i, n_weights * sizeof(double));
-        if (cudaStatus != cudaSuccess)
-        {
-            std::cerr << "Error: cudaMalloc failed for GPU " << i << ": " << cudaGetErrorString(cudaStatus) << std::endl;
-            // 清理已分配的内存
-            for (size_t j = 0; j < i; ++j)
-            {
-                if (d_weights_ptrs[j] != nullptr)
-                {
-                    ctpwa::ensure_device(j);
-                    cudaFree(d_weights_ptrs[j]);
-                }
-            }
-            return {};
-        }
-
-        // 复制数据到设备
-        cudaStatus = cudaMemcpy(d_weights_i, weights.data() + offset, n_weights * sizeof(double),
-            cudaMemcpyHostToDevice);
-        if (cudaStatus != cudaSuccess)
-        {
-            std::cerr << "Error: cudaMemcpy failed for GPU " << i << ": " << cudaGetErrorString(cudaStatus) << std::endl;
-            cudaFree(d_weights_i);
-            // 清理已分配的内存
-            for (size_t j = 0; j < i; ++j)
-            {
-                if (d_weights_ptrs[j] != nullptr)
-                {
-                    ctpwa::ensure_device(j);
-                    cudaFree(d_weights_ptrs[j]);
-                }
-            }
-            return {};
-        }
-
-        d_weights_ptrs[i] = d_weights_i;
-        offset += n_weights;
-    }
-
-    return d_weights_ptrs;
-}
-
-inline std::vector<LorentzVector*> convertToLorentzVectors(
-    const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta,
-    const std::map<std::string, int>& particleToIndex)
-{
-    std::vector<LorentzVector*> d_momenta(finalMomenta.size(), nullptr);
-    // cudaMalloc(&d_momenta, sizeof(DeviceMomenta));
-    // for (size_t i = 0; i < finalMomenta.size(); ++i)
-    // {
-    //     DeviceMomenta* d_momenta_i;
-    //     cudaMalloc(&d_momenta_i, sizeof(DeviceMomenta));
-    //     d_momenta.push_back(d_momenta_i);
-    // }
-
-    for (size_t i = 0; i < finalMomenta.size(); ++i)
-    {
-        ctpwa::ensure_device(i);
-
-        // 获取事件数量和粒子数量
-        int n_events = finalMomenta[i].begin()->second.size();
-        int n_particles = particleToIndex.size();
-
-        // 在主机端分配所有粒子的四动量数组
-        std::vector<LorentzVector> host_momenta(n_events * n_particles);
-        std::fill(host_momenta.begin(), host_momenta.end(), LorentzVector());
-
-        // 创建粒子计算状态标记
-        std::vector<bool> particle_calculated(n_particles, false);
-
-        // 第一步：将末态粒子的四动量复制到对应位置
-        for (const auto& particle_momenta : finalMomenta[i])
-        {
-            const std::string& particle_name = particle_momenta.first;
-            const std::vector<LorentzVector>& momenta_vec = particle_momenta.second;
-
-            auto it = particleToIndex.find(particle_name);
-            if (it != particleToIndex.end())
-            {
-                int particle_idx = it->second;
-                for (int event_idx = 0; event_idx < n_events; ++event_idx)
-                {
-                    host_momenta[event_idx * n_particles + particle_idx] = momenta_vec[event_idx];
-                }
-                particle_calculated[particle_idx] = true;
-            }
-        }
-
-        // 第二步：将数据复制到设备
-        // 在设备端分配四动量数组
-        LorentzVector* d_momenta_i;
-        cudaMalloc(&d_momenta_i, host_momenta.size() * sizeof(LorentzVector));
-        cudaMemcpy(d_momenta_i, host_momenta.data(), host_momenta.size() * sizeof(LorentzVector), cudaMemcpyHostToDevice);
-
-        d_momenta[i] = d_momenta_i;
-    }
-
-    return d_momenta;
-}
-
-
-inline std::vector<std::map<std::string, std::vector<LorentzVector>>> mergeMaps(
-    const std::vector<std::map<std::string, std::vector<LorentzVector>>>& maps, std::vector<std::vector<int>>& events)
-{
-    if (maps.empty())
-        return {};
-
-    // 结果 map
-    std::vector<std::map<std::string, std::vector<LorentzVector>>> result;
-
-    // 跟踪每种数据类型在各GPU间的全局偏移
-    int n_types = maps.size();
-    std::vector<int> global_offset(n_types, 0);
-
-    for (size_t gpu = 0; gpu < events.size(); ++gpu)
-    {
-        std::map<std::string, std::vector<LorentzVector>> tmp;
-
-        // 为当前GPU切出每种数据类型的对应事件
-        for (int t = 0; t < n_types; ++t) {
-            int n_ev = events[gpu][t];
-            if (n_ev <= 0) continue;
-            const auto& m = maps[t];
-            for (const auto& [key, vec] : m) {
-                auto& target = tmp[key];
-                target.insert(target.end(),
-                    vec.begin() + global_offset[t],
-                    vec.begin() + global_offset[t] + n_ev);
-            }
-            global_offset[t] += n_ev;
-        }
-
-        result.push_back(tmp);
-    }
-
-    return result;
-}
-
-//////////////////////////////////////////////////////////////
-// Replace ROOT-unsafe chars in object names
-static std::string sanitizeROOTName(const std::string& s) {
-    // → is UTF-8 \xE2\x86\x92 (3 bytes), iterate as bytes
-    std::string r = s;
-    for (size_t i = 0; i < r.size(); ) {
-        unsigned char c = static_cast<unsigned char>(r[i]);
-        if (c == 0xE2 && i + 2 < r.size() &&
-            static_cast<unsigned char>(r[i+1]) == 0x86 &&
-            static_cast<unsigned char>(r[i+2]) == 0x92) {
-            r.replace(i, 3, "_"); continue;  // →
-        }
-        // if (!std::isalnum(c) && c != '_' && c != '.' && c != '-') {
-        if (!std::isalnum(c) && c != '_') {
-            r[i] = '_';
-        }
-        ++i;
-    }
-    return r;
-}
-
-//////////////////////////////////////////////////////////////
-/// Hessian fast-path switch: CTPWA_HESS_FAST=0 → legacy CGEMM path
-///////////////////////////////////////////////////////////////
-
-// ----------------------------------------------------------------
-// phsp 流式模式辅助 kernel（Constraints.free_phsp_amplitudes）
-// ----------------------------------------------------------------
-// 批振幅 float→double 转换（供 cublasZgemm 累加 double phsp 矩阵）
-static CTPWA_KERNEL void castPhspBatchToDoubleKernel(
-    const ctComplex* __restrict__ src, cuDoubleComplex* __restrict__ dst, int total)
-{
-    const int i = CTPWA_TID();
-    if (i >= total) return;
-    dst[i] = make_cuDoubleComplex((double)src[i].x, (double)src[i].y);
-}
-
-// 双精度 phsp Gram 的逐事例权重缩放（与 scalePhspAmpsKernel 同语义）：
-//   amp[e,p,a] *= sqrt(w[e] / W_total)
-// 流式 double 矩阵必须和 float32 矩阵用同一归一化，否则 double 矩阵少除 W_total，
-// 所有读它的消费者（W_rec、writeResult 的 interference_rec、误差矩阵）会大 N 倍。
-static CTPWA_KERNEL void scalePhspAmpsDoubleKernel(
-    cuDoubleComplex* __restrict__ d_amp, const double* __restrict__ d_weights,
-    int nEvents, int nPolar, int nAmp, double inv_W_total)
-{
-    const std::ptrdiff_t idx = (std::ptrdiff_t)CTPWA_TID();
-    const std::ptrdiff_t total = (std::ptrdiff_t)nEvents * nPolar * nAmp;
-    if (idx >= total) return;
-    const int evt = (int)((idx / nAmp) / nPolar);
-    const double scale = (d_weights != nullptr)
-        ? sqrt(d_weights[evt] * inv_W_total)
-        : sqrt(inv_W_total);
-    d_amp[idx].x *= scale;
-    d_amp[idx].y *= scale;
-}
-static void scalePhspAmpsDouble(cuDoubleComplex* d_amp, const double* d_w,
-    int nEvents, int nPolar, int nAmp, double inv_W_total)
-{
-    const std::ptrdiff_t total = (std::ptrdiff_t)nEvents * nPolar * nAmp;
-    if (total <= 0) return;
-    const int grid = (int)((total + 255) / 256);
-    CTPWA_LAUNCH(scalePhspAmpsDoubleKernel, grid, 256, 0, d_amp, d_w,
-        nEvents, nPolar, nAmp, inv_W_total);
-}
-
-// phsp θ 梯度: S_ev,p ← S_ev,p · (w_ev / W_total)
-// （computeResonanceGradient 把 S 当"逐事件权重"消费；先乘 w/W 即得
-//  Σ (w/W) ∂f/∂θ，配合 phsp_sign=-N_eff/phsp_factor）
-static CTPWA_KERNEL void scalePhspSByWeightKernel(
-    ctComplex* __restrict__ d_S, const double* __restrict__ d_w,
-    int nEvents, int nPolar, double inv_W)
-{
-    const int evt = CTPWA_TID();
-    if (evt >= nEvents) return;
-    const double s = (d_w ? d_w[evt] : 1.0) * inv_W;
-    for (int p = 0; p < nPolar; ++p) {
-        const int idx = evt * nPolar + p;
-        d_S[idx] = ctMake(d_S[idx].x * s, d_S[idx].y * s);
-    }
-}
-
-// y += x（cuDoubleComplex 版 axpy）
-static CTPWA_KERNEL void axpyZComplexKernel(
-    cuDoubleComplex* __restrict__ y, const cuDoubleComplex* __restrict__ x,
-    std::ptrdiff_t n)
-{
-    const std::ptrdiff_t i = (std::ptrdiff_t)CTPWA_TID();
-    if (i >= n) return;
-    y[i].x += x[i].x;
-    y[i].y += x[i].y;
-}
-static void axpyZComplex(cuDoubleComplex* y, const cuDoubleComplex* x, std::ptrdiff_t n)
-{
-    const int grid = (int)((n + 255) / 256);
-    CTPWA_LAUNCH(axpyZComplexKernel, grid, 256, 0, y, x, n);
-}
-// 带诊断的 cudaMalloc：OOM 时直接报"哪个缓冲/多大/哪张卡/还剩多少"，
-// 而不是把 cudaMalloc 的失败结果（nullptr/未定义指针）喂进 kernel，最后报成
-// 一句无从下手的 "illegal memory access"。
+// ---------------------------------------------------------------------------
+// P1.5 / INV-09：host support helper 与 phsp 流式设备 helper 已迁出到独立头。
+// 这里 include 它们以保持既有调用者（Initialize.cu / Analysis*.cu / NLLFunction.h）
+// 的符号可见性；ResultBuilder.cu 与 PhspGramBuild.cu 不再反向 include 本头。
+// ---------------------------------------------------------------------------
+#include <AppSupport.h>     // jpLabel / readWeightsFromFile / convertToLorentzVectors / mergeMaps / sanitizeROOTName
+#include <PhspStreaming.h>  // castPhspBatchToDoubleKernel / scalePhspAmpsDouble / scalePhspSByWeightKernel / axpyZComplex
 
 //////////////////////////////////////////////////////////////
 /// NLLFunction 类定义
@@ -431,17 +115,27 @@ class analysis
 {
 public:
     analysis(const std::string& config_file = "config.yml", int fit_mode = 0)
-        : config_parser_(config_file)
+        : config_parser_(config_file), decay_info_(config_parser_)
     {
         // fit mode 必须在 initialize()（→ initializeDecayChains）之前定好：
         // params_ 的耦合映射在那里一次性构建，构造后再 setFitMode 改不动参数化。
+        ctpwa::ParameterizationSpec spec = ctpwa::ParameterizationSpec::FREEPARAMS;
+        if (!ctpwa::parameterizationSpecFromInt(fit_mode, &spec)) {
+            throw std::runtime_error(
+                "analysis: invalid fit_mode " + std::to_string(fit_mode) +
+                " (expected 0=FREEPARAMS, 1=VSPACE)");
+        }
+        if (!decay_info_.isValid()) {
+            std::string msg = "analysis: invalid config/model '" + config_file + "'";
+            const auto& errs = decay_info_.errors();
+            if (!errs.empty()) {
+                msg += ":";
+                for (const auto& e : errs) msg += "\n  - " + e;
+            }
+            throw std::runtime_error(msg);
+        }
         fit_state_.fit_mode = fit_mode;
         fit_state_.frozen_fit_mode = fit_mode;
-        if (!config_parser_.isValid()) {
-            std::cerr << "Warning: Config file \"" << config_file
-                      << "\" is empty or not found. Analysis not initialized." << std::endl;
-            return;
-        }
         initialize();
         fit_state_.initialized = true;
     }
@@ -455,6 +149,9 @@ public:
     ~analysis() { release(); }
 
     bool isValid() const { return fit_state_.initialized; }
+
+    // 本 analysis 共享的不可变静态模型（DecayInfo 内部 PImpl 可安全共享）。
+    const DecayInfo& getDecayInfo() const { return decay_info_; }
 
     // 供 ResultBuilder / MatrixIntegrator 等新模块使用的统一状态视图。
     ctpwa::AnalysisContext context()
@@ -501,36 +198,15 @@ public:
     // legends: config 的 legends 规则按展开后的链顺序解析出的图例名 (getLegends() 结果)
     std::vector<std::string> getLegends() const { return legends_; }
 
+    // 参数向量/名字/theta 的唯一来源 = DecayInfo::ParameterPlan（构造期冻结）。
     int getNVector() const {
-        if (fit_state_.fit_mode == 1) return params_.nFreeVector();  // vspace: 自由振幅 (trans 折叠后)
-        if (params_.hasCouplingMatrix()) return params_.couplingMatrix().n_free;
-        return params_.nFreeVector();
+        return decay_info_.parameterPlan(fit_state_.frozen_fit_mode).nVector();
     }
-    int getNFreeTheta() const { return params_.nFreeTheta(); }
+    int getNFreeTheta() const {
+        return decay_info_.parameterPlan(fit_state_.frozen_fit_mode).nTheta();
+    }
     std::vector<std::string> getParamNames() const {
-        if (fit_state_.fit_mode == 1) {
-            // vspace: 非折叠振幅名 + 共振态参数名（从实际 slots 生成）
-            std::vector<std::string> names;
-            if (params_.hasCouplingMatrix()) {
-                const auto& cm = params_.couplingMatrix();
-                std::map<int, std::string> free_idx_to_name;
-                for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
-                    if (std::abs(cm.amp_chain_ratio[ai] - 1.0) < 1e-10) {
-                        free_idx_to_name[cm.amp_chain[ai]] = amplitude_names_[ai];
-                    }
-                }
-                for (const auto& [idx, name] : free_idx_to_name)
-                    names.push_back(name);
-            } else {
-                names = amplitude_names_;
-            }
-            // theta 名从实际槽位生成（真相来源）：
-            // trans 折叠后同名共振态只有一份 slot，避免 resonanceParamNames 的重复
-            for (const auto& s : amp_calc_.slots())
-                names.push_back(s.name);
-            return names;
-        }
-        return params_.paramNames();
+        return decay_info_.parameterPlan(fit_state_.frozen_fit_mode).paramNames();
     }
     int getNParams() const { return 2 * getNVector() + getNFreeTheta(); }
     const Parameters& getParams() const { return params_; }
@@ -1075,15 +751,17 @@ public:
 
     torch::Tensor getFreeResParams() const
     {
-        const auto& slots = amp_calc_.slots();
-        int n = static_cast<int>(slots.size());
+        const auto& plan =
+            decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
+        int n = plan.nTheta();
         auto options = torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU);
         torch::Tensor result = torch::empty({ 3, n }, options);
         auto acc = result.accessor<double, 2>();
         for (int i = 0; i < n; ++i) {
-            acc[0][i] = slots[i].init_value;
-            acc[1][i] = slots[i].lower;
-            acc[2][i] = slots[i].upper;
+            const auto& slot = plan.theta.slots[(size_t)i];
+            acc[0][i] = slot.init_value;
+            acc[1][i] = slot.lower;
+            acc[2][i] = slot.upper;
         }
         return result;
     }
@@ -1095,7 +773,6 @@ public:
 
 private:
     int n_gls_;
-    int n_coupling_names_ = 0;   // 耦合参数名段长度（fix_var/var_equal 后 theta 名重建用）
     // 当前自由共振态参数（设备张量，最后调用者给的值）。真值积分
     // （getFitFractions/getEfficiency/矩阵/ writeResult 原始矩阵）从这里取 θ —— 那条
     // 路径重建振幅用的是配置粒子对象，不读驻留振幅，必须显式带上 θ。
@@ -1138,6 +815,8 @@ private:
 
     // config 初始化
     ConfigParser config_parser_;
+    // 唯一静态模型（物理链只展开一次；与其它消费者共享同一不可变 Plan）。
+    DecayInfo decay_info_;
     std::vector<Particle> particles_;
     std::unordered_map<std::string, Resonance> resonances_;
     std::vector<ChainInfo> chains_info_;
@@ -1258,33 +937,11 @@ private:
 
         auto chains = config_parser_.getDecayChains();
 
-        // Build chain link map from trans constraints (substring match short→full names)
-        //   chain_linked["decay1_R_Keta_0"] = {"decay1_R_Keta_1"}
-        std::map<std::string, std::set<std::string>> chain_linked;
-        for (const auto& c : config_parser_.getConstraints()) {
-            if (c.type == "trans" && c.names.size() >= 2) {
-                // Resolve constraint names to full chain names via substring
-                std::vector<std::string> matched;
-                for (const auto& cn : c.names) {
-                    for (const auto& ch : chains) {
-                        if (ch.name.find(cn) != std::string::npos) {
-                            matched.push_back(ch.name);
-                            break;
-                        }
-                    }
-                }
-                for (size_t i = 0; i < matched.size(); ++i)
-                    for (size_t j = 0; j < matched.size(); ++j)
-                        if (i != j) chain_linked[matched[i]].insert(matched[j]);
-            }
-        }
-
-        // 每个 chain 有多个 JP 组合，每个组合生成一组 block。
-        // chain_resonances: chain → [[comb0_res0, comb0_res1, ...], [comb1_res0, ...], ...]
-        // 组合索引 ci 用于跨链 trans 匹配同一 JP 位置的共振态。
-        std::map<std::string, std::vector<std::vector<std::string>>> chain_resonances;
-        // 每个 chain 当前的组合索引
-        std::map<std::string, int> chain_comb_index;
+        // 参数语义（free/fix_var/trans/var_equal/bounds）来自 DecayInfo::ParameterPlan；
+        // 本函数只保留 Phase 2A 前的旧 runtime 构造路径（AmpCasDecay/Amp2BD 物化），
+        // 不再自行推导链链接或 free 参数列表。
+        const auto& parameter_plan =
+            decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
 
         int gls_index = 0;
         for (auto chain : chains)
@@ -1489,97 +1146,50 @@ private:
                 // int nEvents = cas->getNEvents();
 
                 // 调用多GPU版本的getAmps函数
-                for (const auto resonance : resonance_combinations)
+                for (size_t q = 0; q < resonance_combinations.size(); ++q)
                 {
+                    const auto& resonance = resonance_combinations[q];
+                    const ctpwa::BlockBinding& pb = parameter_plan.blocks.at(
+                        static_cast<size_t>(block_cursor) + q);
                     cas->getAmps(d_all_amplitudes_vec.data(), resonance, gls_index, amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.float_amps);
 
                     // 如果有 scan 配置且 amp_calc 非空，注册到 AmpCalc
                     if (amp_calc)
                     {
-                        const auto& config_res = config_parser_.getResonances();
-                        const auto& fix_var_map = config_parser_.getFixVar();
-                        const auto& free_var_set = config_parser_.getFreeVar();
-                        const auto& var_range_map = config_parser_.getVarRange();
+                        // 计划与运行期顺序必须逐块一致（显式失败，不静默错位）。
+                        if (pb.chain_name != chain.name ||
+                            pb.site != gls_index ||
+                            pb.resonances.size() != resonance.size()) {
+                            throw std::runtime_error(
+                                "calculateAmplitudes: ParameterPlan block mismatch at block " +
+                                std::to_string(block_cursor + static_cast<int>(q)));
+                        }
                         std::vector<std::vector<int>> all_free;
                         std::vector<std::vector<std::vector<double>>> all_free_ranges;
                         std::set<std::string> skip_slots_for;
                         std::map<std::string, std::string> conjugate_name_map;
-
-                        // 当前 chain 的组合索引（每个 JP 组合对应一个 ci）
-                        int ci = chain_comb_index[chain.name]++;
-
-                        for (size_t ri = 0; ri < resonance.size(); ++ri) {
-                            const auto& res = resonance[ri];
-                            auto it = config_res.find(res.getName());
-                            // 参数自由度统一语义（所有模型一致）：resonance 未显式声明
-                            // free 就不拟合；free: [-1] 表示全部拟合。Custom 模型不再特例。
-                            if (it != config_res.end() && !it->second.free.empty())
-                            {
-                                std::vector<int> free_idx;
-                                if (it->second.free.size() == 1 && it->second.free[0] == -1) {
-                                    for (int pi = 0; pi < (int)res.getOrderedParamNames().size(); ++pi)
-                                        free_idx.push_back(pi);
-                                } else {
-                                    free_idx = it->second.free;
-                                }
-                                // fix_var: 从自由列表中移除固定参数（free_var 取消 fix）
-                                if (!fix_var_map.empty()) {
-                                    const auto& pnames = res.getOrderedParamNames();
-                                    for (auto itf = free_idx.begin(); itf != free_idx.end(); ) {
-                                        std::string nm = ((int)*itf < (int)pnames.size())
-                                            ? res.getName() + "_" + pnames[*itf]
-                                            : res.getName() + "_p" + std::to_string(*itf);
-                                        if (fix_var_map.count(nm) && !free_var_set.count(nm))
-                                            itf = free_idx.erase(itf);
-                                        else ++itf;
-                                    }
-                                }
-                                all_free.push_back(std::move(free_idx));
-                                all_free_ranges.push_back(it->second.free_range);
+                        all_free.reserve(pb.resonances.size());
+                        all_free_ranges.reserve(pb.resonances.size());
+                        for (size_t ri = 0; ri < pb.resonances.size(); ++ri) {
+                            const auto& rb = pb.resonances[ri];
+                            if (resonance[ri].getName() != rb.name) {
+                                throw std::runtime_error(
+                                    "calculateAmplitudes: ParameterPlan resonance mismatch at block " +
+                                    std::to_string(block_cursor + static_cast<int>(q)) +
+                                    " idx " + std::to_string(ri) + " (plan=" + rb.name +
+                                    ", runtime=" + resonance[ri].getName() + ")");
                             }
-                            else
-                            {
-                                all_free.push_back({});
-                                all_free_ranges.push_back({});
+                            all_free.push_back(rb.free_params);
+                            all_free_ranges.push_back(rb.free_ranges);
+                            if (rb.skip_slot) {
+                                skip_slots_for.insert(rb.name);
+                                if (!rb.conjugate_to.empty())
+                                    conjugate_name_map[rb.name] = rb.conjugate_to;
                             }
-                            // 跨链 trans 匹配：同一组合索引 ci、同一共振态位置 ri
-                            if (skip_slots_for.count(res.getName()) == 0) {
-                                const auto& linked = chain_linked[chain.name];
-                                for (const auto& linked_chain : linked) {
-                                    auto lit = chain_resonances.find(linked_chain);
-                                    if (lit != chain_resonances.end()
-                                        && ci < (int)lit->second.size()
-                                        && ri < lit->second[ci].size()) {
-                                        // linked 链任意 comb 存在同名共振 → 不在此 skip：
-                                        // 交由 addBlock 的同 rname 全局共享按名字精确配对
-                                        // （顺序无关；位置对应在顺序打乱时会错配广播）
-                                        bool has_same = false;
-                                        for (const auto& per_ci : lit->second)
-                                            for (const auto& n : per_ci)
-                                                if (n == res.getName()) { has_same = true; break; }
-                                        if (has_same) break;
-                                        // 不同名（历史 trans 语义，如 N1720p/N1720m）：
-                                        // 按位置对应（要求 trans 链接链结构镜像、顺序一致）
-                                        const auto& owner_name = lit->second[ci][ri];
-                                        skip_slots_for.insert(res.getName());
-                                        if (res.getName() != owner_name)
-                                            conjugate_name_map[res.getName()] = owner_name;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        // 按组合索引追加共振态名字（不再覆盖）
-                        {
-                            std::vector<std::string> names;
-                            for (const auto& res : resonance)
-                                names.push_back(res.getName());
-                            if (ci >= (int)chain_resonances[chain.name].size())
-                                chain_resonances[chain.name].resize(ci + 1);
-                            chain_resonances[chain.name][ci] = std::move(names);
                         }
                         // Always add block — even without free params, its SL channels
                         // contribute to cross-block mixed Hessian (vθ).
+                        const auto& var_range_map = config_parser_.getVarRange();
                         amp_calc->addBlock(cas, resonance, gls_index, all_free, all_free_ranges,
                                            skip_slots_for, conjugate_name_map, var_range_map);
                     }
@@ -1597,6 +1207,14 @@ private:
         // Constraints.var_equal: 所有 block 注册完毕后合并共享参数槽
         // （必须在此处——setNFreeTheta 之前——以便参数数一致）
         if (amp_calc) amp_calc->applyVarEqual(config_parser_.getVarEqual());
+
+        // 计划/运行期块数必须一致（Phase 2A 前兼容适配器的显式校验）。
+        if (block_cursor != static_cast<int>(parameter_plan.blocks.size())) {
+            throw std::runtime_error(
+                "calculateAmplitudes: runtime block count (" +
+                std::to_string(block_cursor) + ") != ParameterPlan block count (" +
+                std::to_string(parameter_plan.blocks.size()) + ")");
+        }
 
         return d_all_amplitudes_vec;
     }

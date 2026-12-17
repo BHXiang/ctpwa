@@ -7,6 +7,28 @@
 #include <IntensityEvaluator.h>
 #include <PhspGramBuild.h>
 
+#include <cmath>
+#include <fstream>
+
+namespace {
+
+// 必需动量文件的显式存在性检查（ConfigParser 阶段只解析路径，不读数据文件；
+// 这里在运行期读取前 fail-fast，避免缺失文件被当成 0 事例继续跑）。
+void requireMomentaFile(const std::vector<std::string>& spec, const char* what)
+{
+    if (spec.size() < 2 || spec[1].empty()) {
+        throw std::runtime_error(
+            std::string("analysis: Data.") + what + " file spec is missing or invalid");
+    }
+    std::ifstream probe(spec[1]);
+    if (!probe.is_open()) {
+        throw std::runtime_error(
+            std::string("analysis: cannot open ") + what + " file \"" + spec[1] + "\"");
+    }
+}
+
+}  // namespace
+
 void analysis::initialize(std::string config_file)
 {
 
@@ -41,6 +63,19 @@ void analysis::initialize(std::string config_file)
         // const auto &config_parser = calculator.getConfigParser();
         const auto& data_files = config_parser_.getDataFiles();
         const auto& data_order = config_parser_.getDataOrder();
+        if (data_order.empty()) {
+            throw std::runtime_error("analysis: Data.order is empty (required)");
+        }
+        if (data_files.find("data") == data_files.end()) {
+            throw std::runtime_error("analysis: Data.data is required");
+        }
+        if (data_files.find("phsp") == data_files.end()) {
+            throw std::runtime_error("analysis: Data.phsp is required");
+        }
+        requireMomentaFile(data_files.at("data"), "data");
+        requireMomentaFile(data_files.at("phsp"), "phsp");
+        if (data_files.count("bkg") > 0)
+            requireMomentaFile(data_files.at("bkg"), "bkg");
 
         legends_ = config_parser_.getLegends();
         n_gls_ = amplitudes_.n_amplitudes;
@@ -385,18 +420,43 @@ void analysis::initialize(std::string config_file)
         }
 #endif
 
-        // 设置共振态自由参数个数（calculateAmplitudes 内部已应用 var_equal 槽合并）
+        // 参数语义的唯一来源 = DecayInfo::ParameterPlan。这里校验实际 AmpCalc slots
+        // 与计划逐项一致（Phase 2A 前兼容适配器的显式门禁）；不再用 slots 重建参数名。
         if (!amp_calc_.empty()) {
-            params_.setNFreeTheta(amp_calc_.nFreeResParams());
-            // fix_var/var_equal 移除了部分槽: 用实际槽名重建 theta 参数名段，
-            // 保证参数名与自由参数一一对应（getParamNames 长度不变量）
+            const auto& plan =
+                decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
             const auto& slots = amp_calc_.slots();
-            auto names = params_.paramNames();
-            if (static_cast<int>(names.size()) >= n_coupling_names_) {
-                names.resize(n_coupling_names_);
-                for (const auto& s : slots) names.push_back(s.name);
-                params_.setParamNames(names);
+            if (static_cast<int>(slots.size()) != plan.nTheta()) {
+                throw std::runtime_error(
+                    "analysis: parameter plan mismatch: AmpCalc has " +
+                    std::to_string(slots.size()) + " theta slots, ParameterPlan has " +
+                    std::to_string(plan.nTheta()));
             }
+            for (int i = 0; i < plan.nTheta(); ++i) {
+                const auto& ps = plan.theta.slots[static_cast<size_t>(i)];
+                const auto& as = slots[static_cast<size_t>(i)];
+                const bool same =
+                    ps.name == as.name &&
+                    ps.block_index == as.block_idx &&
+                    ps.resonance_index == as.res_idx &&
+                    ps.param_index == as.param_idx &&
+                    std::abs(ps.init_value - as.init_value) <= 1e-12 &&
+                    std::abs(ps.lower - as.lower) <= 1e-12 &&
+                    std::abs(ps.upper - as.upper) <= 1e-12;
+                if (!same) {
+                    throw std::runtime_error(
+                        "analysis: ParameterPlan theta slot " + std::to_string(i) +
+                        " mismatch with AmpCalc slot (plan=" + ps.name +
+                        " block=" + std::to_string(ps.block_index) +
+                        " res=" + std::to_string(ps.resonance_index) +
+                        " param=" + std::to_string(ps.param_index) +
+                        ", runtime=" + as.name +
+                        " block=" + std::to_string(as.block_idx) +
+                        " res=" + std::to_string(as.res_idx) +
+                        " param=" + std::to_string(as.param_idx) + ")");
+                }
+            }
+            params_.setNFreeTheta(plan.nTheta());
         }
 
         // Constraints.gauss_constr: name → theta 下标映射（μ 默认取 slot 初值）
@@ -591,165 +651,24 @@ void analysis::initialize(std::string config_file)
 
 void analysis::initializeDecayChains()
 {
+        // 静态模型（DecayInfo）只展开一次；这里只取模型视图与参数计划。
+        amplitude_names_ = decay_info_.amplitudeNames();
+        resonance_names_ = decay_info_.resonanceNames();
+        chains_info_ = decay_info_.chainInfos();
+        amplitudes_.n_amplitudes = decay_info_.nAmplitudes();
+        amplitudes_.nSLvectors = decay_info_.nSLvectors();
 
-        // Use DecayInfo to build coupling matrix from config
-        DecayInfo info(config_parser_);
-        if (!info.isValid()) return;
-
-        // Copy data from DecayInfo
-        amplitude_names_   = info.amplitudeNames();
-        resonance_names_   = info.resonanceNames();
-        chains_info_       = info.chainInfos();
-        amplitudes_.n_amplitudes      = info.nAmplitudes();
-        amplitudes_.nSLvectors        = info.nSLvectors();
-
-        // Set coupling matrix + param names on Parameters
-        if (info.hasCouplingMatrix()) {
-            params_.setCouplingMatrix(info.couplingMatrix());
-            auto all_names = info.paramNames();
-            const auto& rnames = info.resonanceParamNames();
-            all_names.insert(all_names.end(), rnames.begin(), rnames.end());
-            params_.setParamNames(all_names);
-            // 耦合参数名段长度（theta 段重建时保留）
-            n_coupling_names_ = static_cast<int>(info.paramNames().size());
-
-            // std::cout << "Coupling matrix: " << info.couplingMatrix().n_amps
-            //           << " amplitudes → " << info.couplingMatrix().n_free
-            //           << " free coupling params ("
-            //           << info.couplingMatrix().n_chain_free << " chain + "
-            //           << info.couplingMatrix().n_step_free << " step)" << std::endl;
-        } else {
-            // Legacy constraint mode
-            auto constraints = config_parser_.getConstraints();
-            std::vector<std::vector<int>> con_trans_id;
-            std::vector<std::vector<std::complex<double>>> con_trans_values;
-            for (const auto& constraint : constraints) {
-                std::vector<std::vector<int>> amp_ids_con;
-                for (const auto& amp_name : constraint.names) {
-                    std::vector<int> amp_ids;
-                    for (int i = 0; i < (int)amplitude_names_.size(); ++i)
-                        if (amplitude_names_[i].find(amp_name) != std::string::npos)
-                            amp_ids.push_back(i);
-                    amp_ids_con.push_back(amp_ids);
-                }
-                if (amp_ids_con.empty() || amp_ids_con[0].empty()) continue;
-                for (size_t i = 0; i < amp_ids_con[0].size(); ++i) {
-                    std::vector<int> combination;
-                    for (size_t j = 0; j < amp_ids_con.size(); ++j)
-                        combination.push_back(amp_ids_con[j][i]);
-                    con_trans_id.push_back(combination);
-                    std::vector<std::complex<double>> values = {std::complex<double>(1.0, 1.0)};
-                    for (const auto& val : constraint.values) values.push_back(val);
-                    con_trans_values.push_back(values);
-                }
-            }
-            params_.initialize(amplitudes_.n_amplitudes - static_cast<int>(con_trans_id.size()),
-                               con_trans_id, con_trans_values);
+        const auto& plan =
+            decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
+        if (!decay_info_.hasCouplingMatrix()) {
+            throw std::runtime_error(
+                "analysis: static model has no coupling map (no amplitudes?)");
         }
-
-        // vspace mode: direct amplitude mapping, preserving trans folding
-        if (fit_state_.fit_mode == 1) {
-            const auto& cm = info.couplingMatrix();
-
-            CouplingMatrixResult id;
-            id.n_amps = amplitudes_.n_amplitudes;
-            id.n_step_free = 0;
-            id.amp_step_params.resize(amplitudes_.n_amplitudes);
-            id.amp_chain.resize(amplitudes_.n_amplitudes);
-            // 保留 buildWithTrans 计算的 trans ratio（非折叠=1.0，折叠=-1.0 等）
-            id.amp_chain_ratio = cm.amp_chain_ratio;
-
-            // 判断是否需要"拆分"：检查是否有 active chain 包含多个 owner 振幅
-            // 这发生在同一共振态有多个 SL 组合时
-            std::map<int, std::vector<int>> chain_owners;
-            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
-                if (cm.amp_chain[ai] < 0) continue;   // 不按 ratio 过滤: trans 值可为 1.0
-                chain_owners[cm.amp_chain[ai]].push_back(ai);
-            }
-
-            bool needs_split = false;
-            for (const auto& [ci, owners] : chain_owners) {
-                if (owners.size() > 1) { needs_split = true; break; }
-            }
-
-            // free param → 组代表链振幅名(折叠链共享参数时显示代表链)
-            std::map<int, std::string> free_idx_to_name;
-
-            if (!needs_split) {
-                // 简单情况：每个 active chain 恰好 1 个 owner 振幅
-                // buildWithTrans 的结果可直接用于 vspace
-                id.amp_chain = cm.amp_chain;
-                id.chain_names = cm.chain_names;
-                id.n_chain_free = cm.n_chain_free;
-                id.n_free = id.n_chain_free;
-            } else {
-                // 复杂情况：同一共振态有多个 SL 组合，需要拆分 chain param
-                // 使用 amp_map 恢复原始 chain 归属和链内排序
-                std::map<std::string, std::vector<int>> orig_chain_amps;
-                for (const auto& am : cm.amp_map) {
-                    orig_chain_amps[am.chain_key].push_back(am.amp_idx);
-                }
-                for (auto& [ck, amps] : orig_chain_amps) {
-                    std::sort(amps.begin(), amps.end());
-                }
-
-                // 折叠判定: 映射到同一 active index 的多条原链共享参数。
-                // 注意不能用 ratio ≠ 1 判定 —— trans 约束值本身可为 1.0,
-                // 折叠链的 ratio(=约束值) 与「每条链一个参数」时的 ratio 都是 1.0。
-                // 组内第一条原链(按字符串序, 即展开顺序)的振幅分配独立参数,
-                // 同组其余原链按位置对齐到组代表的对应参数。
-                int next_free = 0;
-                std::map<int, std::map<std::string, std::vector<int>>> groups; // ac → ck → amps
-                for (const auto& [ck, amps] : orig_chain_amps) {
-                    if (amps.empty() || cm.amp_chain[amps[0]] < 0) continue;
-                    groups[cm.amp_chain[amps[0]]][ck] = amps;
-                }
-                // active_chain → 组代表(第一条原链)各位置对应的 free param index
-                std::map<int, std::vector<int>> ac_free_indices;
-
-                for (const auto& [ac, ck_amps] : groups) {
-                    for (const auto& [ck, amps] : ck_amps) {
-                        bool is_owner = (ck == ck_amps.begin()->first);
-                        const std::vector<int>& owner_amps = ck_amps.begin()->second;
-                        if (is_owner) {
-                            for (int ai : amps) {
-                                id.amp_chain[ai] = next_free;
-                                ac_free_indices[ac].push_back(next_free);
-                                next_free++;
-                            }
-                        } else {
-                            const auto& free_indices = ac_free_indices[ac];
-                            for (size_t pos = 0; pos < amps.size()
-                                 && pos < free_indices.size() && pos < owner_amps.size(); ++pos) {
-                                id.amp_chain[amps[pos]] = free_indices[pos];
-                            }
-                        }
-                    }
-                }
-
-                id.n_chain_free = next_free;
-                id.n_free = next_free;
-            }
-
-            params_.setCouplingMatrix(id);
-
-            // 参数名 = 最后一个映射到该 free param 的振幅名（与历史行为一致：
-            // 折叠链共享参数时均指向同一个 index, 后写覆盖 = 展开序靠后者）
-            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
-                int f = id.amp_chain[ai];
-                if (f < 0) continue;
-                free_idx_to_name[f] = amplitude_names_[ai];
-            }
-            std::vector<std::string> vspace_names;
-            for (int idx = 0; idx < id.n_chain_free; ++idx) {
-                auto it = free_idx_to_name.find(idx);
-                vspace_names.push_back(it != free_idx_to_name.end() ? it->second : "");
-            }
-            const auto& rnames = info.resonanceParamNames();
-            vspace_names.insert(vspace_names.end(), rnames.begin(), rnames.end());
-            params_.setParamNames(vspace_names);
-        }
-    
+        // 参数向量布局（耦合映射 + 名字 + theta 数）全部来自 ParameterPlan；
+        // FREEPARAMS/VSPACE 的差异已在 DecayInfo 内派生完成，analysis 不再重算。
+        params_.setCouplingMatrix(plan.coupling.matrix);
+        params_.setParamNames(plan.paramNames());
+        params_.setNFreeTheta(plan.nTheta());
 }
 
 torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params)

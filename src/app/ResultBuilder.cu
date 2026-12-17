@@ -3,16 +3,24 @@
 // 本文件由 AnalysisWrite.cu 中原 writeResult 的结果构建/直方图填充段抽出。
 // 只依赖 AnalysisContext 与两个回调（OutputWorkspace、流式振幅重建），
 // 不直接写 ROOT 文件；ROOT 写出仍由 writeResult / RootResultWriter 完成。
+// P1.5 / INV-09：所需 app helper 来自 AppSupport.h，不再反向 include 上层编排头。
 #include <ResultBuilder.h>
 
-#include <Analysis.h>       // convertToLorentzVectors / sanitizeROOTName 等 app helper
+#include <AppSupport.h>       // convertToLorentzVectors / sanitizeROOTName 等 app helper
+#include <AmplitudeStore.h>   // AmplitudeStore 字段（d_all_amplitudes / n_polar / ...）
+#include <EventLayout.h>      // EventLayout 字段（events / events_offsets / ...）
 #include <EventCounts.h>
+#include <Backend.h>          // CTPWA_KERNEL / CTPWA_LAUNCH
+#include <BackendHelpers.h>   // ctpwa_dev
+#include <DeviceGuard.h>      // ctpwa::ensure_device
+#include <cuda_runtime.h>     // cudaMalloc / cudaMemcpy / cudaFree / cudaMemset
 #include <Figure.cuh>
 #include <MixedPrecision.h>
 #include <ComputeResults.cuh>
 
 #include <algorithm>
 #include <cstdio>
+#include <iostream>
 #include <map>
 #include <string>
 #include <vector>
