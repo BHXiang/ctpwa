@@ -1,6 +1,6 @@
 # CTPWA 模型-运行期架构演进计划
 
-> 状态：Draft v0.2（按 2026-12-17 架构评审修订；面向后续实现与 DSH 多智能体协作）
+> 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
 > 日期：2026-12-17  
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
 > 前置文档：[MODULARIZATION.md](MODULARIZATION.md)  
@@ -10,7 +10,7 @@
 Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 
 1. **模型只静态展开一次**：`ConfigParser -> DecayInfo`；
-2. **振幅运行时独立于数据与拟合**：`DecayInfo -> AmpProgram -> AmplitudeRuntime`；
+2. **振幅运行时独立于数据与拟合**：`DecayInfo + ParameterizationSpec -> ParameterPlan -> AmpProgram -> AmplitudeRuntime`；
 3. **拟合、ToyMC、输出成为运行时的消费者**：`analysis`、`ToyMC`、`output`。
 
 同时为四类明确需求预留接口：
@@ -20,15 +20,20 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 - 辐射衰变等具有更少参数或特殊振幅实现的扩展；
 - 外部相空间生成器（如 `TGenPhaseSpace`）和独立 ToyMC。
 
-本版相对 v0.1 的关键修订：
+本版相对 v0.2 的关键修订：
 
-- 公共静态模型概念统一为 `DecayInfo`；内部 PImpl 才叫 `Plan`/`ModelPlan`，不再作为第二个公共入口；
-- `analysis` 与 `ToyMC` 共享不可变的 `DecayInfo`/`AmpProgram`，但不会共享可变 `AmplitudeRuntime`；
-- `ExecutionPlan` 按 Fit/ToyMC 场景分别构建；
-- ToyMC 的相空间接口改为带 `base_weights`/顺序/参考系的 `PhaseSpaceBatch`；
-- `AnalysisState` 不再拥有权重；θ/A/Gram 拆成 `ensureAmplitudes` 与 `ensureGram` 两级同步；
-- 阶段拆成 Phase 2A/2B/2C，ToyMC 与 Objective 分离；helper 清理和 AmpGen 拆分提前；
-- 明确 xfail 的临时准入条件和退出条件。
+- 明确 `AmpEvaluator` 为公共、move-only、owning facade（PImpl/`unique_ptr` 独占一个
+  `AmplitudeRuntime`），不是 non-owning view，也不用 `shared_ptr` 共享 runtime；
+- 引入 `ParameterizationSpec`：`fit_mode`（FREEPARAMS/VSPACE/未来）由它选择，
+  `parameterPlan(spec)` 派生不可变 `ParameterPlan`，不重新展开物理模型；
+- `DecayInfo` 保留默认参数计划，默认 `print()/paramNames()` 行为不变；跨 fit/ToyMC
+  共享参数时必须使用同一 `ParameterPlan`；
+- Phase 2A 先定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 再扩展 Fit/Resident 计划、完整 `RuntimeSpec` 和内存账本；
+- 固定 `FitSnapshot` 为 analysis 内部、调用作用域内、非 owning、带版本检查的只读视图，
+  不进入公共 API；
+- `CouplingMap` 第一版只允许复线性映射；显式外部文件缺失/非法一律失败；
+  `writeInterfResult` 重构期间保留并标记 deprecated；设备编译/JIT 缓存与 Runtime 资源归属明确；
+  TGenPhaseSpace RNG 状态显式推进。
 
 ---
 
@@ -46,6 +51,7 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 - 拟合/模型状态有唯一所有者；θ、常驻 A、Gram 的同步分层且可测试。
 - 配置解析/校验失败必须显式失败，不能生成“有效但空”的分析对象。
 - 后续新增条件似然、CPU/GPU 内存分级、特殊振幅基时，不改动无关层。
+- `fit_mode` 等参数化选择不会触发物理模型重展开，由 `ParameterizationSpec -> ParameterPlan` 显式处理。
 - 保持公开 Python API、YAML 语义、ROOT 输出命名和当前物理结果不变，除非有明确评审的变更。
 
 ### 1.2 非目标
@@ -57,38 +63,68 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 - 不在本计划中顺便修改物理模型、默认精度策略或参数默认语义。
 - 不承诺第一版支持 CPU 与 GPU **同时执行** kernel；第一阶段只做 host 存储 + 分块送 GPU 计算。
 - 不立即把 helicity/multipole 等物理形式化作为公共一等接口；先保留扩展点，真实需求出现时单独立 ADR。
+- 不承诺在同一 `AmplitudeRuntime` 中动态切换参数化模式；不同 `ParameterizationSpec` 使用各自的
+  `ParameterPlan`/runtime，跨模式切换需要新构建。
 - 不用放宽测试容差、自动更新 golden 或跳过失败用例来替代根因分析。
 
-### 1.3 已确定设计决定（2026-12-17 评审）
+### 1.3 已确定设计决定（2026-12-17 第二轮评审）
 
 1. 公共静态模型统一叫 `DecayInfo`。内部用不可变 PImpl `Plan`；内部实现名可叫 `ModelPlan`，
-   但不再作为第二个公共模型或另一套入口。`DecayInfo` 内包含 `ParameterPlan` 和 `Profile`。
-2. `analysis` 与 `ToyMC` 共享 `DecayInfo`，以及内部不可变的 `AmpProgram`（block/slot/模板）；
-   **各自持有一份独立的 `AmplitudeRuntime` 和 workspace**。禁止共享可变 runtime。
-3. `AmplitudeRuntime` 的设备 buffer、batch offsets、振幅输出、求导临时区和异步状态属于单个
+   但不再作为第二个公共模型或另一套入口。`DecayInfo` 持有物理模型、模式无关参数元数据、
+   默认 `ParameterPlan`（保持当前默认 FREEPARAMS 行为）和 `Profile`。物理链只展开一次。
+2. `ParameterizationSpec` 表示 `FREEPARAMS` / `VSPACE` / 未来其他参数化；
+   `DecayInfo::parameterPlan(spec)` 返回不可变 `ParameterPlan`。VSPACE 不得重新展开
+   JP/SL/共振组合；`ParameterizationSpec` 不属于 `RuntimeSpec`。使用同一参数向量跨
+   fit/ToyMC 取数时必须使用同一个 `ParameterPlan`。默认 `DecayInfo.print()`/`paramNames()`
+   保持现有默认模式行为。
+3. `analysis` 与 `ToyMC` 共享 `DecayInfo`，以及同一参数计划下的内部不可变 `AmpProgram`
+   （block/slot/模板）；**各自持有一份独立的 `AmplitudeRuntime` 和 workspace**。
+   禁止共享可变 runtime。
+4. `RuntimeBuilder` 持有一份不可变 `AmpProgram`；每次 `makeRuntime`/`makeEvaluator` 都创建
+   新的独立 runtime；不设置进程级模型/runtime 单例，也不依赖全局缓存；独立创建的 builder
+   可以各自构建 `AmpProgram`。
+5. `AmpEvaluator` 是公共、move-only、owning facade：PImpl 的 `std::unique_ptr<Impl>`
+   独占一个 `AmplitudeRuntime`；不是 non-owning view，也不通过 `shared_ptr<AmplitudeRuntime>`
+   共享 runtime。它可以持有 `shared_ptr<const AmpProgram>` 维持不可变程序生命周期。
+   对外只暴露 `intensity` 及必要只读元信息。
+6. `AmplitudeRuntime` 的设备 buffer、batch offsets、振幅输出、求导临时区和异步状态属于单个
    消费者。runtime 第一版声明为不可重入/非线程安全；不同 runtime 实例之间不得共享函数级
-   static buffer。
-4. 对外运行期窄接口仅为 `AmpEvaluator::intensity(momenta, params)`；拟合所需的
-   `evaluateAmplitudes`、`amplitudeDerivatives`、batch/workspace 管理属于内部接口。
-   `AmpEvaluator` 不是第二套 runtime/模型。
-5. `∂A/∂θ` 属于 `AmplitudeRuntime`；NLL gradient/Hessian 属于 `Objective`/拟合内部层。
+   static buffer。拟合内部接口 `evaluateAmplitudes` / `amplitudeDerivatives` /
+   batch/workspace 管理不暴露为公共 API。
+7. `∂A/∂θ` 属于 `AmplitudeRuntime`；NLL gradient/Hessian 属于 `Objective`/拟合内部层。
    两者不能混称为“梯度”。
-6. `ParameterPlan` 分成两类映射：
-   - `CouplingMap`：独立耦合参数 → 振幅系数（第一版以线性映射为主）；
+8. `ParameterPlan` 分成两类映射：
+   - `CouplingMap`：独立耦合参数 → 振幅系数（第一版**只支持复数线性映射**；非线性另立 ADR）；
    - `ThetaBindings`：自由 θ → 各共振态参数槽，含共享/owner/ghost、上下界。
+   `trans` / `fix_var` / `free_var` / `var_equal` 的物理参数语义分别落在两类映射中。
    nuisance/profile 等统计参数由 `Objective`/拟合层扩展，不放入 `DecayInfo`。
-7. `EventData` 拥有四动量、权重和数据侧积分常量（不可变）；`AnalysisState`/FitCache 只拥有
+9. `EventData` 拥有四动量、权重和数据侧积分常量（不可变）；`AnalysisState`/FitCache 只拥有
    当前参数/θ、常驻 A、Gram 和版本号。同步拆成 `ensureAmplitudes(theta)` 与 `ensureGram()`。
-   输出通过版本一致的 `FitSnapshot` 工作；允许更新缓存，但不得让 θ、A、Gram 处于不同参数点。
-8. `ExecutionPlan` 按运行场景构建：Fit 和 ToyMC 各自从
-   `DecayInfo::Profile + RuntimeSpec` 生成，不存在唯一的全局布局。
-9. Backend 统一提供 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 等
-   可移植原语以及 grid/batch/placement 策略；物理 kernel 保留在 amplitude/fit 等数值模块，
-   不搬进 `src/device`，也不在逐事件热路径引入 virtual dispatch。
-10. 第一版 CPU-GPU 只支持 host 存储 + 分块送 GPU；真正的 CPU/GPU 同时执行需要另立 ADR，
+   `FitSnapshot` 是 analysis 内部、调用作用域内的只读版本视图：不拥有/复制 A/Gram，不进入
+   公共 Python API，带 θ/A/Gram version 检查；长期对象/异步任务不得保存它，Writer 需要
+   长期保存时使用 host `FitResult`。允许输出更新缓存，但不得让 θ、A、Gram 处于不同参数点。
+10. `ExecutionPlan` 按运行场景构建：Fit 和 ToyMC 各自从
+    `DecayInfo::Profile + ParameterPlan + RuntimeSpec` 生成。Phase 2A 先定义最小
+    `RuntimeSpec`（batch/backend/precision/batch size）和 `BatchExecutionPlan`
+    （batch offsets、A/intensity 输出尺寸、batch workspace）；Phase 2C 再扩展完整
+    `RuntimeSpec`、Fit/Resident 计划、Gram/Hessian workspace、完整内存账本和实际分配对账。
+    不承载唯一的全局布局。
+11. Backend 统一提供 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 等
+    可移植原语以及 grid/batch/placement 策略；物理 kernel 保留在 amplitude/fit 等数值模块，
+    不搬进 `src/device`，也不在逐事件热路径引入 virtual dispatch。
+12. 第一版 CPU-GPU 只支持 host 存储 + 分块送 GPU；真正的 CPU/GPU 同时执行需要另立 ADR，
     解决当前单进程只加载一个后端 `.so` 的约束。
-11. 当前阶段只实现现有 LS 振幅基。保留 strategy/formalism 扩展点和一般线性 `CouplingMap`；
+13. `AmpProgram` 只保存不可变 host block/slot/模板；设备 module、handle、workspace 归各
+    runtime/backend，不放进 `AmpProgram`。不可变、内容寻址的磁盘编译缓存可以共享；
+    同一可执行代码可以按缓存复用，但设备运行状态必须逐 runtime 独立。
+14. 当前阶段只实现现有 LS 振幅基。保留 strategy/formalism 扩展点和复线性 `CouplingMap`；
     helicity/multipole 等不在本计划中承诺实现。
+15. 对显式声明的外部文件（Resonances、Constraints 的外部链文件、Plot 外部文件等）缺失或
+    非法一律失败；只有未声明的可选节点允许不存在。`writeInterfResult` 在重构期间保留并标记
+    deprecated，删除另开兼容性 PR，不与 Runtime 重构混在一起。
+16. TGenPhaseSpace/ROOT RNG：`PhaseSpaceSource` 自有 RNG 状态持续推进；接管 `gRandom` 时
+    必须保存/恢复调用方状态，不能每批重设同一 seed。第一版 `PhaseSpaceSource` 与采样器明确
+    非线程安全。
 
 ---
 
@@ -107,6 +143,7 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 | B6 | ToyMC 底层编排已与 `analysis` 解耦，但公开入口只有 `analysis.generateMC`；`ToyMC` 内部固定创建 `PhaseSpaceGenerator`；`getIntensity` 每批临时创建 AmpCalc | ToyMC 仍需初始化完整 analysis、读 data/phsp/bkg、建 Gram；无法直接注入 TGenPhaseSpace；模型可能每批重建 |
 | B7 | `ResultBuilder`/`PhspGramBuild` 仍通过 include `Analysis.h` 获取 helper；`AmpGen.cu` 仍混合 host 资源、block 注册、重算、梯度、Hessian | 文件拆了，依赖方向和编译耦合没有真正收口 |
 | B8 | 静态模型主要围绕 LS 链展开；没有可替换的振幅策略、参数映射分层和目标函数接口 | 辐射专用振幅、条件似然、内存分级等扩展容易重新侵入分析/拟合层 |
+| B9 | `analysis(config, fit_mode)` 的 FREEPARAMS/VSPACE 会改变 CouplingMap、自由参数数量、参数名和顺序，但当前不是 `DecayInfo` 的静态输入；VSPACE 映射在分析初始化时另行派生 | 独立 runtime/ToyMC 复用同一组参数时容易使用不同参数化解释 |
 
 这些问题的共同点是：**同一个语义或同一份状态有多个解释点/修改点**。本计划不是逐个打补丁，
 而是为这些语义和状态建立唯一归属。
@@ -124,43 +161,48 @@ config.yml + 外部文件
 ConfigParser + Validator
         │  fail-fast
         ▼
-DecayInfo（唯一公共静态模型；内部不可变 PImpl Plan）
+DecayInfo（唯一公共静态模型；内部不可变 PImpl Plan；物理链只展开一次）
   ├─ 链、共振态、JP/SL、全同组/nSigma
-  ├─ ParameterPlan
-  │    ├─ CouplingMap（独立耦合参数 → 振幅系数）
-  │    └─ ThetaBindings（自由 θ → 共振参数槽/共享/bounds）
-  ├─ 振幅顺序/命名
-  └─ Profile（nAmp、nSL、nSigma 等静态计数）
+  ├─ default ParameterPlan（默认 FREEPARAMS，保持现有 print/paramNames 语义）
+  ├─ Profile（nAmp、nSL、nSigma 等静态计数）
+  └─ print()/ChainView/exactchains
         │
-        ├── DecayInfo.print() / ChainView / exactchains
+        ├── parameterPlan(ParameterizationSpec)
+        │      → ParameterPlan（不可变；FREEPARAMS / VSPACE / 未来）
+        │         ├─ CouplingMap（复线性映射）
+        │         └─ ThetaBindings
         │
-        ├── RuntimeBuilder
-        │     ├─ AmpProgram（内部不可变 block/slot/模板，可共享）
-        │     └─ RuntimeSpec{Fit|ToyMC} + Profile → ExecutionPlan{...}
-        │            │
-        │            ├── Analysis
-        │            │     ├─ AmplitudeRuntime@Fit（独立设备资源/workspace）
-        │            │     ├─ EventData（四动量/权重/积分常量，不可变）
-        │            │     ├─ AnalysisState（当前 θ/A/Gram/version，可变）
-        │            │     ├─ Objective（NLL/Hessian；将来条件项）
-        │            │     └─ FitSnapshot → ResultComputer/MatrixIntegrator → Writers
-        │            │
-        │            └── ToyMC
-        │                  ├─ AmplitudeRuntime@ToyMC（独立设备资源/workspace）
-        │                  ├─ PhaseSpaceSource → PhaseSpaceBatch
-        │                  └─ RejectionSampler → writer
-        │
-        └─ 公共窄视图：AmpEvaluator.intensity（只暴露强度）
+        └── RuntimeBuilder(DecayInfo, ParameterPlan)
+               ├─ AmpProgram（内部不可变 host block/slot/模板）
+               ├─ makeRuntime(RuntimeSpec{Fit})
+               │      → AmplitudeRuntime@Fit（analysis 的独立 runtime）
+               └─ makeEvaluator(RuntimeSpec{ToyMC})
+                      → AmpEvaluator（owning facade，独占一个独立 runtime）
+
+Analysis（own AmplitudeRuntime@Fit）
+  ├─ EventData（不可变四动量/权重/积分常量）
+  ├─ AnalysisState（可变 θ/A/Gram/version）+ FitSnapshot（内部调用作用域视图）
+  ├─ Objective（NLL/Hessian；未来条件项）
+  └─ ResultComputer/MatrixIntegrator → Writers
+
+ToyMC（通过 AmpEvaluator own 独立 AmplitudeRuntime@ToyMC）
+  ├─ PhaseSpaceSource → PhaseSpaceBatch（base_weights/order/frame）
+  ├─ RejectionSampler
+  └─ Writer
+
+RuntimeSpec{Fit|ToyMC} + DecayInfo::Profile + ParameterPlan
+  → BatchExecutionPlan（Phase 2A）/ ResidentExecutionPlan（Phase 2C）
+  → 实际分配与 workspace
 ```
 
-> `AmpProgram`、`AmpEvaluator` 的内部/公共层次必须明确：AmpProgram 是内部不可变实现细节；
-> AmpEvaluator 是对外只读强度视图，不是第二个 runtime 或第二个模型对象。
+> `DecayInfo` 是唯一公共静态模型；`AmpProgram` 是内部不可变实现细节；`AmpEvaluator` 是
+> 公共、move-only、owning 的窄强度 facade，内部独占一个 `AmplitudeRuntime`。
 
 `DecayInfo` 内部 PImpl 形式示意：
 
 ```cpp
 class DecayInfo {
-    struct Plan;                       // 内部实现名可叫 Plan/ModelPlan
+    struct Plan;                       // 内部实现名可叫 Plan/ModelPlan；含默认参数计划/Profile
     std::shared_ptr<const Plan> plan_;
 public:
     bool isValid() const;
@@ -173,24 +215,25 @@ public:
 | 模块 | 负责 | 不负责 |
 |---|---|---|
 | `ConfigParser` / `Validator` | 读取 YAML/外部文件、默认值、结构校验、错误报告 | 数据读取、GPU、振幅计算 |
-| `DecayInfo` | 公共静态模型；内部持有 `ParameterPlan`、`Profile`、链/共振/JP/SL/全同组、振幅顺序/名字 | 事件、设备、Gram、拟合状态、可变 runtime |
-| `DecayInfo::ParameterPlan` | `CouplingMap`（耦合参数→振幅）、`ThetaBindings`（θ→共振参数槽）、free/fixed、约束/线性映射 | 统计 nuisance 参数、数据积分、设备分配 |
+| `DecayInfo` | 公共静态物理模型；内部持有模式无关参数元数据、默认 `ParameterPlan`、`Profile`、链/共振/JP/SL/全同组、振幅顺序/名字；通过 `parameterPlan(spec)` 派生其他参数计划 | 事件、设备、Gram、拟合状态、可变 runtime |
+| `DecayInfo::ParameterizationSpec` | `FREEPARAMS` / `VSPACE` / 未来参数化模式；输入给 `parameterPlan(spec)` | 设备/内存计划、物理模型重展开 |
+| `DecayInfo::ParameterPlan` | 由 `DecayInfo + ParameterizationSpec` 派生的不可变 `CouplingMap`（复线性）、`ThetaBindings`（θ→槽/共享/bounds）、free/fixed 与约束映射 | 统计 nuisance 参数、数据积分、设备分配 |
 | `DecayInfo::Profile` | 由模型推导的静态资源计数（nAmp/nSL/nSigma 等） | 事件数/精度/设备/执行策略 |
-| `RuntimeBuilder` | 从 `DecayInfo` 构建内部 `AmpProgram`；按 `RuntimeSpec` 生成 `ExecutionPlan` | 数据积分、拟合目标、输出文件 |
-| `AmpProgram` | 不可变 block/slot/模板；内部可共享 | 可变设备 buffer、batch offset、workspace、异步状态 |
+| `RuntimeBuilder` | 持有/构建一份内部不可变 `AmpProgram`；按 `ParameterPlan` 与 `RuntimeSpec` 提供 `makeRuntime`/`makeEvaluator`；每次调用创建独立 runtime；Phase 2A 生成最小 `RuntimeSpec`/`BatchExecutionPlan` | 数据积分、拟合目标、输出文件、进程级单例 |
+| `AmpProgram` | 针对一个 `ParameterPlan` 的不可变 host block/slot/模板；同一 builder 下可共享 | 可变设备 buffer、batch offset、workspace、异步状态、设备 module/handle/JIT 运行状态 |
 | `AmplitudeRuntime` | 每个消费者独立持有一份：设备资源、batch/workspace、振幅/导数求值；拟合富接口内部使用 | 多消费者共享、解析配置、构建 Gram、定义 NLL |
-| `AmpEvaluator` | 对外窄视图；只暴露 `intensity(momenta, params)`；不暴露 workspace | 第二套模型/第二套 runtime |
+| `AmpEvaluator` | 公共、move-only、owning facade；PImpl 用 `unique_ptr<Impl>` 独占一个 `AmplitudeRuntime`；对外只暴露 `intensity(momenta, params)` | non-owning view；通过 `shared_ptr` 共享 runtime；第二套模型；暴露 workspace |
 | `ExecutionBackend` | device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 原语、grid/batch/placement 策略 | 物理解释、参数语义；不要求把所有物理 kernel 搬入 |
-| `RuntimeSpec` + `ExecutionPlan` / `MemoryLayout` | 按场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；生成实际分配和 workspace 计划 | 全局唯一布局、物理模型展开 |
+| `RuntimeSpec` + `ExecutionPlan` / `MemoryLayout` | 按 Fit/ToyMC 场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；Phase 2A 定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`、Fit/Resident 计划、完整账本与实际分配 | 全局唯一布局、物理模型展开、参数化模式选择 |
 | `EventData` | 不可变四动量（data/phsp/bkg）、样本权重、样本侧积分常量 | 当前 θ/A/Gram 等可变拟合缓存 |
 | `Analysis` | 组合根；加载事件、持有本对象的 `AmplitudeRuntime`、`AnalysisState`、装配 `Objective` 和输出 | 重复模型展开、直接管理低层设备细节 |
 | `AnalysisState` / FitCache | 当前 params/θ、常驻 A、Gram、版本号；`ensureAmplitudes`/`ensureGram` | 权重、配置解析、物理模型定义 |
-| `FitSnapshot` | 参数版本一致的只读快照供输出/派生结果使用；允许缓存更新，但不允许混合版本 | 第二份长期驻留的大缓存 |
+| `FitSnapshot` | analysis 内部、调用作用域内的只读版本视图；携带 θ/A/Gram version，访问器检查版本，不拥有/复制 A/Gram；仅同步 ResultComputer/MatrixIntegrator 作用域有效 | 公共 Python API、长期/异步持有、第二份大型缓存 |
 | `Objective` / `LikelihoodTerm` | NLL、Hessian、约束项、未来的条件/ profile 项；拟合器调 value/grad/Hessian | 模型构建、设备切换；统计 nuisance 参数的正确归属在其扩展参数层 |
-| `ToyMC` | 相空间源、强度窄接口、舍选/加权、统计和写出；持有本对象 runtime | 初始化 `analysis`、读 data/phsp/bkg/Gram |
-| `PhaseSpaceSource` | 返回 `PhaseSpaceBatch`；显式 base weight、末态顺序、参考系和 RNG 状态 | 振幅、拟合、输出策略 |
+| `ToyMC` | 相空间源、强度窄接口、舍选/加权、统计和写出；持有本对象的 `AmpEvaluator`（从而独占 runtime） | 初始化 `analysis`、读 data/phsp/bkg/Gram、共享 runtime |
+| `PhaseSpaceSource` | 返回 `PhaseSpaceBatch`；显式 base weight、末态顺序、参考系和 RNG 状态；第一版非线程安全 | 振幅、拟合、输出策略 |
 | `ResultComputer` / `MatrixIntegrator` | 从一致的 `FitSnapshot` 计算派生结果 | 直接写文件、改变共享状态 |
-| `RootResultWriter` / `MCWriter` | 只消费 host 结果并写文件 | 重算振幅、重新解释模型 |
+| `RootResultWriter` / `MCWriter` | 只消费 host 结果（如 `FitResult`）并写文件 | 重算振幅、重新解释模型、长期持有 FitSnapshot |
 
 ### 3.3 关键接口约束
 
@@ -198,16 +241,38 @@ public:
 
 - 对外只有一个静态模型对象 `DecayInfo`。
 - 内部 Plan 用不可变 PImpl 共享；多个 `analysis`/`ToyMC` 可以共享同一个 `DecayInfo`。
+- `DecayInfo` 持有物理模型、模式无关参数元数据、默认 `ParameterPlan`（当前默认 FREEPARAMS）
+  和 `Profile`；其他参数化由 `parameterPlan(ParameterizationSpec)` 派生。默认
+  `print()/paramNames()` 保持现有默认行为。
 - `DecayInfo::print()`、`chains()`、`exactchains()` 等只读视图不再触发第二套展开。
 - 如果代码中仍出现 `ModelPlan`，只能是 `DecayInfo::Plan` 的内部别名，不能新增公开类型/入口。
 
 #### 3.3.2 共享静态模型，不共享可变 runtime
 
-- 共享：`DecayInfo`、内部只读 `AmpProgram`。
+- 共享：`DecayInfo`、同一 `ParameterPlan` 下内部只读 `AmpProgram`。
 - 不共享：`AmplitudeRuntime` 的设备 buffer、当前 batch offset、振幅表、求导临时区、workspace、异步状态。
-- `analysis` 和 `ToyMC` 可以各自通过 `RuntimeBuilder` 从同一个 `DecayInfo` 构建独立 runtime。
+- `RuntimeBuilder` 持有一份不可变 `AmpProgram`；每次 `makeRuntime`/`makeEvaluator` 都创建
+  新的独立 runtime。不设置进程级模型/runtime 单例，不依赖全局缓存；独立创建的 builder
+  可以各自构建 `AmpProgram`。
+- 返回的 runtime/evaluator 可以持有 `shared_ptr<const AmpProgram>` 以延长不可变程序生命周期；
+  但不得持有或共享 `shared_ptr<AmplitudeRuntime>`。
+- `AmpProgram` 只包含不可变 host block/slot/模板，不包含设备 module/handle、workspace 或
+  JIT 运行状态；设备编译缓存只有不可变、内容寻址的磁盘缓存可以共享。
+- `analysis` 和 `ToyMC` 可以各自通过 `RuntimeBuilder` 从同一个 `DecayInfo`/`ParameterPlan`
+  构建独立 runtime。
 - 这样既避免重复模型构建，也避免重新引入 `getIntensity` 临时修改 `EventLayout` 的问题。
 - Runtime 第一版明确声明“单实例不可重入、非线程安全”；不同实例之间不能共享函数级 static buffer。
+
+典型所有权关系：
+
+```cpp
+RuntimeBuilder builder(decay_info, parameter_plan);   // 持有一份不可变 AmpProgram
+auto fit_runtime = builder.makeRuntime(fit_spec);    // analysis 用的独立 runtime
+auto toy_eval    = builder.makeEvaluator(toy_spec);  // owning facade，独占另一个 runtime
+```
+
+两个返回对象只共享不可变 `AmpProgram`，不共享 runtime/workspace。独立创建的两个 builder
+可以各自构建 `AmpProgram`；不为了“只构建一次”引入进程级缓存。
 
 #### 3.3.3 公共窄接口与拟合内部接口
 
@@ -216,6 +281,21 @@ public:
 ```text
 AmpEvaluator::intensity(momenta, params) -> CPU float64 [N]
 ```
+
+`AmpEvaluator` 是公共、move-only 的 owning facade，不是 non-owning view：
+
+```cpp
+class AmpEvaluator {
+    struct Impl;                    // Impl 独占一个 AmplitudeRuntime
+    std::unique_ptr<Impl> impl_;
+public:
+    std::vector<double> intensity(const MomentaBatch&, const std::vector<double>& params) const;
+    // 必要的只读元信息；不暴露 workspace
+};
+```
+
+它可以通过 `shared_ptr<const AmpProgram>` 保持不可变程序生命周期，但**不得**通过
+`shared_ptr<AmplitudeRuntime>` 共享可变 runtime。
 
 内部拟合接口：
 
@@ -232,10 +312,22 @@ batch / workspace management
 #### 3.3.4 ExecutionPlan 按场景构建
 
 `RuntimeSpec` 至少包括 backend/device、精度、resident 或 batch 模式、batch size/streaming 策略、
-可选 `EventLayout`。Fit 和 ToyMC 各自创建自己的 `ExecutionPlan`：
+可选 `EventLayout`；参数化模式属于 `ParameterizationSpec/ParameterPlan`，不属于 `RuntimeSpec`。
+Fit 和 ToyMC 各自创建自己的 `ExecutionPlan`：
 
 - Fit：data/phsp/bkg + 常驻 A + Gram + Hessian workspace；
 - ToyMC：当前 batch、局部 A、强度输出，不含 Gram。
+
+实现顺序必须避免再制造临时布局：
+
+- **Phase 2A** 先定义最小 `RuntimeSpec`（batch/backend/precision/batch size）和
+  `BatchExecutionPlan`（batch offsets、A/intensity 输出尺寸、batch workspace），供独立
+  `AmplitudeRuntime` 使用；
+- **Phase 2C** 再扩展完整 `RuntimeSpec`、Fit/Resident 计划、data/phsp/bkg、Gram/Hessian
+  workspace、完整内存账本、host 流式/placement 和实际分配对账。
+
+Phase 2B 在 Fit/Resident 计划接管前，只允许一个显式、临时的 Fit 分配适配器；它不得新增
+尺寸公式，并在 Phase 2C 被 `ExecutionPlan` 取代后删除。
 
 `DecayInfo::Profile` 只提供静态项（如 nAmp、nSL、nSigma），不能单独决定实际分配。
 
@@ -245,8 +337,15 @@ batch / workspace management
 - `AnalysisState` / FitCache（可变）：当前 params/θ、常驻 A、Gram、version/脏标记。
 - 同步至少分两级：`ensureAmplitudes(theta)`、`ensureGram()`。不能因为“统一状态”就让每次
   `getNLL` 都重建 Gram；现有 free-θ NLL 热路径必须保留。
-- 输出不必恢复到“纯只读、绝不改缓存”的理想状态；它通过 `FitSnapshot` 读取参数版本一致的
-  派生所需状态。允许缓存更新，但不允许 θ、A、Gram 分别停留在不同参数点。
+- 输出和 ResultComputer/MatrixIntegrator 使用 `FitSnapshot`；它不是公共 API，而是
+  AnalysisState 产生的、调用作用域内的只读版本视图：
+  - 不拥有/不复制 A、Gram 或大缓存；
+  - 携带 `theta_version` / `amplitude_version` / `gram_version`，访问器检查版本；
+    版本不一致必须报错；
+  - 仅在下一次状态变更前的同步调用作用域内有效，不允许存入长期对象或异步任务；
+  - Writer 若需要长期保存，使用持久化友好的 host `FitResult`，不持有 FitSnapshot。
+- 允许输出通过 `ensureAmplitudes`/`ensureGram` 更新缓存；但输出完成后不得让 θ、A、Gram
+  分别停留在不同参数点。
 
 #### 3.3.6 PhaseSpaceSource / PhaseSpaceBatch
 
@@ -275,6 +374,7 @@ public:
   TGenPhaseSpace 内部使用 `gRandom` 时，适配器必须管理或显式恢复/推进其状态。
 - `PhaseSpaceSource` 与采样器分离；TGenPhaseSpace 与内建 GENBOD 只要求权重语义和统计分布一致，
   不要求逐事件相同。
+- 第一版 `PhaseSpaceSource`/采样器明确非线程安全；不要在多线程中共享同一个 source。
 
 #### 3.3.7 Backend 边界
 
@@ -286,11 +386,26 @@ public:
 - 当前单进程只加载一个后端 `.so`；真正 CPU/GPU 同时执行属于后续独立 ADR，不在第一阶段承诺。
   第一阶段只支持 host 存储 + 分块送 GPU。
 
-#### 3.3.8 ParameterPlan 分两类映射
+#### 3.3.8 ParameterizationSpec 与 ParameterPlan
 
-- `CouplingMap`：独立耦合参数 → 全部振幅系数；第一版以一般线性映射为主。
+- `ParameterizationSpec` 显式表示 `FREEPARAMS` / `VSPACE` / 未来参数化模式；
+  `DecayInfo::parameterPlan(spec)` 生成对应的不可变 `ParameterPlan`。
+- 现有 `analysis(config, fit_mode)` 的整数 `fit_mode` 映射为 `ParameterizationSpec`
+  （FREEPARAMS/VSPACE），保留旧 Python 调用的 API 兼容；新的独立入口显式接受 spec 或
+  ParameterPlan。
+- **VSPACE 等参数化只改变参数映射，不得重新展开 JP/SL/共振组合**；物理模型仍只由
+  `DecayInfo` 展开一次。
+- `DecayInfo` 默认持有一份默认参数计划（FREEPARAMS）；`DecayInfo.print()`/`paramNames()`
+  保持现有默认模式语义。需要 VSPACE 时必须显式提供 spec 或对应 ParameterPlan。
+- `RuntimeBuilder`、`AmpEvaluator` 和拟合内部 runtime 使用同一份 `ParameterPlan`；参数向量的
+  长度、顺序、名字和解释都来自它。跨 fit/ToyMC 复用同一组最佳拟合参数时必须使用相同的
+  ParameterizationSpec/ParameterPlan，不能假设默认模式。
+- `AmpEvaluator` 在构造时固定自己的 `ParameterPlan`（或生成它的 `ParameterizationSpec`）；
+  `intensity` 不得在调用时隐式猜测默认参数化。需要另一种参数化时，用相应 spec/plan 创建
+  新的 evaluator/runtime。
+- `CouplingMap`：独立耦合参数 → 全部振幅系数；第一版**只支持复数线性映射**，非线性需求另立 ADR。
 - `ThetaBindings`：自由 θ → 各共振态参数槽，含共享、owner/ghost、bounds。
-- `trans` / `fix_var` / `free_var` / `var_equal` 等物理参数约束分别落在两类映射的语义处，
+- `trans` / `fix_var` / `free_var` / `var_equal` 的物理参数约束分别落在两类映射的语义处；
   不能用一个“通用线性映射”覆盖所有参数语义。
 - nuisance/profile 参数由 `Objective`/拟合层扩展，不放进 `DecayInfo`。
 
@@ -299,6 +414,7 @@ public:
 | 未来变化 | 应修改/新增 | 不应修改 | 验证 |
 |---|---|---|---|
 | 条件似然、profile likelihood、nuisance 参数 | `Objective`/`LikelihoodTerm`、拟合参数层；必要的 `EventData` 特征列 | `DecayInfo` 的物理参数、`AmplitudeRuntime` 的模型语义 | 与参考公式/旧 NLL 对照、梯度/Hessian 检查 |
+| 新的 fit_mode/参数化模式 | `ParameterizationSpec` + `DecayInfo::parameterPlan(spec)` 派生新 `ParameterPlan`；不重展开物理模型 | 物理链/共振/JP/SL、runtime 模型语义、设备计划 | FREEPARAMS/VSPACE 对照、参数数/名字/顺序/导数测试；跨模式需 ADR |
 | CPU-GPU 内存分级/张量放置 | `ExecutionPlan`、`RuntimeSpec`、后续 ADR；第一阶段 host 存储 + 分块 GPU | `DecayInfo`、`Objective`、`ToyMC` 接口 | 数值 parity、内存峰值、放置/fake backend 测试 |
 | 辐射衰变等特殊振幅/较少独立参数 | `CouplingMap` 的线性参数映射、内部 `AmplitudeStrategy` 扩展；必要时新增 ADR | `AnalysisState`、fit 驱动、输出层 | 通用 LS 与专用策略对照、参数数/导数/性能测试 |
 | 用 TGenPhaseSpace 或自定义生成器 | `PhaseSpaceSource` 适配器 | 模型、runtime、analysis | 无 data 文件、无 analysis、权重/分布测试 |
@@ -311,14 +427,14 @@ public:
 
 | 编号 | 不变量 | 执行/测试方式 |
 |---|---|---|
-| INV-01 | 公共静态模型只有 `DecayInfo`；内部不可变 Plan；模型只静态展开一次，所有消费者从它读取 | 审计模型构造点；golden 摘要；禁止 runtime 重新推导 SL/共振组合 |
-| INV-02 | 参数数量、名字、free/fixed 状态、θ slots、bounds、耦合映射在所有接口一致；Custom、fix_var、var_equal、trans、chains_exact 都不例外 | 以实际 `AmpCalc` slots/拟合行为为参考；DecayInfo/analysis/ParameterPlan 对照测试 |
-| INV-03 | `analysis` 与 `ToyMC` 共享不可变 `DecayInfo`/`AmpProgram`；各自持有独立 `AmplitudeRuntime` 与 workspace；runtime 不依赖 data/phsp/bkg | runtime 能从 DecayInfo 无数据构建；两个 runtime 实例隔离；无共享 static buffer |
-| INV-04 | `EventData` 拥有权重和样本积分；`AnalysisState` 只拥有 θ/A/Gram/version；同步按 `ensureAmplitudes`/`ensureGram`；输出使用一致的 `FitSnapshot` | 权重归属测试；交错调用；异常路径恢复；输出后版本一致性 |
-| INV-05 | 预检和实际分配使用同一份 per-runtime `ExecutionPlan` 尺寸；设备查询失败必须显式失败 | 内存账本测试；失败路径注入/fake query；Fit/ToyMC 计划分别验证 |
+| INV-01 | 公共静态模型只有 `DecayInfo`；内部不可变 Plan；模型只静态展开一次，所有消费者从它读取；默认参数计划与默认 print/paramNames 保持兼容 | 审计模型构造点；golden 摘要；禁止 runtime 重新推导 SL/共振组合；VSPACE 不得重展开物理模型 |
+| INV-02 | 参数数量、名字、free/fixed 状态、θ slots、bounds、耦合映射在所有接口一致；`ParameterizationSpec/ParameterPlan` 显式决定 fit_mode；Custom、fix_var、var_equal、trans、chains_exact 都不例外 | 以实际 `AmpCalc` slots/拟合行为为参考；FREEPARAMS/VSPACE 参数计划对照；DecayInfo/analysis/ParameterPlan 对照测试 |
+| INV-03 | `analysis` 与 `ToyMC` 共享不可变 `DecayInfo`/同一 ParameterPlan 下的 `AmpProgram`；各自持有独立 `AmplitudeRuntime` 与 workspace；`AmpEvaluator` 独占 runtime、RuntimeBuilder 不设全局单例；runtime 不依赖 data/phsp/bkg | runtime 能从 DecayInfo 无数据构建；两个 runtime/evaluator 实例隔离；无共享 static buffer；无共享 `shared_ptr<AmplitudeRuntime>` |
+| INV-04 | `EventData` 拥有权重和样本积分；`AnalysisState` 只拥有 θ/A/Gram/version；同步按 `ensureAmplitudes`/`ensureGram`；`FitSnapshot` 为内部、调用作用域、非 owning、版本检查的只读视图，跨调用/异步不持有 | 权重归属测试；交错调用；异常路径恢复；版本不匹配报错；Writer 使用 host `FitResult` |
+| INV-05 | 预检和实际分配使用同一份 per-runtime 计划（Phase 2A 最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`/Fit/Resident 与完整账本）；设备查询失败必须显式失败 | 内存账本测试；失败路径注入/fake query；Fit/ToyMC 计划分别验证；无临时尺寸公式 |
 | INV-06 | 配置解析/校验失败时构造失败；不允许 `isValid()==true` 的空/半配置 | 负例配置测试；检查链/振幅/粒子连续性 |
 | INV-07 | Backend 只集中 device guard、alloc/copy/query、peer transfer/reduce、可移植 launch 原语和 placement 策略；物理 kernel 留在数值模块；无逐事件 virtual dispatch | backend 依赖审计；debug 设备断言；sanitizer；CPU/fake backend |
-| INV-08 | 静态模型、amp runtime、Objective、ToyMC、执行计划边界清楚；统计 nuisance/profile 不进入 DecayInfo；当前只实现 LS basis | include/接口审查；独立构造测试；通用 LS 参考测试 |
+| INV-08 | 静态模型、ParameterPlan、amp runtime、Objective、ToyMC、执行计划边界清楚；统计 nuisance/profile 不进入 DecayInfo；当前只实现 LS basis | include/接口审查；独立构造测试；通用 LS 参考测试 |
 | INV-09 | 拟合、输出、ToyMC 等上层 feature 不依赖 `Analysis.h` 的实现私有细节；下层模块不反向 include 上层 | 构建依赖检查/CI include 规则；新文件边界审查 |
 | INV-10 | 公开 Python API、config 语义和物理结果保持兼容；行为变化必须有明确设计决定和回归基线更新 | 全量 suite、golden NLL/Hessian、`fit.py` 与 `gen_toy_mc.py` 冒烟 |
 
@@ -326,14 +442,24 @@ public:
 
 - `DecayInfo` 的内部 Plan 必须 truly immutable；共享给多个消费者时不能通过 const_cast 或
   共享可变缓存破坏只读性。
-- `AmpProgram` 只能包含不可变 block/slot/模板；设备特定编译结果/JIT 缓存若存在，应属于
-  runtime/backend 并单独验证生命周期，不得成为共享可变状态。
+- `DecayInfo` 持有模式无关参数元数据、默认参数计划（FREEPARAMS）与 `Profile`；VSPACE 等
+  模式只通过 `parameterPlan(spec)` 派生参数计划，不重新展开物理链/共振组合。
+- `ParameterizationSpec` 独立于 `RuntimeSpec`；fit 与 ToyMC 共享同一组参数时必须使用同一
+  `ParameterPlan`；`DecayInfo.print()/paramNames()` 默认语义不变。
+- `AmpProgram` 只能包含不可变 host block/slot/模板；设备 module、handle、workspace 和
+  JIT 运行状态属于 runtime/backend。不可变、内容寻址的磁盘缓存可共享，但不得成为
+  共享可变状态。
+- `RuntimeBuilder` 持有一份不可变 `AmpProgram`；每次 `makeRuntime`/`makeEvaluator` 创建
+  独立 runtime；不设进程级模型/runtime 单例。只有不可变 `AmpProgram` 可以共享。
 - `CouplingMap` 和 `ThetaBindings` 的职责分开；未来统计参数不要偷渡到物理静态模型。
-- `AmplitudeRuntime` 的富接口是内部 API；workspace 不进入公开接口；`AmpEvaluator` 只负责
-  强度。
+- `AmplitudeRuntime` 的富接口是内部 API；workspace 不进入公开接口；`AmpEvaluator` 是
+  公共、move-only、owning facade，只负责 `intensity`，内部独占一个 runtime，不是 view。
 - `PhaseSpaceSource` 的权重、顺序、参考系和 RNG 状态必须显式；不能悄悄丢 TGenPhaseSpace
   proposal weight。
 - `ExecutionPlan` 是每个 runtime 的分配事实，不是全局单例；`MemoryLayout` 只能由它派生。
+  Phase 2A 先有最小 Batch 计划，Phase 2C 再扩展 Fit/Resident 计划，不得在 2A 临时另算布局。
+- `FitSnapshot` 不进入公共 Python API；只用于同步 ResultComputer/MatrixIntegrator 作用域。
+  Writer 需要持久化/异步时用 host `FitResult`，不得长期持有快照。
 
 ---
 
@@ -354,7 +480,8 @@ public:
 - P0.2 增加配置负例测试：合法 YAML 但后段类型错误、缺失/非法外部文件、空链等，明确
   `isValid` 和构造失败的期望。
 - P0.3 增加参数一致性测试：Custom 未声明/部分声明 `free`、`fix_var`、`free_var`、
-  `var_equal`、`chains_exact` + `trans`，对照实际 `AmpCalc` slots。
+  `var_equal`、`chains_exact` + `trans`，对照实际 `AmpCalc` slots；同时记录
+  FREEPARAMS/VSPACE 两种 fit_mode 的参数数量、名字、顺序和 CouplingMap 基线。
 - P0.4 增加运行时交错状态测试：`getNLL -> getHessian -> getFitFractions`、
   `writeResult`/`reCalcAmp`/`getHessian` 不同 θ 点交错。B4 目前按静态风险记录，测试固化
   后再决定是否升级为确定缺陷。
@@ -365,7 +492,7 @@ public:
 - P0.7 记录多 GPU/单 GPU 测试边界；只有单卡的环境不得把多卡用例当作已验证。
 - P0.8 按 §7.4 建立 xfail 规则和 issue 跟踪。
 
-Gate G0：新增测试能捕获 B1–B6 的当前行为；已知缺陷按 §7.4 用带 issue 的 strict xfail
+Gate G0：新增测试能捕获 B1–B6、B9 的当前行为；已知缺陷按 §7.4 用带 issue 的 strict xfail
 跟踪；CPU/CUDA 基线和性能基线记录完成；未修复项不静默消失。
 
 ### Phase 1 — Config fail-fast、纯 host DecayInfo/ParameterPlan 与依赖清理（Gate G1）
@@ -376,13 +503,15 @@ Gate G0：新增测试能捕获 B1–B6 的当前行为；已知缺陷按 §7.4 
 任务：
 
 - P1.1 把 ConfigParser 的“解析”和“验证”分开；后段异常/非法结构返回失败结果或抛异常，
-  `isValid` 不得只看粒子表。外部 Resonances、Plot/Constraints 等路径同样检查。
-- P1.2 统一静态模型为 `DecayInfo`（不可变 PImpl Plan）；包含链、共振态、JP/SL、全同组/
-  nSigma、`CouplingMap`、`ThetaBindings`、振幅顺序/名字和 `Profile`。保留现有
-  `print()`、`chains()`、`exactchains()` 等入口。
-- P1.3 把 `ParameterPlan` 拆成 `CouplingMap` 与 `ThetaBindings`；修正 Custom 和
-  fix_var/var_equal/trans 下的 theta 列表偏差；不再用一套通用线性映射覆盖所有参数语义；
-  nuisance/profile 不进入 `DecayInfo`。
+  `isValid` 不得只看粒子表。显式声明的外部文件（Resonances、Constraints 的外部链文件、
+  Plot 外部文件等）缺失/非法即失败；只有未声明的可选节点允许不存在。
+- P1.2 统一静态模型为 `DecayInfo`（不可变 PImpl Plan）；包含物理链、共振态、JP/SL、
+  全同组/nSigma、模式无关参数元数据、默认 `ParameterPlan`、振幅顺序/名字和 `Profile`。
+  保留现有 `print()`、`chains()`、`exactchains()` 等入口和默认 print/paramNames 行为。
+- P1.3 引入 `ParameterizationSpec`（至少 FREEPARAMS/VSPACE）与
+  `DecayInfo::parameterPlan(spec)`；把参数计划拆成 `CouplingMap`（复线性）与
+  `ThetaBindings`；修正 Custom 和 fix_var/var_equal/trans 下的 theta 列表偏差；
+  VSPACE 不得重新展开物理模型；nuisance/profile 不进入 `DecayInfo`。
 - P1.4 `DecayInfo`、预检、参数名生成统一从模型层读取；以实际 `AmpCalc` slots/拟合行为为
   参考 golden。`calculateAmplitudes` 在本阶段可通过显式兼容适配器继续使用旧 runtime 构造
   路径，但该适配器必须在 Phase 2A 移除。
@@ -392,7 +521,9 @@ Gate G0：新增测试能捕获 B1–B6 的当前行为；已知缺陷按 §7.4 
 
 Gate G1：物理上等价的振幅名、耦合矩阵、参数数量、自由 θ slots 与基线一致；Custom/
 fix_var/var_equal/trans 的 `DecayInfo` 输出与实际 slots 一致（这是有意的修正，不要求等于旧
-错误输出）；负例 config 在构造期失败；未读取任何数据文件即可构造/打印模型信息；
+错误输出）；FREEPARAMS/VSPACE 均有参数计划和参数向量对照，默认 `print()/paramNames()`
+行为不变，VSPACE 不重展开物理模型；负例及显式外部文件缺失/非法在构造期失败；
+未读取任何数据文件即可构造/打印模型信息；
 `ResultBuilder`/`PhspGramBuild` 不再 include `Analysis.h`；旧公开 API 仍可用。
 
 ### Phase 2A — AmpProgram / AmplitudeRuntime 独立于数据与 analysis（Gate G2A）
@@ -402,20 +533,26 @@ fix_var/var_equal/trans 的 `DecayInfo` 输出与实际 slots 一致（这是有
 
 任务：
 
-- P2A.1 `RuntimeBuilder` 从 `DecayInfo` 构建内部不可变 `AmpProgram`（block/slot/模板），
-  不依赖数据样本或 `EventLayout` 内容。
+- P2A.1 `RuntimeBuilder` 从 `DecayInfo + ParameterPlan` 构建内部不可变 `AmpProgram`
+  （block/slot/模板），不依赖数据样本或 `EventLayout` 内容；先定义最小 `RuntimeSpec`
+  （batch/backend/precision/batch size）和 `BatchExecutionPlan`（batch offsets、
+  A/intensity 输出尺寸、batch workspace），供 Phase 2A runtime 使用，不允许临时另算一套布局。
 - P2A.2 拆分“模型 block/slot 注册”和“对一批四动量的 SL 振幅求值”；`AmplitudeRuntime`
-  持有自己的设备 buffer、batch offset、振幅输出、求导临时区和 workspace。
-- P2A.3 定义公共窄接口 `AmpEvaluator::intensity` 与内部拟合接口
+  持有自己的设备 buffer、batch offset、振幅输出、求导临时区和 workspace；
+  `makeRuntime`/`makeEvaluator` 每次创建独立 runtime，不设全局单例。
+- P2A.3 定义公共 owning facade `AmpEvaluator`（move-only；PImpl/`unique_ptr` 独占一个
+  `AmplitudeRuntime`）的 `intensity` 窄接口与内部拟合接口
   (`evaluateAmplitudes` / `amplitudeDerivatives` / batch/workspace 管理)；区分 ∂A/∂θ 与
-  NLL gradient/Hessian；不暴露 workspace。
+  NLL gradient/Hessian；不暴露 workspace；不得用 `shared_ptr<AmplitudeRuntime>` 共享 runtime。
 - P2A.4 把 `AmpGen.cu` 的 host 侧 runtime 模型/block 注册从 kernel/求值/梯度/Hessian 中
   拆出到足以支持上述接口的边界；这是为运行时边界服务，不是纯文件搬家。
 - P2A.5 确保不同 `AmplitudeRuntime` 实例不共享可变缓冲；runtime 明确不可重入/非线程安全。
 
-Gate G2A：可在没有 `analysis`、没有 data/phsp 文件的情况下从 `DecayInfo` 构建 runtime
+Gate G2A：可在没有 `analysis`、没有 data/phsp 文件的情况下从 `DecayInfo`/`ParameterPlan`
+构建 runtime
 并对任意四动量返回强度；同一模型/参数下与基线强度一致；两个 runtime 实例交替使用不互相
-污染；workspace 不暴露在公开接口。NLL 的集成留到 Phase 2B。
+污染；`AmpEvaluator` 为 owning facade 且 workspace 不暴露出公开接口；最小
+`RuntimeSpec`/`BatchExecutionPlan` 已用于实际分配。NLL 的集成留到 Phase 2B。
 
 ### Phase 2B — analysis 使用 Runtime；EventData/AnalysisState/FitSnapshot（Gate G2B）
 
@@ -425,33 +562,50 @@ NLL 热路径；权重归 `EventData`。
 任务：
 
 - P2B.1 `analysis` 拥有本对象的 `AmplitudeRuntime`（从共享 `DecayInfo/AmpProgram` 构建），
-  移除内部重复的模型语义推导；`calculateAmplitudes` 只保留必要适配。
+  使用与 fit_mode 对应的 `ParameterPlan`；移除内部重复的模型语义推导；
+  `calculateAmplitudes` 只保留必要适配。
 - P2B.2 拆分 `EventData`（不可变）与 `AnalysisState`/FitCache（可变）：权重、四动量、
   样本积分常量进入 `EventData`；`AnalysisState` 只保留当前 params/θ、常驻 A、Gram、
   version/脏标记。
 - P2B.3 实现两级同步：`ensureAmplitudes(theta)`、`ensureGram()`。free-θ NLL 继续使用现有
   融合扫描，不要求每轮重建 Gram；不得为了统一状态拖慢 NLL 热路径。
-- P2B.4 输出和派生结果通过版本一致的 `FitSnapshot` 读取；允许缓存更新，但输出前后不得
-  出现 θ、A、Gram 处于不同参数点。不要为了“只读”强制恢复旧的大型缓存。
+- P2B.4 实现 `FitSnapshot`：analysis 内部、调用作用域内、非 owning、带 θ/A/Gram version
+  检查的只读视图；仅同步 ResultComputer/MatrixIntegrator 使用，不进入公共 Python API，
+  不存长期对象或异步任务；Writer 需要持久化时用 host `FitResult`。输出可先通过
+  `ensureAmplitudes`/`ensureGram` 更新缓存，但输出前后不得出现 θ、A、Gram 处于不同参数点；
+  不要为了“只读”强制恢复旧的大型缓存。
+- `FitResult` 是 host 侧、可持久化的结果对象（参数、派生量和必要元信息），与 A/Gram 缓存
+  解耦；Writer 消费它，不持有 FitSnapshot。
 - P2B.5 `getNLL`、`getHessian`、`reCalcAmp`、`writeResult`、`getFitFractions`、
-  `computeMatrixErrors` 等迁移到统一状态协议；清理或隔离 `writeInterfResult` 等死路径。
+  `computeMatrixErrors` 等迁移到统一状态协议；`writeInterfResult` 等接口在重构期间保留并
+  标记 deprecated，删除另开兼容性 PR。
 - P2B.6 保留 `analysis` 公开 API；签名扩展只新增接口并适配旧接口。
+- P2B.7 Phase 2C 尚未接管 Fit/Resident 分配前，analysis 侧可以保留一个**显式、临时的**
+  A/Gram/workspace 分配适配器；不得新增第二套尺寸公式或隐藏布局逻辑，并必须在 Phase 2C
+  被 `ExecutionPlan` 取代后移除。
 
 Gate G2B：同一模型/参数下 NLL/梯度/Hessian/fit fraction 与基线一致；不同 θ 点的交错调用
 不再混合状态；`EventData` 权重不可变、`AnalysisState` 无权重；`analysis` 只持有一份自己的
-runtime；`ToyMC` 的正式独立入口仍在 Phase 3，但模型共享规则已经固定。
+runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”有测试；`writeInterfResult`
+仍可用且标记 deprecated；临时 Fit 分配适配器有明确边界/移除计划；`ToyMC` 的正式独立入口
+仍在 Phase 3，但模型共享规则已经固定。
 
-### Phase 2C — ExecutionPlan / RuntimeSpec / Backend 原语（Gate G2C）
+### Phase 2C — Fit/Resident ExecutionPlan / RuntimeSpec / Backend 原语（Gate G2C）
 
-目标：每个 runtime 按场景拿自己的计划；实际分配、设备查询和内存对账有可验证的唯一依据。
+目标：在 Phase 2A 最小 RuntimeSpec/BatchExecutionPlan 的基础上，给出 Fit/Resident 与完整
+内存账本；接管 Phase 2B 的临时 Fit 分配适配器，实际分配、设备查询和内存对账有可验证的
+唯一依据。
 
 任务：
 
-- P2C.1 定义 `RuntimeSpec`：backend/device/precision、resident/batch、batch size/streaming、
-  可选 `EventLayout`；Fit 与 ToyMC 分别创建。
-- P2C.2 `RuntimeBuilder`/`ExecutionPlan` 从 `DecayInfo::Profile + RuntimeSpec` 计算 A、SL、
-  Gram、workspace、分块和放置；实际分配只使用该计划；`cudaMemGetInfo` 失败显式报错，
-  不能再回退到“未知=总显存”。
+- P2C.1 扩展 Phase 2A 的最小 `RuntimeSpec` 到完整字段：backend/device/precision、
+  resident/batch、batch size/streaming、可选 `EventLayout`；Fit 与 ToyMC 分别创建；
+  `ParameterizationSpec` 不放进 `RuntimeSpec`。
+- P2C.2 扩展 Phase 2A 的 Batch 计划为 Fit/Resident 计划和完整内存账本：
+  `RuntimeBuilder`/`ExecutionPlan` 从 `DecayInfo::Profile + ParameterPlan + RuntimeSpec`
+  计算 A、SL、Gram、Hessian workspace、分块和放置；实际分配只使用该计划；
+  `cudaMemGetInfo` 失败显式报错，不能再回退到“未知=总显存”；移除 Phase 2B 的临时
+  Fit 分配适配器，不允许两套布局并存。
 - P2C.3 Backend 统一 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH`
   和 placement 策略；物理 kernel 留在各自数值模块，不迁移到 backend；逐事件热路径不引入
   virtual dispatch。
@@ -460,8 +614,9 @@ runtime；`ToyMC` 的正式独立入口仍在 Phase 3，但模型共享规则已
 - P2C.5 第一阶段只实现 host 存储 + 分块送 GPU；CPU/GPU 同时执行需要独立 ADR，不能在本
   阶段顺带引入双后端加载和类型注册方案。
 
-Gate G2C：Fit 与 batch/ToyMC 场景可以分别构建 `ExecutionPlan` 和实际分配；分配字节与计划
-一致；设备查询失败显式失败；无“唯一全局布局”；不承诺 CPU/GPU 同时执行。
+Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 batch/ToyMC 场景可以分别
+构建 `ExecutionPlan` 和实际分配；分配字节与计划一致；设备查询失败显式失败；Phase 2B 的
+临时 Fit 分配适配器已删除，无“唯一全局布局”；不承诺 CPU/GPU 同时执行。
 
 ### Phase 3 — 独立 ToyMC + TGenPhaseSpace（Gate G3）
 
@@ -471,8 +626,9 @@ Gate G2C：Fit 与 batch/ToyMC 场景可以分别构建 `ExecutionPlan` 和实�
 
 - P3.1 实现 `PhaseSpaceSource`/`PhaseSpaceBatch`：`momenta`、`base_weights`、
   `final_state_order`、`frame`；统一权重公式和 RNG/seed 语义。
-- P3.2 `AmplitudeRuntime` 可以在独立进程中由 `DecayInfo` 构建；ToyMC 持有自己的 runtime，
-  只需 `AmpEvaluator::intensity` 窄接口。
+- P3.2 `AmplitudeRuntime` 可以在独立进程中由 `DecayInfo + ParameterPlan` 构建；ToyMC 持有
+  自己的 `AmpEvaluator`（从而独占 runtime），只需 `intensity` 窄接口；复用最佳拟合参数
+  时必须显式使用同一 `ParameterizationSpec/ParameterPlan`。
 - P3.3 内建 `PhaseSpaceGenerator` 作为一个 `PhaseSpaceSource` 实现；TGenPhaseSpace 写适配器；
   `ToyMC` 不再内部固定构造生成器。
 - P3.4 保留 `analysis.generateMC` 作为兼容包装；`writeMC` 仅依赖 event writer/最终态信息；
@@ -484,7 +640,7 @@ Gate G2C：Fit 与 batch/ToyMC 场景可以分别构建 `ExecutionPlan` 和实�
 
 Gate G3：在没有 analysis、没有 data/phsp 文件的进程中可完成一次 ToyMC；`base_weights`
 语义正确；同一个内建 generator/seed 与兼容包装一致；外部 generator 按统计/权重语义验证；
-旧 `analysis.generateMC` 仍可用。
+fit 与 ToyMC 的参数化一致性有测试；旧 `analysis.generateMC` 仍可用。
 
 ### Phase 4 — Objective / LikelihoodTerm 接口抽取（Gate G4）
 
@@ -512,8 +668,8 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
   同时执行需要独立 ADR，覆盖后端 `.so` 加载与类型注册问题。
 - **F3 特殊振幅基/辐射衰变**：在 G2A 之后评估 `AmplitudeStrategy` 和 `CouplingMap` 的
   扩展；当前只实现 LS；helicity/multipole 等物理形式化必须另立 ADR。
-- **F4 旧接口清理**：`writeInterfResult` 等死路径的删除/隔离不作为功能前置；可以在
-  G2B 后单独小 PR 处理。helper 清理和 AmpGen 拆分已分别并入 Phase 1/Phase 2A。
+- **F4 旧接口清理**：`writeInterfResult` 在重构期间保留并标记 deprecated，删除另开兼容性
+  PR，不与 Runtime 重构混在一起；helper 清理和 AmpGen 拆分已分别并入 Phase 1/Phase 2A。
 
 ---
 
@@ -525,21 +681,21 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 |---|---|---|---|---|
 | W0 | Phase 0 / G0 | 基线、golden、负例、benchmark harness | 无 | `tests/`、测试记录 |
 | W1 | Phase 1 / G1 | Config 校验 fail-fast | W0 | `src/config/Config.cu`、`include/config/Config.cuh` |
-| W2 | Phase 1 / G1 | `DecayInfo` 统一静态模型/PImpl、`ParameterPlan` | W0 | `src/config/Info.cu`、`include/config/Info.cuh`、新 model 文件 |
+| W2 | Phase 1 / G1 | `DecayInfo` 统一静态模型/PImpl、`ParameterizationSpec`/`ParameterPlan`（FREEPARAMS/VSPACE） | W0 | `src/config/Info.cu`、`include/config/Info.cuh`、新 model 文件 |
 | W3 | Phase 1 / G1 | helper 反向依赖清理 | W0 | `src/app/ResultBuilder.cu`、`src/fit/PhspGramBuild.cu`、support header |
-| W4 | Phase 2A / G2A | `AmpProgram`、`AmplitudeRuntime`、`AmpEvaluator`、AmpGen 边界拆分 | G1 | `src/amplitude/AmpGen.cu`、runtime builder、bindings |
+| W4 | Phase 2A / G2A | `AmpProgram`、`AmplitudeRuntime`、owning `AmpEvaluator`、最小 `RuntimeSpec`/`BatchExecutionPlan`、AmpGen 边界拆分 | G1 | `src/amplitude/AmpGen.cu`、runtime builder、bindings |
 | W5 | Phase 2B / G2B | `analysis` 接入 runtime；`EventData`/`AnalysisState`/`FitSnapshot` | G2A | `src/app/AnalysisMethods.cu`、`AnalysisWrite.cu`、fit/统计文件 |
-| W6 | Phase 2C / G2C | `RuntimeSpec`/`ExecutionPlan`/memory/backend 原语 | G2B | `src/device/`、`include/device/`、分配点 |
+| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语 | G2B | `src/device/`、`include/device/`、分配点 |
 | W7 | Phase 3 / G3 | 独立 ToyMC、`PhaseSpaceSource`、TGenPhaseSpace 适配器 | G2A + G2C | `src/io/ToyMC.cu`、`PhaseSpace.cuh`、`RejectionSampler.*`、bindings |
 | W8 | Phase 4 / G4 | `Objective`/`LikelihoodTerm` 抽取 | G2B + G2C | `include/fit/NLLFunction.h`、fit/统计相关文件 |
 | W9 | 后续 | F1–F4 ADR/feature track | 各自 gate | 按 feature 拆分 |
 
 ### 6.2 并行规则
 
-- **先合同后并行**：`DecayInfo`、`AmpProgram`、`AmplitudeRuntime`、`PhaseSpaceSource`、
+- **先合同后并行**：`DecayInfo`、`ParameterizationSpec/ParameterPlan`、`AmpProgram`、`AmplitudeRuntime`、`AmpEvaluator`、`PhaseSpaceSource`、
   `Objective` 的接口先由接口 owner 写成 header/ADR，其他 agent 只针对固定接口实现。
-- **关键路径串行**：`DecayInfo/ParameterPlan -> AmpProgram/AmplitudeRuntime ->
-  AnalysisState -> Objective` 是核心关键路径；不要同时让多个 agent 修改
+- **关键路径串行**：`ParameterizationSpec/ParameterPlan -> AmpProgram ->
+  AmpEvaluator/AmplitudeRuntime -> AnalysisState -> Objective` 是核心关键路径；不要同时让多个 agent 修改
   `Analysis.h`、`Initialize.cu`、`AmpGen.cu` 中的同一批函数。
 - **热文件单 owner**：`include/app/Analysis.h`、`src/app/Initialize.cu`、
   `src/app/AnalysisMethods.cu`、`src/amplitude/AmpGen.cu`、`src/app/main.cu`、
@@ -548,8 +704,10 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - **可并行任务**：W1/W2/W3 在接口冻结后可并行；W4→W5→W6 按 gate 串行推进，但它们新增的
   文件/测试可以在接口冻结后并行开发；W7 与 W8 在 G2C 后可以按文件边界并行，不能同时修改
   相同热文件。
-- **运行时共享规则**：agent 不得让两个消费者共享同一个可变 `AmplitudeRuntime`；只可共享
-  `DecayInfo` 和内部 `AmpProgram`。不得新增函数级 static 缓存。
+- **运行时共享规则**：agent 不得让两个消费者共享同一个可变 `AmplitudeRuntime`；不得用
+  `shared_ptr<AmplitudeRuntime>`；`AmpEvaluator` 必须独占自己的 runtime；`RuntimeBuilder`
+  不设进程级单例。只可共享 `DecayInfo`、同参数计划的 `AmpProgram` 和不可变
+  `ParameterPlan`。不得新增函数级 static 缓存。
 - **集成 owner**：每个 gate 指定一个集成 owner，负责接口裁决、冲突合并、跨 agent 验证和
   最终 gate 运行；没有 owner 的跨层改动不能直接进入主线。
 
@@ -560,6 +718,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 目标（一句话）：
 必读章节：本文件的 §3、§4、§5 中对应 Gate，以及接口 header/ADR
 依赖：已完成的工作流与接口版本
+参数化/接口版本：ParameterizationSpec/ParameterPlan、RuntimeSpec、INV-xx
 允许修改的文件/目录：
 明确禁止修改的文件/目录：
 必须保持的不变量：INV-xx、...
@@ -575,7 +734,11 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
   未覆盖项。
 - 任何新增/修改的模型语义必须附带 golden/差分测试；不能只更新 golden 使测试通过。
 - 任何接口变化必须给出旧接口适配策略；不允许在多个 feature 中分别特判。
-- 不允许在多个消费者间共享可变 `AmplitudeRuntime`/workspace；不允许新增共享函数级 static。
+- 不允许在多个消费者间共享可变 `AmplitudeRuntime`/workspace；不允许新增共享函数级 static；
+  `AmpEvaluator` 必须 move-only owning，不得改成 non-owning view 或共享 runtime。
+- 涉及 fit_mode/参数化的改动必须同时验证 FREEPARAMS/VSPACE 参数计划与 params 解释；不能只测默认模式。
+- 涉及 `FitSnapshot` 的改动必须验证 version 检查、调用作用域和 Writer 使用 host `FitResult`；
+  不得把它加进公共 Python API 或跨异步任务保存。
 - 发现既有失败或 flaky 先用最小复现记录，不能通过 skip/xfail 让新 PR 看似全绿；
   xfail 必须遵守 §7.4。
 - 不提交临时文件、调试输出、个人集群路径或未声明的环境变量默认行为。
@@ -586,15 +749,18 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### 7.1 测试分层
 
-1. **模型层（host-only）**：配置负例、`DecayInfo` 静态摘要 golden、`CouplingMap`/
-   `ThetaBindings`、精确链串、free/fixed/trans/var_equal。
-2. **运行时层**：无数据构建 runtime、`AmpEvaluator` intensity、独立 runtime 实例隔离、
-   振幅/导数和 NLL/Hessian 对照、CPU/CUDA、常驻/流式。
-3. **状态层**：`EventData` 权重归属、`ensureAmplitudes`/`ensureGram`、`FitSnapshot`、
-   不同 θ 交错调用、异常路径恢复、多 analysis 实例隔离。
-4. **feature 层**：独立 ToyMC/外部 generator、带权相空间、输出格式、fit.py 与
-   gen_toy_mc.py 冒烟。
-5. **服务层**：device/query 失败、fake backend、单卡/多卡、sanitizer、大样本性能基准。
+1. **模型层（host-only）**：配置负例、显式外部文件缺失/非法 fail-fast、`DecayInfo` 静态
+   摘要 golden、`ParameterizationSpec`（FREEPARAMS/VSPACE）与参数计划、默认
+   `print()/paramNames()` 兼容、`CouplingMap`/`ThetaBindings`、精确链串、free/fixed/trans/var_equal。
+2. **运行时层**：无数据构建 runtime、`AmpEvaluator` owning/move-only、最小
+   `BatchExecutionPlan`、独立 runtime 实例隔离、无全局单例、振幅/导数和 NLL/Hessian 对照、
+   CPU/CUDA、常驻/流式。
+3. **状态层**：`EventData` 权重归属、`ensureAmplitudes`/`ensureGram`、`FitSnapshot` 的
+   version 检查/调用作用域/不进入公共 API、不同 θ 交错调用、异常路径恢复、多 analysis 实例隔离。
+4. **feature 层**：独立 ToyMC/外部 generator、带权相空间、fit/ToyMC 参数化一致性、输出格式、
+   fit.py 与 gen_toy_mc.py 冒烟。
+5. **服务层**：device/query 失败、fake backend、单卡/多卡、sanitizer、设备 module/JIT
+   缓存生命周期、大样本性能基准。
 
 ### 7.2 必跑 Gate
 
@@ -610,9 +776,13 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 ### 7.3 兼容性与 golden 来源
 
 - 公开 Python API 名称和调用方式不破坏；
-- 现有 config 不因严格校验被静默拒绝；若确需破坏兼容，先记录迁移规则并加兼容测试；
+- 现有 config 不因严格校验被静默拒绝；显式声明的外部文件缺失/非法必须显式失败，
+  未声明的可选节点允许缺失；若确需破坏兼容，先记录迁移规则并加兼容测试；
 - ROOT 输出对象名、参数顺序、图例与已有 plot 脚本保持兼容；
 - 数值结论、NLL、梯度/Hessian 和 fit fraction 在未声明变更时符合 golden 容差；
+- `DecayInfo.print()/paramNames()` 默认（FREEPARAMS）语义不变；VSPACE 等必须显式提供
+  `ParameterizationSpec`/`ParameterPlan`，不得用默认参数解释；
+- 重构期间 `writeInterfResult` 保持可用并标记 deprecated，不作为删除/兼容性变更混入；
 - **G1/G2 的 golden 以实际 `AmpCalc` slots / 拟合参数行为 / ROOT 输出为基准**，不得以
   当前已知错误的 `DecayInfo` theta 列表为基准；
 - `DecayInfo` 对 Custom/fix_var/var_equal 的修正属于有意差异，需写入预期差异记录并提供
@@ -637,40 +807,41 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | 大重构周期长、合并困难 | 阶段化、每阶段可回退；旧 API/适配器保留；禁止一次性重写 |
 | 性能退化 | Phase 0 先建大样本 benchmark；每个 runtime/strategy 改动对标；保留通用实现作为 fallback |
 | 模型语义漂移 | 唯一公开静态模型 DecayInfo；golden/旧新差分测试；参数一致性测试 |
-| 两个消费者误共享可变 runtime | 不变量 INV-03；接口只共享 DecayInfo/AmpProgram；runtime 构造/隔离测试 |
+| fit_mode/参数化解释不一致 | `ParameterizationSpec/ParameterPlan`；默认 print 行为保持；FREEPARAMS/VSPACE 双 golden；ToyMC 复用最佳拟合参数必须使用同一 plan |
+| 两个消费者误共享可变 runtime / AmpEvaluator 退化成 view | 不变量 INV-03；`AmpEvaluator` move-only owning；禁止 `shared_ptr<AmplitudeRuntime>`；`RuntimeBuilder` 不设全局单例；构造/隔离测试 |
 | 把多个阶段混在一个 PR | 使用 G0/G1/G2A/G2B/G2C/G3/G4 独立 gate；每个 PR 只承诺一个 gate |
+| Phase 2A 在完整 ExecutionPlan 前临时另算布局 | Phase 2A 先定义最小 `RuntimeSpec`/`BatchExecutionPlan`；Phase 2C 扩展完整 `RuntimeSpec`/Fit/Resident 计划；gate 检查无临时尺寸公式 |
+| Phase 2B 的临时 Fit 分配适配器变成第二套真相 | 显式标记为过渡适配器、不得新增尺寸公式；Phase 2C 由 `ExecutionPlan` 接管并删除；gate 检查无残留 |
+| FitSnapshot 被长期持有或当成公共缓存 | 仅调用作用域、version 检查、不拥有/复制 A/Gram；Writer 用 host `FitResult`；测试版本与生命周期 |
 | 隐藏设备错误和跨卡错误 | backend 集中设备 guard/transfer/query；buffer 记录设备；fake backend + compute-sanitizer + 集群多卡 |
 | 多智能体互相覆盖代码 | 合同先行；热文件单 owner；独立 worktree/分支；集成 owner 只按接口合并 |
 | 条件似然/物理专用基实现错误 | 先参考公式/解析极限；通用 LS 与专用实现对照；梯度/Hessian 有限差分；不在 fit/输出特判 |
 | CPU-GPU 混合调度复杂度过高 | 第一阶段严格限制为 host 存储 + 分块送 GPU；真正同时执行另立 ADR |
-| 严格校验破坏旧配置 | 用现有 config/外部文件做兼容扫描；报告位置和修复建议；必要时兼容开关 |
+| 显式外部文件 fail-fast 破坏旧配置 | 用现有 config/外部文件做兼容扫描；报告位置和修复建议；只有未声明的可选节点允许缺失；迁移说明 |
 | 测试环境显存不足、session cache 干扰 | GPU 测试按文件/批次隔离；避免跨测试长生命周期 analysis 缓存；记录实际可用设备 |
-| 抽象过度、开发变慢 | 只保留 `DecayInfo`、`AmpProgram`/`AmplitudeRuntime`、`Objective`、`ExecutionPlan` 等必要边界；先静态工厂后 registry |
-| 共享设备编译/JIT 状态 | AmpProgram 只存不可变 host block/slot/模板；设备编译缓存和 runtime 资源归属明确、逐实例测试 |
+| 抽象过度、开发变慢 | 只保留 `DecayInfo`、`ParameterizationSpec/ParameterPlan`、`AmpProgram`/`AmplitudeRuntime`、`Objective`、`ExecutionPlan` 等必要边界；先静态工厂后 registry |
+| 共享设备编译/JIT 状态 | `AmpProgram` 只存不可变 host block/slot/模板；设备 module/handle/workspace 逐 runtime；仅内容寻址、不可变的磁盘缓存可共享；逐实例测试 |
+| 兼容性清理混入重构 | `writeInterfResult` 重构期间保留并标记 deprecated；删除另开兼容性 PR，不阻塞 Runtime gate |
 | 公共命名再次分裂 | 公共静态模型只叫 DecayInfo；内部 Plan/ModelPlan 不导出；接口评审按本计划术语 |
 
 ---
 
 ## 9. 待决策问题
 
-以下问题不是本计划的阻塞项，但在进入对应阶段前需要明确：
+以下问题不是本计划的阻塞项，但需要在对应阶段前明确；已经在上文 1.3/3.3 决定的事项不再重复：
 
-1. **Config fail-fast 范围**：所有后段异常一律 fail-fast，还是保留某些外部 resonance 文件的
-   容错行为？如果保留，必须给出明确语义和测试。
-2. **条件似然第一版边界**（F1，G4 后）：按类别/区域条件、nuisance/profile，还是其他
+1. **条件似然第一版边界**（F1，G4 后）：按类别/区域条件、nuisance/profile，还是其他
    conditioning；哪些条件变量进入 `EventData`？
-3. **`CouplingMap` 的通用程度**：第一版是线性（复矩阵）映射还是允许更一般的映射？
-   这影响 F3 特殊振幅/参数减少的表达方式。
-4. **`FitSnapshot` 的生命周期/持有方式**：只读引用、轻量拷贝，还是版本戳 + 访问器？
-   是否进入公共 API？不能因此复制大型 A/Gram 缓存。
-5. **`writeInterfResult` 的去留**：删除、隔离到 compatibility 层，还是保留为明确废弃 API；
-   会影响公开 API 兼容策略。
-6. **真正 CPU/GPU 同时执行的 ADR**：当前单进程只加载一个后端 `.so`，需要决定未来是否支持
+2. **未来 `ParameterizationSpec` 模式**：第一版只覆盖 FREEPARAMS/VSPACE；未来参数化模式如何
+   表示、如何兼容已有参数向量/输出，是否需要单独 ADR？
+3. **Python 公开 API 形态**：`DecayInfo`、`ParameterizationSpec`、`AmpEvaluator` 与独立 ToyMC
+   在 Python 层如何暴露；哪些仅 C++ internal？`FitSnapshot` 明确不暴露。
+4. **真正 CPU/GPU 同时执行的 ADR**：当前单进程只加载一个后端 `.so`，需要决定未来是否支持
    双后端加载、类型注册和调度；第一阶段不做。
-7. **后续 feature track 的优先级**：F1 条件似然、F2 CPU-GPU 内存分级、F3 特殊振幅基；
+5. **后续 feature track 的优先级**：F1 条件似然、F2 CPU-GPU 内存分级、F3 特殊振幅基；
    它们不应同时占用同一批关键文件。
-8. **设备特定编译/JIT 缓存**：它属于 runtime、backend 还是共享缓存？需要明确生命周期与
-   并发/多对象隔离。
+6. **参数化元数据的持久化**：拟合输出/最佳拟合参数文件是否需要记录 `ParameterizationSpec`
+   和 `ParameterPlan` 版本，以便后续 ToyMC 自动校验；第一版如何要求调用方显式指定？
 
 ---
 
@@ -678,49 +849,54 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### M1 — G0 + G1（Phase 0 + Phase 1）
 
-1. 基线测试、负例测试、参数一致性和状态交错测试；
-2. Config fail-fast；
-3. `DecayInfo` 统一静态模型（PImpl），`ParameterPlan`（`CouplingMap` + `ThetaBindings`）；
-4. 修正 Custom/fix_var/var_equal/trans 的 theta 语义；
+1. 基线测试、负例测试、参数一致性/参数化基线和状态交错测试；
+2. Config fail-fast（含显式外部文件缺失/非法）；
+3. `DecayInfo` 统一静态模型（PImpl），`ParameterizationSpec/ParameterPlan`
+   （FREEPARAMS/VSPACE、`CouplingMap` + `ThetaBindings`）；
+4. 修正 Custom/fix_var/var_equal/trans 的 theta 语义；VSPACE 不重展开物理模型；
 5. 移除 `ResultBuilder`/`PhspGramBuild` 对 `Analysis.h` 的反向依赖。
 
 可检验结果：
 
 - `DecayInfo.print()` 不需要 analysis、不需要数据文件；
+- 默认 `print()/paramNames()` 行为不变；VSPACE 通过显式 spec/plan 使用，并用同一参数向量对照；
 - 所有 config 的静态模型摘要与参数 golden 有记录；已知错误输出标为有意修正；
 - 参数名/实际 slots 一致；
-- 非法配置不会构造出有效分析对象；
+- 非法配置/显式缺失外部文件不会构造出有效分析对象；
 - 公共 API/物理结果未变。
 
 ### M2 — G2A + G2B（Phase 2A + Phase 2B）
 
-1. 独立 `AmpProgram`/`AmplitudeRuntime`/`AmpEvaluator`；
-2. `analysis` 使用自己的 runtime，删除内部模型二次展开；
+1. 独立 `AmpProgram`/`AmplitudeRuntime`/owning `AmpEvaluator` 和最小 `RuntimeSpec`/`BatchExecutionPlan`；
+2. `analysis` 使用自己的 runtime（按 `ParameterPlan` 构建），删除内部模型二次展开；
 3. `EventData` 拥有权重和样本积分，`AnalysisState` 只拥有 θ/A/Gram/version；
 4. `ensureAmplitudes`/`ensureGram` 两级同步；
-5. `FitSnapshot` 和输出一致性。
+5. 内部/调用作用域 `FitSnapshot` 和输出一致性；`writeInterfResult` 保留并标记 deprecated。
 
 可检验结果：
 
-- 无 analysis、无数据文件可以构建 runtime 并求强度；
+- 无 analysis、无数据文件可以构建 runtime 并求强度；`AmpEvaluator` 独占 runtime、可 move
+  不可 copy；两个实例互不干扰；RuntimeBuilder 无全局单例；
+- 最小 `RuntimeSpec`/`BatchExecutionPlan` 已用于实际分配；Analysis 的 Fit/Resident 计划留到 M3；
 - analysis 与 ToyMC 共享 `DecayInfo`/`AmpProgram` 的设计清晰，但各自持有独立 runtime 的
   不变量可测试；
 - 交错 API 调用不再混合 θ；
 - NLL/梯度/Hessian 保持基线；
-- 输出获取版本一致的 `FitSnapshot`。
+- 测试能覆盖 FitSnapshot 版本检查、调用作用域和“不进入公共 API”；Writer 使用 host `FitResult`。
 
 ### M3 — G2C + G3（Phase 2C + Phase 3）
 
-1. 每场景 `ExecutionPlan`/`RuntimeSpec`；
-2. 实际分配使用计划，设备查询失败显式报错；
+1. 在最小 `RuntimeSpec`/Batch 计划上扩展 Fit/Resident `ExecutionPlan` 与完整 `RuntimeSpec`；每场景独立计划；
+2. 实际分配使用计划并完成完整内存账本；设备查询失败显式报错；
 3. backend 原语集中化但不搬物理 kernel；
 4. 独立 ToyMC + `PhaseSpaceSource` + TGenPhaseSpace 适配器。
 
 可检验结果：
 
 - Fit/ToyMC 计划分开；
-- 内存账本/失败路径/设备放置有测试；
+- 内存账本/失败路径/设备放置有测试；Phase 2B 临时 Fit 分配适配器已删除；
 - ToyMC 不构造 analysis、不读 data/phsp/bkg；
+- fit 与 ToyMC 使用同一 `ParameterizationSpec/ParameterPlan` 的参数向量有测试；
 - 相空间权重/顺序/参考系/RNG 语义明确；
 - 同一内建 generator 同 seed 可复现，外部 generator 按统计语义验证。
 
@@ -739,17 +915,26 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 ### 新增/修改物理模型、参数语义或振幅基时
 
 - [ ] 改的是 `DecayInfo`（内部 Plan）还是 runtime 在偷偷重新解释？
-- [ ] `CouplingMap` 与 `ThetaBindings` 是否分开？是否把统计 nuisance 塞给了 DecayInfo？
+- [ ] `ParameterizationSpec` 是否显式？VSPACE 等是否只派生 `ParameterPlan` 而未重展开物理模型？
+- [ ] `CouplingMap` 与 `ThetaBindings` 是否分开？`CouplingMap` 是否仍是复线性映射？
+      是否把统计 nuisance 塞给了 DecayInfo？
+- [ ] 默认 `DecayInfo.print()/paramNames()` 保持 FREEPARAMS 行为，还是需要显式 spec？
 - [ ] golden 是否以实际 `AmpCalc` slots/拟合行为为参考？有意输出差异是否记录？
 - [ ] 是否影响 `DecayInfo.print()`、fit 向量、Hessian、ToyMC 参数和 ROOT 输出？
 - [ ] 是否只在 fit/输出层修补系数或特例？
+- [ ] 显式声明的外部文件缺失/非法是否 fail-fast，且未声明的可选节点仍允许缺失？
 
 ### 新增/修改 runtime 或状态路径时
 
 - [ ] 是否只共享不可变 `DecayInfo`/`AmpProgram`，每个消费者有独立 `AmplitudeRuntime`/workspace？
+- [ ] `AmpEvaluator` 是否为 move-only owning facade（独占一个 runtime）？是否误用了
+      non-owning view 或 `shared_ptr<AmplitudeRuntime>`？RuntimeBuilder 是否无全局单例？
 - [ ] 是否引入函数级 static buffer 或共享可变设备状态？
 - [ ] runtime 的公共窄接口是否仍只有 `intensity`？workspace 是否被误暴露？
+- [ ] Phase 2A 是否使用最小 `RuntimeSpec`/`BatchExecutionPlan`；Phase 2C 是否在其上扩展而非另算一套布局？
 - [ ] θ/A/Gram 是否通过 `ensureAmplitudes`/`ensureGram` 更新？输出是否使用一致 `FitSnapshot`？
+- [ ] `FitSnapshot` 是否只用于调用作用域内、非 owning、带 version 检查，且未进入公共 API？
+      Writer 长期保存时是否使用 host `FitResult`？
 - [ ] 是否区分 ∂A/∂θ 与 NLL gradient/Hessian？
 
 ### 新增/修改 kernel 或设备路径时
@@ -759,6 +944,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - [ ] 物理 kernel 是否仍在对应数值模块，没有被错误搬进 backend？
 - [ ] 是否避免逐事件 virtual dispatch？
 - [ ] buffer 所属设备、跨设备传输和 launch/grid/batch 策略是否显式？
+- [ ] 设备 module/handle/workspace 是否逐 runtime 管理，而非放进 `AmpProgram` 或全局共享？
 - [ ] 是否有小输入正确性测试、CPU/GPU parity、性能基准和失败路径测试？
 - [ ] `ExecutionPlan` 是否按 Fit/ToyMC 场景构建，而非全局单例？
 
@@ -773,9 +959,10 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 - [ ] 是否使用 `PhaseSpaceSource`/`PhaseSpaceBatch`，保留 base weights、顺序、参考系和 RNG 状态？
 - [ ] 是否明确 weighted/unweighted 的权重公式，并测试 base weight 不为空的情况？
-- [ ] 是否避免每批重置同一 seed？
+- [ ] 是否避免每批重置同一 seed，并保存/恢复调用方 `gRandom` 状态？第一版是否声明非线程安全？
 - [ ] 是否能在没有 analysis、没有 data/phsp/bkg 的进程里运行？
 - [ ] 同一 seed 的逐事件一致性是否只针对同一个生成器；跨生成器是否只做权重/统计验证？
+- [ ] fit 与 ToyMC 共享同一组参数时，是否显式使用同一 `ParameterizationSpec/ParameterPlan`？
 
 ### 修改文件结构时
 
