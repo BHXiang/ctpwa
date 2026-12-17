@@ -48,6 +48,18 @@ CTPWA_KERNEL void ctpwaProbeKernel(ctComplex* out)
     if (i == 0) out[0] = ctMake(1.0, 0.0);
 }
 
+namespace {
+
+// NVCC + pybind11 3.x: pybind11::enum_ 在 nvcc 编译的 TU 里出现模板二义性
+// （CPU 后端由 g++ 编译同一份 main.cu 正常）。这里用轻量值包装器暴露
+// ParameterizationSpec，保持 Python 侧 FREEPARAMS/VSPACE、相等比较、int()
+// 与 parameterPlan(spec) 的既有合同；C++ 侧仍是 ctpwa::ParameterizationSpec enum。
+struct ParameterizationSpecPy {
+    int value = 0;
+};
+
+}  // namespace
+
 static void bind_ctpwa(pybind11::module_& m)
 {
     // Ensure torch's Python-side bindings exist before any at::Tensor is
@@ -148,9 +160,26 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("print", &ChainView::print);
 
     // ---- 参数计划（M1 / Phase 1）：ParameterizationSpec / ParameterPlan ----
-    pybind11::enum_<ctpwa::ParameterizationSpec>(m, "ParameterizationSpec")
-        .value("FREEPARAMS", ctpwa::ParameterizationSpec::FREEPARAMS)
-        .value("VSPACE", ctpwa::ParameterizationSpec::VSPACE);
+    auto spec_cls = pybind11::class_<ParameterizationSpecPy>(m, "ParameterizationSpec")
+        .def(pybind11::init<int>(), pybind11::arg("value") = 0)
+        .def_readonly("value", &ParameterizationSpecPy::value)
+        .def("__int__", [](const ParameterizationSpecPy& s) { return s.value; })
+        .def("__index__", [](const ParameterizationSpecPy& s) { return s.value; })
+        .def("__eq__", [](const ParameterizationSpecPy& a, const ParameterizationSpecPy& b) {
+            return a.value == b.value;
+        })
+        .def("__eq__", [](const ParameterizationSpecPy& a, pybind11::object b) {
+            if (pybind11::isinstance<pybind11::int_>(b))
+                return a.value == b.cast<int>();
+            return false;
+        }, pybind11::is_operator())
+        .def("__hash__", [](const ParameterizationSpecPy& s) { return s.value; })
+        .def("__repr__", [](const ParameterizationSpecPy& s) {
+            return std::string("ParameterizationSpec.") +
+                   (s.value == 0 ? "FREEPARAMS" : s.value == 1 ? "VSPACE" : "UNKNOWN");
+        });
+    spec_cls.attr("FREEPARAMS") = ParameterizationSpecPy{0};
+    spec_cls.attr("VSPACE") = ParameterizationSpecPy{1};
 
     pybind11::class_<ctpwa::ThetaSlot>(m, "ThetaSlot")
         .def_readonly("name", &ctpwa::ThetaSlot::name)
@@ -240,7 +269,7 @@ static void bind_ctpwa(pybind11::module_& m)
 
     pybind11::class_<ctpwa::ParameterPlan>(m, "ParameterPlan")
         .def_property_readonly("spec", [](const ctpwa::ParameterPlan& p) {
-            return p.spec;
+            return ParameterizationSpecPy{static_cast<int>(p.spec)};
         })
         .def_property_readonly("specName", [](const ctpwa::ParameterPlan& p) {
             return std::string(ctpwa::parameterizationSpecName(p.spec));
@@ -274,8 +303,12 @@ static void bind_ctpwa(pybind11::module_& m)
                  ctpwa::ParameterizationSpec spec =
                      ctpwa::ParameterizationSpec::FREEPARAMS;
                  if (!spec_obj.is_none()) {
-                     if (pybind11::isinstance<ctpwa::ParameterizationSpec>(spec_obj)) {
-                         spec = spec_obj.cast<ctpwa::ParameterizationSpec>();
+                     if (pybind11::isinstance<ParameterizationSpecPy>(spec_obj)) {
+                         const int mode = spec_obj.cast<ParameterizationSpecPy>().value;
+                         if (!ctpwa::parameterizationSpecFromInt(mode, &spec))
+                             throw std::invalid_argument(
+                                 "DecayInfo.parameterPlan: invalid spec value " +
+                                 std::to_string(mode));
                      } else if (pybind11::isinstance<pybind11::int_>(spec_obj)) {
                          int mode = spec_obj.cast<int>();
                          if (!ctpwa::parameterizationSpecFromInt(mode, &spec))

@@ -205,6 +205,11 @@ def _complex_vector(t):
     return out
 
 
+def _backend_device():
+    """getExtendedVector 要求张量位于当前后端设备（CPU 构建 CPU / CUDA 构建 cuda:0）。"""
+    return torch.device("cuda:0") if ctpwa.backend() == "cuda" else torch.device("cpu")
+
+
 def _live_coupling_map(ana, n_free: int):
     n_amps = len(ana.getAmplitudeNames())
     unit_outputs = []
@@ -215,13 +220,15 @@ def _live_coupling_map(ana, n_free: int):
     probe_output = []
     linear_residual = 0.0
     if n_free > 0:
-        base = torch.zeros(n_free, dtype=torch.complex128)
+        device = _backend_device()
+        base = torch.zeros(n_free, dtype=torch.complex128, device=device)
         for j in range(n_free):
             base.zero_()
             base[j] = 1.0
             unit_outputs.append(_complex_vector(ana.getExtendedVector(base)))
         probe = torch.tensor(
-            [complex(re, im) for re, im in probe_input], dtype=torch.complex128
+            [complex(re, im) for re, im in probe_input], dtype=torch.complex128,
+            device=device,
         )
         probe_output = _complex_vector(ana.getExtendedVector(probe))
     if n_free > 0 and unit_outputs:
@@ -634,10 +641,11 @@ def test_custom_free_declarations_follow_uniform_free_semantics(tmp_path):
             else:
                 assert list(ana.getFreeBlockInfo()) == []
             # Numeric smoke: parameterization is runnable with the selected slots.
-            p = torch.zeros(2 * nv + nt, dtype=torch.float64)
+            device = _backend_device()
+            p = torch.zeros(2 * nv + nt, dtype=torch.float64, device=device)
             p[0] = 1.0
             if nt:
-                p[2 * nv:] = info[0].double()
+                p[2 * nv:] = info[0].double().to(device)
             nll = float(ana.getNLL(p))
             assert math.isfinite(nll), f"{label}: NLL is not finite ({nll})"
         finally:
@@ -715,7 +723,8 @@ def test_chains_exact_with_trans_preserves_parameter_plan(tmp_path):
         assert amp_names and len(amp_names) == 2
 
         # trans folding: 2 amplitudes driven by 1 free coupling, second = -first.
-        probe = torch.tensor([0.7 + 0.2j], dtype=torch.complex128)
+        probe = torch.tensor([0.7 + 0.2j], dtype=torch.complex128,
+                             device=_backend_device())
         ext = _complex_vector(ana.getExtendedVector(probe))
         _assert_matches(ext, [[0.7, 0.2], [-0.7, -0.2]], "mini_trans.extended_vector")
         cm = _live_coupling_map(ana, nv)

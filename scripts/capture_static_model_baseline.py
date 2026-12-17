@@ -285,7 +285,7 @@ def _free_blocks(ana) -> list[dict[str, Any]]:
     return blocks
 
 
-def _coupling_map(ana, n_free: int) -> dict[str, Any]:
+def _coupling_map(ctpwa_mod, ana, n_free: int) -> dict[str, Any]:
     """Reference coupling map: images of complex unit basis + one probe.
 
     The current runtime's chain x step map is multiplicative, not complex
@@ -302,13 +302,16 @@ def _coupling_map(ana, n_free: int) -> dict[str, Any]:
     probe_output: list[list[float]] = []
     linear_residual = 0.0
     if n_free > 0:
-        base = torch.zeros(n_free, dtype=torch.complex128)
+        device = (torch.device("cuda:0") if ctpwa_mod.backend() == "cuda"
+                  else torch.device("cpu"))
+        base = torch.zeros(n_free, dtype=torch.complex128, device=device)
         for j in range(n_free):
             base.zero_()
             base[j] = 1.0
             unit_outputs.append(_complex_vector(ana.getExtendedVector(base)))
         probe = torch.tensor(
-            [complex(re, im) for re, im in probe_input], dtype=torch.complex128
+            [complex(re, im) for re, im in probe_input], dtype=torch.complex128,
+            device=device,
         )
         probe_output = _complex_vector(ana.getExtendedVector(probe))
     if n_free > 0 and n_amps > 0 and unit_outputs:
@@ -332,7 +335,7 @@ def _coupling_map(ana, n_free: int) -> dict[str, Any]:
     }
 
 
-def _analysis_summary(ana, *, fit_mode: int) -> dict[str, Any]:
+def _analysis_summary(ctpwa_mod, ana, *, fit_mode: int) -> dict[str, Any]:
     n_vec = int(ana.getNVector())
     n_theta = int(ana.getNFreeTheta())
     param_names = list(ana.getParamNames())
@@ -356,7 +359,7 @@ def _analysis_summary(ana, *, fit_mode: int) -> dict[str, Any]:
         "amplitude_names": list(ana.getAmplitudeNames()),
         "legends": list(ana.getLegends()),
         "free_blocks": _free_blocks(ana),
-        "coupling_map": _coupling_map(ana, n_vec),
+        "coupling_map": _coupling_map(ctpwa_mod, ana, n_vec),
     }
     if fit_mode == 0:
         # Cross-checks that only make sense for the reference FREEPARAMS mode.
@@ -447,7 +450,7 @@ def capture_one(ctpwa, name: str, fast: bool, vspace: bool, note: str, *, timing
     t0 = time.perf_counter()
     a0 = _quiet(lambda: ctpwa.analysis(str(cfg), 0))
     t_a0 = time.perf_counter() - t0
-    a0_sum = _analysis_summary(a0, fit_mode=0)
+    a0_sum = _analysis_summary(ctpwa, a0, fit_mode=0)
     theta_ref = a0_sum["theta_names"]
     di_theta = list(di.resonanceParamNames())
     di_theta_matches = di_theta == theta_ref
@@ -458,7 +461,7 @@ def capture_one(ctpwa, name: str, fast: bool, vspace: bool, note: str, *, timing
         t0 = time.perf_counter()
         a1 = _quiet(lambda: ctpwa.analysis(str(cfg), 1))
         t_a1 = time.perf_counter() - t0
-        a1_sum = _analysis_summary(a1, fit_mode=1)
+        a1_sum = _analysis_summary(ctpwa, a1, fit_mode=1)
         a1_sum.pop("_checks", None)
         a1.release()
         del a1
