@@ -4,6 +4,7 @@
 > 日期：2026-11-26
 > 目标读者：CTPWA 后续设计、开发与评审人员
 > 基本原则：**不大重写、不改变公开物理语义，先固化契约，再逐步迁移实现。**
+> 后续实施计划（模型-运行期架构，Agent Team 版）：[ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)
 
 ## 1. 文档目的
 
