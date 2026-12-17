@@ -256,23 +256,8 @@ bool AmpCasDecay::getDaughterMassDep(int mother_idx, int target_idx,
 
 std::vector<std::vector<SL>> AmpCasDecay::getSLCombinations() const
 {
-    std::vector<std::vector<SL>> result = { {} };
-    for (const auto& chain : desc_.nodes())
-    {
-        const auto& sls = chain.amp.getSL();
-        std::vector<std::vector<SL>> temp;
-        for (const auto& r : result)
-        {
-            for (const auto& sl : sls)
-            {
-                auto newComb = r;
-                newComb.push_back(sl);
-                temp.push_back(newComb);
-            }
-        }
-        result = temp;
-    }
-    return result;
+    // 与 Info.cu 共享同一 host-only 笛卡尔积实现（顺序/计数逐项一致）。
+    return ::slCombinations(desc_.nodes());
 }
 
 // int AmpCasDecay::computeNPolarizations(const std::map<std::string, std::vector<LorentzVector>>& finalMomenta)

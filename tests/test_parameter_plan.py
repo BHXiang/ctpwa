@@ -18,6 +18,8 @@
 - `fix_var` / `free_var` / `var_equal` / `var_range` / `trans` /
   `chains_exact + trans` / `dupjp` / `nested_free`；
 - Custom 未声明/部分声明 `free` 的统一 free 语义（不再全自由特例）；
+- `example/config.yml` 有效、R_Keta → K+η 链/振幅与 K1_1410（1^- K*(1410)-like，
+  历史命名）参数存在；
 - `analysis(config)` 与 `analysis(config, 0)` 等价；非法 `fit_mode` 报错。
 
 运行（CPU 后端，需已构建 `ctpwa/_cpu.so`）：
@@ -751,6 +753,73 @@ def test_explicit_free_range_bounds_from_example_config():
         s = slots["f0_980_mass"]
         assert s.lower == pytest.approx(s.initValue * 0.5)
         assert s.upper == pytest.approx(s.initValue * 1.5)
+
+
+def test_example_config_r_keta_chain_and_k1_1410():
+    """example/config.yml 的 R_Keta 链/振幅必须存在，物理参数保持兼容。
+
+    物理确认（task-18）：example 的 `J/psi -> K + R_Keta`、`R_Keta -> K + eta`
+    中 R_Keta 取 J^P=1^-。两赝标量末态 K(0^-)+eta(0^-) 要求 P=(-1)^L、J=L，
+    故 J=1 → L=1 → P=-1（1^+ K1(1400) 不能衰变到 K eta）；J/psi(1^-) →
+    K(0^-)+R(1^-) 需 L=1,S=1，两顶点均允许。参数 [1.414, 0.232] 与 1^- 的
+    K*(1410)-like 态一致；`K1_1410`/tex `K_{1}(1410)` 是历史命名，保持
+    name/config/输出名不变（与 tests/configs/with_trans.yml、no_trans.yml 的
+    K1_1410 同 J/P、同 free 语义）。
+
+    旧版该 BW 定义被注释导致 R_Keta 链被静默丢弃；M1 严格校验后有意恢复，
+    因此这里把 R_Keta 链/振幅/theta 槽作为兼容性回归钉住。
+    """
+    example = TESTS_DIR.parent / "example" / "config.yml"
+    if not example.exists():
+        pytest.skip("example/config.yml 不在当前 checkout")
+    info = ctpwa.DecayInfo(str(example))
+    assert info.isValid(), f"example/config.yml 应有效: {info.errors()}"
+
+    # 链：R_Keta_0 / R_Keta_1 均存在，中间态为 1^- 的 K1_1410。
+    chains = {c.name: c for c in info.chains()}
+    for name in ("decay1_R_Keta_0", "decay1_R_Keta_1"):
+        assert name in chains, f"缺少 R_Keta 链 {name}: {sorted(chains)}"
+        view = chains[name]
+        assert any("R_Keta: [1,-1]: K1_1410" in s for s in view.intermediates), (
+            f"{name}: 中间态应为 R_Keta [1,-1]: K1_1410，实际 {view.intermediates}"
+        )
+        assert view.counts()[1] == 1, f"{name}: 应恰有 1 个共振态 K1_1410"
+
+    # 完整链串：两条 K+R_Keta 链都在（旧版缺 K1_1410 定义时这些会静默消失）。
+    exact = list(info.exactchains())
+    assert "[Jpsi->Kp+K1_1410, K1_1410->Km+eta]" in exact, exact
+    assert "[Jpsi->Km+K1_1410, K1_1410->Kp+eta]" in exact, exact
+    assert len(list(info.exactchains(containing="K1_1410"))) == 2
+
+    # 振幅：两条 R_Keta 链的 (L,S)=(1,1)/(1,0) 分波都存在。
+    amp_names = list(info.amplitudeNames())
+    assert "Jpsi→Kp+K1_1410_LS(1,1)_K1_1410→Km+eta_LS(1,0)" in amp_names, amp_names
+    assert "Jpsi→Km+K1_1410_LS(1,1)_K1_1410→Kp+eta_LS(1,0)" in amp_names, amp_names
+    # 两个 VSPACE/FREEPARAMS 都不改物理模型（链/振幅/theta 槽）。
+    for mode in (0, 1):
+        plan = info.parameterPlan(mode)
+        names = plan.thetaParamNames()
+        assert "K1_1410_mass" in names and "K1_1410_width" in names, names
+        slots = {s.name: s for s in plan.theta.slots}
+        assert slots["K1_1410_mass"].initValue == pytest.approx(1.414)
+        assert slots["K1_1410_width"].initValue == pytest.approx(0.232)
+        # 默认 ±50% 拟合范围（未声明 free_range）。
+        assert slots["K1_1410_mass"].lower == pytest.approx(0.707)
+        assert slots["K1_1410_mass"].upper == pytest.approx(2.121)
+        assert slots["K1_1410_width"].lower == pytest.approx(0.116)
+        assert slots["K1_1410_width"].upper == pytest.approx(0.348)
+        # K1_1410 自由参数只在 R_Keta 块上；同名 trans 伙伴共享同一 owner 槽。
+        assert names.count("K1_1410_mass") == 1, names
+        assert names.count("K1_1410_width") == 1, names
+        k_blocks = {
+            s.blockIndex for s in plan.theta.slots if s.name.startswith("K1_1410_")
+        }
+        assert len(k_blocks) == 1, f"mode={mode}: K1_1410 槽应属于单个 block: {k_blocks}"
+        assert all(0 <= bi < plan.profile.nBlocks for bi in k_blocks), (
+            f"mode={mode}: K1_1410 槽 blockIndex 越界: {k_blocks}, nBlocks={plan.profile.nBlocks}"
+        )
+        # example: R_KK 3 块 + R_Keta 2 块（K1_1410 ×2）+ rho_770 1 块 = 6。
+        assert plan.profile.nWaves == info.profile().nWaves == 6
 
 
 def test_fit_level_gauss_constr_not_in_parameter_plan():

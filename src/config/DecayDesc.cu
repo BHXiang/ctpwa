@@ -108,3 +108,27 @@ std::vector<SL> Amp2BD::ComSL(const std::array<int, 3>& spins, const std::array<
     }
     return combinations;
 }
+
+// 笛卡尔积顺序与旧 AmpCasDecay::getSLCombinations() 完全一致：
+//   result 初始 {{}}；逐节点展开，外层遍历已有组合，内层遍历该步 getSL()；
+//   空节点列表返回 {{}}（大小 1）。AmpCasDecay 与 Info 共用此实现。
+std::vector<std::vector<SL>> slCombinations(const std::vector<DecayNodeHost>& nodes)
+{
+    std::vector<std::vector<SL>> result = { {} };
+    for (const auto& node : nodes)
+    {
+        const auto& sls = node.amp.getSL();
+        std::vector<std::vector<SL>> temp;
+        for (const auto& r : result)
+        {
+            for (const auto& sl : sls)
+            {
+                auto newComb = r;
+                newComb.push_back(sl);
+                temp.push_back(newComb);
+            }
+        }
+        result = temp;
+    }
+    return result;
+}

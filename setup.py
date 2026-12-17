@@ -216,6 +216,8 @@ SOURCES_CORE = [
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
     "src/config/ParameterPlan.cu",  # M1：ParameterPlan 纯 host 派生算法
+    "src/config/CouplingMatrix.cu", # M1 底座：耦合矩阵宿主实现（纯 host）
+    "src/config/ModelHost.cu",      # M1 底座：Amp2BD/SL/全同组单份推导（纯 host）
     "src/runtime/ExecutionPlan.cu", # M2/2A：RuntimeSpec/BatchExecutionPlan
     "src/runtime/AmpProgram.cu",    # M2/2A：不可变 host 振幅程序
     "src/runtime/Runtime.cu",       # M2/2A：AmplitudeRuntime/AmpEvaluator/RuntimeBuilder

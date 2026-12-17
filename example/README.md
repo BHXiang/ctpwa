@@ -456,6 +456,15 @@ FIT_OPT_LEGACY_SIGN  FIT_OPT_POLISH_STEPS
 7. **`--warm-start auto` / `FIT_WARM` 按 `--output-dir` 找 `best_params.pt`**（不是固定 `results/`）。
 8. **输出约定**：`print` 输出结果（配置/进度/结果表/落盘提示/可复现 tag），
    `log`（含 `-v/-q` 级别控制）输出内部诊断（`[pLBFGS]`/`[polish]` 迭代与统计）。
+9. **示例配置 `example/config.yml` 的 `K1_1410` 命名（物理确认）**：
+   `R_Keta → K + η` 的两个末态都是赝标量（`0^-`），要求 `P = (-1)^L`、`J = L`，
+   所以 `J = 1` 只能 `L = 1 → P = -1`；即 `R_Keta` 必须是 `1^-`，`1^+` 的 K1(1400)
+   不能衰变到 `K η`。该参数 `[1.414, 0.232]` 与 `1^-` 的 K*(1410)-like 态一致，
+   `J/ψ(1^-) → K(0^-) + R_Keta(1^-)`（L=1, S=1）与 `R_Keta(1^-) → K + η`
+   （L=1, S=0）两顶点 J^P 均可达。`K1_1410` / `tex "K_{1}(1410)"` 是历史命名，
+   为参数名/输出名兼容保留（勿改名或改参数）。旧版该 BW 定义被注释，导致 R_Keta
+   链被静默丢弃；M1 严格校验后有意恢复（属预期恢复，详见 `example/config.yml`
+   注释与 `tests/test_parameter_plan.py` 的 example 回归用例）。
 
 ---
 
@@ -474,7 +483,10 @@ FIT_OPT_LEGACY_SIGN  FIT_OPT_POLISH_STEPS
 python -u fit.py --fit-mode 1 --runs 5 --niter 500
 ```
 
-⚠ `fit_mode` **只能在 `ctpwa.analysis()` 构造期决定**（构造后 `setFitMode` 改不了参数化）。
+⚠ `fit_mode` **只能在 `ctpwa.analysis()` 构造期决定**（参数化由构造期 `ParameterPlan`
+一次性固定）。构造后调用 `setFitMode(mode)`：传入与构造期相同的模式是 no-op；传入不同
+模式或非法值会**抛 `RuntimeError`**（不再 warning 后只改 `getFitMode()`）；`getFitMode()`
+始终返回构造期固定值。
 `fit.py` 因此在 **import 期**用 `_fit_mode_from_argv()` 从 argv / `FIT_MODE` 取出该值与
 `--config` 一起传给 `ctpwa.analysis()`；需要 `ctpwa ≥ 0.3.10`。
 

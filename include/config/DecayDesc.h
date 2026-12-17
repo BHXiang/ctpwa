@@ -60,3 +60,9 @@ struct DecayNodeHost {
     std::string daug1;
     std::string daug2;
 };
+
+// 一条链（nodes 顺序即衰变步顺序）全部 (S,L) 组合的笛卡尔积。
+// 顺序契约：外层按 nodes 顺序展开，内层按每步 Amp2BD::getSL() 顺序；与旧
+// AmpCasDecay::getSLCombinations() 逐项一致（空 nodes → {{}}，大小 1）。
+// 纯 host 实现（src/config/DecayDesc.cu），供 Info.cu / AmpCasDecay 共用。
+std::vector<std::vector<SL>> slCombinations(const std::vector<DecayNodeHost>& nodes);

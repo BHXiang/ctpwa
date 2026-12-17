@@ -4,7 +4,10 @@
 // include/config/ParameterPlan.cuh — 静态模型的参数计划契约（M1 / Phase 1）
 //
 // ParameterPlan 是 DecayInfo 在某个 ParameterizationSpec 下的不可变派生结果：
-//   * CouplingMap：独立耦合参数 → 全部振幅系数的复线性映射（第一版仅复线性）；
+//   * CouplingMap：独立耦合参数 → 全部振幅系数映射；显式区分
+//     complex_linear（无步级自由参数）与 multiplicative_chain_x_step
+//     （现有 FREEPARAMS 的 chain×step 乘法因子）两类结构，见
+//     CouplingMap::isComplexLinear()/kind()；
 //   * ThetaBindings：自由 theta → 各共振态参数槽，含共享/owner/ghost 与边界；
 //   * BlockBinding：运行期构造振幅 block 所需的每块参数元数据（共振态顺序、
 //     free 参数列表、free_range、trans skip/conjugate 信息、全局 amp site）；
@@ -17,7 +20,7 @@
 //   - ThetaBindings 的顺序/名字/边界必须与运行期实际 AmpCalc slots 一致
 //     （以实际 AmpCalc slots / 拟合参数行为为 golden）。
 
-#include <Parameters.cuh>  // CouplingMatrixResult
+#include <CouplingMatrix.h>  // CouplingMatrixResult / SLKey / StepCouplingDef 等（纯 host）
 
 #include <string>
 #include <vector>
@@ -51,7 +54,7 @@ inline bool parameterizationSpecFromInt(int fit_mode, ParameterizationSpec* out)
 }
 
 // ---------------------------------------------------------------------------
-// CouplingMap：独立耦合参数 → 振幅系数的复线性映射
+// CouplingMap：独立耦合参数 → 振幅系数映射（结构由 isComplexLinear()/kind() 标明）
 // ---------------------------------------------------------------------------
 struct CouplingMap {
     CouplingMatrixResult matrix{};

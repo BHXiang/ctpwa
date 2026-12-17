@@ -2,8 +2,8 @@
 #define INFO_CUH
 
 #include <Config.cuh>
+#include <CouplingMatrix.h>
 #include <ParameterPlan.cuh>
-#include <Parameters.cuh>
 #include <Resonance.cuh>
 #include <map>
 #include <memory>

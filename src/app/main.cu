@@ -704,8 +704,9 @@ static void bind_ctpwa(pybind11::module_& m)
              "长进程反复构造 analysis 时无需依赖进程退出回收显存。")
         .def("setFitMode", &analysis::setFitMode, pybind11::arg("mode"),
              "Set fit mode: 0=FREEPARAMS (chain×step, default), 1=VSPACE (direct amplitudes). "
-             "注意：构造后调用改不了参数化（仅改 getNVector/getParamNames 语义），"
-             "真正启用 VSPACE 请用 ctpwa.analysis(config, 1)。")
+             "fit_mode 在构造期由 ParameterPlan 固定：传入与构造期相同的模式为 no-op；"
+             "传入不同模式或非法值抛 RuntimeError（不会改变 getFitMode/getNVector/"
+             "getParamNames 或实际参数化）。需要 VSPACE 请用 ctpwa.analysis(config, 1)。")
         .def("getFitMode", &analysis::getFitMode)
         .def("getNVector", &analysis::getNVector)
         .def("getNFreeTheta", &analysis::getNFreeTheta)

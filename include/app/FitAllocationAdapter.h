@@ -5,7 +5,8 @@
 // Phase 2C 的 Fit/Resident ExecutionPlan / RuntimeSpec 尚未接管实际分配前，本文件
 // 是 analysis 侧**唯一**的 Fit/Resident 分配入口：
 //   * resident A 表、phsp Gram、batch A 表、事件分卡、流式 phsp 批窗口与
-//     MemoryLayout 预检布局都从这里取尺寸/分配；
+//     MemoryLayout 预检布局都从这里取尺寸/分配；预检的静态 SL 保留量由
+//     ParameterPlan（plan.blocks/theta）推导，不再读原始 config 的 Resonances.free；
 //   * **不得新增尺寸公式 / 隐藏布局**：本文件只把原先散在
 //     Initialize.cu / Analysis.h / ResultBuilder.cu 里的既有公式集中复用；
 //   * 不修复/不掩盖 B3（DeviceManager 查询失败回退 total_memory）；
@@ -16,19 +17,19 @@
 #pragma once
 
 #include <AnalysisState.h>   // AmplitudeCache / GramCache
-#include <Config.cuh>        // Particle / ResonanceConfig / ConfigParser
 #include <ComplexType.h>     // ctComplex / float2
 #include <EventCounts.h>     // residentEventsPerGpu
 #include <EventData.h>       // EventData / AmplitudeLayout
 #include <Info.cuh>          // ChainInfo
 #include <MemoryLayout.h>    // ctpwa::MemoryLayout
 #include <MultiGpuStorage.h> // MultiGpuStorage
+#include <ParameterPlan.cuh> // ParameterPlan / BlockBinding / ThetaBindings
 
 #include <algorithm>
 #include <cstddef>
-#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ctpwa {
@@ -170,12 +171,139 @@ public:
         return batch_cap;
     }
 
+    // early static SL release 时，由 ParameterPlan 推导每个 chain×JP 是否保留
+    // 静态 SL 表（返回顺序 = chains_info 的 chain 顺序 × 每链 intermediate_combs
+    // 的 JP 顺序，与 buildMemoryLayout 的遍历顺序一致）。
+    //
+    // 映射依据：ParameterPlan::blocks 按 chain→JP→共振组合顺序排列，BlockBinding
+    // 给出 chain_index / block_index_in_chain / site / n_slcombs。这里用 chains_info
+    // 的每 JP 共振组合数（Π |intermediate_resonance_map[(name,{J,P})]|）切分
+    // plan.blocks，并逐块校验 chain/chain 内序号/site/n_slcombs；任何不一致显式
+    // 抛 std::runtime_error（绝不在映射失败时静默低估保留量）。
+    //
+    // keep 规则（保守 superset，绝不低估）：
+    //   * block 内任一 ResonanceBinding.free_params 非空——free / fix_var / free_var
+    //     已在 plan 中结算：fix_var 把某共振态全部自由参数固定后 free_params 为空，
+    //     该 block 可释放（比旧“config 声明 free 即保留”更准确）；
+    //   * block 出现在 theta.slots（owner 槽所在块）；
+    //   * block 是 var_equal ghost 的 member（owner 块已由 slots 覆盖）；
+    //   * block 出现在 conjugate_broadcasts 的 member/owner（同名共享；trans 折叠
+    //     的 skip_slot 伙伴块也记录在这里，运行期 reComputeAmps 需要伙伴块 SL 表）。
+    static std::vector<bool> planCasKeep(
+        const std::vector<ChainInfo>& chains_info,
+        const ctpwa::ParameterPlan& plan)
+    {
+        // ---- 1) chains_info：每 chain×JP 的共振组合数（= 该 JP 的 block 数）----
+        std::vector<std::vector<int>> jp_block_counts(chains_info.size());
+        std::size_t expected_blocks = 0;
+        for (std::size_t ci = 0; ci < chains_info.size(); ++ci) {
+            const ChainInfo& chain_info = chains_info[ci];
+            if (chain_info.intermediate_combs.size() !=
+                chain_info.slcombs_per_jp.size()) {
+                throw std::runtime_error(
+                    "ChainInfo " + chain_info.name +
+                    " 的 SL 计数与 JP 组合数不一致");
+            }
+            jp_block_counts[ci].reserve(chain_info.intermediate_combs.size());
+            for (std::size_t jp = 0; jp < chain_info.intermediate_combs.size(); ++jp) {
+                int n_combos = 1;
+                for (const auto& particle : chain_info.intermediate_combs[jp]) {
+                    const auto key = std::make_pair(
+                        particle.name,
+                        std::vector<int>{particle.spin, particle.parity});
+                    const auto it =
+                        chain_info.intermediate_resonance_map.find(key);
+                    const int n_res =
+                        (it == chain_info.intermediate_resonance_map.end())
+                            ? 0
+                            : static_cast<int>(it->second.size());
+                    if (n_res == 0) {
+                        n_combos = 0;
+                        break;
+                    }
+                    n_combos *= n_res;
+                }
+                jp_block_counts[ci].push_back(n_combos);
+                expected_blocks += static_cast<std::size_t>(n_combos);
+            }
+        }
+        if (expected_blocks != plan.blocks.size()) {
+            throw std::runtime_error(
+                "FitAllocationAdapter::planCasKeep: ParameterPlan.blocks (" +
+                std::to_string(plan.blocks.size()) +
+                ") 与 chain×JP 共振组合数不一致（chains_info 期望 " +
+                std::to_string(expected_blocks) + " 个 block）");
+        }
+
+        // ---- 2) block 级保留标志（计划数据 + 保守 superset）----
+        std::vector<bool> block_keep(plan.blocks.size(), false);
+        for (std::size_t bi = 0; bi < plan.blocks.size(); ++bi) {
+            for (const auto& rb : plan.blocks[bi].resonances) {
+                if (!rb.free_params.empty()) {
+                    block_keep[bi] = true;
+                    break;
+                }
+            }
+        }
+        const int n_blocks = static_cast<int>(plan.blocks.size());
+        auto mark = [&block_keep, n_blocks](int bi) {
+            if (bi >= 0 && bi < n_blocks)
+                block_keep[static_cast<std::size_t>(bi)] = true;
+        };
+        for (const auto& slot : plan.theta.slots) mark(slot.block_index);
+        for (const auto& ghost : plan.theta.var_equal_ghosts) {
+            mark(ghost.member_block);
+        }
+        for (const auto& bc : plan.theta.conjugate_broadcasts) {
+            mark(bc.member_block);
+            mark(bc.owner_block);
+        }
+
+        // ---- 3) 逐 chain×JP 对齐并归并 keep ----
+        std::vector<bool> cas_keep;
+        std::size_t cursor = 0;
+        int global_site = 0;
+        for (std::size_t ci = 0; ci < chains_info.size(); ++ci) {
+            const ChainInfo& chain_info = chains_info[ci];
+            int chain_block_idx = 0;
+            for (std::size_t jp = 0; jp < jp_block_counts[ci].size(); ++jp) {
+                const int n_slcombs = chain_info.slcombs_per_jp[jp];
+                bool keep = false;
+                for (int k = 0; k < jp_block_counts[ci][jp]; ++k, ++cursor) {
+                    const BlockBinding& block = plan.blocks[cursor];
+                    if (block.chain_index != static_cast<int>(ci) ||
+                        block.block_index_in_chain != chain_block_idx ||
+                        block.site != global_site ||
+                        block.n_slcombs != n_slcombs ||
+                        block.chain_name != chain_info.name) {
+                        throw std::runtime_error(
+                            "FitAllocationAdapter::planCasKeep: ParameterPlan block[" +
+                            std::to_string(cursor) +
+                            "] 与 chain×JP 映射不一致（chain=" + chain_info.name +
+                            ", jp=" + std::to_string(jp) +
+                            ", expected block_index_in_chain=" +
+                            std::to_string(chain_block_idx) + ", site=" +
+                            std::to_string(global_site) + "）");
+                    }
+                    keep = keep || block_keep[cursor];
+                    global_site += n_slcombs;
+                    ++chain_block_idx;
+                }
+                cas_keep.push_back(keep);
+            }
+        }
+        return cas_keep;
+    }
+
     // 构造期显存预检布局（既有公式，Initialize.cu 原样迁移；不新增估算项）。
-    // 读取 config 的 Resonances.free 判定静态/自由 JP 保留量（原逻辑）。
+    // early_sl_release=true 时的静态 SL 保留量由 ParameterPlan 推导
+    // （planCasKeep：与 fit runtime 的 ParameterPlan 同源）；MemoryLayout 尺寸公式
+    // 保持不变。early_sl_release=false（存在 trans/var_equal 约束或
+    // CTPWA_KEEP_SLAMP）时仍按全表累计。
     static MemoryLayout buildMemoryLayout(
         const AmplitudeLayout& geometry,
         const std::vector<ChainInfo>& chains_info,
-        const std::map<std::string, ResonanceConfig>& config_res,
+        const ctpwa::ParameterPlan& plan,
         const std::vector<std::vector<int>>& events,
         bool phsp_streamed,
         bool early_sl_release,
@@ -191,6 +319,11 @@ public:
         layout.complex_element_bytes = complex_element_bytes;
         layout.resident_events = residentEventsPerGpu(events, phsp_streamed);
         layout.has_double_phsp_matrix = phsp_streamed;
+
+        // 先由 plan 派生每 chain×JP keep（仅 early 释放模式需要）。
+        std::vector<bool> cas_keep;
+        if (early_sl_release) cas_keep = planCasKeep(chains_info, plan);
+        std::size_t cas_idx = 0;
 
         int n_slcombs_total = 0;
         int n_slcombs_retained = 0;
@@ -214,26 +347,20 @@ public:
                     n_slcombs_total += n_sl_rows;
                     continue;
                 }
-                // 同一 cas 下只要有一个共振态组合含自由参数，整张 SL 表都要保留。
-                // fix_var 可能进一步把它固定，因此这里的保留估计只会偏保守。
-                bool keep_cas = false;
-                for (const auto& particle : chain_info.intermediate_combs[ci]) {
-                    const auto key = std::make_pair(
-                        particle.name,
-                        std::vector<int>{particle.spin, particle.parity});
-                    const auto ri = chain_info.intermediate_resonance_map.find(key);
-                    if (ri == chain_info.intermediate_resonance_map.end()) continue;
-                    for (const auto& res : ri->second) {
-                        const auto cfg = config_res.find(res.getName());
-                        if (cfg != config_res.end() && !cfg->second.free.empty())
-                            keep_cas = true;
-                    }
-                }
+                // 同一 chain×JP 下只要有一个 block 需要保留（free 参数/theta 槽/
+                // var_equal ghost/conjugate 广播），整张 SL 表都要保留。
+                if (cas_idx >= cas_keep.size())
+                    throw std::runtime_error(
+                        "FitAllocationAdapter::buildMemoryLayout: chain×JP keep 计数不足");
+                const bool keep_cas = cas_keep[cas_idx++];
                 n_slcombs_total = std::max(n_slcombs_total,
                                            n_slcombs_retained + n_sl_rows);
                 if (keep_cas) n_slcombs_retained += n_sl_rows;
             }
         }
+        if (early_sl_release && cas_idx != cas_keep.size())
+            throw std::runtime_error(
+                "FitAllocationAdapter::buildMemoryLayout: chain×JP keep 计数与遍历不一致");
         layout.sl_peak_count = n_slcombs_total;
         return layout;
     }

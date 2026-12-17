@@ -253,12 +253,15 @@ void analysis::initialize(std::string config_file)
         std::vector<std::vector<int>> events = initializeMultiGPUs(init_events);
 
         // ---- 内存预检（布局公式集中在 FitAllocationAdapter；不新增估算项）----
+        // 静态 SL 保留量由本 analysis 实际使用的 ParameterPlan 推导（与 fit runtime
+        // 的 program().parameterPlan() 同源；fix_var/free_var/trans/var_equal 已在
+        // plan 中结算），不再读原始 config 的 Resonances.free。
         {
             const bool has_bkg = (init_events.size() > 2 && init_events[2] > 0);
             const bool early_sl_release = runtime_->program().earlyStaticSLReleaseEnabled();
-            const auto& config_res = config_parser_.getResonances();
+            const auto& fit_plan = runtime_->program().parameterPlan();
             memory_layout_ = ctpwa::FitAllocationAdapter::buildMemoryLayout(
-                geometry, chains_info_, config_res, events, phsp_streamed,
+                geometry, chains_info_, fit_plan, events, phsp_streamed,
                 early_sl_release, device_mgr_.amplitudeBytes(), device_mgr_.complexSize(),
                 static_cast<int>(particles_.size()));
             auto cap = device_mgr_.checkCapacity(

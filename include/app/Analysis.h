@@ -132,7 +132,8 @@ public:
         : config_parser_(config_file), decay_info_(config_parser_)
     {
         // fit mode 必须在 initialize()（→ initializeDecayChains）之前定好：
-        // params_ 的耦合映射在那里一次性构建，构造后再 setFitMode 改不动参数化。
+        // params_ 的耦合映射在那里一次性构建；构造后 setFitMode 只允许同模式
+        // no-op，不同模式/非法值显式抛 std::runtime_error（参数化不可变）。
         ctpwa::ParameterizationSpec spec = ctpwa::ParameterizationSpec::FREEPARAMS;
         if (!ctpwa::parameterizationSpecFromInt(fit_mode, &spec)) {
             throw std::runtime_error(
@@ -170,20 +171,30 @@ public:
     torch::Tensor getNLL(torch::Tensor params);
 
     // ---- fit mode ----
-    // 注意：参数化（params_ 的耦合映射）在构造期 initializeDecayChains() 里一次性
-    // 决定。构造后调用 setFitMode 只能改 getNVector/getParamNames 的语义，改不了
-    // 实际拟合——需要 VSPACE 请用 ctpwa.analysis(config, 1)。
+    // 参数化（耦合映射 + θ 绑定）由构造期 ParameterPlan 一次性固定，构造后不可更改：
+    //   * 同模式：no-op（幂等）；
+    //   * 不同模式或非法 mode：显式抛 std::runtime_error（Python RuntimeError），
+    //     不再出现“getFitMode() 已改但实际参数化没变”的不一致状态。
+    // 需要 VSPACE 请在构造时指定：ctpwa.analysis(config, 1)。
     void setFitMode(int mode) {
-        if (mode != fit_state_.frozen_fit_mode) {
-            std::cerr << "[ctpwa] Warning: setFitMode(" << mode << ") 在构造后调用"
-                         "无法改变参数化（构造期为 " << fit_state_.frozen_fit_mode << "，"
-                         "params 结构已固定）；如需模式 " << mode
-                      << " 请在构造时指定：ctpwa.analysis(config, " << mode << ")。"
-                      << std::endl;
-        }
-        fit_state_.fit_mode = mode;
+        if (mode == fit_state_.frozen_fit_mode) return;
+        ctpwa::ParameterizationSpec spec = ctpwa::ParameterizationSpec::FREEPARAMS;
+        const bool valid_mode = ctpwa::parameterizationSpecFromInt(mode, &spec);
+        std::string msg = "analysis::setFitMode(" + std::to_string(mode) + "): ";
+        if (!valid_mode)
+            msg += "非法 fit_mode（仅支持 0=FREEPARAMS, 1=VSPACE）；";
+        msg += "fit_mode 在构造期已固定为 " +
+               std::to_string(fit_state_.frozen_fit_mode) +
+               "（参数化由构造期 ParameterPlan 决定，构造后不可更改）。";
+        if (valid_mode)
+            msg += "如需模式 " + std::to_string(mode) +
+                   " 请在构造时指定：ctpwa.analysis(config, " +
+                   std::to_string(mode) + ")";
+        else
+            msg += "如需切换参数化请在构造时指定：ctpwa.analysis(config, 0|1)";
+        throw std::runtime_error(msg);
     }
-    int getFitMode() const { return fit_state_.fit_mode; }
+    int getFitMode() const { return fit_state_.frozen_fit_mode; }
 
     // legends: config 的 legends 规则按展开后的链顺序解析出的图例名 (getLegends() 结果)
     std::vector<std::string> getLegends() const { return legends_; }
@@ -894,7 +905,8 @@ private:
     bool runtime_resident_ok_ = false;
 
     // fit mode: 0 = FREEPARAMS (chain×step, default), 1 = VSPACE (direct amplitudes)
-    // 构造期冻结的 fit mode（参数化实际生效的模式）；构造后 setFitMode 只改语义
+    // 构造期冻结的 fit mode（参数化实际生效的模式）；getFitMode() 返回此值，
+    // 构造后 setFitMode 只能同模式 no-op，不同模式/非法值抛 std::runtime_error。
 
     void initialize(std::string config_file = "config.yml");
 

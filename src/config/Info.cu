@@ -1,7 +1,9 @@
 #include <Info.cuh>
-#include <AmpGen.cuh>
-#include <PermTopology.h>
+#include <CouplingMatrix.h>
+#include <DecayDesc.h>
+#include <ModelHost.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -191,51 +193,20 @@ void buildModelChains(PlanData& plan,
 
         // 全同粒子置换拓扑数只依赖链结构与 Constraints.identical，与 JP 无关；
         // 在 Info 阶段先算出来，供显存预检的 SL 表大小（nSigma × nSL）使用。
-        // 逻辑与 Analysis::calculateAmplitudes 中的 identical_groups 收集保持一致。
-        int nsigma_for_chain = 1;
-        {
-            std::set<std::string> chain_particles;
-            for (const auto& step : chain.decay_steps) {
-                chain_particles.insert(step.mother);
-                for (const auto& d : step.daughters) chain_particles.insert(d);
-            }
-            std::map<std::string, std::vector<std::string>> groups_by_name;
-            std::map<std::string, bool> group_boson;
-            for (const auto& p : plan.particles) {
-                if (p.identical_group.empty() ||
-                    chain_particles.find(p.name) == chain_particles.end())
-                    continue;
-                groups_by_name[p.identical_group].push_back(p.name);
-                group_boson[p.identical_group] = !p.is_fermion();
-            }
-            std::vector<std::pair<std::vector<std::string>, bool>> identical_groups;
-            for (const auto& [gname, members] : groups_by_name) {
-                if (members.size() >= 2)
-                    identical_groups.push_back({members, group_boson[gname]});
-            }
-            if (!identical_groups.empty()) {
-                std::vector<ctpwa::PermChainNode> nodes;
-                std::map<std::string, int> particle_to_index;
-                int next_index = 0;
-                for (const auto& step : chain.decay_steps) {
-                    if (step.daughters.size() < 2) continue;
-                    nodes.push_back({step.mother, step.daughters[0], step.daughters[1]});
-                    for (const auto& nm : {step.mother, step.daughters[0], step.daughters[1]})
-                        if (particle_to_index.count(nm) == 0)
-                            particle_to_index[nm] = next_index++;
-                }
-                ctpwa::PermTopology topo = ctpwa::buildPermTopology(
-                    ctpwa::PermTopologyNameInputs{ nodes, particle_to_index,
-                                                   identical_groups, chain.name, true });
-                nsigma_for_chain = std::max(1, topo.nSigma());
-            }
-        }
+        // 统一由 host-only ModelHost helper 计算（与 AmpProgram 共用同一实现）。
+        const auto identical_groups =
+            ctpwa::collectIdenticalGroups(plan.particles, chain);
+        const int nsigma_for_chain =
+            ctpwa::computeChainNSigma(chain, identical_groups);
 
         // --- Process each intermediate J^P combination ---
         std::map<std::string, std::vector<int>> chain_step_map;
 
         for (const auto& comb : intermediate_combs) {
-            auto cas = std::make_shared<AmpCasDecay>(plan.particles);
+            // 每步 Amp2BD/DecayNodeHost 由 host-only ModelHost 统一构建（与
+            // AmpProgram 共用同一份推导；不再构造 AmpCasDecay/设备对象）。
+            const auto step_models =
+                ctpwa::buildChainSteps(plan.particles, chain, comb, global_max_l);
 
             // Save step info locally (without resonance name yet)
             struct StepInfo {
@@ -246,44 +217,21 @@ void buildModelChains(PlanData& plan,
                 std::vector<SL> sl_list;
             };
             std::vector<StepInfo> step_infos;
+            std::vector<DecayNodeHost> nodes;
+            step_infos.reserve(step_models.size());
+            nodes.reserve(step_models.size());
 
-            for (const auto& step : chain.decay_steps) {
-                std::array<int, 3> spins = {0};
-                std::array<int, 3> parities = {0};
-                for (const auto& p : plan.particles) {
-                    if (p.name == step.mother) { spins[0] = p.spin; parities[0] = p.parity; }
-                    for (size_t i = 0; i < step.daughters.size(); ++i)
-                        if (p.name == step.daughters[i]) { spins[i+1] = p.spin; parities[i+1] = p.parity; }
-                }
-                for (const auto& res_jp : comb) {
-                    if (res_jp.name == step.mother) { spins[0] = res_jp.spin; parities[0] = res_jp.parity; }
-                    for (size_t i = 0; i < step.daughters.size(); ++i)
-                        if (res_jp.name == step.daughters[i]) { spins[i+1] = res_jp.spin; parities[i+1] = res_jp.parity; }
-                }
-                // 全同粒子由 Constraints.identical 自动检测（无需手动开关）
-                bool identical_d = false; bool is_boson = true;
-                const Particle *d1 = nullptr, *d2 = nullptr;
-                for (const auto& p : plan.particles)
-                    { if (p.name == step.daughters[0]) d1 = &p; if (p.name == step.daughters[1]) d2 = &p; }
-                if (d1 && d2 && !d1->identical_group.empty() && d1->identical_group == d2->identical_group)
-                    { identical_d = true; is_boson = !d1->is_fermion(); }
-                // 分波白名单: [[S, L], ...] → set<pair<int,int>>
-                std::set<std::pair<int, int>> sl_filter;
-                for (const auto& sf : step.sl_filter)
-                    if (sf.size() >= 2) sl_filter.insert({ sf[0], sf[1] });
-                int maxL = global_max_l;
-                Amp2BD amp2bd(spins, parities, identical_d, is_boson, maxL, step.p_break, step.has_bf,
-                              step.bf_d, std::move(sl_filter));
-                cas->addDecay(amp2bd, step.mother, step.daughters[0], step.daughters[1]);
-
+            for (const auto& sm : step_models) {
+                const DecayNodeHost& node = sm.node;
+                nodes.push_back(node);
                 // Save step info for later registration with resonance name
-                std::vector<SL> sl_list;
-                for (const auto& sl : amp2bd.getSL()) sl_list.push_back(sl);
-                step_infos.push_back({step.mother, step.daughters[0], step.daughters[1],
-                    spins, parities, identical_d, is_boson, step.p_break, step.has_bf, step.bf_d, sl_list});
+                step_infos.push_back({node.mother, node.daug1, node.daug2,
+                    sm.spins, sm.parities, sm.identical_daughters, sm.is_boson,
+                    sm.p_break, sm.has_bf, sm.bf_d, node.amp.getSL()});
             }
 
-            auto slcombs = cas->getSLCombinations();
+            // 与旧 AmpCasDecay::getSLCombinations() 逐项相同的纯 host 笛卡尔积
+            auto slcombs = ::slCombinations(nodes);
             // 一张 cas/JP 的 SL 表会被下面所有 resonance_combinations 共享。
             // 保存未按共振态重复展开的计数，供 Analysis 的逐卡显存预检使用。
             info.slcombs_per_jp.push_back(static_cast<int>(slcombs.size()));
