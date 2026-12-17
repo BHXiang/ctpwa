@@ -4,6 +4,25 @@
 
 ### Changed
 
+- **模型-运行期架构 M1（Phase 0 + Phase 1 / G0 + G1）**：
+  - `DecayInfo` 改为不可变 PImpl 静态模型（`shared_ptr<const Plan>`），物理链/共振/JP/SL/
+    全同组/nSigma/振幅名与耦合映射只在构造期展开一次；新增 `Profile` 静态计数。
+  - 新增 `ParameterizationSpec`（`FREEPARAMS` / `VSPACE`）与 `DecayInfo::parameterPlan(spec)`
+    返回不可变 `ParameterPlan`（`CouplingMap` + `ThetaBindings` + 每 block 参数元数据）。
+    `analysis` 的参数向量、名字、theta 槽与耦合映射统一从计划读取；VSPACE 只重算耦合映射，
+    不重新展开物理模型。
+  - 修正 `DecayInfo.resonanceParamNames()` 在 Custom/`fix_var`/`free_var`/`var_equal`/`trans`
+    下与实际 `AmpCalc` slots 不一致的问题；`analysis.getParamNames()` 与计划逐项一致。
+  - `ConfigParser` 解析/校验分离：显式声明的外部文件（`Resonances` / `Constraints.chains` /
+    `chains_exact`）缺失、空或非法，以及结构/类型错误均记录为失败（`isValid()==false` +
+    `errors()`），不再只打印 warning 后保留半配置。
+  - `ResultBuilder` / `PhspGramBuild` 不再反向 include `Analysis.h`；host helper 与 phsp 流式
+    设备 helper 迁到独立 `AppSupport.h` / `PhspStreaming.h`。
+  - 新增 Python 公开接口：`DecayInfo.errors()/profile()/parameterPlan()`、
+    `ParameterizationSpec`、`ParameterPlan`/`CouplingMap`/`ThetaBindings`/`Profile`，
+    以及 `analysis.getDecayInfo()`。
+  - 新增 Phase 0 基线 golden/回归测试、配置负例测试、参数一致性测试、边界审计测试与
+    `doc/architecture-m1-notes.md` / `doc/architecture-m1-baseline.md`。
 - **模块化收尾（第一阶段）**：`HessianWorkspace` 已真正接入
   `analysis::getHessian` 并按容量跨调用复用；`ComputeNLL.cu` 的函数级
   `static` 设备缓存迁入按 analysis 持有的
@@ -36,6 +55,21 @@
   `ctpwa::ToyMCContext` / `generateMC` / `writeMC`（`io/ToyMC`），analysis
   只保留兼容包装；`Analysis.h` 去掉对 `RejectionSampler` / `PhaseSpace`
   的直接包含，ToyMC 模块可只凭 `ConfigParser` + intensity 回调运行。
+
+### Fixed
+
+- **无效配置不再生成“有效但空”的 analysis**：`analysis(config)` 对解析/模型校验失败或非法
+  `fit_mode` 在构造期抛 `RuntimeError`；`ConfigParser`/`DecayInfo` 可查询具体 `errors()`。
+  这是有意的行为变化（此前打印 warning 后返回 `isValid()==false` 的半初始化对象）。
+- **缺失的数据动量文件不再被当成 0 事例继续运行**：`Data.data`/`Data.phsp`（及声明的 `bkg`）
+  文件缺失时在读取前显式抛 `RuntimeError`；空文件仍按原语义允许。
+- `example/config.yml` 补齐 `K1_1410` 共振态定义（旧版因未定义被静默丢弃 R_Keta 链，
+  严格校验后会报错）。
+
+### Added
+
+- `tests/test_config_validation.py`、`tests/test_parameter_plan.py`、
+  `tests/test_architecture_boundaries.py`、`tests/test_model_host_only.py` 等 M1 门禁测试。
 
 ## [v0.3.30] - 2026-12-16
 

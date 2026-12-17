@@ -3,6 +3,10 @@
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
 > 日期：2026-12-17  
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
+> 实施状态：M1（Phase 0 + Phase 1 / G0 + G1）已实施于分支 `refactor/model-runtime-m1`；
+> 接口合同、迁移项、验证结果与 Phase 2A 交接见
+> [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md)，Phase 0 基线见
+> [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md)。Phase 2A 及以后待续。
 > 前置文档：[MODULARIZATION.md](MODULARIZATION.md)  
 > 目标读者：CTPWA 维护者、后续重构开发者、协作智能体
 
@@ -98,7 +102,11 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 7. `∂A/∂θ` 属于 `AmplitudeRuntime`；NLL gradient/Hessian 属于 `Objective`/拟合内部层。
    两者不能混称为“梯度”。
 8. `ParameterPlan` 分成两类映射：
-   - `CouplingMap`：独立耦合参数 → 振幅系数（第一版**只支持复数线性映射**；非线性另立 ADR）；
+   - `CouplingMap`：独立耦合参数 → 振幅系数。**M1 实施澄清**：现有 FREEPARAMS 的
+     `chain×step` 是显式乘法因子结构（`amp_chain/amp_chain_ratio/amp_step_params`），
+     `isComplexLinear()` 区分复线性（`n_step_free==0`/VSPACE）与乘积形式；不提供通用
+     非线性映射，其它非线性（如特殊振幅基）仍另立 ADR。详见
+     [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md)；
    - `ThetaBindings`：自由 θ → 各共振态参数槽，含共享/owner/ghost、上下界。
    `trans` / `fix_var` / `free_var` / `var_equal` 的物理参数语义分别落在两类映射中。
    nuisance/profile 等统计参数由 `Objective`/拟合层扩展，不放入 `DecayInfo`。
@@ -407,7 +415,9 @@ public:
 - `AmpEvaluator` 在构造时固定自己的 `ParameterPlan`（或生成它的 `ParameterizationSpec`）；
   `intensity` 不得在调用时隐式猜测默认参数化。需要另一种参数化时，用相应 spec/plan 创建
   新的 evaluator/runtime。
-- `CouplingMap`：独立耦合参数 → 全部振幅系数；第一版**只支持复数线性映射**，非线性需求另立 ADR。
+- `CouplingMap`：独立耦合参数 → 全部振幅系数；第一版支持复线性（VSPACE / `n_step_free==0`）
+  与现有 FREEPARAMS 的显式 `chain×step` 乘积因子结构（`isComplexLinear()` 区分）；
+  其它非线性需求另立 ADR。
 - `ThetaBindings`：自由 θ → 各共振态参数槽，含共享、owner/ghost、bounds。
 - `trans` / `fix_var` / `free_var` / `var_equal` 的物理参数约束分别落在两类映射的语义处；
   不能用一个“通用线性映射”覆盖所有参数语义。
