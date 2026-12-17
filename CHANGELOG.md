@@ -4,6 +4,44 @@
 
 ### Changed
 
+- **M1 复核与底座修复（2026-12-17 夜间 ~ 12-18；代码/测试提交 `364aaaf`，A/B 与证据归档见后续提交）**：
+  - **纯 host 模型层**：`CouplingMatrix` 相关 host 结构从 `parameters/Parameters.cuh` 拆到
+    `config/CouplingMatrix.h/.cu`；`Resonance.cuh` 去掉未使用的设备头；`slCombinations`
+    下沉为 host-only（`config/DecayDesc`）；`Info.cu` 移除对 `AmpGen/AmpCasDecay` 的依赖；
+    新增 `config/ModelHost.h/.cu`，`DecayInfo` 与 `AmpProgram` 共用同一份 host Amp2BD/SL
+    构建；新增纯 host C++ 测试 `tests/cpu_backend/test_model_host_only.cpp` 与
+    `tests/test_pure_host_model.py`。→ 关闭 G1 的纯 host 阻断（最终重建后纯 host 5940 checks /
+    0 failures；`build_and_run.sh` 全量 rc=0，含 precheck）。
+  - **`analysis.setFitMode` 一致化（有意行为变化）**：fit_mode 由构造期 `ParameterPlan`
+    固定；同模式为 no-op，不同模式或非法值显式抛 `RuntimeError`；`getFitMode()` 始终返回
+    冻结值。此前仅打印 warning 并把 `getFitMode()` 改成不生效的新模式；需要 VSPACE 请用
+    `ctpwa.analysis(config, 1)`。
+  - **显存预检改用 `ParameterPlan`**：`FitAllocationAdapter` 按 plan 的 blocks/theta/
+    ghost/conjugate 判定 early static SL 保留量，`fix_var` 等配置不再保守高估；
+    `MemoryLayout` 尺寸公式不变。
+  - **`example/config.yml` 的 `K1_1410` 物理确认**：`J^P=1^-`、`[1.414, 0.232]` 为
+    K*(1410)-like 态（非 `1^+` K1(1400)）；`K1_1410`/tex “K_1(1410)” 为兼容保留的历史
+    命名；恢复定义使 `R_Keta` 链/振幅重新生效（M1 起未知共振态为配置错误 fail-fast）。
+  - **A/B 证据与归档**：新增 clean-parent `b901672` vs HEAD 的 A/B 脚本与归档——
+    7 配置 fingerprint 全部一致；17 配置静态/打印仅预期差异（B2 theta 修正、`print(3)`
+    Theta params 段、`K1_1410` 恢复）；4 配置 `writeResult` ROOT 输出数值逐位相同；
+    详见 `doc/architecture-m1-ab.md`、`tests/baselines/ab_m1/`。GPU 单卡小样本 benchmark
+    已归档 `tests/baselines/benchmark_baseline_gpu_sm120.json`（captured 2026-12-17T17:23:08Z；
+    cuda build `60d3296-dirty / 16:54:56Z`；`simple`/`with_trans`/`eff2`/`ident4`；非大样本/
+    多卡 Gate）；`benchmark_baseline.py` 的 `multi_gpu_boundary.note` 已按 backend 区分。
+  - **最终门禁与签收状态（2026-12-18 收口）**：最终构建 CPU `60d3296-dirty / 16:34:18Z`、
+    CUDA `60d3296-dirty / 16:54:56Z`（先构建后提交，源码树=最终提交树）。CPU 全量
+    `JOBS=5 scripts/run_tests_parallel.sh` → **781 passed, 63 skipped, 0 failed, 0 errors**
+    （另既有 `with_deep_trans` 1 xfailed，不计入 passed）；CPU slow 7 配置 1 passed；
+    C++ host：纯 host 5940 checks / 0 failures、state 539 checks、全量 rc=0（含 precheck；最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）；golden `--check` → 34 configs match；GPU 单卡去重后
+    **756 passed, 10 skipped, 1 xfailed**（含 slow 1；不含 slow 755/10/1；M2 历史 717/10/1
+    保留）；clean-parent A/B final PASS（unexpected=0）；单卡小样本 GPU benchmark 已归档。
+    **G1 阻断项已关闭、验收条件已具备；G0 仍缺大样本性能基线与真实多卡 GPU 门禁，
+    G0/G1 尚未正式签收（正式签收由维护者确认）。**
+  - 文档状态统一：`doc/architecture-m1-notes.md` §7、`doc/architecture-m1-baseline.md`
+    （B4 已修、单卡 CUDA 已验/多卡未验、§8.1 xfail/skip 现状、最终门禁表）、
+    `ARCHITECTURE_REFACTOR_PLAN.md` 顶部、`doc/architecture-m2-notes.md` §3/§3.5 与
+    `doc/architecture-m1-ab.md` §9/§11 同步。
 - **模型-运行期架构 M2 / Phase 2B（G2B）**：
   - 新增不可变 `EventData`（四动量/权重所有权/Σw/resident 布局/几何）与 `AnalysisState`
     （θ/A/Gram + epoch/版本/ready；`ensureAmplitudes`/`ensureGram` 两级同步、异常失效恢复）；
@@ -100,11 +138,28 @@
   文件缺失时在读取前显式抛 `RuntimeError`；空文件仍按原语义允许。
 - `example/config.yml` 补齐 `K1_1410` 共振态定义（旧版因未定义被静默丢弃 R_Keta 链，
   严格校验后会报错）。
+- `analysis.setFitMode` 不再产生“`getFitMode()` 已改但参数化未生效”的不一致状态：
+  异模式/非法值显式抛 `RuntimeError`（原 warning-only 行为删除）；相应更新
+  `tests/test_fit_mode.py`。
+- 显存预检不再对 `fix_var` 等约束下的 early static SL 保留量保守高估（改用
+  `ParameterPlan` 判定；不改变 `MemoryLayout` 公式）。
+- `example/config.yml` 的 `K1_1410` 补充物理确认（`J^P=1^-` K*(1410)-like；历史命名保留）
+  与有效配置回归测试。
+- `tests/baselines/benchmark_baseline.py` 的 `multi_gpu_boundary.note` 按 backend 区分：
+  CPU 保留原说明；CUDA 明确标注“single-GPU small-sample benchmark，非大样本/多卡 Gate”
+  （结构化字段 `gpu_path_tested`/`multi_gpu_tested` 不变）。
 
 ### Added
 
 - `tests/test_config_validation.py`、`tests/test_parameter_plan.py`、
   `tests/test_architecture_boundaries.py`、`tests/test_model_host_only.py` 等 M1 门禁测试。
+- M1 复核：`scripts/ab_m1_capture.py`、`scripts/ab_m1_parent_vs_head.py`、
+  `tests/baselines/ab_m1/`（parent/HEAD fingerprint、静态/打印/ROOT 比较与 manifest）、
+  `doc/architecture-m1-ab.md`、纯 host 测试 `tests/cpu_backend/test_model_host_only.cpp` /
+  `tests/test_pure_host_model.py`、预检单测 `tests/cpu_backend/test_precheck_plan.cpp` /
+  `tests/test_m2_precheck_plan.py`、`tests/baselines/benchmark_baseline_gpu_sm120.json`
+  （GPU 单卡小样本 benchmark，已归档：`simple`/`with_trans`/`eff2`/`ident4`，
+  captured 2026-12-17T17:23:08Z）。
 
 ## [v0.3.30] - 2026-12-16
 

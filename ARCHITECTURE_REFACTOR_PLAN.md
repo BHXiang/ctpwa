@@ -1,12 +1,24 @@
 # CTPWA 模型-运行期架构演进计划
 
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
-> 日期：2026-12-17  
+> 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复与证据归档状态）
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
-> 实施状态：M1（Phase 0 + Phase 1 / G0 + G1）与 M2（Phase 2A + Phase 2B / G2A + G2B）已实施于
-> 分支 `refactor/model-runtime-m1`；M1 接口合同/基线与 Phase 2A 交接见
-> [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
-> [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md)；M2 运行期与状态协议实现、
+> **实施状态（代码/测试）**：M1（Phase 0 + Phase 1）与 M2（Phase 2A + Phase 2B）已实施于
+> 分支 `refactor/model-runtime-m1`；G2A/G2B 的验证结果见 M2 notes §3。M1 复核确认的底座
+> 修复（纯 host 模型层、`setFitMode`/显存预检/K1_1410 小修、clean-parent A/B 与证据归档）
+> 已并入本轮（代码/测试提交 `364aaaf`，A/B 与文档见后续证据提交），见
+> [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md) 与
+> [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) §7。
+> **G1 状态**：**阻断项已关闭、验收条件已具备**——纯 host 模型层/测试、clean-parent
+> 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
+> 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
+> 配置 `--check` 与单卡 GPU 门禁（756 passed/10 skipped/1 xfailed，含 slow 1）全过。
+> **G0 状态**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark）与**真实多卡 GPU
+> 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。G2A/G2B 以 M2 notes §3 的最终门禁
+> 记录为准（重建后最终门禁另见 M2 notes §3.5；M2 历史 717/10/1 保留）。
+> M1 接口合同/基线/复核见 [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
+> [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md) /
+> [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md)；M2 运行期与状态协议实现、
 > 验证结果与 2C 交接见 [doc/architecture-m2-notes.md](doc/architecture-m2-notes.md)；
 > G2A/G2B 设计侦察见 [doc/architecture-m2-phase2b-design.md](doc/architecture-m2-phase2b-design.md)。
 > Phase 2C 及以后待续。

@@ -2,7 +2,13 @@
 
 > 分支：`refactor/model-runtime-m1`（从 `b901672` 创建，代码基线同 `627bb24`）
 > 范围：M1 = Phase 0 / G0 + Phase 1 / G1
-> 状态：实施中；本文记录接口合同、兼容性决定、验证命令和后续 Phase 2A 交接。
+> 状态：**M1 代码/CPU 资产与后续 G2A/G2B 已实施**（M1 提交 `83a4caf`/`32803dd`/`a2cbc88`，
+> M2 提交 `090e63a`/`21a5da8`/`60d3296`）；M1 复核确认的底座修复（纯 host 模型层、
+> `setFitMode`/预检/K1_1410、clean-parent A/B 与证据归档）已并入本轮。**G1 阻断项已关闭、
+> 验收条件已具备**（纯 host + clean-parent/ROOT/print A/B + CPU 全量 781/63/1 + C++ host
+> 门禁 + 单卡 GPU 门禁 756/10/1 全过；以 §7.5 最终记录为准）；**G0 仍缺大样本性能基线与
+> 真实多卡 GPU 门禁，G0/G1 尚未正式签收**（正式签收由维护者确认）。复核与收口记录见 §7。
+> 本文记录接口合同、兼容性决定、验证命令和后续 Phase 2A 交接。
 
 ## 1. 本次 M1 的接口合同
 
@@ -83,8 +89,15 @@ PYTHONPATH=. CTPWA_QUIET=1 python3 -m pytest tests/test_parameter_plan.py ...
 bash tests/cpu_backend/build_and_run.sh
 ```
 
-> 当前机器无可用 GPU（`torch.cuda.is_available() == False`）；CUDA 路径/多卡用例未在本机验证，
-> 报告中必须显式说明未覆盖项。
+> **历史环境（M1 实施/捕获时）**：本机无可用 GPU（`torch.cuda.is_available() == False`）；
+> 当时 CUDA 路径/多卡用例未在本机验证，报告必须显式说明未覆盖项。
+>
+> **后续状态（M2 轮补测）**：M2 实施期间在单张 NVIDIA RTX 5060（sm_120，CUDA 13.2，8 GB）
+> 上补了 CUDA 构建与 GPU 门禁（M2 合并时 717 passed / 10 skipped / 1 xfailed）及小样本 GPU
+> benchmark（已归档 `tests/baselines/benchmark_baseline_gpu_sm120.json`：captured
+> 2026-12-17T17:23:08Z，cuda build `60d3296-dirty / 16:54:56Z`，`simple`/`with_trans`/`eff2`/
+> `ident4`，单卡 RTX 5060；**非大样本/多卡 Gate**）。多卡与大样本 GPU Gate 仍未验证；详见
+> §7、`doc/architecture-m2-notes.md` §3 与 `doc/architecture-m1-ab.md`。
 
 ## 3. 有意行为差异（相对于 b901672 基线）
 
@@ -98,7 +111,7 @@ bash tests/cpu_backend/build_and_run.sh
    正确反映到槽列表。旧错误列表不再作为 golden。
 4. **非法 fit_mode**：旧版任意 int 均被接受；M1 仅接受 0/1，其它抛异常。
 
-## 4. 实施中冻结的口径与迁移项
+## 4. 实施时冻结的口径与迁移项
 
 - **Profile 口径（最终）**：
   - `nChains` = 展开链数；`nWaves == nBlocks` = 共振组合/block 数；
@@ -161,7 +174,10 @@ bash tests/cpu_backend/build_and_run.sh
 4. **门禁**：保持 `tests/test_parameter_plan.py` 与 `tests/test_config_validation.py` 通过；
    Phase 2A 完成后删除 `calculateAmplitudes` 兼容适配器并复跑全量 CPU 测试与 CUDA 分组测试。
 
-## 6. M1 验证记录（本机 CPU，无可用 GPU）
+## 6. M1 历史验证记录（实施时本机 CPU，无可用 GPU）
+
+> 本节是 M1 首次实施/Phase 0 捕获时的历史记录，保留时间线；后续 CUDA/GPU 结果与最终
+> 门禁数字见 §7 与 `doc/architecture-m2-notes.md` §3。
 
 ```bash
 # 增量 CPU 构建
@@ -176,14 +192,176 @@ JOBS=4 bash scripts/run_tests_parallel.sh
 
 结果：
 - CPU 构建成功；CUDA 构建与 GPU 路径本机未验证（`torch.cuda.is_available()==False`），
-  必须由有卡环境补跑后按 §7.2 记录。
+  必须由有卡环境补跑（后续 M2 轮已补单卡 CUDA，见 §7.3）。
 - 全量 CPU pytest：`passed=490 failed=0 skipped=62 errors=0`（含新增
   `test_config_validation.py` 89、`test_parameter_plan.py` 95、
   `test_architecture_boundaries.py` 10、`test_model_host_only.py` 6）。
   加入 Phase 0 基线测试后的全量结果：`passed=585 failed=0 skipped=63 errors=0`
   （另含 `test_static_model_baseline.py` 86+1 opt-in、`test_state_interleaving.py`
-  3+1 strict xfail(B4)、`test_sampling_math.py` 6；`CTPWA_BASELINE_SLOW=1` 下
+  3+1 strict xfail(B4，后续 G2B 已修复并移除 xfail)、`test_sampling_math.py` 6；`CTPWA_BASELINE_SLOW=1` 下
   `test_static_model_baseline.py` 87 passed；`test_parameter_plan.py` 约 100s，
   建议单独/低并发运行）。
 - 新增 Phase 0 基线测试/golden 见 `doc/architecture-m1-baseline.md` 与
   `tests/baselines/static_model_baseline.json`。
+
+---
+
+## 7. M1 复核与收口记录（2026-12-17 夜间 ~ 12-18）
+
+> 触发：session-69ecb 核验指出 M1 证据链缺口（golden 后置、缺 clean-parent A/B 与默认
+> 打印/ROOT A/B、缺 GPU benchmark 归档、文档状态/B4/xfail/CUDA 表述过时）与纯 host 阻断。
+> 本轮在不改物理/API 语义（除已记录的有意行为变化）的前提下补齐。
+
+### 7.1 复核确认问题与本轮修复
+
+1. **纯 host 模型层（task-17 / host-model）**：把 `CouplingMatrix` 相关 host 结构从
+   `include/parameters/Parameters.cuh` 拆到 `include/config/CouplingMatrix.h`（实现
+   `src/config/CouplingMatrix.cu`）；`include/model/Resonance.cuh` 去掉未使用的设备 include；
+   `slCombinations` 下沉到 host-only `include/config/DecayDesc.h` / `src/config/DecayDesc.cu`；
+   `src/config/Info.cu` 移除对 `AmpGen/AmpCasDecay` 的依赖；新增
+   `include/config/ModelHost.h` / `src/config/ModelHost.cu`，让 `DecayInfo` 与
+   `AmpProgram` 共用同一份 host Amp2BD/SL 构建；新增纯 host C++ 测试
+   `tests/cpu_backend/test_model_host_only.cpp`（不链接 torch/CUDA/Backend）与 Python 侧
+   静态/行为测试 `tests/test_pure_host_model.py`。
+   → G1 的“`DecayInfo`/`ParameterPlan` 纯 host 可编译/可构造”阻断关闭（最终重建后纯 host
+   `build_and_run.sh --pure-host-only` 5940 checks / 0 failures；`tests/test_pure_host_model.py`
+   纳入 CPU 全量 781 passed；见 §7.5）。
+2. **小修（task-18 / small-fixes）**：
+   - `analysis::setFitMode` 一致化：fit_mode 构造期由 `ParameterPlan` 固定；同模式为 no-op，
+     不同模式或非法值显式抛 `std::runtime_error`（Python `RuntimeError`），`getFitMode()`
+     返回冻结值。**这是有意的 API 行为变化**（此前仅打印 warning、仍把 `getFitMode()`
+     改成不可生效的模式）；改动见 `include/app/Analysis.h:179,197`、`src/app/main.cu:705`、
+     `tests/test_fit_mode.py`、`example/README.md:486`。迁移规则见
+     `doc/architecture-m1-baseline.md` §9 与 `CHANGELOG.md`。
+   - `FitAllocationAdapter` 显存预检改用 `ParameterPlan`（新增 `planCasKeep`
+     `include/app/FitAllocationAdapter.h:192`，由 `Initialize.cu:262` 传
+     `runtime_->program().parameterPlan()`）：从 plan 的 blocks/free_params/theta slots/
+     var_equal ghosts/conjugate broadcasts 判定每 chain×JP keep 并校验映射（不一致抛错）。
+     无 `fix_var` 配置结果与旧一致；`fix_var` 全固定后静态 SL 保留量按 plan 减少（旧
+     config-free 规则会多算）。`MemoryLayout` 尺寸公式不变，仍标 `PHASE 2B TEMPORARY`；
+     纯 host 单测 `tests/cpu_backend/test_precheck_plan.cpp`（已接入
+     `tests/cpu_backend/build_and_run.sh`）与 `tests/test_m2_precheck_plan.py`。
+   - `example/config.yml` 的 `K1_1410` 物理确认（注释见 `example/config.yml:129`，README
+     `example/README.md:459`，回归 `tests/test_parameter_plan.py:758`）：`J^P=1^-`、
+     `[1.414, 0.232]` 对应 K*(1410)-like 态（非 `1^+` 的 K1(1400)）；`R_Keta→K+eta` 两赝标量
+     末态要求 `P=(-1)^L`、`J=L` → `L=1, P=-1`，故 `R_Keta` 必为 `1^-`；`J/ψ(1^-)→K(0^-)+R_Keta(1^-)`
+     （L=1,S=1）与 `R_Keta(1^-)→K+η`（L=1,S=0）两顶点均可达。`K1_1410`/tex “K_1(1410)”
+     为历史命名，保持 name/参数/输出名兼容；旧版 BW 定义被注释导致 `R_Keta` 链被静默丢弃，
+     M1 严格校验后有意恢复（A/B 中列为预期差异）。
+   - `ParameterPlan.cuh` 顶部“第一版复线性映射”过时注释修正为与 `isComplexLinear()/kind()`
+     一致的描述。
+3. **A/B 证据与文档**：见 §7.2 与 `doc/architecture-m1-ab.md`。
+
+### 7.2 clean-parent A/B 与数值证据
+
+- parent 在独立 worktree `build/ab_parent`（detached `b901672`）以
+  `CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace` 构建，得到 clean
+  `git_revision=b901672` 的 `_cpu.so`（不污染主工作树）。
+- 7 配置数值 fingerprint（`simple/with_trans/flatte/gs/interp/ident2/ident3`）：
+  **parent ↔ HEAD 全部一致**（final：CPU NLL max|Δ|=0、grad ≤2.09e-11、hess ≤2.27e-13，
+  坏点数 0）；parent 与 HEAD 各自对历史 `fingerprint-baseline-v0.3.27.json` 也全部一致
+  （parent：NLL ≤1.14e-13 / grad ≤2.64e-11 / hess ≤2.55e-11；HEAD：NLL ≤1.14e-13 /
+  grad ≤3.27e-11 / hess ≤2.55e-11）。此前 v0.3.27 基线也覆盖了 7 配置，clean-parent 进一步
+  回应了评审“仅 simple”的覆盖质疑。
+- 17 配置静态摘要/默认打印 A/B：公共字段除**预期差异**外完全一致——B2 theta 修正
+  （`with_trans`/`no_trans` 6→4、`constraints_fix` 4→3、`constraints_equal` 4→3 的
+  `resonanceParamNames` 与对应打印 theta 行）、`print(3)` 末尾新增 `Theta params (N):` 段、
+  `example` 的 K1_1410 恢复（parent：R_Keta 链 waves=0 / amps=3 / theta=7 + 构造期
+  `未匹配到任何链` 警告；HEAD：waves=1 / amps=5 / theta=9）；**无非预期字段/打印回归**。
+- 4 配置（`simple`/`with_trans`/`constraints_equal`/`custom`）`writeResult` ROOT A/B
+  （`is_saved_weight=0/1`，固定 seed 参数）：对象名/类名/树分支与类型/`interference_rec`
+  矩阵/`legends`/`integrals`/逐事件 `saved_weight` 树**数值逐位相同**（max|Δ|=0，
+  branch sha256 全等；文件大小仅差元数据几字节）。B2 是元数据修正，未改变参数向量与物理输出。
+- 可复现产物：`scripts/ab_m1_capture.py`、`scripts/ab_m1_parent_vs_head.py`、
+  `tests/baselines/ab_m1/`；完整报告 `doc/architecture-m1-ab.md`。**final 捕获已完成**：
+  parent `b901672 / 16:08:11Z` vs HEAD `60d3296-dirty / 16:34:18Z`（`git describe
+  v0.3.30-22-g60d3296-dirty`；构建日志 `build/m1_foundation_cpu_build.log`）；结果同样为
+  fingerprint 7/7、静态 17 配置仅预期差异、ROOT 4 配置逐位相同、unexpected=0。prefinal
+  捕获（`090e63a-dirty`）保留在 `build/ab_m1_artifacts/prefinal*/` 不提交。
+
+### 7.3 CUDA / GPU 证据现状
+
+- **历史 M1 捕获时**无可用 GPU（`torch.cuda.is_available()==False`），CUDA 路径/GPU 计时/
+  多卡均未验证；M1 baseline 文档 §7 保留该历史边界。
+- **后续 M2 轮已补单卡 CUDA**：NVIDIA RTX 5060 8 GB（sm_120，CUDA 13.2，torch 2.12.0+cu132，
+  ROOT 6.40.02）。M2 合并时 GPU 门禁合计 **717 passed / 10 skipped / 1 xfailed**（旧 6 批
+  264/9/1 + M1 计划 200 + runtime/M1 基线 213/1 + G2B 40；slow 7 配置 GPU 1 passed）；详见
+  `doc/architecture-m2-notes.md` §3（历史记录，保留）。
+- **最终重建后 GPU 门禁（2026-12-18 收口）**：去重后 **756 passed, 10 skipped, 1 xfailed**
+  （不含 slow 基线 755/10/1；分解见 §7.5）。CUDA `_cuda.so` build_time
+  `2026-12-17T16:54:56Z`（`git_revision=60d3296-dirty`，先构建后提交、源码树=最终提交树）。
+- **GPU benchmark**：**已归档** `tests/baselines/benchmark_baseline_gpu_sm120.json`
+  （19,388 B；captured `2026-12-17T17:23:08Z`；`backend=cuda`；build_info
+  `git_revision=60d3296-dirty, build_time=2026-12-17T16:54:56Z, has_cuda=true`；
+  单卡 NVIDIA RTX 5060 8 GB / sm_120；默认 4 配置 `simple`/`with_trans`/`eff2`/`ident4`；
+  `repeats_nll/grad/hessian=5/5/3`；NLL 中位数 1.26/2.42/1.39/2.09 ms，init 11.9–31.6 s
+  含首次 JIT/module 加载；`multi_gpu_boundary={gpu_path_tested:true, multi_gpu_tested:false}`，
+  note 已按 backend 区分）。它是**小样本单卡 benchmark**，**不是大样本/多卡 Gate**：未做
+  profiler 核实的完整 launch 配置、未做大统计量/多卡性能基线；多卡只能在真实多卡机器补跑；
+  同口径 GPU vs CPU benchmark NLL 相对差 ≤6.8e-9（hybrid float2 vs double），明细见
+  `doc/architecture-m1-baseline.md` §6。M2 轮过程版本 `build/benchmark_baseline_gpu.json`
+  （`32803dd-dirty`, simple/eff2）仅作历史记录。GPU 7 配置 fingerprint 对 v0.3.27 基线一致
+  （NLL ≤4.5e-13、grad ≤2.7e-12、hess ≤2.5e-10，坏点数 0；lead 轮记录）。
+- **仍未验证**：真实多 GPU（本机 1 卡；仅 CPU harness 模拟）、原生 float `.so` 构建/测试、
+  大样本性能与显存账本（Phase 2C）、真机 JIT 泄漏（既有问题）。
+
+### 7.4 xfail / skip 与 B4 现状
+
+- **B4 已修复**：M2 Phase 2B 统一 θ/A/Gram 状态协议后，`getHessian(p2)` 后 A/Gram/记录 θ/FF
+  全部落在 θ2；原 strict xfail `test_hessian_leaves_state_consistent_xfail_B4` 已删除并转正为
+  普通通过用例（`tests/test_state_interleaving.py`，G2B 35+1 passed）。
+- **当前唯一 xfail**：`tests/test_numerical.py::test_nll_finite_with_deep_trans`
+  （既有 `with_deep_trans` NLL 恒 1e30 问题，非 M1 引入，不在 M1/M2 范围）。
+- **skip**：CUDA-only/双卡/原生 float 构建用例与 slow opt-in
+  （`test_analysis_golden_slow_configs_opt_in`，需 `CTPWA_BASELINE_SLOW=1` 才运行）。
+  M2 全量 CPU 为 `743 passed, 63 skipped, 1 xfailed`（M2 历史记录）；最终重建后 CPU 全量为
+  `781 passed, 63 skipped, 0 failed, 0 errors` + 1 xfailed（既有 `with_deep_trans`，不计入
+  passed；见 §7.5）。无已知失败被 skip/xfail 掩盖。M1 阶段“唯一 xfail B4 / 唯一 skip slow”
+  的表述已过时，`doc/architecture-m1-baseline.md` §8.1 已按历史时间线改写。
+
+### 7.5 最终门禁与 G0 / G1 签收状态（2026-12-18 收口）
+
+**最终构建**（host-model/small-fixes 生产代码定稿后；先构建后提交，源码树=最终提交树；
+代码/测试提交 `364aaaf`，A/B 与文档见后续证据提交）：
+- CPU：`_cpu.so` build_time `2026-12-17T16:34:18Z`（本地 00:35:42；5,564,152 B），
+  `git_revision=60d3296-dirty`；构建日志 `build/m1_foundation_cpu_build.log`。
+- CUDA：`_cuda.so` build_time `2026-12-17T16:54:56Z`（本地 01:05），
+  `git_revision=60d3296-dirty`；构建方式为**常规 bash** `TORCH_CUDA_ARCH_LIST=12.0 MAX_JOBS=6`
+  （`gpu_run` 后台构建会被 ~5 min 信号终止，故改用常规 bash）；日志
+  `build/m1_foundation_cuda_build4.log`。
+
+**CPU 门禁（最终）**：
+- 全量并行 `JOBS=5 bash scripts/run_tests_parallel.sh` → **781 passed, 63 skipped,
+  0 failed, 0 errors**；另有既有 `tests/test_numerical.py::test_nll_finite_with_deep_trans`
+  1 xfailed（不计入 passed；单独运行 CPU `test_numerical` 为 37 passed / 1 xfailed）。
+- CPU slow 7 配置：`CTPWA_BASELINE_SLOW=1 pytest test_static_model_baseline.py -k slow`
+  → **1 passed**（1:47）。
+- C++ host：`tests/cpu_backend/build_and_run.sh --pure-host-only` → **5940 checks, 0 failures**；
+  `bash scripts/run_state_tests.sh` → **539 checks**；`build_and_run.sh` 全量 rc=0（含 precheck；最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）。
+- golden：`python scripts/capture_static_model_baseline.py --check` → **CHECK OK: 34 configs
+  match**。
+
+**GPU 门禁（最终，单卡 NVIDIA RTX 5060 8 GB / sm_120）**：
+去重后 **756 passed, 10 skipped, 1 xfailed**（不含 slow 基线则 755/10/1；M2 合并时历史记录
+717/10/1 保留在 m2-notes §3）：
+- 旧 6 批：**269 passed, 9 skipped, 1 xfailed**（b1 48+1xfail；b2 12+2skip；b3 45+3skip；
+  b4 43；b5 22；b6 99+4skip；b6 含新增 `test_fit_mode` 8）；
+- M1 模型/计划批：**233 passed** = parameter_plan 96 + arch 10 + model_host 6 + pure_host 27
+  + precheck 5 + config_validation 89（G1a 56 中 fit_mode 8 已计入旧 b6，去重不重复计）；
+- M1 基线批：**92 passed, 1 skipped**（sampling 6 + static 86/1）；
+- M2 运行期批：**121 passed**；M2 状态/G2B 批：**40 passed**；
+- GPU slow 7 配置：**1 passed**（5:16）。
+- 计算：269+233+92+121+40=755；+slow 1=756；skip 9+1=10；xfail 1。
+
+**A/B（final）**：clean-parent `b901672` vs HEAD final：fingerprint 7/7、17 配置静态/打印仅
+预期差异、ROOT 4 配置逐位相同、unexpected=0（§7.2；`tests/baselines/ab_m1/`）。
+**GPU benchmark**：已归档 `tests/baselines/benchmark_baseline_gpu_sm120.json`（§7.3）。
+
+**签收状态**：
+- **G1**：纯 host 阻断已关闭（`Info`/`ParameterPlan` 去 torch/CUDA、纯 host 单测）；clean-parent
+  静态/打印/ROOT A/B、CPU 全量 781/63/1、C++ host 门禁、golden 34 配置 `--check` 均通过
+  → **G1 阻断项已关闭、验收条件已具备**（正式签收由维护者确认）。
+- **G0**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark）与**真实多卡 GPU 门禁**；
+  **G0/G1 尚未正式签收**，正式签收由维护者确认。
+- **其他未验证**：原生 float `.so` 构建/测试、真实多卡 Gram/Hessian/归约、真机 JIT 泄漏
+  （既有）、`test_memory_monitor`（~40 GB 显存）。

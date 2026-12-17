@@ -498,6 +498,11 @@ def main(argv=None) -> int:
             "note": (
                 "Only single-device CPU pseudo-device verified in this environment. "
                 "Multi-GPU must be run on a real multi-card host; do not claim multi-GPU coverage from this file."
+                if backend != "cuda" else
+                "CUDA backend: single-GPU small-sample benchmark (num_devices="
+                f"{int(dm.numDevices())}); this is NOT a large-sample performance baseline "
+                "and NOT a multi-GPU gate. Multi-GPU must be run on a real multi-card host; "
+                "do not claim multi-GPU coverage from this file."
             ),
         },
         "configs": results,
