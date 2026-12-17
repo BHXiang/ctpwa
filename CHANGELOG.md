@@ -4,6 +4,25 @@
 
 ### Changed
 
+- **模型-运行期架构 M2 / Phase 2B（G2B）**：
+  - 新增不可变 `EventData`（四动量/权重所有权/Σw/resident 布局/几何）与 `AnalysisState`
+    （θ/A/Gram + epoch/版本/ready；`ensureAmplitudes`/`ensureGram` 两级同步、异常失效恢复）；
+    `FitSnapshot` 为调用作用域只读视图（非 owning、weak token、版本检查、不进公共 API/Writer）。
+  - `analysis` 改为 `EventData + AnalysisState + 唯一 AmplitudeRuntime`（`RuntimeBuilder::makeFitRuntime`）：
+    模型只在 runtime 展开一次，移除 `calculateAmplitudes`/`AmpCasDecay`/`Amp2BD` 二次展开；
+    `getIntensity`/`generateMC` 走独立 batch 上下文，不触碰 resident A/Gram/state。
+  - 统一状态协议迁移 `getNLL/getHessian/reCalcAmp/writeResult/writeInterfResult/getFitFractions/
+    getEfficiency/computeMatrixErrors`：free-θ NLL 只 `ensureAmplitudes`、不重建 Gram；
+    `getHessian` 成功后 θ/A/Gram 统一在 params θ（修复 B4 混参）；份额/效率缺省 Hessian 时
+    `ensureGram`（修复陈旧 Gram 误差）；写结果在 `FitSnapshot` 作用域内构建 host `FitResult`，
+    EventData resident layout 不再被临时改写。
+  - `NLLFunction`/`FullHessian` 纯化：删除内部 `reComputeAmps`/`rebuildPhspGram`，由 state 唯一更新；
+    新增 `FitAllocationAdapter`（PHASE 2B TEMPORARY，集中既有分配公式，2C 删除）。
+  - `writeInterfResult` 保留并标 `[deprecated]`（C++ 注释与 Python docstring/help）。
+  - 新增/改写 G2B 测试：`test_state_interleaving.py`（B4 转正、Gram 陈旧回归）、
+    `test_m2_state_protocol.py`、`test_m2_write_interf.py`、`test_m2_boundaries.py`、
+    `test_fit_state_purity.py`、`tests/cpu_backend/test_analysis_state.cpp`；详见
+    `doc/architecture-m2-notes.md` §2。
 - **模型-运行期架构 M2 / Phase 2A（G2A）**：
   - 新增独立于数据与 `analysis` 的振幅运行时：`RuntimeBuilder`（`DecayInfo + ParameterPlan` →
     不可变 host `AmpProgram`）、`AmplitudeRuntime`（独占 AmpCalc/AmpCasDecay/A 表/batch workspace）、

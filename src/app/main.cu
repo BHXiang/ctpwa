@@ -731,13 +731,15 @@ static void bind_ctpwa(pybind11::module_& m)
              "interference_gen_err（参数误差, 省一次 Hessian 计算）")
         .def("getHessian", &analysis::getHessian, pybind11::arg("params"),
              "Full Hessian (2n+P)×(2n+P). params: [real(v), imag(v), theta] float64")
-        // [可删·v0.3.22 标记] 逐事例干涉树；与 writeResult 的 saved_weight 撞名，
-        // 建议合并进 writeResult(..., pairs=...)。目前 example/tests 无调用方。
+        // [deprecated · 保留到兼容性 PR F4] 逐事例干涉树；与 writeResult 的
+        // saved_weight 撞名，后续合并进 writeResult(..., pairs=...)。重构期间保留
+        // 功能并走统一 state 协议；删除另开兼容性 PR。
         .def("writeInterfResult", &analysis::writeInterfResult,
              pybind11::arg("params"), pybind11::arg("filename"),
              pybind11::arg("pairs"),
-             "保存指定波对的逐事件干涉形状到 TTree saved_weight "
-             "(totalweight/weight_<i>/interf_<i>_<j>/末态四动量); pairs=[[i,j],...]")
+             "[deprecated] 保存指定波对的逐事件干涉形状到 TTree saved_weight "
+             "(totalweight/weight_<i>/interf_<i>_<j>/末态四动量); pairs=[[i,j],...]。"
+             "后续将合并进 writeResult；重构期间保留并走统一状态协议。")
         .def("getNDevices", &analysis::getNDevices)
         .def("getDataTensor", &analysis::getDataTensor)
         .def("getPhspTensor", pybind11::overload_cast<>(&analysis::getPhspTensor,

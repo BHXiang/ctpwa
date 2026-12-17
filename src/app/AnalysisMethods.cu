@@ -1,52 +1,239 @@
-// src/AnalysisMethods.cu — analysis 的剩余成员实现（P4：从 Analysis.h 内联定义搬出）
+// src/AnalysisMethods.cu — analysis 的剩余成员实现（M2 / Phase 2B 状态协议接入）
 //
-// 这些方法此时都已经是"装配"形态（填 ctx + 调自由函数），搬出来只是为了让头文件
-// 只留声明。方法体一字未改。
+// 本文件是 Phase 2B 的 θ/A/Gram 协议装配层：
+//   * getNLL / getHessian / reCalcAmp / computeMatrixErrors / computeFileBatchIntegrals
+//     统一经 AnalysisState::ensureAmplitudes / ensureGram，不再写 fit_state_.theta，
+//     也不再在 analysis 内重算/重建 A/Gram；
+//   * 所有数据/权重/布局经 EventData；模型/∂A/∂θ 经唯一 fit runtime_；
+//   * 批扫描（BatchIntegrals / MatrixErrors）走 runtime 的独立 batch 上下文
+//     （evaluateBatchAmplitudes），不触碰 resident A/dF/state；
+//   * B4 修复：getHessian 成功后 state θ/A/Gram 都在 params θ，不回退旧 θ。
 #include <Analysis.h>
+#include <FitSnapshot.h>
 #include <ToyMC.h>
+
+#include <cstring>
+#include <vector>
+
+// ============================================================================
+// release
+// ============================================================================
 
 void analysis::release()
 {
-
         int saved_dev = 0;
-        if (cudaGetDevice(&saved_dev) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
-            (void)cudaGetLastError();
-            amplitudes_.d_all_amplitudes.clear();
-            fit_state_.initialized = false;
-            return;
+        const bool ctx_ok = (cudaGetDevice(&saved_dev) == cudaSuccess &&
+                             cudaFree(nullptr) == cudaSuccess);
+        if (!ctx_ok) (void)cudaGetLastError();
+
+        // state / EventData / runtime 各自在内部做“上下文已销毁则只 disarm”的
+        // 探针；无论上下文是否可用都调用它们，保证 host 簿记清空且重复调用安全。
+        state_.release();
+        event_data_.release();
+        runtime_.reset();
+        runtime_resident_ok_ = false;
+
+        if (ctx_ok) {
+            ctpwa::ensure_device(primary_dev_);
+            // 这些表也按 primary_dev_ 分配，先切到主卡再释放。
+            params_.freeCouplingData();
+            // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
+            // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
+            if (nll_ws_) { nll_ws_->release(); nll_ws_.reset(); }
+            // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
+            hess_ws_.reset();
+            out_ws_.clear();
+            // 析构/释放不能成为新的 current-device 污染源：恢复进入前的设备。
+            ctpwa::ensure_device(saved_dev);
+        } else {
+            // 进程退出期 CUDA 上下文可能已销毁：workspace 的裸设备缓冲不能安全 free，
+            // 沿用旧 release 的“只清 host 簿记、由驱动回收”约定（state/EventData/
+            // runtime 已在上面按 disarm 语义处理；workspace 对象留待进程退出）。
+        }
+        fit_state_.initialized = false;
+}
+
+// ============================================================================
+// Phase 2B 内部辅助
+// ============================================================================
+
+void analysis::prepareStateAtTheta(const torch::Tensor& params, bool need_gram,
+                                   bool allow_skip)
+{
+        TORCH_CHECK(state_.initialized(), "analysis: state not initialized");
+        const int n_cpl = getNVector();
+        const int n_theta = state_.nTheta();
+        torch::Tensor theta_dev;
+        std::vector<double> theta_host;
+        if (n_theta > 0) {
+            theta_dev = params.slice(0, 2 * n_cpl, params.size(0))
+                            .detach().contiguous();
+            if (allow_skip) {
+                torch::Tensor cpu = theta_dev.to(torch::kCPU).contiguous();
+                theta_host.assign(cpu.data_ptr<double>(),
+                                  cpu.data_ptr<double>() + n_theta);
+            }
+        }
+        if (allow_skip && state_.thetaValid() && state_.amplitudesValid() &&
+            state_.derivativesValid() && (!need_gram || state_.gramValid())) {
+            // 冷路径去重：θ 逐值相等（exact，避免容差误跳）且 A/∂A/∂θ/(需要时)Gram
+            // 都已就绪 → 状态已在同一参数点，直接复用。若 state 曾失效，上面任一
+            // ready 标志为 false，不会跳过。
+            const std::vector<double>& cur = state_.thetaHost();
+            bool same = (cur.size() == theta_host.size());
+            for (size_t i = 0; same && i < cur.size(); ++i)
+                if (cur[i] != theta_host[i]) same = false;
+            if (same) return;
+        }
+        if (n_theta > 0) {
+            // 保守重算（不在热路径做逐轮比较；state 负责版本/失效语义）。
+            state_.ensureAmplitudes(theta_dev);
+        } else {
+            state_.ensureAmplitudes(torch::Tensor());
+        }
+        if (need_gram) state_.ensureGram();
+}
+
+analysis::FreedResidentBatch analysis::makeFreedResidentBatch() const
+{
+        const auto& layout = event_data_.amplitudeLayout();
+        const auto& events = event_data_.events();
+        const auto& mom = event_data_.momenta();
+        const int n_gpus = event_data_.nGpus();
+        const int PA = layout.n_polar * layout.n_amplitudes;
+        FreedResidentBatch out;
+        out.momenta.resize(static_cast<size_t>(n_gpus));
+        out.events_offsets.resize(static_cast<size_t>(n_gpus));
+        out.amp_offsets.resize(static_cast<size_t>(n_gpus));
+        for (int g = 0; g < n_gpus; ++g) {
+            TORCH_CHECK(events[g].size() >= 2, "makeFreedResidentBatch: invalid events row");
+            const int nP = events[g][0];
+            const int nD = events[g][1];
+            const int nB = events[g].size() > 2 ? events[g][2] : 0;
+            // 与旧 Initialize 的 Vp4_db 一致：从全量四动量中取 data|bkg 段。
+            TORCH_CHECK(g < static_cast<int>(mom.size()), "makeFreedResidentBatch: missing momenta");
+            for (const auto& [name, v] : mom[g]) {
+                TORCH_CHECK(static_cast<int>(v.size()) >= nP + nD + nB,
+                    "makeFreedResidentBatch: momenta shorter than events");
+                out.momenta[g][name].assign(v.begin() + nP, v.begin() + nP + nD + nB);
+            }
+            // 主表相对约定（phsp 不驻留）：data 在 0，bkg 在 nD·PA。
+            out.events_offsets[g] = {0, nD, nD + nB};
+            out.amp_offsets[g] = {0, nD * PA, (nD + nB) * PA};
+        }
+        return out;
+}
+
+ctpwa::MultiGpuStorage<ctComplex> analysis::evaluateBatchStorage(
+    const std::vector<std::map<std::string, std::vector<LorentzVector>>>& vp4,
+    const std::vector<std::vector<int>>& events_offsets,
+    const std::vector<std::vector<int>>& amp_offsets,
+    const double* theta_dev)
+{
+        TORCH_CHECK(runtime_ != nullptr, "analysis: runtime unavailable for batch evaluation");
+        const auto& layout = event_data_.amplitudeLayout();
+        TORCH_CHECK(vp4.size() == amp_offsets.size() && vp4.size() == events_offsets.size(),
+            "evaluateBatchStorage: momenta/offsets size mismatch (momenta=", vp4.size(),
+            ", events_offsets=", events_offsets.size(),
+            ", amp_offsets=", amp_offsets.size(), ")");
+        // 输出 A 表由本层分配（FitAllocationAdapter 统一口径）；runtime 只写不拥有。
+        ctpwa::MultiGpuStorage<ctComplex> amps =
+            ctpwa::FitAllocationAdapter::allocateBatchAmplitudes(
+                amp_offsets, layout.float_amps);
+        std::vector<ctComplex*> out_ptrs = amps.data();
+        ctpwa::ResidentMomentaBatchView view{&vp4, &events_offsets, &amp_offsets};
+        runtime_->evaluateBatchAmplitudes(view, theta_dev, out_ptrs);
+        ctpwa::ensure_device(primary_dev_);
+        return amps;
+}
+
+void analysis::rebuildResidentGram(const ctpwa::AmplitudeCache& amps,
+                                   ctpwa::GramCache& gram)
+{
+        const auto& layout = event_data_.amplitudeLayout();
+        TORCH_CHECK(!layout.phsp_freed,
+            "rebuildResidentGram: phsp_freed streaming Gram cannot be rebuilt from resident A");
+        ctpwa::ensure_device(primary_dev_);
+        ctpwa::rebuildPhspGram(
+            amps.d_all_amplitudes.data(), event_data_.events(),
+            event_data_.phspWeights(), layout.float_amps, layout.n_amplitudes,
+            layout.n_polar, primary_dev_, gram.d_phsp_matrix.data(),
+            [this]() { return phspGramBatchEvents(); });
+}
+
+// ============================================================================
+// 批积分：显式 θ 版本（state θ 与 MatrixErrors 局部 θ 镜像共用）
+// ============================================================================
+
+double analysis::computeFileBatchIntegralsAtTheta(
+    const std::string& file_key,
+    const std::vector<double>& theta_host,
+    const torch::Tensor& ev_center,
+    const std::vector<torch::Tensor>& ev_perturbed_p,
+    const std::vector<torch::Tensor>& ev_perturbed_m,
+    double* out_partial,
+    double* out_scattering,
+    double* out_square,
+    double* out_p_partial,
+    double* out_p_scattering,
+    double* out_m_partial,
+    double* out_m_scattering,
+    int npartials)
+{
+        TORCH_CHECK(runtime_ != nullptr, "computeFileBatchIntegrals: runtime unavailable");
+        const auto& layout = event_data_.amplitudeLayout();
+        TORCH_CHECK(theta_host.empty() || static_cast<int>(theta_host.size()) == state_.nTheta(),
+            "computeFileBatchIntegrals: theta_host length mismatch (got ",
+            theta_host.size(), ", expected ", state_.nTheta(), ")");
+
+        // 局部分批偏移：BatchIntegrals 内部会临时改写二者并还原；指向局部副本，
+        // EventData 的 resident offsets 保持不可变。
+        std::vector<std::vector<int>> local_ev_off = event_data_.eventsOffsets();
+        std::vector<std::vector<int>> local_amp_off = event_data_.ampOffsets();
+
+        // 显式 θ（host）→ 主设备一份小缓冲；批回调复用同一 device 指针，避免每批
+        // 重传；runtime 的 batch eval 不 D2H。
+        ctpwa::DevBuffer<double> theta_dev;
+        const double* theta_ptr = nullptr;
+        if (!theta_host.empty()) {
+            theta_dev.allocate(primary_dev_, theta_host.size());
+            TORCH_CHECK(theta_dev.data() != nullptr,
+                "computeFileBatchIntegrals: theta device allocation failed");
+            ctpwa::ensure_device(primary_dev_);
+            const cudaError_t err = cudaMemcpy(
+                theta_dev.data(), theta_host.data(),
+                theta_host.size() * sizeof(double), cudaMemcpyHostToDevice);
+            TORCH_CHECK(err == cudaSuccess,
+                "computeFileBatchIntegrals: theta H2D failed: ", cudaGetErrorString(err));
+            theta_ptr = theta_dev.data();
         }
 
-        amplitudes_.d_all_amplitudes.clear();
-
-        ctpwa::ensure_device(primary_dev_);
-        amplitudes_.d_phsp_matrix.reset();
-        amplitudes_.d_phsp_matrix_double.reset();
-        auto free_weights = [](std::vector<double*>& weights) {
-            for (size_t g = 0; g < weights.size(); ++g) {
-                ctpwa::ensure_device(static_cast<int>(g));
-                if (weights[g]) cudaFree(weights[g]);
-            }
-            weights.clear();
-        };
-        free_weights(data_weights_);
-        free_weights(phsp_weights_);
-        free_weights(bkg_weights_);
-
-        // 这些表也按 primary_dev_ 分配，先切到主卡再释放。
-        params_.freeCouplingData();
-        // NLL 的跨 forward 缓存也必须随 analysis 生命周期释放；否则重复构造会
-        // 让旧模型的梯度/phsp workspace 长期驻留在各 GPU 上。
-        if (nll_ws_) { nll_ws_->release(); nll_ws_.reset(); }
-        // Hessian 临时工作区同样随对象生命周期结束（DevBuffer 在自己的设备上释放）
-        hess_ws_.reset();
-        out_ws_.clear();
-        // 释放各 ResBlock、d_dF/static/JIT、slot 及 cas_list_ 的持久化资源。
-        // AmpCalc::release 内部会保存并恢复 current device。
-        amp_calc_.release();
-        fit_state_.initialized = false;
-        // 析构/释放不能成为新的 current-device 污染源：恢复进入前的设备。
-        ctpwa::ensure_device(saved_dev);
-    
+        ctpwa::BatchIntegralCtx ctx;
+        ctx.data_files = &config_parser_.getDataFiles();
+        ctx.data_order = &config_parser_.getDataOrder();
+        ctx.particles = &event_data_.particles();
+        ctx.events_offsets = &local_ev_off;
+        ctx.amp_offsets = &local_amp_off;
+        ctx.n_slvectors = &layout.nSLvectors;
+        ctx.n_amplitudes = layout.n_amplitudes;
+        ctx.n_polar = layout.n_polar;
+        ctx.n_gpus = event_data_.nGpus();
+        ctx.primary_dev = primary_dev_;
+        ctx.float_amps = layout.float_amps;
+        // 显式 θ（不再读全局 fit_state_.theta）；每批振幅走 runtime batch eval。
+        ctx.current_theta_host = [&theta_host]() { return theta_host; };
+        ctx.calculate_amplitudes =
+            [this, &local_ev_off, &local_amp_off, theta_ptr](
+                const std::vector<std::map<std::string, std::vector<LorentzVector>>>& Vp4,
+                int /*active_gpus*/, const double* /*theta_host_ptr*/) {
+                // BatchIntegrals 在调用回调前刚把 (*events_offsets)/(*amp_offsets)
+                // 写成本批局部偏移（active_gpus 行）；回调读同一份局部副本。
+                return evaluateBatchStorage(Vp4, local_ev_off, local_amp_off, theta_ptr);
+            };
+        return ctpwa::computeFileBatchIntegrals(
+            ctx, file_key, ev_center, ev_perturbed_p, ev_perturbed_m,
+            out_partial, out_scattering, out_square,
+            out_p_partial, out_p_scattering, out_m_partial, out_m_scattering, npartials);
 }
 
 double analysis::computeFileBatchIntegrals(
@@ -63,223 +250,307 @@ double analysis::computeFileBatchIntegrals(
     double* out_m_scattering,
     int npartials)
 {
-
-        // P4：实现已搬到 ctpwa::computeFileBatchIntegrals（include/BatchIntegrals.h）。
-        // 状态显式化 + 两个回调（θ 读取、按显式 θ 算振幅）。
-        ctpwa::BatchIntegralCtx ctx;
-        ctx.data_files = &config_parser_.getDataFiles();
-        ctx.data_order = &config_parser_.getDataOrder();
-        ctx.particles = &particles_;
-        ctx.events_offsets = &event_layout_.events_offsets;
-        ctx.amp_offsets = &event_layout_.amp_offsets;
-        ctx.n_slvectors = &amplitudes_.nSLvectors;
-        ctx.n_amplitudes = amplitudes_.n_amplitudes;
-        ctx.n_polar = amplitudes_.n_polar;
-        ctx.float_amps = amplitudes_.float_amps;
-        ctx.n_polar = amplitudes_.n_polar;
-        ctx.n_gpus = event_layout_.n_gpus;
-        ctx.primary_dev = primary_dev_;
-        ctx.float_amps = amplitudes_.float_amps;
-        ctx.current_theta_host = [this]() { return currentThetaHost(); };
-        ctx.calculate_amplitudes = [this](
-            const std::vector<std::map<std::string, std::vector<LorentzVector>>>& Vp4,
-            int active_gpus, const double* d_theta) {
-            return calculateAmplitudes(Vp4, nullptr, active_gpus, d_theta);
-        };
-        return ctpwa::computeFileBatchIntegrals(
-            ctx, file_key, ev_center, ev_perturbed_p, ev_perturbed_m,
+        TORCH_CHECK(state_.initialized(), "computeFileBatchIntegrals: state not initialized");
+        TORCH_CHECK(state_.thetaValid(), "computeFileBatchIntegrals: state theta is not valid");
+        // 显式取 state 当前记录 θ（快照语义：批量积分与 resident A/Gram 同一 θ 点）。
+        const std::vector<double> theta_host = state_.thetaHost();
+        return computeFileBatchIntegralsAtTheta(
+            file_key, theta_host, ev_center, ev_perturbed_p, ev_perturbed_m,
             out_partial, out_scattering, out_square,
             out_p_partial, out_p_scattering, out_m_partial, out_m_scattering, npartials);
-    
 }
+
+// ============================================================================
+// 统一 params 接口：getNLL
+// ============================================================================
+
+torch::Tensor analysis::getNLL(torch::Tensor params)
+{
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "analysis not initialized: invalid or missing config file");
+        TORCH_CHECK(params.defined() && params.dtype() == torch::kFloat64,
+            "params must be float64");
+        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+            "params 必须位于主设备 (primary=" + std::to_string(primary_dev_) + ")，"
+            "当前在 " + params.device().str());
+        TORCH_CHECK(params.dim() == 1 && params.numel() == getNParams(),
+            "getNLL: params size mismatch: got ", params.numel(),
+            ", expected ", getNParams());
+
+        const int n_cpl = getNVector();
+        const int n_theta = state_.nTheta();
+
+        // free-θ：ensureAmplitudes（A + ∂A/∂θ 对应本次 θ；不 ensure Gram，保留 NLL
+        // 热路径的融合扫描工作量）；fixed-θ（nθ==0）：ensureGram 让常驻 B̄ 就绪。
+        if (n_theta > 0) {
+            torch::Tensor theta_dev = params.slice(0, 2 * n_cpl, params.size(0))
+                                          .detach().contiguous();
+            state_.ensureAmplitudes(theta_dev);
+        } else {
+            state_.ensureAmplitudes(torch::Tensor());
+            state_.ensureGram();
+        }
+
+        // 调用作用域只读视图（A/θ 来自 state；权重/事件/布局来自 EventData）。
+        ctpwa::FitSnapshot snap = state_.snapshot(event_data_);
+        const auto& amps = snap.amplitudes();
+        std::vector<ctComplex*> amp_ptrs = amps.d_all_amplitudes.data();
+        std::vector<double*> data_w = event_data_.dataWeights();
+        std::vector<double*> phsp_w = event_data_.phspWeights();
+        std::vector<double*> bkg_w = event_data_.bkgWeights();
+        ctComplex* d_gram = nullptr;
+        cuDoubleComplex* d_gram_double = nullptr;
+        if (state_.gramValid()) {
+            const auto& gram = snap.gram();
+            d_gram = gram.d_phsp_matrix.data();
+            d_gram_double = gram.d_phsp_matrix_double.data();
+        }
+        const auto& layout = event_data_.amplitudeLayout();
+
+        // NLLFunction 已移除内部 reComputeAmps/rebuildPhspGram（P2B.3/P2B.5）；
+        // 前置条件由上面的 ensureAmplitudes（+ fixed-θ 的 ensureGram）满足。
+        return NLLFunction::apply(
+            params, &params_, amp_ptrs, &runtime_->ampCalc(),
+            d_gram, d_gram_double,
+            event_data_.events(), event_data_.eventsOffsets(), event_data_.ampOffsets(),
+            data_w, phsp_w, bkg_w, event_data_.bkgIntegral(),
+            layout.n_amplitudes, layout.n_polar, &nllWorkspace());
+}
+
+// ============================================================================
+// getHessian（B4 修复：更新 state θ/A/Gram，不回退旧缓存）
+// ============================================================================
+
+torch::Tensor analysis::getHessian(torch::Tensor params)
+{
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "analysis not initialized: invalid or missing config file");
+        TORCH_CHECK(ctpwa_is_cuda_like(params) && params.dtype() == torch::kFloat64,
+            "params must be float64 on the backend device");
+        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+            "params 必须位于主设备 (primary=" + std::to_string(primary_dev_) + ")，"
+            "当前在 " + params.device().str());
+        TORCH_CHECK(params.dim() == 1 && params.numel() == getNParams(),
+            "getHessian: params size mismatch: got ", params.numel(),
+            ", expected ", getNParams());
+
+        const int n_cpl = getNVector();
+        const int n_theta = state_.nTheta();
+        if (n_theta > 0) {
+            torch::Tensor theta_dev = params.slice(0, 2 * n_cpl, params.size(0))
+                                          .detach().contiguous();
+            state_.ensureAmplitudes(theta_dev);
+        } else {
+            state_.ensureAmplitudes(torch::Tensor());
+        }
+        state_.ensureGram();
+
+        // 调用作用域只读视图；成功后 state 的 θ/A/Gram 全部在 params θ 上（不恢复旧 θ）。
+        ctpwa::FitSnapshot snap = state_.snapshot(event_data_);
+        const auto& amps = snap.amplitudes();
+        const auto& gram = snap.gram();
+        std::vector<ctComplex*> amp_ptrs = amps.d_all_amplitudes.data();
+        std::vector<double*> data_w = event_data_.dataWeights();
+        std::vector<double*> phsp_w = event_data_.phspWeights();
+        std::vector<double*> bkg_w = event_data_.bkgWeights();
+        const auto& layout = event_data_.amplitudeLayout();
+
+        ctpwa::FullHessianCtx ctx;
+        ctx.d_all_amplitudes = &amp_ptrs;
+        ctx.events = &event_data_.events();
+        ctx.events_offsets = &event_data_.eventsOffsets();
+        ctx.amp_offsets = &event_data_.ampOffsets();
+        ctx.data_weights = &data_w;
+        ctx.bkg_weights = &bkg_w;
+        ctx.phsp_weights = &phsp_w;
+        ctx.d_phsp_matrix = gram.d_phsp_matrix.data();
+        ctx.params = &params_;
+        ctx.amp_calc = &runtime_->ampCalc();
+        ctx.n_amplitudes = layout.n_amplitudes;
+        ctx.n_polar = layout.n_polar;
+        ctx.primary_dev = primary_dev_;
+        ctx.float_amps = layout.float_amps;
+        ctx.phsp_freed = layout.phsp_freed;
+        ctx.data_total_weight = event_data_.dataTotalWeight();
+        ctx.bkg_integral = event_data_.bkgIntegral();
+        // 跨调用复用 Hessian 临时缓冲；workspace 由 analysis 持有，多对象互不影响。
+        ctx.hess_ws = &hessWorkspace(primary_dev_);
+        ctx.nll_ws = &nllWorkspace();
+        ctx.free_params_to_amplitudes =
+            [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
+        // FullHessian 已移除内部 reComputeAmps/rebuildPhspGram：A/∂A/∂θ 与 Gram
+        // 已由上面的 ensure 步骤对齐到 params θ。
+        return ctpwa::getHessian(ctx, params);
+}
+
+// ============================================================================
+// reCalcAmp：θ/A/Gram 统一到 params（= 自由 θ 向量）
+// ============================================================================
+
+void analysis::reCalcAmp(torch::Tensor params)
+{
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "reCalcAmp: analysis not initialized");
+        TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
+        TORCH_CHECK(params.dtype() == torch::kFloat64, "params must be float64");
+        TORCH_CHECK(params.dim() == 1, "params must be 1-dimensional");
+        TORCH_CHECK(params.numel() == state_.nTheta(),
+            "params size mismatch: got ", params.numel(),
+            ", expected ", state_.nTheta());
+
+        if (state_.nTheta() > 0) {
+            TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+                "reCalcAmp: params 必须位于主设备 (primary=" +
+                std::to_string(primary_dev_) + ")");
+            // θ 变了：ensureAmplitudes 重算 A + ∂A/∂θ 并把 Gram 标记为脏，随后
+            // ensureGram 重建常驻 B̄（否则矩阵/份额会拿到过期值）。
+            state_.ensureAmplitudes(params.contiguous());
+        } else {
+            state_.ensureAmplitudes(torch::Tensor());
+        }
+        state_.ensureGram();
+}
+
+// ============================================================================
+// computeCouplingHessian（耦合方向 Hessian；读 state A/Gram + EventData）
+// ============================================================================
+
+torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
+{
+        TORCH_CHECK(state_.initialized(), "computeCouplingHessian: state not initialized");
+        TORCH_CHECK(state_.gramValid(),
+            "computeCouplingHessian: phsp Gram 尚未就绪（需要 ensureGram/getHessian/"
+            "reCalcAmp/writeResult 之一先刷新）");
+        const auto& layout = event_data_.amplitudeLayout();
+        const auto& amps = state_.amplitudes();
+        const auto& gram = state_.gram();
+        std::vector<ctComplex*> amp_ptrs = amps.d_all_amplitudes.data();
+        std::vector<double*> data_w = event_data_.dataWeights();
+        std::vector<double*> bkg_w = event_data_.bkgWeights();
+        ctpwa::CouplingHessianCtx ctx;
+        ctx.d_all_amplitudes = &amp_ptrs;
+        ctx.events = &event_data_.events();
+        ctx.amp_offsets = &event_data_.ampOffsets();
+        ctx.data_weights = &data_w;
+        ctx.bkg_weights = &bkg_w;
+        ctx.d_phsp_matrix = gram.d_phsp_matrix.data();
+        ctx.params = &params_;
+        ctx.n_amplitudes = layout.n_amplitudes;
+        ctx.n_polar = layout.n_polar;
+        ctx.float_amps = layout.float_amps;
+        ctx.primary_dev = primary_dev_;
+        ctx.data_total_weight = event_data_.dataTotalWeight();
+        ctx.bkg_integral = event_data_.bkgIntegral();
+        ctx.free_params_to_amplitudes =
+            [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
+        return ctpwa::computeCouplingHessian(ctx, vector);
+}
+
+// ============================================================================
+// computeMatrixErrors（MatrixErrors 的 set/get_theta 改为局部 θ 镜像）
+// ============================================================================
 
 std::vector<torch::Tensor> analysis::computeMatrixErrors(
     torch::Tensor params, torch::Tensor hessian_in)
 {
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "computeMatrixErrors: analysis not initialized");
+        TORCH_CHECK(ctpwa_is_cuda_like(params) && params.dtype() == torch::kFloat64,
+            "params 必须是当前后端设备上的 float64 统一参数 [Re p, Im p, θ]");
+        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+            "computeMatrixErrors: params 必须位于主设备");
+        TORCH_CHECK(params.dim() == 1 && params.numel() == getNParams(),
+            "computeMatrixErrors: params size mismatch: got ", params.numel(),
+            ", expected ", getNParams());
+        if (hessian_in.defined() && hessian_in.numel() > 0) {
+            TORCH_CHECK(hessian_in.dtype() == torch::kFloat64, "hessian 必须是 float64");
+            TORCH_CHECK(ctpwa_on_primary(hessian_in, primary_dev_),
+                "hessian 必须位于主设备");
+            TORCH_CHECK(hessian_in.dim() == 2 &&
+                        hessian_in.size(0) == getNParams() &&
+                        hessian_in.size(1) == getNParams(),
+                "hessian 维度与 params 不一致: ", hessian_in.size(0), "x",
+                hessian_in.size(1), " vs ", getNParams());
+        }
 
-        // P4：计算在 ctpwa::computeMatrixErrors（include/MatrixErrors.h）。
-        // 状态走 ctx 字段，算法走回调——本类只做装配。
+        // 先 ensure A/Gram 到 params θ（B4：结束后 state 保持 params θ，不回退旧 θ）。
+        prepareStateAtTheta(params, /*need_gram=*/true, /*allow_skip=*/true);
+
+        const auto& layout = event_data_.amplitudeLayout();
+        const auto& gram = state_.gram();
+
+        // 局部 θ 镜像：MatrixErrors 的 set_theta/get_theta 只写这里（host vector），
+        // 不触碰 AnalysisState / EventData；batch_integrals 用镜像 θ + 局部 offsets。
+        std::vector<double> mirror_theta = state_.thetaHost();
+
         ctpwa::MatrixErrorCtx ctx;
-        ctx.events = &event_layout_.events;
-        ctx.phsp_weights = &phsp_weights_;
-        ctx.n_slvectors = &amplitudes_.nSLvectors;
-        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
-        ctx.d_phsp_matrix_double = amplitudes_.d_phsp_matrix_double.data();
-        ctx.n_amplitudes = amplitudes_.n_amplitudes;
-        ctx.n_theta = params_.nFreeTheta();
+        ctx.events = &event_data_.events();
+        ctx.phsp_weights = &event_data_.phspWeights();
+        ctx.n_slvectors = &layout.nSLvectors;
+        ctx.d_phsp_matrix = gram.d_phsp_matrix.data();
+        ctx.d_phsp_matrix_double = gram.d_phsp_matrix_double.data();
+        ctx.n_amplitudes = layout.n_amplitudes;
+        ctx.n_theta = state_.nTheta();
         ctx.primary_dev = primary_dev_;
         ctx.has_gen = config_parser_.getDataFiles().count("phsp_truth") > 0;
         ctx.n_vector = [this]() { return getNVector(); };
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& cpl) { return freeParamsToAmplitudes(cpl); };
         ctx.hessian = [this](const torch::Tensor& p) { return getHessian(p); };
-        ctx.set_theta = [this](const torch::Tensor& t) { fit_state_.theta = t; };
-        ctx.get_theta = [this]() { return fit_state_.theta; };
-        ctx.batch_integrals_full =
-            [this](const std::string& sample, const torch::Tensor& ev,
-                   const std::vector<torch::Tensor>& ev_p,
-                   const std::vector<torch::Tensor>& ev_m,
-                   double* diag, double* off, double* sq,
-                   double* pp, double* ps, double* mp, double* ms, int npart) {
-                return computeFileBatchIntegrals(sample, ev, ev_p, ev_m,
-                                                 diag, off, sq, pp, ps, mp, ms, npart);
-            };
+        ctx.set_theta = [&mirror_theta](const torch::Tensor& t) {
+            if (!t.defined() || t.numel() == 0) { mirror_theta.clear(); return; }
+            torch::Tensor cpu = t.detach().to(torch::kCPU).contiguous();
+            TORCH_CHECK(cpu.scalar_type() == torch::kFloat64,
+                "MatrixErrors set_theta: theta must be float64");
+            const double* p = cpu.data_ptr<double>();
+            mirror_theta.assign(p, p + cpu.numel());
+        };
+        ctx.get_theta = [&mirror_theta]() {
+            return torch::tensor(mirror_theta,
+                torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU));
+        };
+        ctx.batch_integrals = [this, &mirror_theta](
+            const std::string& sample, const torch::Tensor& ev,
+            double* diag, double* off, int npart) {
+            (void)computeFileBatchIntegralsAtTheta(
+                sample, mirror_theta, ev, std::vector<torch::Tensor>{},
+                std::vector<torch::Tensor>{}, diag, off, nullptr,
+                nullptr, nullptr, nullptr, nullptr, npart);
+        };
+        ctx.batch_integrals_full = [this, &mirror_theta](
+            const std::string& sample, const torch::Tensor& ev,
+            const std::vector<torch::Tensor>& ev_p,
+            const std::vector<torch::Tensor>& ev_m,
+            double* diag, double* off, double* sq,
+            double* pp, double* ps, double* mp, double* ms, int npart) {
+            return computeFileBatchIntegralsAtTheta(
+                sample, mirror_theta, ev, ev_p, ev_m,
+                diag, off, sq, pp, ps, mp, ms, npart);
+        };
         return ctpwa::computeMatrixErrors(ctx, params, hessian_in);
-    
 }
 
-void analysis::initializeMultiGPUs(std::vector<int> init_events)
-{
-
-        // 根据GPU个数分配evets给events_，每个元素都均匀分配
-        if (event_layout_.n_gpus != 0)
-        {
-            event_layout_.events.clear();                         // 清空旧数据
-            event_layout_.events.resize(event_layout_.n_gpus);                 // 为每个 GPU 预留一行
-
-            // 为每个 GPU 的每一列（事件类型）预先分配空间
-            for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
-                event_layout_.events[gpu].resize(init_events.size());
-            }
-
-            // 对每一种事件类型进行分配
-            for (size_t j = 0; j < init_events.size(); ++j) {
-                int val = init_events[j];            // 该类事件的总数
-                int base = val / event_layout_.n_gpus;            // 每个 GPU 至少获得的数量
-                int remainder = val % event_layout_.n_gpus;       // 余数，前 remainder 个 GPU 各多得 1
-
-                for (int gpu = 0; gpu < event_layout_.n_gpus; ++gpu) {
-                    event_layout_.events[gpu][j] = base + (gpu < remainder ? 1 : 0);
-                }
-            }
-        }
-        else
-        {
-            std::cerr << "No GPUs available. Running on CPU." << std::endl;
-        }
-    
-}
-
-torch::Tensor analysis::getHessian(torch::Tensor params)
-{
-
-        // P4：实现已搬到 ctpwa::getHessian（include/FullHessian.h）。
-        // 十二轮的"先搬底层"到这里收口：它曾经的 12 个依赖只剩 1 个还需要回调。
-        ctpwa::FullHessianCtx ctx;
-        ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes.data();
-        ctx.events = &event_layout_.events;
-        ctx.events_offsets = &event_layout_.events_offsets;
-        ctx.amp_offsets = &event_layout_.amp_offsets;
-        ctx.data_weights = &data_weights_;
-        ctx.bkg_weights = &bkg_weights_;
-        ctx.phsp_weights = &phsp_weights_;
-        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
-        ctx.params = &params_;
-        ctx.amp_calc = &amp_calc_;
-        ctx.n_amplitudes = amplitudes_.n_amplitudes;
-        ctx.n_polar = amplitudes_.n_polar;
-        ctx.primary_dev = primary_dev_;
-        ctx.float_amps = amplitudes_.float_amps;
-        ctx.phsp_freed = amplitudes_.phsp_freed;
-        ctx.data_total_weight = data_total_weight_;
-        ctx.bkg_integral = bkg_integral_;
-        // 跨调用复用 Hessian 临时缓冲；workspace 由 analysis 持有，多对象互不影响。
-        ctx.hess_ws = &hessWorkspace(primary_dev_);
-        ctx.nll_ws = &nllWorkspace();
-        ctx.free_params_to_amplitudes =
-            [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
-        return ctpwa::getHessian(ctx, params);
-    
-}
-
-torch::Tensor analysis::getNLL(torch::Tensor params)
-{
-
-        TORCH_CHECK(fit_state_.initialized, "analysis not initialized: invalid or missing config file");
-
-        TORCH_CHECK(params.dtype() == torch::kFloat64, "params must be float64");
-        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
-            "params 必须位于主设备 (primary=" + std::to_string(primary_dev_) + ")，"
-            "当前在 " + params.device().str());
-
-        // 记录当前 θ：真值/积分路径（getFitFractions/getEfficiency/矩阵）不读驻留
-        // 振幅，必须显式带 θ；这里顺手记下，拟合循环里最后一次调用的 θ 就是最优点。
-        if (params_.nFreeTheta() > 0) {
-            const int n_cpl = getNVector();
-            if (params.numel() == 2 * n_cpl + params_.nFreeTheta())
-                fit_state_.theta = params.slice(0, 2 * n_cpl, params.size(0)).detach().clone();
-        }
-
-        return NLLFunction::apply(params, &params_, amplitudes_.d_all_amplitudes.data(), &amp_calc_,
-            amplitudes_.d_phsp_matrix.data(), amplitudes_.d_phsp_matrix_double.data(), event_layout_.events, event_layout_.events_offsets, event_layout_.amp_offsets,
-            data_weights_, phsp_weights_, bkg_weights_, bkg_integral_, amplitudes_.n_amplitudes, amplitudes_.n_polar,
-            &nllWorkspace());
-    
-}
-
-torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
-{
-
-        // P4：实现已搬到 ctpwa::computeCouplingHessian（include/CouplingHessian.h）
-        ctpwa::CouplingHessianCtx ctx;
-        ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes.data();
-        ctx.events = &event_layout_.events;
-        ctx.amp_offsets = &event_layout_.amp_offsets;
-        ctx.data_weights = &data_weights_;
-        ctx.bkg_weights = &bkg_weights_;
-        ctx.d_phsp_matrix = amplitudes_.d_phsp_matrix.data();
-        ctx.params = &params_;
-        ctx.n_amplitudes = amplitudes_.n_amplitudes;
-        ctx.n_polar = amplitudes_.n_polar;
-        ctx.float_amps = amplitudes_.float_amps;
-        ctx.primary_dev = primary_dev_;
-        ctx.data_total_weight = data_total_weight_;
-        ctx.bkg_integral = bkg_integral_;
-        ctx.free_params_to_amplitudes =
-            [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
-        return ctpwa::computeCouplingHessian(ctx, vector);
-    
-}
-
-void analysis::reCalcAmp(torch::Tensor params)
-{
-
-        TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
-        TORCH_CHECK(params.dtype() == torch::kFloat64, "params must be float64");
-        TORCH_CHECK(params.dim() == 1, "params must be 1-dimensional");
-        TORCH_CHECK(params.numel() == amp_calc_.nFreeResParams(),
-            "params size mismatch: got ", params.numel(),
-            ", expected ", amp_calc_.nFreeResParams());
-
-        fit_state_.theta = params.detach().clone();
-        amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
-            reinterpret_cast<const double*>(params.data_ptr()),
-            amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
-            primary_dev_);
-        // θ 变了就要把 phsp 的 Gram 一起更新，否则常驻 B̄ 还是旧 θ 的
-        //（此前只有 getHessian 会更新，reCalcAmp 之后矩阵/份额会拿到过期值）。
-        if (!amplitudes_.phsp_freed) rebuildPhspGram();
-    
-}
+// ============================================================================
+// DIYMC 兼容包装（getIntensity 在 Initialize.cu；这里只做 ToyMC 编排）
+// ============================================================================
 
 pybind11::dict analysis::generateMC(int64_t n, torch::Tensor params,
     uint64_t seed, std::string mode, int64_t batch,
     pybind11::object max_weight, pybind11::object max_trials)
 {
-    ctpwa::AnalysisContext actx = context();
-    ctpwa::ToyMCContext tc;
-    tc.config = actx.config;
-    tc.n_params = getNParams();
-    tc.initialized = (actx.fit_state != nullptr) && actx.fit_state->initialized;
-    tc.intensity = [this, &params](const torch::Tensor& ev) {
-        return getIntensity(ev, params);
-    };
-    return ctpwa::generateMC(tc, n, params, seed, mode, batch,
-                             max_weight, max_trials);
+        ctpwa::ToyMCContext tc;
+        tc.config = &config_parser_;
+        tc.n_params = getNParams();
+        tc.initialized = fit_state_.initialized;
+        tc.intensity = [this, &params](const torch::Tensor& ev) {
+            return getIntensity(ev, params);
+        };
+        return ctpwa::generateMC(tc, n, params, seed, mode, batch,
+                                 max_weight, max_trials);
 }
 
 void analysis::writeMC(torch::Tensor events, const std::string& filename,
     pybind11::object weights) const
 {
-    ctpwa::writeMC(config_parser_, events, filename, weights);
+        ctpwa::writeMC(config_parser_, events, filename, weights);
 }

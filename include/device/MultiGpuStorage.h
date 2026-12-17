@@ -50,6 +50,21 @@ public:
         refreshViews();
     }
 
+    // 非 owning 视图：包装外部每卡指针（不分配、不释放）。供 Phase 2B
+    // AnalysisContext 把 AnalysisState 拥有的 A 缓存暴露为 AmplitudeStore 视图。
+    // counts 可选；未给出的卡按 0 元素记。
+    void set_views(const std::vector<T*>& ptrs,
+                   const std::vector<std::size_t>& counts = {})
+    {
+        bufs_.clear();
+        bufs_.reserve(ptrs.size());
+        for (std::size_t g = 0; g < ptrs.size(); ++g) {
+            const std::size_t n = g < counts.size() ? counts[g] : 0;
+            bufs_.push_back(DevBuffer<T>::view(static_cast<int>(g), ptrs[g], n));
+        }
+        refreshViews();
+    }
+
     void clear()
     {
         bufs_.clear();       // 每个 DevBuffer 在自己的设备上 reset

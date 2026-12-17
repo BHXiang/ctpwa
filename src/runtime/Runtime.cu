@@ -103,14 +103,644 @@ WorkspaceLayout make_workspace_layout(int n_theta, int n_amps, int n_polar, int 
 
 namespace ctpwa {
 
+namespace {
+
+// ----------------------------------------------------------------------------
+// Phase 2B：可复用运行时上下文（AmpCalc + 每 chain AmpCasDecay）与批次校验辅助
+// ----------------------------------------------------------------------------
+//
+// 一个 AmplitudeRuntime 内可以有多个互相隔离的 RuntimeContext：
+//   * batch API 上下文（n_gpus=1, theta_dev=0）：Phase 2A 的 intensity /
+//     evaluateAmplitudes / amplitudeDerivatives（普通 runtime 与 fit runtime 都有）；
+//   * fit 上下文（n_gpus=fit_n_gpus, theta_dev=primary_dev）：resident A / ∂A/∂θ /
+//     ampCalc()（仅 makeFitRuntime 创建）；
+//   * batch-scan 上下文（按 k=batch.momenta.size() 懒建，n_gpus=k）：evaluateBatchAmplitudes
+//     （任意 batch 的 A；与 fit/resident 与 batch API 状态均隔离）。
+// RuntimeContext 只持有模型运行期对象（AmpCalc/AmpCasDecay）；A 表由调用方
+// （AnalysisState/batch 扫描）或 Impl 的 batch 缓冲拥有，不在上下文内。
+
+using Vp4Table = std::map<std::string, std::vector<LorentzVector>>;
+using Vp4Tables = std::vector<Vp4Table>;
+using MomentaTables = std::vector<std::map<std::string, std::vector<LorentzVector>>>;
+
+#if defined(CTPWA_HAS_CUDA)
+constexpr bool kCompiledCuda = true;
+constexpr bool kCompiledFloatSo = ctIsFloatComplex;
+#else
+constexpr bool kCompiledCuda = false;
+constexpr bool kCompiledFloatSo = false;
+#endif
+
+// Phase 2B Fit runtime 的精度/后端解析：与旧 Initialize.cu 完整映射一致，但允许
+// CUDA double .so 上的 precision=float（旧 analysis 全 float 存储档：A/dF 均 float2；
+// public makeRuntime/makeEvaluator 仍由 resolveRuntimeSpec 拒绝该档，保持 Phase 2A 合同）。
+ResolvedRuntimeSpec resolve_fit_runtime_spec(const RuntimeSpec& spec, int n_gpus,
+                                             int primary_dev)
+{
+    RuntimeBackend backend = spec.backend;
+    if (backend == RuntimeBackend::AUTO)
+        backend = kCompiledCuda ? RuntimeBackend::CUDA : RuntimeBackend::CPU;
+    if (backend != RuntimeBackend::CPU && backend != RuntimeBackend::CUDA)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: unknown backend enum value " +
+            std::to_string(static_cast<int>(spec.backend)));
+    if (backend == RuntimeBackend::CUDA && !kCompiledCuda)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: backend=cuda requested but this build is CPU-only");
+    if (backend == RuntimeBackend::CPU && kCompiledCuda)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: backend=cpu requested but this build is CUDA-only");
+    if (n_gpus < 1)
+        throw std::runtime_error("resolveFitRuntimeSpec: n_gpus must be >= 1 (got " +
+                                 std::to_string(n_gpus) + ")");
+    if (primary_dev < 0)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: primary_dev must be >= 0 (got " +
+            std::to_string(primary_dev) + ")");
+    if (spec.batch_size < 0)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: batch_size must be >= 0 (got " +
+            std::to_string(spec.batch_size) + ")");
+
+    const RuntimePrecision req = spec.precision;
+    if (req != RuntimePrecision::AUTO && req != RuntimePrecision::FLOAT &&
+        req != RuntimePrecision::DOUBLE && req != RuntimePrecision::HYBRID)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: unknown precision enum value " +
+            std::to_string(static_cast<int>(spec.precision)));
+
+    ResolvedRuntimeSpec out;
+    out.is_cuda = (backend == RuntimeBackend::CUDA);
+    out.device = primary_dev;
+    out.n_gpus = n_gpus;
+    if (!out.is_cuda) {
+        // CPU 后端固定全 double（与旧 Initialize.cu 一致；配置 precision 照收）。
+        out.float_amps = false;
+        out.d_f_float = false;
+        out.precision = "double";
+        return out;
+    }
+    if (!kCompiledFloatSo) {
+        // CUDA double .so（默认产物）。
+        if (req == RuntimePrecision::DOUBLE) {
+            out.float_amps = false;
+            out.d_f_float = false;
+            out.precision = "double";
+        } else if (req == RuntimePrecision::FLOAT) {
+            // fit runtime 允许旧 analysis 的"全 float 档"（存储 float2；核心/AD 走既有
+            // PrecMode::Float 接线，分析侧据 resolvedSpec 设 fit_state_.prec_mode）。
+            out.float_amps = true;
+            out.d_f_float = true;
+            out.precision = "float";
+        } else {
+            // auto / hybrid：A float2 + dF double。
+            out.float_amps = true;
+            out.d_f_float = false;
+            out.precision = "hybrid";
+        }
+        return out;
+    }
+    // CUDA 原生 float .so：auto/hybrid/float 均原生 float；double 不可提精度。
+    if (req == RuntimePrecision::DOUBLE)
+        throw std::runtime_error(
+            "resolveFitRuntimeSpec: precision=double requested on a native float build");
+    out.float_amps = true;
+    out.d_f_float = true;
+    out.precision = "float";
+    return out;
+}
+
+// fit runtime 的 1-GPU batch API 计划 spec：与 fit 相同的后端/精度存储档位，但按
+// Phase 2A 单设备 batch 计划口径（device=0, n_gpus=1，由 buildBatchExecutionPlan
+// 的 resolveRuntimeSpec 校验）。唯一需要映射的是 double .so 的 fit 全 float 档：
+// 其 A 存储（float2+upcast）与 hybrid 完全相同，计划里用 precision=hybrid 表达；
+// d_f_float 只影响 AmpCalc 内部 dF 表（fit/batch 上下文已按 fit resolved 设置）。
+RuntimeSpec make_fit_batch_plan_spec(const RuntimeSpec& fit_spec,
+                                     const ResolvedRuntimeSpec& fit_resolved)
+{
+    RuntimeSpec bs = fit_spec;
+    bs.device = 0;
+    bs.n_gpus = 1;
+    bs.batch_mode = true;
+    if (fit_resolved.is_cuda && !kCompiledFloatSo &&
+        fit_resolved.precision == "float" &&
+        bs.precision == RuntimePrecision::FLOAT) {
+        bs.precision = RuntimePrecision::HYBRID;
+    }
+    return bs;
+}
+
+void validate_program_shape(const AmpProgram& program)
+{
+    if (program.finalStateOrder().empty())
+        throw std::runtime_error("AmplitudeRuntime: AmpProgram has empty finalStateOrder");
+    if (program.nAmplitudes() <= 0)
+        throw std::runtime_error("AmplitudeRuntime: AmpProgram has no amplitudes");
+    if (program.nPolarizations() <= 0)
+        throw std::runtime_error(
+            "AmplitudeRuntime: AmpProgram has non-positive nPolarizations");
+    if (program.nPolarizationsTotal() < program.nPolarizations())
+        throw std::runtime_error(
+            "AmplitudeRuntime: AmpProgram nPolarizationsTotal < nPolarizations");
+    if (!program.polarizationMap().empty() &&
+        static_cast<int>(program.polarizationMap().size()) != program.nPolarizations())
+        throw std::runtime_error(
+            "AmplitudeRuntime: AmpProgram polarizationMap size != nPolarizations");
+}
+
+// 校验与运行期上下文无关的 program/plan 结构：
+//   - block site 连续且 Σ n_slcombs == nAmplitudes（旧 calculateAmplitudes gls_index
+//     递增语义；getAmps/reComputeAmps 依赖它写正确列）；
+//   - chains() 的 block_indices 覆盖全部 block 且顺序与 program.blocks() 一致（旧
+//     chain×JP 物化顺序；resident 逐 chain 物化与 early release 依赖它）；
+//   - CouplingMap 的 amp_chain/amp_step_params 下标合法（host 重建 v_ext 不越界）。
+void validate_program_plan_layout(const AmpProgram& program)
+{
+    const auto& blocks = program.blocks();
+    const auto& chains = program.chains();
+    int expected_site = 0;
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        const AmpProgramBlock& blk = blocks[bi];
+        if (blk.site != expected_site)
+            throw std::runtime_error(
+                "AmplitudeRuntime: block " + std::to_string(bi) + " site " +
+                std::to_string(blk.site) + " != expected " + std::to_string(expected_site));
+        if (blk.n_slcombs < 0)
+            throw std::runtime_error("AmplitudeRuntime: block " + std::to_string(bi) +
+                                     " has negative n_slcombs");
+        expected_site += blk.n_slcombs;
+    }
+    if (blocks.empty() || expected_site != program.nAmplitudes())
+        throw std::runtime_error(
+            "AmplitudeRuntime: block SL columns (" + std::to_string(expected_site) +
+            ") != program nAmplitudes (" + std::to_string(program.nAmplitudes()) + ")");
+
+    int expected_bi = 0;
+    for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+        for (int bi : chains[ci].block_indices) {
+            if (bi < 0 || bi >= static_cast<int>(blocks.size()))
+                throw std::runtime_error(
+                    "AmplitudeRuntime: chain program " + std::to_string(ci) +
+                    " references out-of-range block " + std::to_string(bi));
+            if (bi != expected_bi)
+                throw std::runtime_error(
+                    "AmplitudeRuntime: chain program " + std::to_string(ci) +
+                    " block order mismatch (block " + std::to_string(bi) +
+                    ", expected " + std::to_string(expected_bi) + ")");
+            if (blocks[static_cast<std::size_t>(bi)].chain_program_index !=
+                static_cast<int>(ci))
+                throw std::runtime_error(
+                    "AmplitudeRuntime: block " + std::to_string(bi) +
+                    " chain_program_index=" +
+                    std::to_string(
+                        blocks[static_cast<std::size_t>(bi)].chain_program_index) +
+                    " != chain program " + std::to_string(ci));
+            ++expected_bi;
+        }
+    }
+    if (expected_bi != static_cast<int>(blocks.size()))
+        throw std::runtime_error(
+            "AmplitudeRuntime: chain programs cover " + std::to_string(expected_bi) +
+            " blocks, program has " + std::to_string(blocks.size()));
+
+    const ParameterPlan& plan = program.parameterPlan();
+    const CouplingMap& cmap = plan.coupling;
+    const CouplingMatrixResult& cm = cmap.matrix;
+    if (cm.n_amps != program.nAmplitudes())
+        throw std::runtime_error(
+            "AmplitudeRuntime: coupling map n_amps (" + std::to_string(cm.n_amps) +
+            ") != program nAmplitudes (" + std::to_string(program.nAmplitudes()) + ")");
+    if (cm.n_free != program.nVector())
+        throw std::runtime_error(
+            "AmplitudeRuntime: coupling map n_free (" + std::to_string(cm.n_free) +
+            ") != program nVector (" + std::to_string(program.nVector()) + ")");
+    if (cm.n_chain_free < 0 || cm.n_step_free < 0 ||
+        cm.n_chain_free + cm.n_step_free != cm.n_free)
+        throw std::runtime_error(
+            "AmplitudeRuntime: inconsistent coupling map (n_chain_free=" +
+            std::to_string(cm.n_chain_free) + ", n_step_free=" +
+            std::to_string(cm.n_step_free) + ", n_free=" +
+            std::to_string(cm.n_free) + ")");
+    if (static_cast<int>(cm.amp_chain.size()) != cm.n_amps ||
+        static_cast<int>(cm.amp_chain_ratio.size()) != cm.n_amps ||
+        static_cast<int>(cm.amp_step_params.size()) != cm.n_amps)
+        throw std::runtime_error(
+            "AmplitudeRuntime: coupling map per-amplitude arrays size != n_amps");
+    for (int a = 0; a < cm.n_amps; ++a) {
+        const int ci = cm.amp_chain[static_cast<std::size_t>(a)];
+        if (ci < 0 || ci >= cm.n_chain_free)
+            throw std::runtime_error(
+                "AmplitudeRuntime: coupling map amp_chain[" + std::to_string(a) + "]=" +
+                std::to_string(ci) + " out of range [0," +
+                std::to_string(cm.n_chain_free) + ")");
+        const double ratio = cm.amp_chain_ratio[static_cast<std::size_t>(a)];
+        if (!std::isfinite(ratio))
+            throw std::runtime_error("AmplitudeRuntime: coupling map amp_chain_ratio[" +
+                                     std::to_string(a) + "] is not finite");
+        for (int s : cm.amp_step_params[static_cast<std::size_t>(a)]) {
+            if (s < 0 || s >= cm.n_step_free)
+                throw std::runtime_error(
+                    "AmplitudeRuntime: coupling map step param " + std::to_string(s) +
+                    " for amp " + std::to_string(a) + " out of range [0," +
+                    std::to_string(cm.n_step_free) + ")");
+        }
+    }
+}
+
+void validate_program_layout(const AmpProgram& program)
+{
+    validate_program_shape(program);
+    validate_program_plan_layout(program);
+}
+
+// 构造后校验：实际 AmpCalc slots 与 ParameterPlan theta 槽逐项一致。
+void validate_context_theta_slots(const AmpProgram& program, const AmpCalc& amp_calc)
+{
+    const ParameterPlan& plan = program.parameterPlan();
+    const auto& slots = amp_calc.slots();
+    if (static_cast<int>(slots.size()) != plan.nTheta())
+        throw std::runtime_error(
+            "AmplitudeRuntime: parameter plan mismatch: AmpCalc has " +
+            std::to_string(slots.size()) + " theta slots, ParameterPlan has " +
+            std::to_string(plan.nTheta()));
+    for (int i = 0; i < plan.nTheta(); ++i) {
+        const ThetaSlot& ps = plan.theta.slots[static_cast<std::size_t>(i)];
+        const AmpCalc::ParamSlot& as = slots[static_cast<std::size_t>(i)];
+        const bool same =
+            ps.name == as.name && ps.block_index == as.block_idx &&
+            ps.resonance_index == as.res_idx && ps.param_index == as.param_idx &&
+            std::abs(ps.init_value - as.init_value) <= 1e-12 &&
+            std::abs(ps.lower - as.lower) <= 1e-12 &&
+            std::abs(ps.upper - as.upper) <= 1e-12;
+        if (!same) {
+            throw std::runtime_error(
+                "AmplitudeRuntime: ParameterPlan theta slot " + std::to_string(i) +
+                " mismatch with AmpCalc slot (plan=" + ps.name +
+                " block=" + std::to_string(ps.block_index) +
+                " res=" + std::to_string(ps.resonance_index) +
+                " param=" + std::to_string(ps.param_index) +
+                ", runtime=" + as.name + " block=" + std::to_string(as.block_idx) +
+                " res=" + std::to_string(as.res_idx) +
+                " param=" + std::to_string(as.param_idx) + ")");
+        }
+    }
+}
+
+// 与 AmpCalc::releaseStaticCasData 的 keep 规则等价（按 plan 派生）：
+//   * 自身有 free theta 槽（或 var_equal ghost）的 block 所在 cas 保留；
+//   * conjugate/trans partner 块在其 owner 块有 free nFree 时保留（reComputeAmps 会
+//     把该块 nFree/free_global_idx 置为 owner 的并重算，需要 SL 表）。
+// 仅用于 earlyStaticSLReleaseEnabled 时逐 chain×JP 手动释放当前非 keep cas
+// （fit context 的 blocks 在构造期已全部注册，不能直接按 JP 调
+// releaseStaticCasData，否则会把尚未物化的后续 JP 固定 cas 提前标记释放）。
+std::vector<bool> compute_cas_keep(const AmpProgram& program)
+{
+    const auto& blocks = program.blocks();
+    const auto& chains = program.chains();
+    const int n_blocks = static_cast<int>(blocks.size());
+    std::vector<bool> keep(static_cast<std::size_t>(n_blocks), false);
+    const ParameterPlan& plan = program.parameterPlan();
+    for (const ThetaSlot& s : plan.theta.slots) {
+        if (s.block_index >= 0 && s.block_index < n_blocks)
+            keep[static_cast<std::size_t>(s.block_index)] = true;
+    }
+    for (const ThetaGhost& g : plan.theta.var_equal_ghosts) {
+        if (g.member_block >= 0 && g.member_block < n_blocks)
+            keep[static_cast<std::size_t>(g.member_block)] = true;
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const ThetaConjugateBroadcast& c : plan.theta.conjugate_broadcasts) {
+            if (c.member_block < 0 || c.member_block >= n_blocks ||
+                c.owner_block < 0 || c.owner_block >= n_blocks)
+                continue;
+            if (!keep[static_cast<std::size_t>(c.member_block)] &&
+                keep[static_cast<std::size_t>(c.owner_block)]) {
+                keep[static_cast<std::size_t>(c.member_block)] = true;
+                changed = true;
+            }
+        }
+    }
+    std::vector<bool> cas_keep(chains.size(), false);
+    for (int bi = 0; bi < n_blocks; ++bi) {
+        if (!keep[static_cast<std::size_t>(bi)]) continue;
+        const int ci = blocks[static_cast<std::size_t>(bi)].chain_program_index;
+        if (ci >= 0 && ci < static_cast<int>(chains.size()))
+            cas_keep[static_cast<std::size_t>(ci)] = true;
+    }
+    return cas_keep;
+}
+
+void validate_offsets_for_events(const AmpProgram& program, int expected_ngpus,
+                                 const std::vector<int>& events_per_gpu,
+                                 const std::vector<std::vector<int>>& events_offsets,
+                                 const std::vector<std::vector<int>>& amp_offsets,
+                                 const char* who)
+{
+    if (static_cast<int>(events_per_gpu.size()) != expected_ngpus)
+        throw std::runtime_error(std::string(who) + ": internal events_per_gpu size mismatch");
+    if (static_cast<int>(events_offsets.size()) != expected_ngpus ||
+        static_cast<int>(amp_offsets.size()) != expected_ngpus)
+        throw std::runtime_error(
+            std::string(who) + ": events_offsets/amp_offsets size (" +
+            std::to_string(events_offsets.size()) + "/" +
+            std::to_string(amp_offsets.size()) + ") != n_gpus (" +
+            std::to_string(expected_ngpus) + ")");
+    const long long pa = static_cast<long long>(program.nPolarizations()) *
+                         static_cast<long long>(program.nAmplitudes());
+    for (int g = 0; g < expected_ngpus; ++g) {
+        const int n_ev = events_per_gpu[static_cast<std::size_t>(g)];
+        const auto& ev = events_offsets[static_cast<std::size_t>(g)];
+        const auto& amp = amp_offsets[static_cast<std::size_t>(g)];
+        if (ev.size() < 2 || ev.front() != 0)
+            throw std::runtime_error(
+                std::string(who) + ": events_offsets[" + std::to_string(g) +
+                "] must have >=2 entries starting at 0");
+        for (std::size_t i = 0; i + 1 < ev.size(); ++i) {
+            if (ev[i + 1] < ev[i])
+                throw std::runtime_error(
+                    std::string(who) + ": events_offsets[" + std::to_string(g) +
+                    "] is not non-decreasing");
+        }
+        if (ev.back() != n_ev)
+            throw std::runtime_error(
+                std::string(who) + ": events_offsets[" + std::to_string(g) +
+                "].back()=" + std::to_string(ev.back()) +
+                " != event count " + std::to_string(n_ev));
+        if (amp.size() != ev.size() || amp.front() != 0)
+            throw std::runtime_error(
+                std::string(who) + ": amp_offsets[" + std::to_string(g) +
+                "] must match events_offsets layout (same size, starting at 0)");
+        for (std::size_t i = 0; i < ev.size(); ++i) {
+            const long long expected = static_cast<long long>(ev[i]) * pa;
+            if (static_cast<long long>(amp[i]) != expected)
+                throw std::runtime_error(
+                    std::string(who) + ": amp_offsets[" + std::to_string(g) + "][" +
+                    std::to_string(i) + "]=" + std::to_string(amp[i]) +
+                    " != events_offsets[" + std::to_string(g) + "][" +
+                    std::to_string(i) + "]*n_polar*n_amplitudes (" +
+                    std::to_string(expected) + ")");
+        }
+    }
+}
+
+// 内部非 owning 批次视图：value 重载与 ResidentMomentaBatchView 重载都归一到它，
+// 统一校验/求值实现（不复制 momenta/offsets）。
+struct BatchInputs {
+    const MomentaTables& momenta;
+    const std::vector<std::vector<int>>& events_offsets;
+    const std::vector<std::vector<int>>& amp_offsets;
+};
+
+BatchInputs as_batch_inputs(const ResidentMomentaBatch& batch)
+{
+    return BatchInputs{batch.momenta, batch.events_offsets, batch.amp_offsets};
+}
+
+BatchInputs as_batch_inputs(const ResidentMomentaBatchView& batch, const char* who)
+{
+    if (batch.momenta == nullptr || batch.events_offsets == nullptr ||
+        batch.amp_offsets == nullptr)
+        throw std::runtime_error(std::string(who) +
+                                 ": ResidentMomentaBatchView has null pointer "
+                                 "(momenta/events_offsets/amp_offsets required)");
+    return BatchInputs{*batch.momenta, *batch.events_offsets, *batch.amp_offsets};
+}
+
+// 校验并返回每卡事件数：要求 momenta 恰好 k 张表、每表包含全部 finalStateOrder
+// 粒子且这些键事件数相等（n_ev>=1；computeSLAmps 不接受空 GPU 分片，旧批扫描/
+// 流式路径对闲置卡使用 1 事件占位）。
+//
+// 兼容 readMomentaFromDat 语义：每张表允许包含额外粒子键（初态 Jpsi 等；其动量
+// 由末态求和得到，与末态等长）。AmpCasDecay::computeSLAmps/convertToDeviceMomenta
+// 会遍历 map 中**全部**键并按 begin() 的事件数索引，因此这里要求 map 内所有键的
+// 事件数都等于 n_ev（空 vector 或不等长的额外键会越界/改错 nEvents，显式拒绝）。
+std::vector<int> validate_resident_batch(const AmpProgram& program, int expected_ngpus,
+                                         const BatchInputs& batch,
+                                         const char* who)
+{
+    const auto& order = program.finalStateOrder();
+    const std::size_t n_final = order.size();
+    const int k = static_cast<int>(batch.momenta.size());
+    if (k < 1)
+        throw std::runtime_error(std::string(who) + ": batch.momenta is empty");
+    if (k != expected_ngpus)
+        throw std::runtime_error(
+            std::string(who) + ": batch.momenta.size()=" + std::to_string(k) +
+            " != expected n_gpus=" + std::to_string(expected_ngpus));
+    std::vector<int> events_per_gpu(static_cast<std::size_t>(k), 0);
+    for (int g = 0; g < k; ++g) {
+        const auto& table = batch.momenta[static_cast<std::size_t>(g)];
+        if (table.empty())
+            throw std::runtime_error(std::string(who) + ": momenta[" + std::to_string(g) +
+                                     "] is empty (expected final-state particle maps)");
+        // 事件数从 finalStateOrder 键派生（不依赖 map 中附加键的字母序）。
+        int n_ev = -1;
+        for (std::size_t a = 0; a < n_final; ++a) {
+            auto it = table.find(order[a]);
+            if (it == table.end())
+                throw std::runtime_error(
+                    std::string(who) + ": momenta[" + std::to_string(g) +
+                    "] is missing final-state particle '" + order[a] + "'");
+            const int sz = static_cast<int>(it->second.size());
+            if (n_ev < 0) {
+                n_ev = sz;
+            } else if (sz != n_ev) {
+                throw std::runtime_error(
+                    std::string(who) + ": momenta[" + std::to_string(g) +
+                    "] particle '" + order[a] + "' has " + std::to_string(sz) +
+                    " events, expected " + std::to_string(n_ev));
+            }
+        }
+        if (n_ev <= 0)
+            throw std::runtime_error(
+                std::string(who) + ": momenta[" + std::to_string(g) +
+                "] has no events; empty GPU shards are not supported (use 1-event "
+                "placeholder like legacy streaming paths, or pass fewer GPUs)");
+        // 额外键（初态/中间态等）：computeSLAmps 会按 begin() 事件数索引 map 全部
+        // 键；只接受与末态等长的附加键（readMomentaFromDat 的初态动量即如此）。
+        for (const auto& kv : table) {
+            if (static_cast<int>(kv.second.size()) != n_ev)
+                throw std::runtime_error(
+                    std::string(who) + ": momenta[" + std::to_string(g) +
+                    "] particle '" + kv.first + "' has " +
+                    std::to_string(kv.second.size()) + " events, expected " +
+                    std::to_string(n_ev) +
+                    " (all particles in the map, including initial-state/extra keys, "
+                    "must have one entry per event; AmpCasDecay indexes every key)");
+        }
+        events_per_gpu[static_cast<std::size_t>(g)] = n_ev;
+    }
+    validate_offsets_for_events(program, expected_ngpus, events_per_gpu,
+                                batch.events_offsets, batch.amp_offsets, who);
+    return events_per_gpu;
+}
+
+void validate_amp_ptrs(const std::vector<ctComplex*>& ptrs,
+                       const std::vector<int>& events_per_gpu, const char* who)
+{
+    if (ptrs.size() != events_per_gpu.size())
+        throw std::runtime_error(
+            std::string(who) + ": amplitude pointer count (" + std::to_string(ptrs.size()) +
+            ") != GPU count (" + std::to_string(events_per_gpu.size()) + ")");
+    for (std::size_t g = 0; g < ptrs.size(); ++g) {
+        if (events_per_gpu[g] > 0 && ptrs[g] == nullptr)
+            throw std::runtime_error(
+                std::string(who) + ": amplitude buffer for GPU " + std::to_string(g) +
+                " is null (" + std::to_string(events_per_gpu[g]) + " events)");
+    }
+}
+
+// 一个可复用的运行期求值上下文：独占 AmpCalc 与每 chain 的 AmpCasDecay。
+// 构造不依赖数据/analysis；仅从不可变 AmpProgram + 精度档位 + GPU 数建立。
+struct RuntimeContext {
+    const AmpProgram* program = nullptr;
+    int n_gpus = 1;    // 本上下文的表/GPU 数（GPU 下标 0..n_gpus-1）
+    int theta_dev = 0; // reComputeAmps 的 θ 源设备（主设备；可不在 0..n_gpus-1）
+    bool float_amps = false;
+    bool d_f_float = false;
+
+    AmpCalc amp_calc;
+    std::vector<std::shared_ptr<AmpCasDecay>> cas_per_chain;  // 与 program->chains() 对齐
+
+    RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec& resolved,
+                   int n_gpus_in, int theta_dev_in);
+    ~RuntimeContext();
+
+    RuntimeContext(const RuntimeContext&) = delete;
+    RuntimeContext& operator=(const RuntimeContext&) = delete;
+    RuntimeContext(RuntimeContext&&) = delete;
+    RuntimeContext& operator=(RuntimeContext&&) = delete;
+};
+
+RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec& resolved,
+                               int n_gpus_in, int theta_dev_in)
+    : program(&prog),
+      n_gpus(n_gpus_in),
+      theta_dev(theta_dev_in),
+      float_amps(resolved.float_amps),
+      d_f_float(resolved.d_f_float)
+{
+    if (n_gpus < 1)
+        throw std::runtime_error("RuntimeContext: n_gpus must be >= 1 (got " +
+                                 std::to_string(n_gpus) + ")");
+    if (theta_dev < 0)
+        throw std::runtime_error("RuntimeContext: theta_dev must be >= 0 (got " +
+                                 std::to_string(theta_dev) + ")");
+    amp_calc.setFloatOutput(float_amps);
+    amp_calc.setDFloat(d_f_float);
+
+    // 1) 逐 chain program 重建 AmpCasDecay（在无 momenta 时预先建立权威索引空间，
+    //    使 addBlock 的 getParticleIndex/getDaughterMassDep 立即可用）。
+    const auto& chains = prog.chains();
+    const auto& blocks = prog.blocks();
+    const auto& final_order = prog.finalStateOrder();
+    cas_per_chain.reserve(chains.size());
+    for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+        const AmpProgramChain& chain = chains[ci];
+        if (chain.nodes.empty())
+            throw std::runtime_error("AmplitudeRuntime: chain program " + std::to_string(ci) +
+                                     " has no decay nodes");
+        auto cas = std::make_shared<AmpCasDecay>(prog.particles());
+        // 顺序要求（见 AmpCasDecay::prepareModelIndices 注释）：
+        //   setNGpuTables → setChainName/setNPolarizations*/setPolarizationMap/
+        //   setIdenticalGroups → addDecay… → prepareModelIndices(finalStateOrder)
+        cas->setNGpuTables(n_gpus);
+        cas->setChainName(chain.chain_name);
+        cas->setNPolarizations(prog.nPolarizations());
+        cas->setNPolarizationsTotal(prog.nPolarizationsTotal());
+        cas->setPolarizationMap(prog.polarizationMap());
+        cas->setIdenticalGroups(chain.identical_groups);
+        for (const DecayNodeHost& node : chain.nodes)
+            cas->addDecay(node.amp, node.mother, node.daug1, node.daug2);
+        cas->prepareModelIndices(final_order);
+        cas_per_chain.push_back(std::move(cas));
+    }
+
+    // 2) 按 program.blocks() 顺序注册 block；block 下标即 AmpCalc blocks_ 下标。
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        const AmpProgramBlock& blk = blocks[bi];
+        if (blk.chain_program_index < 0 ||
+            blk.chain_program_index >= static_cast<int>(cas_per_chain.size()))
+            throw std::runtime_error(
+                "AmplitudeRuntime: block " + std::to_string(bi) +
+                " has invalid chain_program_index " +
+                std::to_string(blk.chain_program_index));
+        auto& cas = cas_per_chain[static_cast<std::size_t>(blk.chain_program_index)];
+        amp_calc.addBlock(cas, blk.resonances, blk.site, blk.free_indices, blk.free_ranges,
+                          blk.skip_slots_for, blk.conjugate_name_map, blk.var_range_override);
+    }
+
+    // 3) var_equal 必须在全部 addBlock 之后应用（与旧 analysis 路径同序）。
+    amp_calc.applyVarEqual(prog.varEqualGroups());
+
+    // 4) 构造后校验：实际 AmpCalc slots 与 ParameterPlan theta 槽逐项一致。
+    validate_context_theta_slots(prog, amp_calc);
+}
+
+RuntimeContext::~RuntimeContext()
+{
+    // 上下文析构（含异常路径）：正常上下文下显式释放 AmpCalc 的持久设备缓冲；
+    // 进程退出期 CUDA 上下文可能已销毁，探测失败时不 free（交驱动回收）。
+    // cas_per_chain / amp_calc 成员随后析构：AmpCasDecay 自带上下文探针。
+    bool context_ok = false;
+    int saved_dev = 0;
+    if (cudaGetDevice(&saved_dev) == cudaSuccess) {
+        if (cudaFree(nullptr) == cudaSuccess) {
+            context_ok = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (context_ok) {
+        amp_calc.release();
+        if (saved_dev >= 0) ctpwa::ensure_device(saved_dev);
+    }
+}
+
+// 按旧 calculateAmplitudes 的 chain×JP 顺序物化 A：
+//   for chain_prog（= 一个 chain×JP 的 cas）：
+//       cas.computeSLAmps(momenta)；
+//       for block in chain.block_indices：cas.getAmps(A_ptrs, ...)；
+//       （early release 时）当前 cas 非 keep → cas.releaseStaticData()。
+// release_nonkeep_after_chain 为空 = 不做逐 JP 释放。
+void run_chains_blocks(RuntimeContext& ctx, const BatchInputs& batch,
+                       const std::vector<ctComplex*>& A_ptrs,
+                       const std::vector<bool>* release_nonkeep_after_chain)
+{
+    const AmpProgram& program = *ctx.program;
+    const auto& chains = program.chains();
+    const auto& blocks = program.blocks();
+    std::vector<ctComplex*> amp_ptrs = A_ptrs;  // getAmps 接口为非 const 视图
+    for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+        auto& cas = ctx.cas_per_chain[ci];
+        cas->computeSLAmps(batch.momenta);
+        for (int bi : chains[ci].block_indices) {
+            const AmpProgramBlock& blk = blocks[static_cast<std::size_t>(bi)];
+            cas->getAmps(amp_ptrs, blk.resonances, blk.site, program.nAmplitudes(),
+                         batch.events_offsets, batch.amp_offsets, ctx.float_amps);
+        }
+        if (release_nonkeep_after_chain != nullptr &&
+            !(*release_nonkeep_after_chain)[ci]) {
+            cas->releaseStaticData();
+        }
+    }
+}
+
+}  // namespace
+
 // ============================================================================
 // AmplitudeRuntime::Impl
 // ============================================================================
 
 struct AmplitudeRuntime::Impl {
-    using Vp4Table = std::map<std::string, std::vector<LorentzVector>>;
-
     Impl(std::shared_ptr<const AmpProgram> program_in, const RuntimeSpec& spec_in);
+    Impl(std::shared_ptr<const AmpProgram> program_in, int fit_n_gpus, int primary_dev);
+    Impl(std::shared_ptr<const AmpProgram> program_in, int fit_n_gpus, int primary_dev,
+         const RuntimeSpec& fit_spec);
     ~Impl();
 
     Impl(const Impl&) = delete;
@@ -120,19 +750,31 @@ struct AmplitudeRuntime::Impl {
 
     // ---- 不可变模型/执行档位 ----
     std::shared_ptr<const AmpProgram> program;
+    // 公开 spec()/resolvedSpec()：普通 runtime = batch 口径；fit runtime = fit 口径
+    // （n_gpus/primary_dev/precision/flags，供 analysis 侧对齐 prec_mode）。
     RuntimeSpec spec;
     ResolvedRuntimeSpec resolved;
+    // Phase 2A batch API 的计划口径（1 GPU/device 0；fit runtime 的 intensity/
+    // evaluateAmplitudes 仍走它，lastPlan 也是该计划的快照）。普通 runtime 与
+    // spec/resolved 相同；fit runtime 在 double .so 的 precision=float 档下用
+    // 与 hybrid 相同的 A 存储/upcast 布局（d_f_float 仅归 fit 上下文）。
+    RuntimeSpec batch_plan_spec;
+    ResolvedRuntimeSpec batch_plan_resolved;
+    bool fit_mode = false;    // 由 makeFitRuntime 创建；普通 runtime 为 false
+    int fit_n_gpus = 1;       // fit 上下文 GPU 数（非 fit 恒 1）
+    int fit_primary_dev = 0;  // fit 上下文 θ 源/主设备
 
-    // 本 runtime 独占的模型运行期对象（不可与其它 runtime 共享）。
-    AmpCalc amp_calc;
-    std::vector<std::shared_ptr<AmpCasDecay>> cas_per_chain;  // 与 program->chains() 对齐
+    // ---- 互相隔离的运行期上下文（每个独占 AmpCalc + 每 chain AmpCasDecay）----
+    std::unique_ptr<RuntimeContext> batch_ctx;  // batch API（1 GPU, θ 源 device 0）
+    std::unique_ptr<RuntimeContext> fit_ctx;    // fit resident/∂A/ampCalc（仅 fit runtime）
+    std::map<int, std::unique_ptr<RuntimeContext>> scan_ctxs;  // k -> batch-scan 上下文
 
     // 每卡 batch workspace 布局；其布局参数在构造期固定（n_theta/n_amps/n_polar
     // 来自 program），仅 total 随每卡事件数（上转区长度）变化，在每次 plan 校验时刷新。
     bool need_upcast = false;
     std::vector<WorkspaceLayout> ws_layouts;
 
-    // ---- 本 runtime 拥有的设备缓冲（按 plan 的字节数分配/复用）----
+    // ---- batch API 上下文拥有的设备缓冲（按 plan 的字节数分配/复用）----
     std::vector<DevBuffer<ctComplex>> amp_tables;        // A 表（float2 档位按字节解释）
     std::vector<DevBuffer<unsigned char>> workspaces;    // theta/v_ext/upcast 临时
     std::vector<DevBuffer<double>> intensity_outs;       // 每卡强度输出 double[n_g]
@@ -143,11 +785,32 @@ struct AmplitudeRuntime::Impl {
     BatchExecutionPlan last_plan;      // 最近一次成功 batch 的执行计划
     bool batch_ready = false;
 
-    // ---- 对外方法 ----
+    // fit 上下文 resident 状态（供 recomputeResidentTheta 校验）。
+    bool resident_ready = false;
+    std::vector<int> resident_events_per_gpu;
+
+    // ---- Phase 2A/通用 batch API ----
     void evaluate(const MomentaBatch& momenta, const std::vector<double>& params);
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
     std::vector<AmplitudeDerivativeBlock> derivative_blocks() const;
+
+    // ---- Phase 2B Fit/Resident 接口 ----
+    void evaluate_resident(const ResidentMomentaBatch& batch,
+                           const std::vector<ctComplex*>& d_all_amplitudes);
+    void evaluate_resident(const ResidentMomentaBatchView& batch,
+                           const std::vector<ctComplex*>& d_all_amplitudes);
+    void recompute_resident(const double* theta_dev,
+                            const std::vector<ctComplex*>& d_all_amplitudes,
+                            const std::vector<std::vector<int>>& events_offsets,
+                            const std::vector<std::vector<int>>& amp_offsets);
+    void evaluate_batch_amplitudes(const ResidentMomentaBatch& batch,
+                                   const double* theta_dev,
+                                   const std::vector<ctComplex*>& out_amplitudes);
+    void evaluate_batch_amplitudes(const ResidentMomentaBatchView& batch,
+                                   const double* theta_dev,
+                                   const std::vector<ctComplex*>& out_amplitudes);
+    RuntimeContext& scan_context(int n_gpus);
 
     // ---- 内部辅助 ----
     void validate_inputs(const MomentaBatch& momenta,
@@ -177,179 +840,102 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
 {
     if (!program)
         throw std::runtime_error("AmplitudeRuntime: null AmpProgram");
-    if (program->finalStateOrder().empty())
-        throw std::runtime_error("AmplitudeRuntime: AmpProgram has empty finalStateOrder");
-    if (program->nAmplitudes() <= 0)
-        throw std::runtime_error("AmplitudeRuntime: AmpProgram has no amplitudes");
-    if (program->nPolarizations() <= 0)
-        throw std::runtime_error("AmplitudeRuntime: AmpProgram has non-positive nPolarizations");
-    if (program->nPolarizationsTotal() < program->nPolarizations())
-        throw std::runtime_error(
-            "AmplitudeRuntime: AmpProgram nPolarizationsTotal < nPolarizations");
-    if (!program->polarizationMap().empty() &&
-        static_cast<int>(program->polarizationMap().size()) != program->nPolarizations())
-        throw std::runtime_error(
-            "AmplitudeRuntime: AmpProgram polarizationMap size != nPolarizations");
+    validate_program_layout(*program);
 
     // 1) 解析运行期档位（不可执行组合 → std::runtime_error，不静默 fallback）。
     resolved = resolveRuntimeSpec(spec);
-    // Phase 2A 仅支持单设备 batch 模式；resolve 已校验，这里再兜一层防御
-    // （后续 Phase 2C 扩展多卡时移除）。
+    // Phase 2A batch API 仅支持单设备 batch 模式；resolve 已校验，这里再兜一层防御。
     if (!spec.batch_mode || resolved.n_gpus != 1 || resolved.device != 0)
         throw std::runtime_error(
             "AmplitudeRuntime: Phase 2A requires batch_mode=true, n_gpus=1, device=0");
     if (!resolved.is_cuda && ctIsFloatComplex)
         throw std::runtime_error(
             "AmplitudeRuntime: CPU runtime requires double complex build");
-    amp_calc.setFloatOutput(resolved.float_amps);
-    amp_calc.setDFloat(resolved.d_f_float);
 
-    // 2) 逐 chain program 重建 AmpCasDecay（在无 momenta 时预先建立权威索引空间，
-    //    使 addBlock 的 getParticleIndex/getDaughterMassDep 立即可用）。
-    const auto& chains = program->chains();
-    const auto& blocks = program->blocks();
-    const auto& final_order = program->finalStateOrder();
-    cas_per_chain.reserve(chains.size());
-    for (std::size_t ci = 0; ci < chains.size(); ++ci) {
-        const AmpProgramChain& chain = chains[ci];
-        if (chain.nodes.empty())
-            throw std::runtime_error("AmplitudeRuntime: chain program " + std::to_string(ci) +
-                                     " has no decay nodes");
-        auto cas = std::make_shared<AmpCasDecay>(program->particles());
-        // 顺序要求（见 AmpCasDecay::prepareModelIndices 注释）：
-        //   setNGpuTables → setChainName/setNPolarizations*/setPolarizationMap/
-        //   setIdenticalGroups → addDecay… → prepareModelIndices(finalStateOrder)
-        cas->setNGpuTables(resolved.n_gpus);
-        cas->setChainName(chain.chain_name);
-        cas->setNPolarizations(program->nPolarizations());
-        cas->setNPolarizationsTotal(program->nPolarizationsTotal());
-        cas->setPolarizationMap(program->polarizationMap());
-        cas->setIdenticalGroups(chain.identical_groups);
-        for (const DecayNodeHost& node : chain.nodes)
-            cas->addDecay(node.amp, node.mother, node.daug1, node.daug2);
-        cas->prepareModelIndices(final_order);
-        cas_per_chain.push_back(std::move(cas));
-    }
+    batch_plan_spec = spec;
+    batch_plan_resolved = resolved;
 
-    // 3) 按 program.blocks() 顺序注册 block（block 下标必须与 AmpProgram/ParameterPlan
-    //    一致；addBlock 之后 AmpCalc::blocks_ 顺序即 program.blocks() 顺序）。
-    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
-        const AmpProgramBlock& blk = blocks[bi];
-        if (blk.chain_program_index < 0 ||
-            blk.chain_program_index >= static_cast<int>(cas_per_chain.size()))
-            throw std::runtime_error(
-                "AmplitudeRuntime: block " + std::to_string(bi) +
-                " has invalid chain_program_index " +
-                std::to_string(blk.chain_program_index));
-        auto& cas = cas_per_chain[static_cast<std::size_t>(blk.chain_program_index)];
-        amp_calc.addBlock(cas, blk.resonances, blk.site, blk.free_indices, blk.free_ranges,
-                          blk.skip_slots_for, blk.conjugate_name_map, blk.var_range_override);
-    }
+    // 2) 独立 1-GPU batch API 上下文（普通 runtime 与 fit runtime 的 intensity/
+    //    evaluateAmplitudes 都只走它，不触碰 fit/resident 上下文）。
+    batch_ctx = std::make_unique<RuntimeContext>(*program, batch_plan_resolved, 1, 0);
+    fit_mode = false;
+    fit_n_gpus = 1;
+    fit_primary_dev = 0;
 
-    // 4) var_equal 必须在全部 addBlock 之后应用（与旧 analysis 路径同序）。
-    amp_calc.applyVarEqual(program->varEqualGroups());
+    need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
 
-    // 5) 构造后校验：实际 AmpCalc slots 与 ParameterPlan theta 槽逐项一致。
-    const ParameterPlan& plan = program->parameterPlan();
-    {
-        const auto& slots = amp_calc.slots();
-        if (static_cast<int>(slots.size()) != plan.nTheta())
-            throw std::runtime_error(
-                "AmplitudeRuntime: parameter plan mismatch: AmpCalc has " +
-                std::to_string(slots.size()) + " theta slots, ParameterPlan has " +
-                std::to_string(plan.nTheta()));
-        for (int i = 0; i < plan.nTheta(); ++i) {
-            const ThetaSlot& ps = plan.theta.slots[static_cast<std::size_t>(i)];
-            const AmpCalc::ParamSlot& as = slots[static_cast<std::size_t>(i)];
-            const bool same =
-                ps.name == as.name && ps.block_index == as.block_idx &&
-                ps.resonance_index == as.res_idx && ps.param_index == as.param_idx &&
-                std::abs(ps.init_value - as.init_value) <= 1e-12 &&
-                std::abs(ps.lower - as.lower) <= 1e-12 &&
-                std::abs(ps.upper - as.upper) <= 1e-12;
-            if (!same) {
-                throw std::runtime_error(
-                    "AmplitudeRuntime: ParameterPlan theta slot " + std::to_string(i) +
-                    " mismatch with AmpCalc slot (plan=" + ps.name +
-                    " block=" + std::to_string(ps.block_index) +
-                    " res=" + std::to_string(ps.resonance_index) +
-                    " param=" + std::to_string(ps.param_index) +
-                    ", runtime=" + as.name + " block=" + std::to_string(as.block_idx) +
-                    " res=" + std::to_string(as.res_idx) +
-                    " param=" + std::to_string(as.param_idx) + ")");
-            }
-        }
-    }
+    // 3) 初始 lastPlan = 零事件计划（带 spec/resolved；未调用 evaluate 前也可读）。
+    base_plan =
+        buildBatchExecutionPlan(batch_plan_spec, program->profile(), program->nPolarizations(), 0);
+    std::vector<WorkspaceLayout> tmp_layouts;
+    validate_plan(base_plan, &tmp_layouts);
+    last_plan = base_plan;
+}
 
-    // 6) 校验 program/plan 的结构一致性（block/site/SL 列数/耦合映射）。
-    //    - block site 连续且 Σ n_slcombs == nAmplitudes（与旧 calculateAmplitudes 的
-    //      gls_index 递增语义一致；getAmps/reComputeAmps 依赖它写正确的列）；
-    //    - CouplingMap 的 amp_chain/amp_step_params 下标合法，host 重建 v_ext 不会越界。
-    {
-        int expected_site = 0;
-        for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
-            const AmpProgramBlock& blk = blocks[bi];
-            if (blk.site != expected_site)
-                throw std::runtime_error(
-                    "AmplitudeRuntime: block " + std::to_string(bi) + " site " +
-                    std::to_string(blk.site) + " != expected " + std::to_string(expected_site));
-            if (blk.n_slcombs < 0)
-                throw std::runtime_error("AmplitudeRuntime: block " + std::to_string(bi) +
-                                         " has negative n_slcombs");
-            expected_site += blk.n_slcombs;
-        }
-        if (blocks.empty() || expected_site != program->nAmplitudes())
-            throw std::runtime_error(
-                "AmplitudeRuntime: block SL columns (" + std::to_string(expected_site) +
-                ") != program nAmplitudes (" + std::to_string(program->nAmplitudes()) + ")");
+AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
+                             int fit_n_gpus_in, int primary_dev_in)
+    : Impl(std::move(program_in), fit_n_gpus_in, primary_dev_in, RuntimeSpec{})
+{
+}
 
-        const CouplingMap& cmap = plan.coupling;
-        const CouplingMatrixResult& cm = cmap.matrix;
-        if (cm.n_amps != program->nAmplitudes())
-            throw std::runtime_error(
-                "AmplitudeRuntime: coupling map n_amps (" + std::to_string(cm.n_amps) +
-                ") != program nAmplitudes (" + std::to_string(program->nAmplitudes()) + ")");
-        if (cm.n_free != program->nVector())
-            throw std::runtime_error(
-                "AmplitudeRuntime: coupling map n_free (" + std::to_string(cm.n_free) +
-                ") != program nVector (" + std::to_string(program->nVector()) + ")");
-        if (cm.n_chain_free < 0 || cm.n_step_free < 0 ||
-            cm.n_chain_free + cm.n_step_free != cm.n_free)
-            throw std::runtime_error(
-                "AmplitudeRuntime: inconsistent coupling map (n_chain_free=" +
-                std::to_string(cm.n_chain_free) + ", n_step_free=" +
-                std::to_string(cm.n_step_free) + ", n_free=" +
-                std::to_string(cm.n_free) + ")");
-        if (static_cast<int>(cm.amp_chain.size()) != cm.n_amps ||
-            static_cast<int>(cm.amp_chain_ratio.size()) != cm.n_amps ||
-            static_cast<int>(cm.amp_step_params.size()) != cm.n_amps)
-            throw std::runtime_error(
-                "AmplitudeRuntime: coupling map per-amplitude arrays size != n_amps");
-        for (int a = 0; a < cm.n_amps; ++a) {
-            const int ci = cm.amp_chain[static_cast<std::size_t>(a)];
-            if (ci < 0 || ci >= cm.n_chain_free)
-                throw std::runtime_error(
-                    "AmplitudeRuntime: coupling map amp_chain[" + std::to_string(a) + "]=" +
-                    std::to_string(ci) + " out of range [0," + std::to_string(cm.n_chain_free) +
-                    ")");
-            const double ratio = cm.amp_chain_ratio[static_cast<std::size_t>(a)];
-            if (!std::isfinite(ratio))
-                throw std::runtime_error("AmplitudeRuntime: coupling map amp_chain_ratio[" +
-                                         std::to_string(a) + "] is not finite");
-            for (int s : cm.amp_step_params[static_cast<std::size_t>(a)]) {
-                if (s < 0 || s >= cm.n_step_free)
-                    throw std::runtime_error(
-                        "AmplitudeRuntime: coupling map step param " + std::to_string(s) +
-                        " for amp " + std::to_string(a) + " out of range [0," +
-                        std::to_string(cm.n_step_free) + ")");
-            }
-        }
-    }
+// Phase 2B Fit runtime：
+//   * spec()/resolvedSpec() 反映 fit 口径（device=primary_dev, n_gpus=fit_n_gpus,
+//     精度按旧 Initialize 映射；fit 允许 double .so 的 precision=float 全 float 存储档）；
+//   * 仍保留独立 1-GPU batch API 上下文与 lastPlan（batch 计划口径）；
+//   * fit 上下文按 n_gpus 建表，供 resident 物化/∂A/ampCalc()；batch-scan 上下文懒建。
+AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
+                             int fit_n_gpus_in, int primary_dev_in,
+                             const RuntimeSpec& fit_spec)
+    : program(std::move(program_in))
+{
+    if (!program)
+        throw std::runtime_error("AmplitudeRuntime (fit): null AmpProgram");
+    validate_program_layout(*program);
+    if (fit_n_gpus_in < 1)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit): n_gpus must be >= 1 (got " +
+            std::to_string(fit_n_gpus_in) + ")");
+    if (primary_dev_in < 0 || primary_dev_in >= fit_n_gpus_in)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit): primary_dev must be in [0, n_gpus) (got " +
+            std::to_string(primary_dev_in) + ", n_gpus=" +
+            std::to_string(fit_n_gpus_in) + ")");
 
-    need_upcast = resolved.float_amps && !ctIsFloatComplex;
+    // 1) fit 口径 spec/resolved（设备/GPU 数以构造参数为准）。
+    RuntimeSpec norm = fit_spec;
+    norm.device = primary_dev_in;
+    norm.n_gpus = fit_n_gpus_in;
+    norm.batch_mode = true;
+    if (norm.batch_size < 0)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit): batch_size must be >= 0 (got " +
+            std::to_string(norm.batch_size) + ")");
+    spec = norm;
+    resolved = resolve_fit_runtime_spec(spec, fit_n_gpus_in, primary_dev_in);
+    fit_mode = true;
+    fit_n_gpus = fit_n_gpus_in;
+    fit_primary_dev = primary_dev_in;
 
-    // 7) 初始 lastPlan = 零事件计划（带 spec/resolved；未调用 evaluate 前也可读）。
-    base_plan = buildBatchExecutionPlan(spec, program->profile(), program->nPolarizations(), 0);
+    // 2) batch API 计划口径（1 GPU, device 0）：A 存储/upcast 必须与 fit 一致。
+    batch_plan_spec = make_fit_batch_plan_spec(spec, resolved);
+    batch_plan_resolved = resolveRuntimeSpec(batch_plan_spec);
+    if (batch_plan_resolved.is_cuda != resolved.is_cuda ||
+        batch_plan_resolved.float_amps != resolved.float_amps)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit): internal batch plan precision mismatch with fit spec");
+
+    // 3) 上下文：batch API（1 GPU, θ 源 device 0）与 fit（n_gpus, θ 源 primary_dev）。
+    //    batch API 上下文使用 fit resolved 的精度档（含 double .so 全 float 档的
+    //    dF_float，与旧 getIntensity 的临时 AmpCalc 设置一致）；其 A 布局与
+    //    batch_plan_resolved（hybrid 表达）一致。
+    batch_ctx = std::make_unique<RuntimeContext>(*program, resolved, 1, 0);
+    fit_ctx = std::make_unique<RuntimeContext>(*program, resolved, fit_n_gpus, fit_primary_dev);
+    need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
+
+    // 4) 初始 lastPlan = batch API 的零事件计划（fit 口径的 spec/resolved 留在
+    //    spec()/resolvedSpec()；lastPlan 是 batch API 计划快照）。
+    base_plan =
+        buildBatchExecutionPlan(batch_plan_spec, program->profile(), program->nPolarizations(), 0);
     std::vector<WorkspaceLayout> tmp_layouts;
     validate_plan(base_plan, &tmp_layouts);
     last_plan = base_plan;
@@ -363,8 +949,10 @@ AmplitudeRuntime::Impl::~Impl()
 void AmplitudeRuntime::Impl::release_device_state() noexcept
 {
     // 先探测 CUDA/CPU 上下文是否仍可用：进程退出 GC 阶段 CUDA 上下文可能已销毁，
-    // 此时裸 free 会段错误（见 AmpCasDecay::~AmpCasDecay 注释）。正常析构（测试/对象
-    // 销毁）走 release 路径释放全部设备缓冲，避免多 runtime 反复创建造成泄漏。
+    // 此时裸 free 会段错误（见 AmpCasDecay::~AmpCasDecay 注释）。这里只负责本 Impl
+    // 的 batch API 缓冲；各 RuntimeContext（batch/fit/scan）的 AmpCalc/cas 由成员
+    // 析构（RuntimeContext::~RuntimeContext）释放。正常析构（测试/对象销毁）释放
+    // 全部设备缓冲，避免多 runtime 反复创建造成泄漏。
     bool context_ok = false;
     int saved_dev = 0;
     if (cudaGetDevice(&saved_dev) == cudaSuccess) {
@@ -382,9 +970,6 @@ void AmplitudeRuntime::Impl::release_device_state() noexcept
         for (auto& b : workspaces) b.reset();
         for (auto& b : intensity_outs) b.reset();
         amp_ptrs.clear();
-        // 释放 addBlock 持久缓冲（d_resonances/d_all_params/…、JIT、d_dF 等）与
-        // cas_list_ 引用；本对象的 cas_per_chain 仍持 cas，随后成员析构释放 SL 表。
-        amp_calc.release();
         if (saved_dev >= 0) ctpwa::ensure_device(saved_dev);
     } else {
         // 上下文已销毁：只丢指针，不 free（驱动统一回收）；AmpCalc 内部行为与
@@ -395,6 +980,7 @@ void AmplitudeRuntime::Impl::release_device_state() noexcept
         amp_ptrs.clear();
     }
     batch_ready = false;
+    resident_ready = false;
 }
 
 void AmplitudeRuntime::Impl::reset_batch_state() noexcept
@@ -449,11 +1035,13 @@ void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
                                            std::vector<WorkspaceLayout>* layouts) const
 {
     const int n_events = plan.n_events;
-    const int n_gpus = resolved.n_gpus;
+    // batch API 计划按 batch_plan_resolved 校验；普通 runtime 与 resolved 相同；
+    // fit runtime 的 batch 计划为 1 GPU（lastPlan 快照即该口径）。
+    const int n_gpus = batch_plan_resolved.n_gpus;
     const int n_amps = program->nAmplitudes();
     const int n_polar = program->nPolarizations();
     const int n_theta = program->nTheta();
-    const int expected_elem = resolved.float_amps
+    const int expected_elem = batch_plan_resolved.float_amps
                                   ? static_cast<int>(sizeof(float2))
                                   : static_cast<int>(sizeof(ctComplex));
 
@@ -477,12 +1065,13 @@ void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
         throw std::runtime_error(
             "AmplitudeRuntime: plan amp_elem_bytes (" + std::to_string(plan.amp_elem_bytes) +
             ") != expected (" + std::to_string(expected_elem) + ") for resolved precision '" +
-            resolved.precision + "'");
-    if (plan.resolved.is_cuda != resolved.is_cuda ||
-        plan.resolved.device != resolved.device || plan.resolved.n_gpus != resolved.n_gpus ||
-        plan.resolved.float_amps != resolved.float_amps ||
-        plan.resolved.d_f_float != resolved.d_f_float ||
-        plan.resolved.precision != resolved.precision)
+            batch_plan_resolved.precision + "'");
+    if (plan.resolved.is_cuda != batch_plan_resolved.is_cuda ||
+        plan.resolved.device != batch_plan_resolved.device ||
+        plan.resolved.n_gpus != batch_plan_resolved.n_gpus ||
+        plan.resolved.float_amps != batch_plan_resolved.float_amps ||
+        plan.resolved.d_f_float != batch_plan_resolved.d_f_float ||
+        plan.resolved.precision != batch_plan_resolved.precision)
         throw std::runtime_error(
             "AmplitudeRuntime: plan resolved spec mismatch with runtime resolved spec");
 
@@ -638,9 +1227,8 @@ void AmplitudeRuntime::Impl::allocate_buffers(const BatchExecutionPlan& plan,
     }
 }
 
-std::vector<AmplitudeRuntime::Impl::Vp4Table>
-AmplitudeRuntime::Impl::build_vp4(const MomentaBatch& momenta,
-                                  const std::vector<int>& events_per_gpu) const
+std::vector<Vp4Table> AmplitudeRuntime::Impl::build_vp4(
+    const MomentaBatch& momenta, const std::vector<int>& events_per_gpu) const
 {
     const auto& order = program->finalStateOrder();
     const std::size_t n_final = order.size();
@@ -701,15 +1289,16 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
     // 输入校验在改任何状态之前完成：非法输入不破坏已有 batch 状态。
     validate_inputs(momenta, params);
     const int n_events = momenta.n_events;
-    if (spec.batch_size > 0 && static_cast<int64_t>(n_events) > spec.batch_size)
+    if (batch_plan_spec.batch_size > 0 &&
+        static_cast<int64_t>(n_events) > batch_plan_spec.batch_size)
         throw std::runtime_error(
             "AmplitudeRuntime: batch has " + std::to_string(n_events) +
             " events, exceeding RuntimeSpec.batch_size=" +
-            std::to_string(spec.batch_size) +
+            std::to_string(batch_plan_spec.batch_size) +
             " (Phase 2A does not split batches internally)");
 
     BatchExecutionPlan plan = buildBatchExecutionPlan(
-        spec, program->profile(), program->nPolarizations(), n_events);
+        batch_plan_spec, program->profile(), program->nPolarizations(), n_events);
     std::vector<WorkspaceLayout> layouts;
     validate_plan(plan, &layouts);
 
@@ -727,7 +1316,7 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
         // 懒分配的批次相关表（d_dF / d_prop6 / d_kin / d_static 及 ready 标志），
         // 保留 block/slot/模板/cas/JIT 计划；否则第二次 evaluate 的 reComputeAmps
         // 会复用陈旧运动学表或按旧 nEv 分配的缓冲（越界/数值错误）。
-        amp_calc.invalidateBatchCaches();
+        batch_ctx->amp_calc.invalidateBatchCaches();
         allocate_buffers(plan, layouts);
 
         amp_ptrs.assign(static_cast<std::size_t>(plan.n_gpus), nullptr);
@@ -740,23 +1329,24 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
 
         // 2) 逐 chain program 物化 SL 振幅（computeSLAmps 会按本次事件数重建表；
         //    同一 cas 可被多次 evaluate 复用）。
-        for (auto& cas : cas_per_chain)
+        for (auto& cas : batch_ctx->cas_per_chain)
             cas->computeSLAmps(vp4);
 
         // 3) 逐 block 计算振幅（按 program.blocks() 顺序；site 写全局振幅列）。
         const auto& blocks = program->blocks();
         for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
             const AmpProgramBlock& blk = blocks[bi];
-            auto& cas = cas_per_chain[static_cast<std::size_t>(blk.chain_program_index)];
+            auto& cas =
+                batch_ctx->cas_per_chain[static_cast<std::size_t>(blk.chain_program_index)];
             cas->getAmps(amp_ptrs, blk.resonances, blk.site, plan.n_amplitudes,
-                         plan.events_offsets, plan.amp_offsets, resolved.float_amps);
+                         plan.events_offsets, plan.amp_offsets, batch_ctx->float_amps);
         }
 
         // 4) 若有自由 theta：拷贝到主设备 workspace，由 AmpCalc::reComputeAmps 重算
         //    A（同时按需生成 ∂A/∂θ 表；与旧 getIntensity/NLL 路径同一入口与顺序）。
         if (plan.n_theta > 0) {
-            const int primary = resolved.device;
-            const int g = primary;  // Phase 2A: n_gpus==1, device==0
+            const int primary = batch_ctx->theta_dev;
+            const int g = primary;  // batch API 上下文恒 1 GPU（device 0）
             const double* host_theta =
                 params.data() + static_cast<std::size_t>(2 * program->nVector());
             unsigned char* ws = workspaces[static_cast<std::size_t>(g)].data();
@@ -769,12 +1359,12 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
                                   static_cast<std::size_t>(plan.n_theta) * sizeof(double),
                                   cudaMemcpyHostToDevice),
                        "AmplitudeRuntime: copy theta H2D");
-            amp_calc.reComputeAmps(amp_ptrs, d_theta, plan.n_amplitudes,
-                                   plan.events_offsets, plan.amp_offsets,
-                                   static_cast<std::size_t>(plan.n_polar), primary);
+            batch_ctx->amp_calc.reComputeAmps(amp_ptrs, d_theta, plan.n_amplitudes,
+                                              plan.events_offsets, plan.amp_offsets,
+                                              static_cast<std::size_t>(plan.n_polar), primary);
         }
 
-        ctpwa::ensure_device(resolved.device);
+        ctpwa::ensure_device(batch_ctx->theta_dev);
         last_plan = std::move(plan);
         batch_ready = true;
     } catch (...) {
@@ -845,10 +1435,179 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
                        "AmplitudeRuntime: copy intensity D2H");
             ev_off += n_g;
         }
-        ctpwa::ensure_device(resolved.device);
+        ctpwa::ensure_device(batch_ctx->theta_dev);
         return out;
     } catch (...) {
         reset_batch_state();
+        throw;
+    }
+}
+
+// ============================================================================
+// Phase 2B Fit/Resident 与任意 batch 求值
+// ============================================================================
+
+RuntimeContext& AmplitudeRuntime::Impl::scan_context(int n_gpus)
+{
+    auto it = scan_ctxs.find(n_gpus);
+    if (it != scan_ctxs.end()) return *it->second;
+    // batch-scan 上下文的 θ 源设备：fit runtime 为主设备；普通 runtime 为 device 0。
+    // 注意尾批可能 k < fit_n_gpus（BatchIntegrals active_gpus），theta_dev 可不在
+    // 0..k-1 内（reComputeAmps 支持从源设备广播到 0..k-1 各卡）。
+    const int theta_dev = fit_mode ? fit_primary_dev : batch_plan_resolved.device;
+    auto ctx = std::make_unique<RuntimeContext>(*program, resolved, n_gpus, theta_dev);
+    RuntimeContext& ref = *ctx;
+    scan_ctxs.emplace(n_gpus, std::move(ctx));
+    return ref;
+}
+
+void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatch& batch,
+                                               const std::vector<ctComplex*>& d_all_amplitudes)
+{
+    ResidentMomentaBatchView view;
+    view.momenta = &batch.momenta;
+    view.events_offsets = &batch.events_offsets;
+    view.amp_offsets = &batch.amp_offsets;
+    evaluate_resident(view, d_all_amplitudes);
+}
+
+void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatchView& batch_view,
+                                               const std::vector<ctComplex*>& d_all_amplitudes)
+{
+    if (!fit_mode || !fit_ctx)
+        throw std::runtime_error(
+            "AmplitudeRuntime::evaluateResidentAmplitudes: requires fit runtime "
+            "(create with RuntimeBuilder::makeFitRuntime)");
+    const BatchInputs batch =
+        as_batch_inputs(batch_view, "evaluateResidentAmplitudes");
+    const std::vector<int> events_per_gpu = validate_resident_batch(
+        *program, fit_n_gpus, batch, "evaluateResidentAmplitudes");
+    validate_amp_ptrs(d_all_amplitudes, events_per_gpu, "evaluateResidentAmplitudes");
+
+    const bool early = program->earlyStaticSLReleaseEnabled();
+    std::vector<bool> cas_keep;
+    if (early) cas_keep = compute_cas_keep(*program);
+
+    resident_ready = false;
+    resident_events_per_gpu.clear();
+    try {
+        // 重新物化 resident A 时不保留上一轮批次缓存（首次调用无缓存；若此前跑过
+        // recompute，则清掉 d_dF/d_kin/d_static 等，避免在可能不同的 resident
+        // 数据上复用旧运动学/静态表；dF 待后续 recomputeResidentTheta 重建）。
+        fit_ctx->amp_calc.invalidateBatchCaches();
+        // 与旧 calculateAmplitudes 的 chain×JP 顺序一致：computeSLAmps → 逐 block
+        // getAmps；early 开启时每 JP 完成后释放当前非 keep cas 静态 SL 表（旧时机）。
+        run_chains_blocks(*fit_ctx, batch, d_all_amplitudes, early ? &cas_keep : nullptr);
+        // 全部完成后统一 release：early 模式兜底；非 early 模式等价旧 Initialize
+        // 末尾的 amp_calc_.releaseStaticCasData()（fit 上下文不参与 batch 扫描，故
+        // 在 resident A 物化后立即释放安全；保留 free/conj cas 的表供 ∂A/∂θ 重算）。
+        fit_ctx->amp_calc.releaseStaticCasData();
+        ctpwa::ensure_device(fit_primary_dev);
+        resident_events_per_gpu = events_per_gpu;
+        resident_ready = true;
+    } catch (...) {
+        ctpwa::ensure_device(fit_primary_dev);
+        resident_ready = false;
+        resident_events_per_gpu.clear();
+        throw;
+    }
+}
+
+void AmplitudeRuntime::Impl::recompute_resident(
+    const double* theta_dev, const std::vector<ctComplex*>& d_all_amplitudes,
+    const std::vector<std::vector<int>>& events_offsets,
+    const std::vector<std::vector<int>>& amp_offsets)
+{
+    if (!fit_mode || !fit_ctx)
+        throw std::runtime_error(
+            "AmplitudeRuntime::recomputeResidentTheta: requires fit runtime "
+            "(create with RuntimeBuilder::makeFitRuntime)");
+    if (program->nTheta() == 0) return;  // 无自由 theta：no-op（theta_dev 可空）
+    if (theta_dev == nullptr)
+        throw std::runtime_error(
+            "AmplitudeRuntime::recomputeResidentTheta: theta_dev is null (nTheta>0)");
+    if (!resident_ready)
+        throw std::runtime_error(
+            "AmplitudeRuntime::recomputeResidentTheta: resident amplitudes not materialized "
+            "(call evaluateResidentAmplitudes first)");
+    validate_offsets_for_events(*program, fit_n_gpus, resident_events_per_gpu,
+                                events_offsets, amp_offsets, "recomputeResidentTheta");
+    validate_amp_ptrs(d_all_amplitudes, resident_events_per_gpu, "recomputeResidentTheta");
+
+    // 直接由设备 θ 指针重算 A + ∂A/∂θ：不做 D2H、不重建 SL 表；θ 必须位于
+    // fit primary_dev（由调用方保证；reComputeAmps 按 params_dev 广播）。
+    std::vector<ctComplex*> ptrs = d_all_amplitudes;
+    try {
+        fit_ctx->amp_calc.reComputeAmps(
+            ptrs, theta_dev, program->nAmplitudes(), events_offsets, amp_offsets,
+            static_cast<std::size_t>(program->nPolarizations()), fit_primary_dev);
+        ctpwa::ensure_device(fit_primary_dev);
+    } catch (...) {
+        // 不销毁 SL 表（reComputeAmps 不触碰 cas SL 表）：调用方失效后可直接重试
+        // recomputeResidentTheta，或按状态层协议重新 evaluateResidentAmplitudes。
+        ctpwa::ensure_device(fit_primary_dev);
+        throw;
+    }
+}
+
+void AmplitudeRuntime::Impl::evaluate_batch_amplitudes(
+    const ResidentMomentaBatch& batch, const double* theta_dev,
+    const std::vector<ctComplex*>& out_amplitudes)
+{
+    ResidentMomentaBatchView view;
+    view.momenta = &batch.momenta;
+    view.events_offsets = &batch.events_offsets;
+    view.amp_offsets = &batch.amp_offsets;
+    evaluate_batch_amplitudes(view, theta_dev, out_amplitudes);
+}
+
+void AmplitudeRuntime::Impl::evaluate_batch_amplitudes(
+    const ResidentMomentaBatchView& batch_view, const double* theta_dev,
+    const std::vector<ctComplex*>& out_amplitudes)
+{
+    const BatchInputs batch =
+        as_batch_inputs(batch_view, "evaluateBatchAmplitudes");
+    const int cap = fit_mode ? fit_n_gpus : 1;
+    const int k = static_cast<int>(batch.momenta.size());
+    if (k < 1)
+        throw std::runtime_error(
+            "AmplitudeRuntime::evaluateBatchAmplitudes: batch.momenta is empty");
+    if (k > cap)
+        throw std::runtime_error(
+            "AmplitudeRuntime::evaluateBatchAmplitudes: batch.momenta.size() (" +
+            std::to_string(k) + ") exceeds batch GPU cap (" + std::to_string(cap) + ")");
+    const std::vector<int> events_per_gpu = validate_resident_batch(
+        *program, k, batch, "evaluateBatchAmplitudes");
+    validate_amp_ptrs(out_amplitudes, events_per_gpu, "evaluateBatchAmplitudes");
+
+    const int fallback_dev = fit_mode ? fit_primary_dev : batch_plan_resolved.device;
+    RuntimeContext* ctx = nullptr;
+    try {
+        // 独立 batch-scan 上下文（按 k 懒建并缓存；与 fit/resident 及 batch API 状态隔离）。
+        ctx = &scan_context(k);
+        // 每批先失效批次相关缓存（d_dF/d_prop6/d_kin/d_static），再物化 SL+A。
+        ctx->amp_calc.invalidateBatchCaches();
+        run_chains_blocks(*ctx, batch, out_amplitudes, nullptr);
+        if (theta_dev != nullptr && program->nTheta() > 0) {
+            // 用设备 θ 重算 A（等价旧 calculateAmplitudes 的 theta_override 路径；
+            // 不 D2H；θ 必须位于 ctx->theta_dev/主设备）。
+            ctpwa::ensure_device(ctx->theta_dev);
+            std::vector<ctComplex*> ptrs = out_amplitudes;
+            ctx->amp_calc.reComputeAmps(
+                ptrs, theta_dev, program->nAmplitudes(), batch.events_offsets,
+                batch.amp_offsets, static_cast<std::size_t>(program->nPolarizations()),
+                ctx->theta_dev);
+        }
+        ctpwa::ensure_device(ctx->theta_dev);
+    } catch (...) {
+        // 异常恢复：reset 本批扫描上下文的批次缓存（不保留半新半旧）；不触碰 fit/
+        // resident/batch API 状态；恢复主设备后重抛。
+        if (ctx != nullptr) {
+            ctx->amp_calc.invalidateBatchCaches();
+            ctpwa::ensure_device(ctx->theta_dev);
+        } else {
+            ctpwa::ensure_device(fallback_dev);
+        }
         throw;
     }
 }
@@ -953,6 +1712,19 @@ AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
 {
 }
 
+AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                                   int fit_n_gpus, int primary_dev)
+    : impl_(std::make_unique<Impl>(std::move(program), fit_n_gpus, primary_dev))
+{
+}
+
+AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                                   int fit_n_gpus, int primary_dev,
+                                   const RuntimeSpec& fit_spec)
+    : impl_(std::make_unique<Impl>(std::move(program), fit_n_gpus, primary_dev, fit_spec))
+{
+}
+
 AmplitudeRuntime::~AmplitudeRuntime() = default;
 
 std::vector<double> AmplitudeRuntime::intensity(const MomentaBatch& momenta,
@@ -976,14 +1748,59 @@ AmplitudeRuntime::amplitudeDerivatives(const MomentaBatch& momenta,
     return impl_->derivative_blocks();
 }
 
+void AmplitudeRuntime::evaluateResidentAmplitudes(
+    const ResidentMomentaBatch& batch, const std::vector<ctComplex*>& d_all_amplitudes)
+{
+    impl_->evaluate_resident(batch, d_all_amplitudes);
+}
+
+void AmplitudeRuntime::evaluateResidentAmplitudes(
+    const ResidentMomentaBatchView& batch, const std::vector<ctComplex*>& d_all_amplitudes)
+{
+    impl_->evaluate_resident(batch, d_all_amplitudes);
+}
+
+void AmplitudeRuntime::recomputeResidentTheta(
+    const double* theta_dev, const std::vector<ctComplex*>& d_all_amplitudes,
+    const std::vector<std::vector<int>>& events_offsets,
+    const std::vector<std::vector<int>>& amp_offsets)
+{
+    impl_->recompute_resident(theta_dev, d_all_amplitudes, events_offsets, amp_offsets);
+}
+
+void AmplitudeRuntime::evaluateBatchAmplitudes(
+    const ResidentMomentaBatch& batch, const double* theta_dev,
+    const std::vector<ctComplex*>& out_amplitudes)
+{
+    impl_->evaluate_batch_amplitudes(batch, theta_dev, out_amplitudes);
+}
+
+void AmplitudeRuntime::evaluateBatchAmplitudes(
+    const ResidentMomentaBatchView& batch, const double* theta_dev,
+    const std::vector<ctComplex*>& out_amplitudes)
+{
+    impl_->evaluate_batch_amplitudes(batch, theta_dev, out_amplitudes);
+}
+
+bool AmplitudeRuntime::fitMode() const { return impl_->fit_mode; }
+int AmplitudeRuntime::fitNGpus() const { return impl_->fit_n_gpus; }
+
 const RuntimeSpec& AmplitudeRuntime::spec() const { return impl_->spec; }
 const ResolvedRuntimeSpec& AmplitudeRuntime::resolvedSpec() const { return impl_->resolved; }
 const BatchExecutionPlan& AmplitudeRuntime::lastPlan() const { return impl_->last_plan; }
 const AmpProgram& AmplitudeRuntime::program() const { return *impl_->program; }
 int AmplitudeRuntime::nVector() const { return impl_->program->nVector(); }
 int AmplitudeRuntime::nTheta() const { return impl_->program->nTheta(); }
-AmpCalc& AmplitudeRuntime::ampCalc() { return impl_->amp_calc; }
-const AmpCalc& AmplitudeRuntime::ampCalc() const { return impl_->amp_calc; }
+AmpCalc& AmplitudeRuntime::ampCalc()
+{
+    // fit runtime 的 ampCalc() 归 fit 上下文（resident A/∂A 的 AmpCalc）；普通 runtime
+    // 归其 batch API 上下文。
+    return (impl_->fit_mode ? impl_->fit_ctx : impl_->batch_ctx)->amp_calc;
+}
+const AmpCalc& AmplitudeRuntime::ampCalc() const
+{
+    return (impl_->fit_mode ? impl_->fit_ctx : impl_->batch_ctx)->amp_calc;
+}
 
 // ============================================================================
 // AmpEvaluator（move-only owning facade；PImpl 独占一个 AmplitudeRuntime）
@@ -1113,6 +1930,26 @@ AmpEvaluator RuntimeBuilder::makeEvaluator(const RuntimeSpec& spec) const
 {
     // AmpEvaluator 独占 makeRuntime 新建的 runtime（PImpl unique_ptr），无共享。
     return AmpEvaluator(makeRuntime(spec));
+}
+
+std::unique_ptr<AmplitudeRuntime> RuntimeBuilder::makeFitRuntime(
+    int n_gpus, int primary_dev, const std::string& precision) const
+{
+    if (!program_)
+        throw std::runtime_error("RuntimeBuilder: no AmpProgram");
+    RuntimeSpec fit_spec;
+    fit_spec.backend = RuntimeBackend::AUTO;
+    if (!runtimePrecisionFromString(precision, &fit_spec.precision))
+        throw std::invalid_argument(
+            "RuntimeBuilder::makeFitRuntime: invalid precision '" + precision +
+            "' (auto|hybrid|float|double)");
+    fit_spec.device = primary_dev;
+    fit_spec.n_gpus = n_gpus;
+    fit_spec.batch_size = 0;
+    fit_spec.batch_mode = true;
+    // 每次调用新建独立 runtime（fit 上下文 + 独立 batch API/batch-scan 上下文）。
+    return std::unique_ptr<AmplitudeRuntime>(
+        new AmplitudeRuntime(program_, n_gpus, primary_dev, fit_spec));
 }
 
 const AmpProgram& RuntimeBuilder::program() const

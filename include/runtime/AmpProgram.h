@@ -82,6 +82,11 @@ public:
     const ParameterPlan& parameterPlan() const { return plan_; }
     const Profile& profile() const { return plan_.profile; }
     const std::vector<std::vector<std::string>>& varEqualGroups() const { return var_equal_groups_; }
+    // 构造期决定是否可在某 JP 物化后提前释放无自由参数的静态 SL 表
+    // （与旧 analysis::earlyStaticSLReleaseEnabled 同规则：无 trans/var_equal 约束且
+    //  未设置 CTPWA_KEEP_SLAMP）。Phase 2B 的 fit runtime 用它在 resident 物化时保持
+    //  与旧 calculateAmplitudes 相同的释放时机。
+    bool earlyStaticSLReleaseEnabled() const { return early_static_sl_release_; }
 
     int nAmplitudes() const { return profile().n_amplitudes; }
     int nPolarizations() const { return n_polar_; }
@@ -99,6 +104,7 @@ private:
     std::vector<AmpProgramBlock> blocks_;
     ParameterPlan plan_;
     std::vector<std::vector<std::string>> var_equal_groups_;
+    bool early_static_sl_release_ = false;
     int n_polar_ = 1;
     int n_polar_total_ = 1;
     std::vector<int> polarization_map_;

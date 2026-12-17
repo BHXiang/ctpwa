@@ -15,8 +15,13 @@
 #include "AmpProgram.h"
 #include "ExecutionPlan.h"
 
+#include <Amplitude.cuh>   // LorentzVector
+#include <ComplexType.h>   // ctComplex
+
 #include <cstddef>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 class AmpCalc;    // 全局命名空间（include/amplitude/AmpGen.cuh）
@@ -32,6 +37,24 @@ struct AmplitudeDerivativeBlock {
     int n_sl = 0;           // 该 block 的 SL 组合数
     int n_free = 0;         // 该 block 的自由 theta 条目数
     std::vector<int> free_global_indices;  // 对应的全局 theta 槽下标
+};
+
+// Phase 2B 内部 Fit/Resident 物化输入（不进入 Python 公共 API）：
+//   * momenta[g] = 该卡全部常驻事件（data/phsp/bkg 拼接）的 host 四动量表；
+//   * events_offsets[g]/amp_offsets[g] 与 EventData resident 布局一致；
+//   * A 缓存由调用方（AnalysisState）拥有，runtime 只写不持有。
+struct ResidentMomentaBatch {
+    std::vector<std::map<std::string, std::vector<LorentzVector>>> momenta;
+    std::vector<std::vector<int>> events_offsets;
+    std::vector<std::vector<int>> amp_offsets;
+};
+
+// 零拷贝视图：指向调用方已持有的 momenta/offsets（EventData 或批扫描局部变量）。
+// 生命周期由调用方保证覆盖 runtime 调用；不拥有/不复制大数组。
+struct ResidentMomentaBatchView {
+    const std::vector<std::map<std::string, std::vector<LorentzVector>>>* momenta = nullptr;
+    const std::vector<std::vector<int>>* events_offsets = nullptr;
+    const std::vector<std::vector<int>>* amp_offsets = nullptr;
 };
 
 class AmplitudeRuntime {
@@ -55,6 +78,38 @@ public:
     std::vector<AmplitudeDerivativeBlock> amplitudeDerivatives(
         const MomentaBatch& momenta, const std::vector<double>& params);
 
+    // ---- Phase 2B 内部 Fit/Resident 接口（不进入 Python 公共 API）----
+    // 用 runtime 自己的 Fit AmpCalc/AmpCasDecay 把常驻 A 物化到调用方缓冲
+    // （d_all_amplitudes[g] 为 EventData resident 布局的 A 表指针；runtime 不拥有 A）。
+    // 语义与旧 analysis::calculateAmplitudes 初始物化一致：getAmps 使用配置/计划初值，
+    // 不调用 reComputeAmps（∂A/∂θ 表的就绪由后续 ensureAmplitudes 触发）。
+    // 若 program.earlyStaticSLReleaseEnabled()，按每个 chain×JP 完成后释放静态 SL 表。
+    void evaluateResidentAmplitudes(const ResidentMomentaBatch& batch,
+                                    const std::vector<ctComplex*>& d_all_amplitudes);
+    void evaluateResidentAmplitudes(const ResidentMomentaBatchView& batch,
+                                    const std::vector<ctComplex*>& d_all_amplitudes);
+    // 仅按当前 θ（主设备上的 device 指针 [n_theta]）重算常驻 A 与 runtime 内部
+    // ∂A/∂θ 表；不重建 SL 表。用于 free-θ NLL 热路径的 ensureAmplitudes。
+    // n_theta==0 时为 no-op；theta_dev 必须位于 runtime 的 primary/fit 设备。
+    void recomputeResidentTheta(const double* theta_dev,
+                                const std::vector<ctComplex*>& d_all_amplitudes,
+                                const std::vector<std::vector<int>>& events_offsets,
+                                const std::vector<std::vector<int>>& amp_offsets);
+    // 任意 batch 的四动量 → A 表（写入调用方缓冲；不触碰 resident A/dF/state；
+    // 用独立的 batch 上下文，供 BatchIntegrals/ResultBuilder/MatrixErrors 的显式批扫描）。
+    // theta_dev 非空时用该设备 θ（主设备）重算 A；为空则用模板初值。
+    // batch.momenta.size() 可 ≤ runtime 的 batch GPU 上限（fit runtime 按 n_gpus 建；
+    // 普通 batch runtime 仅 1）。
+    void evaluateBatchAmplitudes(const ResidentMomentaBatch& batch,
+                                 const double* theta_dev,
+                                 const std::vector<ctComplex*>& out_amplitudes);
+    void evaluateBatchAmplitudes(const ResidentMomentaBatchView& batch,
+                                 const double* theta_dev,
+                                 const std::vector<ctComplex*>& out_amplitudes);
+
+    bool fitMode() const;
+    int fitNGpus() const;
+
     const RuntimeSpec& spec() const;
     const ResolvedRuntimeSpec& resolvedSpec() const;
     const BatchExecutionPlan& lastPlan() const;
@@ -73,6 +128,12 @@ private:
     struct Impl;
     explicit AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                               const RuntimeSpec& spec);
+    // Phase 2B internal：Fit runtime（fit 上下文 n_gpus/primary_dev；独立 1-GPU
+    // batch 上下文供 intensity/getIntensity；batch-scan 上下文按批 GPU 数懒建）。
+    AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                     int fit_n_gpus, int primary_dev);
+    AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                     int fit_n_gpus, int primary_dev, const RuntimeSpec& fit_spec);
     std::unique_ptr<Impl> impl_;
 };
 
@@ -118,6 +179,14 @@ public:
     std::unique_ptr<AmplitudeRuntime> makeRuntime(
         const RuntimeSpec& spec = RuntimeSpec{}) const;
     AmpEvaluator makeEvaluator(const RuntimeSpec& spec = RuntimeSpec{}) const;
+    // Phase 2B internal：为 analysis 创建 Fit runtime（允许 n_gpus>=1 与 primary_dev）。
+    // 它同时保留独立 batch 求值上下文：getIntensity 走 batch 上下文，不触碰 resident
+    // A/dF/θ；ampCalc() 返回 Fit 上下文。不绑定 Python。
+    // precision 取 config 精度字符串（auto|hybrid|float|double），与旧 Initialize
+    // 的档位映射一致（double .so 的 float 档在 fit runtime 中允许；CPU 全 double）。
+    std::unique_ptr<AmplitudeRuntime> makeFitRuntime(
+        int n_gpus, int primary_dev = 0,
+        const std::string& precision = "auto") const;
 
     const AmpProgram& program() const;
 

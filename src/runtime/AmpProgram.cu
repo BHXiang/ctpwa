@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <set>
@@ -949,6 +950,17 @@ std::shared_ptr<const AmpProgram> AmpProgram::build(const DecayInfo& info,
     // ------------------------------------------------------------------
     program->plan_ = plan;
     program->var_equal_groups_ = var_equal_groups;
+    {
+        bool has_shared_constraint = false;
+        for (const auto& c : info.configParser().getConstraints()) {
+            if (c.type == "trans" || c.type == "var_equal") {
+                has_shared_constraint = true;
+                break;
+            }
+        }
+        program->early_static_sl_release_ =
+            (std::getenv("CTPWA_KEEP_SLAMP") == nullptr) && !has_shared_constraint;
+    }
     return program;
 }
 

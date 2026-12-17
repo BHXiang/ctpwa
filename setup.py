@@ -248,6 +248,8 @@ SOURCES_CORE = [
     "src/app/ResultBuilder.cu",   # P4：writeResult 的结果构建/直方图填充
     "src/app/Initialize.cu",     # P4：initialize / initializeDecayChains / getIntensity
     "src/app/AnalysisMethods.cu", # P4：剩余成员实现（装配层）
+    "src/app/EventData.cu",      # M2/2B：不可变数据侧状态（权重/四动量/布局/Σw）
+    "src/app/AnalysisState.cu",  # M2/2B：θ/A/Gram 两级同步与 FitSnapshot
 ]
 SOURCES_BACKEND = ["src/device/Backend.cpp", "src/device/JitStubs_cpu.cpp"]
 

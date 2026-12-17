@@ -3,10 +3,13 @@
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
 > 日期：2026-12-17  
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
-> 实施状态：M1（Phase 0 + Phase 1 / G0 + G1）已实施于分支 `refactor/model-runtime-m1`；
-> 接口合同、迁移项、验证结果与 Phase 2A 交接见
-> [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md)，Phase 0 基线见
-> [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md)。Phase 2A 及以后待续。
+> 实施状态：M1（Phase 0 + Phase 1 / G0 + G1）与 M2（Phase 2A + Phase 2B / G2A + G2B）已实施于
+> 分支 `refactor/model-runtime-m1`；M1 接口合同/基线与 Phase 2A 交接见
+> [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
+> [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md)；M2 运行期与状态协议实现、
+> 验证结果与 2C 交接见 [doc/architecture-m2-notes.md](doc/architecture-m2-notes.md)；
+> G2A/G2B 设计侦察见 [doc/architecture-m2-phase2b-design.md](doc/architecture-m2-phase2b-design.md)。
+> Phase 2C 及以后待续。
 > 前置文档：[MODULARIZATION.md](MODULARIZATION.md)  
 > 目标读者：CTPWA 维护者、后续重构开发者、协作智能体
 

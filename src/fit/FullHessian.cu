@@ -10,7 +10,6 @@
 #include <HessianWorkspace.h>
 #include "HessianContrib.h"
 
-#include <PhspGram.h>
 #include "MixedPrecision.h"
 
 #include <ComputeHessian.cuh>
@@ -104,68 +103,40 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         // 打印hessian全部元素
         // std::cout << "Hessian elements " << __LINE__ << ": \n" << hessian << std::endl;
 
-        // ---- 2. recompute amplitudes + rebuild phsp matrix ----
-        // 分开计时：这两步各占 Hessian 的一大块，混在一起无法判断该优化谁。
+        // ---- 2. 状态前置条件（Phase 2B / P2B.3、P2B.5）----
+        // 本函数不再重算常驻振幅 A 或 phsp Gram：
+        //   * analysis::getHessian 在进入前已通过 AnalysisState::ensureAmplitudes(theta)
+        //     使 A 与 ∂A/∂θ 表（及 runtime AmpCalc 的 θ 派生参数）对应 params 的 θ，
+        //     并通过 AnalysisState::ensureGram() 使 ctx.d_phsp_matrix 对应同一 θ；
+        //   * phsp 流式模式（ctx.phsp_freed）下 Gram 在构造期固定（质量/宽度固定，
+        //     且配置要求无自由 θ），ensureGram() 为 no-op；本函数直接使用该固定
+        //     Gram（常驻表不含 phsp，不再重建）；
+        //   * 直接调用本函数时，调用方必须自行保证 A/∂A/∂θ 与 Gram 已按 params 的 θ
+        //     就绪。
+        // 旧实现的 amp_calc->reComputeAmps() 与 rebuildPhspGram() 已移出到 state 的
+        // ensure 步骤；Hessian 数值计算路径、ctx 字段与签名不变。
+        // 保留 phsp 流式固定 Gram 语义：该模式 Gram 构造期固定、运行期不可重建，
+        // 因此必须无自由 θ（A 不随调用改变）；正常配置由 Initialize 保证，这里显式校验。
+        TORCH_CHECK(!ctx.phsp_freed || nt == 0,
+            "getHessian: phsp 流式模式（phsp_freed）要求无自由 θ"
+            "（Gram 构造期固定，无法重建）");
         bool hprof = getenv("CTPWA_PROF") != nullptr;
-        auto hRe0 = std::chrono::high_resolution_clock::now();
-        if (nt > 0 && theta.numel() > 0) {
-            ctx.amp_calc->reComputeAmps((*ctx.d_all_amplitudes),
-                reinterpret_cast<const double*>(theta.data_ptr()),
-                ctx.n_amplitudes, (*ctx.events_offsets), (*ctx.amp_offsets), ctx.n_polar,
-                ctx.primary_dev);
-            if (hprof) {
-                cudaDeviceSynchronize();   // reComputeAmps 是异步的，不同步会少记时间
-                auto hRe1 = std::chrono::high_resolution_clock::now();
-                printf("[PROF] H.reComputeAmps: %.2f ms\n",
-                    std::chrono::duration<double, std::milli>(hRe1 - hRe0).count());
-                fflush(stdout);
-                hRe0 = hRe1;
-            }
-        }
-
-        hess_check("after_recompute");
-
-        auto hT0 = std::chrono::high_resolution_clock::now();  // reComputeAmps 完成
+        auto hT0 = std::chrono::high_resolution_clock::now();
         // ---- Hessian 分段显存快照（CTPWA_PROF 下打印; 主卡视角）----
-        size_t hmem[5] = {0, 0, 0, 0, 0};
+        size_t hmem[4] = {0, 0, 0, 0};
         int hmem_n = 0;
         auto hmem_snap = [&]() {
-            if (!hprof || hmem_n >= 5) return;
+            if (!hprof || hmem_n >= 4) return;
             ctpwa::ensure_device(ctx.primary_dev);
             size_t free_b = 0, tot_b = 0;
             cudaMemGetInfo(&free_b, &tot_b);
             hmem[hmem_n++] = (tot_b - free_b) / 1048576ULL;
         };
-        hmem_snap();  // 基线（reComputeAmps 前）
-        auto hT1 = hT0, hT2 = hT0, hT3 = hT0, hT4 = hT0, hT5 = hT0;
-
-        // Update ctx.d_phsp_matrix to reflect current amplitudes
-        // phsp 流式模式下不重建：质量/宽度固定 → 矩阵在构造期已就绪且不变
-        //（常驻表不含 phsp，重建会读错数据）
-        auto hPm0 = std::chrono::high_resolution_clock::now();
-        if (!ctx.phsp_freed)
-            ctpwa::rebuildPhspGram((*ctx.d_all_amplitudes), (*ctx.events),
-                                   (*ctx.phsp_weights), ctx.float_amps, ctx.n_amplitudes,
-                                   ctx.n_polar, ctx.primary_dev, ctx.d_phsp_matrix,
-                                   [] { return 150000; });
-        if (hprof) {
-            cudaDeviceSynchronize();
-            auto hPm1 = std::chrono::high_resolution_clock::now();
-            printf("[PROF] H.rebuildPhspGram: %.2f ms\n",
-                std::chrono::duration<double, std::milli>(hPm1 - hPm0).count());
-            fflush(stdout);
-        }
-        // （原内联重建代码已抽成 rebuildPhspGram()）
-
-        hess_check("after_phspgram");
-
-        // std::cout << "Hessian elements in line." << __LINE__ << ": \n" << hessian << std::endl;
-
-        hT1 = std::chrono::high_resolution_clock::now();  // phsp 矩阵重建完成
-        hmem_snap();
+        hmem_snap();  // 基线（state 的 A/Gram 已就绪，vv 计算前）
+        auto hT1 = hT0, hT2 = hT0, hT3 = hT0;
 
         // ---- 3. vv block [0:n2, 0:n2] ----
-        // 这一段（H.phspM ≈ 15 ms）之前没有任何分段计时，先量出来再决定动不动。
+        // 这一段此前没有独立分段计时，保留 hv0/hv1/hv2 定位 vv 块耗时。
         auto hv0 = std::chrono::high_resolution_clock::now();
         if (n2 > 0) {
             torch::Tensor extended_vector = is_coupling ? vector : (*ctx.params).extendVector(vector, dev);
@@ -521,6 +492,9 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         // ---- 5. Coupling transform ----
         if (is_coupling) {
             // Precompute Jacobian for Hessian transform (J^T · H_ext · J + Σ g_v · ∇²v)
+            // 注：precomputeJacobian 只写 ctx.params 内部的 Jacobian 临时缓存，供下方
+            // transformExtendedHessian 立即消费；由显式 params 推导，不读写分析状态
+            // θ/A/Gram（Parameters 接口属跨文件事项，2B 保持现状）。
             (*ctx.params).precomputeJacobian(params.data_ptr<double>());
 
             // ---- compute gradient g_v = ∂NLL/∂v in extended amplitude space ----
@@ -714,10 +688,10 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 auto hTend = std::chrono::high_resolution_clock::now();
                 hmem_snap();
                 auto hms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                printf("[PROF] H.reAmp: %.2f | H.phspM: %.2f | H.vv: %.2f | H.vth+thth+cpl: %.2f | H.total: %.2f\n",
-                    hms(hT0, hT1), hms(hT1, hT2), hms(hT2, hT3), hms(hT3, hTend), hms(hT0, hTend));
-                printf("[PROF] H.mem(MiB): 基=%zu | phspM后=%zu | vv后=%zu | theta后=%zu | 返回前=%zu\n",
-                    hmem[0], hmem[1], hmem[2], hmem[3], hmem[4]);
+                printf("[PROF] H.vv: %.2f | H.vth+thth+cpl: %.2f | H.total: %.2f\n",
+                    hms(hT1, hT2), hms(hT2, hT3), hms(hT0, hTend));
+                printf("[PROF] H.mem(MiB): 基=%zu | vv后=%zu | theta后=%zu | 返回前=%zu\n",
+                    hmem[0], hmem[1], hmem[2], hmem[3]);
                 fflush(stdout);
             }
             return hess_fit;
@@ -775,10 +749,10 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             auto hTend = std::chrono::high_resolution_clock::now();
             hmem_snap();
             auto hms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-            printf("[PROF] H.reAmp: %.2f | H.phspM: %.2f | H.vv: %.2f | H.vth+thth+cpl: %.2f | H.total: %.2f\n",
-                hms(hT0, hT1), hms(hT1, hT2), hms(hT2, hT3), hms(hT3, hTend), hms(hT0, hTend));
-            printf("[PROF] H.mem(MiB): 基=%zu | phspM后=%zu | vv后=%zu | theta后=%zu | 返回前=%zu\n",
-                hmem[0], hmem[1], hmem[2], hmem[3], hmem[4]);
+            printf("[PROF] H.vv: %.2f | H.vth+thth+cpl: %.2f | H.total: %.2f\n",
+                hms(hT1, hT2), hms(hT2, hT3), hms(hT0, hTend));
+            printf("[PROF] H.mem(MiB): 基=%zu | vv后=%zu | theta后=%zu | 返回前=%zu\n",
+                hmem[0], hmem[1], hmem[2], hmem[3]);
             fflush(stdout);
         }
         return hessian;

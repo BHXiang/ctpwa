@@ -36,12 +36,14 @@ public:
     ~DevBuffer() { reset(); }
 
     DevBuffer(DevBuffer&& other) noexcept
-        : ptr_(other.ptr_), dev_(other.dev_), n_(other.n_), bytes_(other.bytes_)
+        : ptr_(other.ptr_), dev_(other.dev_), n_(other.n_), bytes_(other.bytes_),
+          own_(other.own_)
     {
         other.ptr_ = nullptr;
         other.n_ = 0;
         other.bytes_ = 0;
         other.dev_ = -1;
+        other.own_ = true;
     }
 
     DevBuffer& operator=(DevBuffer&& other) noexcept
@@ -52,16 +54,32 @@ public:
             dev_ = other.dev_;
             n_ = other.n_;
             bytes_ = other.bytes_;
+            own_ = other.own_;
             other.ptr_ = nullptr;
             other.n_ = 0;
             other.bytes_ = 0;
             other.dev_ = -1;
+            other.own_ = true;
         }
         return *this;
     }
 
     DevBuffer(const DevBuffer&) = delete;
     DevBuffer& operator=(const DevBuffer&) = delete;
+
+    // 非 owning 视图：包装外部已分配的设备指针（不分配、不释放、不 disarm）。
+    // 供 AnalysisContext / 兼容适配器把 AnalysisState 拥有的 A/Gram 暴露成
+    // AmplitudeStore 视图（Phase 2B），不复制大缓存、不转移所有权。
+    static DevBuffer view(int dev, T* ptr, std::size_t n = 0)
+    {
+        DevBuffer b;
+        b.ptr_ = ptr;
+        b.dev_ = dev;
+        b.n_ = n;
+        b.bytes_ = n * sizeof(T);
+        b.own_ = false;
+        return b;
+    }
 
     // 按字节分配（元素宽度随精度档位变化时用，例如 dF 存 float2 或 double2）
     //
@@ -109,14 +127,15 @@ public:
     // 立即释放（在分配它的设备上）
     void reset()
     {
-        if (ptr_) {
+        if (ptr_ && own_) {
             DeviceGuard guard(dev_);
             dealloc(ptr_);
-            ptr_ = nullptr;
         }
+        ptr_ = nullptr;
         n_ = 0;
         bytes_ = 0;
         dev_ = -1;
+        own_ = true;
     }
 
     // 只丢弃指针，不 free（进程退出期，上下文可能已销毁）
@@ -126,6 +145,7 @@ public:
         n_ = 0;
         bytes_ = 0;
         dev_ = -1;
+        own_ = true;
     }
 
     T* data() const { return ptr_; }
@@ -138,6 +158,7 @@ private:
     int dev_ = -1;
     std::size_t n_ = 0;
     std::size_t bytes_ = 0;
+    bool own_ = true;
 };
 
 }  // namespace ctpwa

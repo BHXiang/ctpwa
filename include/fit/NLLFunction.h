@@ -3,6 +3,17 @@
 // 之前 Analysis.h 里其实有**两个**类：`analysis`（编排）和 `NLLFunction`
 // （autograd::Function 的 forward/backward 实现）。后者与前者没有耦合，
 // 只是被 getNLL 调用。单独成头之后 Analysis.h 少 ~770 行。
+//
+// M2 / Phase 2B 状态契约（P2B.3、P2B.5）：
+//   * NLLFunction 不再修改分析状态（常驻 A / ∂A/∂θ 表 / θ 记录 / phsp Gram）。
+//     调用方（analysis::getNLL）必须先在进入 forward 前通过
+//     AnalysisState::ensureAmplitudes(theta) 使常驻 A 与 ∂A/∂θ 表（及 runtime
+//     AmpCalc 的 θ 派生参数）对应本次 params 的 θ；fixed-θ（nθ==0）还需
+//     ensureGram() 使 d_phsp_matrix_ 就绪。
+//   * free-θ 路径只消费已就绪的 A 走融合扫描（不重建 Gram）；fixed-θ 路径直接
+//     读调用方传入的 Gram；phsp 流式模式下读 d_phsp_matrix_double_（构造期固定）。
+//   * amp_calc 仍用于 computeResonanceGradient() 与 floatOutput()；签名、autograd
+//     返回张量个数与 backward 语义不变。
 #pragma once
 
 #include <FitWorkspace.h>
@@ -42,7 +53,7 @@ public:
         ctComplex* d_phsp_matrix_,
         cuDoubleComplex* d_phsp_matrix_double_,   // 非空 = phsp 流式模式（phsp_sum 走 double 矩阵）
         const std::vector<std::vector<int>>& events_list,
-        const std::vector<std::vector<int>>& events_offsets_list,
+        const std::vector<std::vector<int>>& events_offsets_list,   // 保留签名兼容；A 已由调用方 ensure
         const std::vector<std::vector<int>>& amp_offsets_list,
         std::vector<double*>& d_data_weights_list,
         std::vector<double*>& d_phsp_weights_list,
@@ -118,39 +129,22 @@ public:
         }
 #endif
         auto tF1 = std::chrono::high_resolution_clock::now();  // extend+分发完成
-        auto t2_reamp = tF1, t6_nll = tF1, t7_rg = tF1;
-        auto tF2 = tF1, tF3 = tF1, tF4 = tF1;
+        auto t6_nll = tF1, t7_rg = tF1;
+        auto tF3 = tF1;
 
-        // === 新增：Step 2.5: 更新振幅 & 预计算有效耦合 ===
+        // 前置条件（Phase 2B / P2B.3、P2B.5）：调用方（analysis::getNLL）已在进入
+        // forward 前通过 AnalysisState::ensureAmplitudes(theta) 使常驻 A 与
+        // ∂A/∂θ 表（及 runtime AmpCalc 的 θ 派生参数）对应本次 params 的 θ。
+        // 原 Step 2.5 的 amp_calc->reComputeAmps() 已移出到 state 的 ensure 步骤；
+        // forward 不再改 θ/A/Gram/∂A/∂θ。
+        // amp_calc 仍用于 floatOutput() 与下方 computeResonanceGradient()。
         int n_free_res = 0;
         if (amp_calc) n_free_res = amp_calc->nFreeResParams();
-        if (amp_calc && n_free_res > 0 && theta.numel() > 0) {
-            // 重新计算 d_all_amplitudes（用新的共振态参数）
-            auto t0_reamp = std::chrono::high_resolution_clock::now();
-            amp_calc->reComputeAmps(d_all_amplitudes_list,
-                reinterpret_cast<const double*>(theta.data_ptr()),
-                n_amplitudes_, events_offsets_list, amp_offsets_list, n_polar_,
-                primary_dev);
-            cudaDeviceSynchronize();
-            auto t1_reamp = std::chrono::high_resolution_clock::now();
-
-            // 预计算有效耦合 T——已停用: d_T 全库无消费者（死代码; 每 forward 全事件
-            // kernel + nEv×nPol×16B/卡 表纯浪费）。若未来 Hessian 需 T 中间量，
-            // 请先实现消费者再恢复此调用。
-            // for (int gpu = 0; gpu < num_gpus; ++gpu) { ... computeEffectiveCoupling ... }
-            t2_reamp = std::chrono::high_resolution_clock::now();
-            if (getenv("CTPWA_PROF")) printf("[PROF] reComputeAmps: %.2f ms, +T: %.2f ms\n",
-                std::chrono::duration<double, std::milli>(t1_reamp - t0_reamp).count(),
-                std::chrono::duration<double, std::milli>(t2_reamp - t1_reamp).count());
-
-        }
-
-        tF2 = std::chrono::high_resolution_clock::now();  // reAmp+T 完成
         // (free-θ 的 B̄ 重建已移除: d_P_vec 由下方 phsp_factor 融合扫描直接给出,
-        //  免 7.2GB 加权副本; fixed-θ 仍用构造期预建 B̄ 的快速 matvec)
+        //  免 7.2GB 加权副本; fixed-θ 仍用调用方已 ensure 的 B̄ 做快速 matvec)
 
         // 3. 全局量: d_P_vec和phsp_factor（小矩阵M<100，用自定义核替代cuBLAS更快）
-        //   fixed-θ（常驻或流式）: B̄ 构造期就绪 → computeQuadraticForm 快速 matvec
+        //   fixed-θ（常驻或流式）: B̄ 由调用方 ensureGram()/构造期就绪 → computeQuadraticForm 快速 matvec
         //   free-θ:  B̄ 不再每 forward 重建（删 7.2GB 加权副本）;
         //            phsp_factor 与 d_P_vec 由一次融合扫描直接给出
         //            d_P_vec = Σ_ev,p (w/W)·A·conj(S) ≡ B̄·v̄
@@ -190,7 +184,7 @@ public:
                                             n_amplitudes_,
                                             &persistent.scratch(primary_dev));
             phsp_stream_normalized = true;
-            // fixed-θ（n_free_res==0 必成立）: 构造期预建 B̄ → matvec
+            // fixed-θ（n_free_res==0 必成立）: 构造期固定 B̄ → matvec
             workspace.d_phsp_r.allocate(primary_dev, 1);
             workspace.d_phsp_i.allocate(primary_dev, 1);
             ctPhspReal* d_phsp_r = workspace.d_phsp_r.data();
@@ -246,7 +240,7 @@ public:
             s_d_P_part.reduce_sum_to(primary_dev, d_P_vec, (std::size_t)n_amplitudes_);
             ctpwa::ensure_device(primary_dev);
         } else {
-            // fixed-θ 常驻: B̄ 构造期预建（forward 不重建）→ matvec（快速路径）
+            // fixed-θ 常驻: B̄ 由调用方 ensureGram() 就绪（forward 不重建）→ matvec（快速路径）
             // W_total 的逐 GPU 权重归约把 current device 留在最后一张卡。
             // d_phsp_matrix_ 与 d_P_vec 都在主卡，必须先切回主卡再做二次型；
             // 否则副卡 kernel 会直接读主卡指针（compute-sanitizer 已定位）。
@@ -291,7 +285,6 @@ public:
         double phsp_factor = (phsp_denom > 0.0) ? phsp_sum / phsp_denom : 0.0;
         ctpwa::ensure_device(primary_dev);
         tF3 = std::chrono::high_resolution_clock::now();  // phsp_factor/d_P_vec（free-θ 融合扫描）完成
-        tF4 = tF3;  // （原 B̄ CGEMM 段已删；D2H 计入 tF3 段）
 
         // //输出 d_P_vec 检查
         // std::vector<ctComplex> h_P_vec(n_amplitudes_);
@@ -698,8 +691,9 @@ public:
             auto tFend = std::chrono::high_resolution_clock::now();
             auto ms = [](auto a, auto b) {
                 return std::chrono::duration<double, std::milli>(b - a).count(); };
-            printf("[PROF] f.extend: %.2f | f.reAmp+T: %.2f | f.phspFactor+dPvec: %.2f | f.nll: %.2f | f.gradRes: %.2f | f.tail: %.2f\n",
-                ms(tF0, tF1), ms(tF1, t2_reamp), ms(t2_reamp, tF3),
+            // ensureAmplitudes（原 reComputeAmps）由调用方完成，不计入 forward 分段。
+            printf("[PROF] f.extend: %.2f | f.phspFactor+dPvec: %.2f | f.nll: %.2f | f.gradRes: %.2f | f.tail: %.2f\n",
+                ms(tF0, tF1), ms(tF1, tF3),
                 ms(tF3, t6_nll), ms(t6_nll, t7_rg), ms(t7_rg, tFend));
         }
         // 恢复主设备再返回：forward 尾部各 per-GPU 段可能把 raw current device
