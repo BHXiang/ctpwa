@@ -228,7 +228,7 @@ torch 2.12.0+cu132，ROOT 6.40.02。
 
 - [x] 全量 CPU 测试与 CUDA GPU 门禁（含 M1 旧批、M1 新测、M2 运行期、G2B 状态/写结果）记录到 §3。
 - [x] 更新 `ARCHITECTURE_REFACTOR_PLAN.md` 状态/勾选与 `CHANGELOG.md`。
-- [ ] 最终提交前确认 tracked 文件无 `_cuda.so.bak`/构建产物；`doc/architecture-m2-*.md` 按需 force-add。
+- [x] 最终提交前确认 tracked 文件无 `_cuda.so.bak`/构建产物；`doc/architecture-m2-*.md` 按需 force-add。
 
 ### 3.1 最终验证记录
 
