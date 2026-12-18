@@ -2,11 +2,12 @@
 
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
 > 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复；2026-12-18 晚更新 M2 hotfix 与最新
-> 独立评审核验状态）
+> 独立评审核验状态；2026-12-19 更新 Phase 2C 实现与 CPU/纯 host/单卡 GPU/A-B/benchmark
+> 门禁记录，正式签收待维护者）
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
 > **实施状态（代码/测试）**：M1（Phase 0 + Phase 1）与 M2（Phase 2A + Phase 2B）已实施于
 > 分支 `refactor/model-runtime-m1`（M1 收口提交 `364aaaf`/`50b00aa`；M2 hotfix 代码/测试提交
-> `42a9921`，文档/门禁脚本提交紧随其后）。M1 复核确认的底座修复（纯 host 模型层、
+> `42a9921`，文档/门禁脚本提交紧随其后）；**Phase 2C（G2C）已实现于同一分支（代码/测试提交 `ae56cd1`，文档/benchmark 提交紧随其后；状态见下段）**。M1 复核确认的底座修复（纯 host 模型层、
 > `setFitMode`/显存预检/K1_1410 小修、clean-parent A/B 与证据归档）已并入本轮，见
 > [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md) 与
 > [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) §7。
@@ -17,23 +18,51 @@
 > API 定位（稳定公共窄接口 `AmpEvaluator.intensity`；`AmplitudeRuntime`/`makeRuntime` 标为
 > 内部/不稳定测试 API）。**G2A/G2B 阻断项已修、最终门禁通过**（CPU 全量 794/63/1、纯 host
 > 11975 checks、state 611、golden 34、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；详见 M2 notes
-> §3.6/§4.3）；**正式签收由维护者确认；Phase 2C 未完成**（Fit/Resident ExecutionPlan、
+> §3.6/§4.3）；**正式签收由维护者确认**；M2 时点 Phase 2C 未完成（Fit/Resident ExecutionPlan、
 > 完整内存账本、删除 FitAllocationAdapter、DeviceManager 查询失败回退 total_memory、多卡/
-> 大样本等），**不得把 Phase 2 说成全部完成**。详见 M2 notes §4/§3.6。
+> 大样本等）——**Phase 2C 随后已实现并 CPU 门禁通过，见下段与 2C notes**，**仍不得把
+> Phase 2 说成全部完成**。详见 M2 notes §4/§3.6 与 §5。
+> **Phase 2C 状态（2026-12-19；实现 + CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已
+> 通过/归档；正式签收待维护者）**：Phase 2C
+> （P2C.1–P2C.5）代码/测试已落盘于分支（提交 `ae56cd1`，文档/benchmark 提交紧随其后）——`RuntimeSpec`
+> v2（Batch/FitResident/ToyMC、streaming、event_layout、`batchMode` 兼容）、`FitExecutionPlan`
+> / `GpuMemoryPlan` / `RegionBudget`（15 regions）、`MemoryLedger`、`ExecutionPlanApply`、
+> analysis 迁移（删除 `FitAllocationAdapter`/`MemoryLayout` 及旧测试）、B3（`free_memory_known`
+> / `query_device_memory` / 无 total 回退）、Backend `peer_copy`/`peer_reduce_sum` 与
+> AmpCalc/AmpCasDecay/NLL/Hessian/Output 实际内存报告。**CPU/纯 host 门禁已通过**：CPU 最终
+> 全量 **813 passed / 0 failed / 63 skipped / 0 errors** + 既有 1 xfailed
+> （`test_nll_finite_with_deep_trans`，不计入 passed；`build/p2c_cpu_full6.log`，全部测试
+> 改动定稿、host 空闲；`full5` 新增静态测试前为 812/0/63/0）；`test_p2c_execution_plan.py`
+> CPU row 15 passed / 29 s；纯 host **11975 checks**、state **611 checks**、计划层测试 all
+> passed、fit workspace **90 checks**、golden **34 configs**、`build_and_run.sh` 全量 rc=0。
+> **单卡 GPU 门禁已通过**：CUDA `_cuda.so` `06402a7-dirty / 2026-12-18T18:13:47Z`；12 批
+> 合计 **794 passed / 10 skipped / 1 xfailed**（约 45.8 min）；GPU golden 4 配置、GPU
+> fingerprint 7/7 一致、GPU benchmark 重跑写回（simple/with_trans/eff2/ident4 17.38/34.20/
+> 25.01/19.66 s；单卡小样本）；**M1-M2 A/B（CPU）PASS**（fingerprint 7/7、静态 17 配置
+> expected=57/unexpected=0、ROOT 4/4 逐位一致）。详见
+> [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §3。
+> **PENDING（仅真正未跑项）**：真实多卡 GPU/集群、大样本性能基线（G0）、原生 float `.so`、
+> CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；另有 GPU 覆盖边界（`test_cpu_*`
+> CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖，不宣称 GPU 全仓无遗漏）。
+> **正式签收由维护者确认（本计划不代签）**。
 > **G1 状态**：**阻断项已关闭、验收条件已具备**（M1 底座修复/hotfix 前历史）——纯 host
 > 模型层/测试、clean-parent 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
 > 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
 > 配置 `--check` 与单卡 GPU 门禁（756 passed/10 skipped/1 xfailed，含 slow 1）全过。
-> **G0 状态**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark）与**真实多卡 GPU
-> 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。G2A/G2B 以 M2 notes §4/§3.6 与最终
-> 门禁记录为准（M2 合并时历史记录保留在 M2 notes §3；M1 clean-parent A/B 证据不受 M2 hotfix
-> 影响）。
+> **G0 状态**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark，已用 Phase 2C 构建
+> 重跑）与**真实多卡 GPU 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。Phase 2C 未
+> 补齐 G0 缺口（真实多卡/大样本仍未跑）。G2A/G2B 以 M2 notes §4/§3.6/§5 与最终门禁记录为准
+> （M2 合并时历史记录保留在 M2 notes §3；M1 clean-parent A/B 证据不受 M2 hotfix/2C 影响，
+> post-2C M1-M2 A/B 已 PASS）。
 > M1 接口合同/基线/复核见 [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
 > [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md) /
 > [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md)；M2 运行期与状态协议实现、
 > 验证结果与 2C 交接见 [doc/architecture-m2-notes.md](doc/architecture-m2-notes.md)；
-> G2A/G2B 设计侦察见 [doc/architecture-m2-phase2b-design.md](doc/architecture-m2-phase2b-design.md)。
-> Phase 2C 及以后待续。
+> G2A/G2B 设计侦察见 [doc/architecture-m2-phase2b-design.md](doc/architecture-m2-phase2b-design.md)；
+> **Phase 2C 实现、G2C 逐条对照、验证证据与残余风险见
+> [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md)**。
+> Phase 2C 已实现，CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已完成（正式签收待维护者；
+> 真实多卡/大样本等未跑）；Phase 3 及以后待续。
 > 前置文档：[MODULARIZATION.md](MODULARIZATION.md)  
 > 目标读者：CTPWA 维护者、后续重构开发者、协作智能体
 
@@ -275,7 +304,7 @@ public:
 | `AmplitudeRuntime` | 每个消费者独立持有一份：设备资源、batch/workspace、振幅/导数求值；拟合富接口内部使用 | 多消费者共享、解析配置、构建 Gram、定义 NLL |
 | `AmpEvaluator` | 公共、move-only、owning facade；PImpl 用 `unique_ptr<Impl>` 独占一个 `AmplitudeRuntime`；对外只暴露 `intensity(momenta, params)` | non-owning view；通过 `shared_ptr` 共享 runtime；第二套模型；暴露 workspace |
 | `ExecutionBackend` | device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 原语、grid/batch/placement 策略 | 物理解释、参数语义；不要求把所有物理 kernel 搬入 |
-| `RuntimeSpec` + `ExecutionPlan` / `MemoryLayout` | 按 Fit/ToyMC 场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；Phase 2A 定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`、Fit/Resident 计划、完整账本与实际分配 | 全局唯一布局、物理模型展开、参数化模式选择 |
+| `RuntimeSpec` + `ExecutionPlan` / `MemoryLedger` / `ExecutionPlanApply`（Phase 2C；`MemoryLayout` 已删除） | 按 Fit/ToyMC 场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；Phase 2A 定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`、Fit/Resident 计划（15 regions）、完整账本与实际分配；app 层只经 `ExecutionPlanApply` 消费计划 | 全局唯一布局、物理模型展开、参数化模式选择、第二套尺寸公式 |
 | `EventData` | 不可变四动量（data/phsp/bkg）、样本权重、样本侧积分常量 | 当前 θ/A/Gram 等可变拟合缓存 |
 | `Analysis` | 组合根；加载事件、持有本对象的 `AmplitudeRuntime`、`AnalysisState`、装配 `Objective` 和输出 | 重复模型展开、直接管理低层设备细节 |
 | `AnalysisState` / FitCache | 当前 params/θ、常驻 A、Gram、版本号；`ensureAmplitudes`/`ensureGram` | 权重、配置解析、物理模型定义 |
@@ -388,6 +417,13 @@ Fit 和 ToyMC 各自创建自己的 `ExecutionPlan`：
 
 Phase 2B 在 Fit/Resident 计划接管前，只允许一个显式、临时的 Fit 分配适配器；它不得新增
 尺寸公式，并在 Phase 2C 被 `ExecutionPlan` 取代后删除。
+
+> **Phase 2C 已实现（2026-12-19）**：完整 `RuntimeSpec` v2、Fit/Resident `ExecutionPlan`
+> （`FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget` 15 regions）、`MemoryLedger`、
+> `ExecutionPlanApply`、分块/放置与 B3 已落地；Phase 2B 的 `FitAllocationAdapter` 与
+> 第二套布局 `MemoryLayout` 已删除；CPU/纯 host 与单卡 GPU 门禁通过，A-B PASS、benchmark
+> 已重跑（GPU 单卡）；真实多卡/大样本等未跑（见 §5 与 2C notes §3.4–§3.5）。
+> 详见 [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md)。
 
 `DecayInfo::Profile` 只提供静态项（如 nAmp、nSL、nSigma），不能单独决定实际分配。
 
@@ -656,7 +692,10 @@ Gate G2A：可在没有 `analysis`、没有 data/phsp 文件的情况下从 `Dec
 > 内部/不稳定测试 API。**G2A 阻断项已修、最终门禁通过**（纯 host 11975 checks、CPU 全量
 > 794/63/1、单卡 GPU 775/10/1；M2 notes §3.6/§4.3）；**正式签收由维护者确认**；
 > `intensity()` 仍无条件 `reComputeAmps` 生成 dF（功能正确、非 G2A 硬阻断，2C/ToyMC 前
-> 性能债）；AmpCalc 内部缓存账本与批扫描不建 dF 优化留 2C。详见 M2 notes §4/§3.6。
+> 性能债）；AmpCalc 内部缓存账本与批扫描不建 dF 优化留 2C。**2C 后续更新（2026-12-19）**：
+> AmpCalc/AmpCasDecay/NLL/Hessian/Output 的实际内存报告与 Fit/Resident 账本已落地；但
+> `intensity()` 的 dF 性能债与“批扫描不建 dF”优化**仍未做**（见 2C notes §2.8/§6）。
+> 详见 M2 notes §4/§3.6/§5 与 [2C notes](doc/architecture-m2-phase2c-notes.md)。
 
 ### Phase 2B — analysis 使用 Runtime；EventData/AnalysisState/FitSnapshot（Gate G2B）
 
@@ -702,9 +741,10 @@ runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”
 > 增加 `EventDataEpoch` 生命周期令牌（`events()` 解引用前校验；`valid()` 仍只查 state
 > token/epoch）；C++ state 单测 539→611 checks（含 ASAN）。**G2B 阻断项已修、最终门禁通过**
 > （CPU 全量 794/63/1、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；M2 notes §3.6/§4.3）；
-> **正式签收由维护者确认**；**Phase 2C 未完成**（Fit/Resident ExecutionPlan、完整内存账本、
-> 删除 FitAllocationAdapter、`DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等）；
-> 不要把 Phase 2 说成全部完成。详见 M2 notes §4/§3.6。
+> **正式签收由维护者确认**；M2 时点 **Phase 2C 未完成**（Fit/Resident ExecutionPlan、完整
+> 内存账本、删除 FitAllocationAdapter、`DeviceManager` 查询失败回退 `total_memory`、多卡/
+> 大样本等）；**2C 随后已实现并通过 CPU/纯 host + 单卡 GPU 门禁，A-B/benchmark 已归档（见下）**；仍不要把
+> Phase 2 说成全部完成。详见 M2 notes §4/§3.6/§5。
 
 ### Phase 2C — Fit/Resident ExecutionPlan / RuntimeSpec / Backend 原语（Gate G2C）
 
@@ -716,23 +756,54 @@ runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”
 
 - P2C.1 扩展 Phase 2A 的最小 `RuntimeSpec` 到完整字段：backend/device/precision、
   resident/batch、batch size/streaming、可选 `EventLayout`；Fit 与 ToyMC 分别创建；
-  `ParameterizationSpec` 不放进 `RuntimeSpec`。
+  `ParameterizationSpec` 不放进 `RuntimeSpec`。**（已实现：`RuntimeMode` + `streaming` +
+  `event_layout`；见 2C notes §2.1）**
 - P2C.2 扩展 Phase 2A 的 Batch 计划为 Fit/Resident 计划和完整内存账本：
   `RuntimeBuilder`/`ExecutionPlan` 从 `DecayInfo::Profile + ParameterPlan + RuntimeSpec`
   计算 A、SL、Gram、Hessian workspace、分块和放置；实际分配只使用该计划；
   `cudaMemGetInfo` 失败显式报错，不能再回退到“未知=总显存”；移除 Phase 2B 的临时
-  Fit 分配适配器，不允许两套布局并存。
+  Fit 分配适配器，不允许两套布局并存。**（已实现：`FitExecutionPlan`/15 regions/
+  `MemoryLedger`/`ExecutionPlanApply`、B3；旧适配器与 `MemoryLayout` 已删除；见 2C notes
+  §2.2–§2.5）**
 - P2C.3 Backend 统一 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH`
   和 placement 策略；物理 kernel 留在各自数值模块，不迁移到 backend；逐事件热路径不引入
-  virtual dispatch。
+  virtual dispatch。**（已实现：`query_device_memory`/`peer_copy`/`peer_reduce_sum`；
+  `MultiGpuStorage` 用 `peer_copy`+持久 scratch，不逐次 malloc；见 2C notes §2.6）**
 - P2C.4 加内存账本/失败路径/设备放置测试；真实多卡在集群补回归，单卡只验证接口和假设备
-  逻辑。
+  逻辑。**（CPU/纯 host + 单卡 GPU 门禁已完成：GPU 12 批 794/10/1；fake 2/3 卡放置；
+  M1-M2 A/B（CPU）PASS；GPU golden/fingerprint/benchmark 已归档；真实多卡/集群/大样本未跑）**
 - P2C.5 第一阶段只实现 host 存储 + 分块送 GPU；CPU/GPU 同时执行需要独立 ADR，不能在本
-  阶段顺带引入双后端加载和类型注册方案。
+  阶段顺带引入双后端加载和类型注册方案。**（保持：未引入双后端加载/同时执行）**
 
 Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 batch/ToyMC 场景可以分别
 构建 `ExecutionPlan` 和实际分配；分配字节与计划一致；设备查询失败显式失败；Phase 2B 的
 临时 Fit 分配适配器已删除，无“唯一全局布局”；不承诺 CPU/GPU 同时执行。
+
+> **Phase 2C 状态（2026-12-19；实现 + CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已
+> 通过/归档；正式签收待维护者）**：
+> P2C.1–P2C.5 已实现于分支（代码/测试提交 `ae56cd1`）：`RuntimeSpec` v2；
+> `FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`（15 regions）与 `MemoryLedger`；
+> `ExecutionPlanApply` 与 analysis 全链路迁移（初始化顺序、写出/扫描 chunk、账本刷新）；
+> `FitAllocationAdapter`/`MemoryLayout` 及旧测试删除；B3（`free_memory_known`/
+> `query_device_memory`/无 total 回退）；Backend `peer_copy`/`peer_reduce_sum` 与迁移点；
+> `AmpCasDecay`/`AmpCalc`/NLL/Hessian/Output 实际内存报告。**CPU/纯 host 门禁通过**：CPU
+> 最终全量 **813 passed / 0 failed / 63 skipped / 0 errors** + 既有 1 xfailed（`full6`，
+> 全部测试改动定稿；`full5` 新增静态测试前为 812/0/63/0；`test_p2c_execution_plan.py` CPU
+> row 15 passed / 29 s）、CPU slow 1 passed、纯 host 11975 checks、state 611 checks、
+> `test_fit_execution_plan` all passed、`test_fit_workspace_bytes` 90 checks、golden 34、
+> `build_and_run.sh` rc=0。
+> **单卡 GPU 门禁通过**：CUDA 构建 RC=0（`_cuda.so` `06402a7-dirty / 2026-12-18T18:13:47Z`）；
+> 12 批 **794 passed / 10 skipped / 1 xfailed**（约 45.8 min），含 `test_p2c_execution_plan.py`
+> **15 passed / 84.79 s**（CPU full6 row 同样 15 passed / 29 s）；GPU golden 4 配置、GPU
+> fingerprint 7/7 一致、GPU benchmark 重跑写回
+> （simple/with_trans/eff2/ident4 17.38/34.20/25.01/19.66 s；单卡小样本，非 G0/多卡）。
+> **M1-M2 A/B（CPU）PASS**（parent `b901672` vs head `06402a7-dirty`：fingerprint 7/7、
+> 静态 17 配置 expected=57/unexpected=0、ROOT 4/4 逐位一致）。G2C 逐条对照见
+> [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §4。
+> **PENDING（仅真正未跑项）**：真实多卡 GPU/集群、大样本基线（G0）、原生 float `.so`、
+> CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；GPU 覆盖边界（`test_cpu_*`
+> CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖）。**正式签收由维护者确认**；
+> G0/G1/G2A/G2B 签收边界不变，Phase 2 不应说成全部完成。
 
 ### Phase 3 — 独立 ToyMC + TGenPhaseSpace（Gate G3）
 
@@ -804,7 +875,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | W3 | Phase 1 / G1 | helper 反向依赖清理 | W0 | `src/app/ResultBuilder.cu`、`src/fit/PhspGramBuild.cu`、support header |
 | W4 | Phase 2A / G2A | `AmpProgram`、`AmplitudeRuntime`、owning `AmpEvaluator`、最小 `RuntimeSpec`/`BatchExecutionPlan`、AmpGen 边界拆分 | G1 | `src/amplitude/AmpGen.cu`、runtime builder、bindings |
 | W5 | Phase 2B / G2B | `analysis` 接入 runtime；`EventData`/`AnalysisState`/`FitSnapshot` | G2A | `src/app/AnalysisMethods.cu`、`AnalysisWrite.cu`、fit/统计文件 |
-| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语 | G2B | `src/device/`、`include/device/`、分配点 |
+| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语（**已实现；CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 通过/归档；真实多卡/大样本未跑；正式签收待维护者**） | G2B | `src/device/`、`include/device/`、分配点、`include/runtime/`、`src/runtime/`、`include/app/ExecutionPlanApply.h` |
 | W7 | Phase 3 / G3 | 独立 ToyMC、`PhaseSpaceSource`、TGenPhaseSpace 适配器 | G2A + G2C | `src/io/ToyMC.cu`、`PhaseSpace.cuh`、`RejectionSampler.*`、bindings |
 | W8 | Phase 4 / G4 | `Objective`/`LikelihoodTerm` 抽取 | G2B + G2C | `include/fit/NLLFunction.h`、fit/统计相关文件 |
 | W9 | 后续 | F1–F5 ADR/feature track | 各自 gate | 按 feature 拆分 |
@@ -965,15 +1036,36 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
    Python 入口留待 Phase 3。`Runtime.h`/`ExecutionPlan.h`/`main.cu` docstring 已同步标注，
    `tests/test_runtime_boundaries.py::test_internal_runtime_api_is_marked_unstable_in_python_docs`
    守护。
+   **2C 结论（2026-12-19）**：稳定公共窄接口未变；2C 新增的 `analysis._fit_plan()`/
+   `_memory_ledger()`、`AmplitudeRuntime.hasFitPlan/fitPlan/fit*BytesPerGpu`、
+   `RuntimeSpec.mode/streaming/hasEventLayout`、`DeviceManager.deviceFreeMemoryKnown` 均
+   定位为内部/不稳定诊断（测试/2C 接线），未新增稳定公共 API；`FitExecutionPlan`/
+   `GpuMemoryPlan`/`RegionBudget`/`MemoryLedger`/`ExecutionPlanApply` 为内部计划元数据；
+   `FitSnapshot`/`FitResult` 仍未进入公共 API。2C 没有把 `AmplitudeRuntime` 升级为稳定接口。
 4. **真正 CPU/GPU 同时执行的 ADR**：当前单进程只加载一个后端 `.so`，需要决定未来是否支持
    双后端加载、类型注册和调度；第一阶段不做。
+   **2C 结论（2026-12-19）**：仍未支持；2C 保持 host 存储 + 分块送 GPU，未引入双后端加载/
+   调度（P2C.5）；真正同时执行仍需独立 ADR（F2），不因 2C 完成而视为已决定。
 5. **后续 feature track 的优先级**：F1 条件似然、F2 CPU-GPU 内存分级、F3 特殊振幅基；
    它们不应同时占用同一批关键文件。
 6. **参数化元数据的持久化**：拟合输出/最佳拟合参数文件是否需要记录 `ParameterizationSpec`
    和 `ParameterPlan` 版本，以便后续 ToyMC 自动校验；第一版如何要求调用方显式指定？
+   **2C 结论（2026-12-19）**：未处理，仍开放。2C 未在输出/最佳拟合参数文件中持久化
+   `ParameterizationSpec`/`ParameterPlan` 版本；Phase 3/ToyMC 复用参数时仍需调用方显式提供
+   同一 spec/plan。
 7. **国产/新加速后端范围**（F5）：目标平台/API 是什么（Ascend CANN、HIP/ROCm、SYCL、OpenCL
    等）？首版是否只做 fit 主链路（含 amplitude/Hessian/Gram），还是也要 ToyMC/输出？
    是否需要多卡、是否要求与 CUDA 同进程共存？先做 ADR/spike 再进计划。
+   **2C 结论（2026-12-19）**：未启动；2C 已把设备查询/peer 原语集中到 Backend，但未新增
+   或验证任何新加速后端；F5 仍按 §3.4.1 另立 ADR/spike。
+
+> **Phase 2C 结论/仍未决项（2026-12-19）**：上述第 3 项已按 2C 现状更新（仅内部诊断新增）；
+> 第 4 项保持不做；第 6/7 项未处理。**门禁证据已补齐**：CPU/纯 host、单卡 GPU 门禁
+> （794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、M1-M2 A/B（CPU）PASS，详见
+> [2C notes](doc/architecture-m2-phase2c-notes.md) §3.4；**仍未跑**：真实多卡/集群/大样本
+> （G0）、原生 float `.so`、CUDA alloc ledger、`test_memory_monitor`。CPU 最终全量
+> **813 passed / 0 failed / 63 skipped / 0 errors** + 既有 1 xfailed（`p2c_cpu_full6.log`）
+> 已确认归档。**G2C 正式签收待维护者确认，本计划不代签。**
 
 ---
 
@@ -1009,7 +1101,8 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 - 无 analysis、无数据文件可以构建 runtime 并求强度；`AmpEvaluator` 独占 runtime、可 move
   不可 copy；两个实例互不干扰；RuntimeBuilder 无全局单例；
-- 最小 `RuntimeSpec`/`BatchExecutionPlan` 已用于实际分配；Analysis 的 Fit/Resident 计划留到 M3；
+- 最小 `RuntimeSpec`/`BatchExecutionPlan` 已用于实际分配；Analysis 的 Fit/Resident 计划留到
+  M3（**M3/Phase 2C 已实现：`FitExecutionPlan` + `MemoryLedger` + `ExecutionPlanApply`**）；
 - analysis 与 ToyMC 共享 `DecayInfo`/`AmpProgram` 的设计清晰，但各自持有独立 runtime 的
   不变量可测试；
 - 交错 API 调用不再混合 θ；
@@ -1018,6 +1111,13 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### M3 — G2C + G3（Phase 2C + Phase 3）
 
+> **进度（2026-12-19）**：Phase 2C（G2C）已实现；CPU/纯 host 门禁、单卡 GPU 门禁
+> （794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、M1-M2 A/B（CPU）PASS 均已
+> 归档；**PENDING（仅未跑项）**：真实多卡/集群、大样本基线（G0）、原生 float `.so`、
+> CUDA alloc ledger、`test_memory_monitor`；CPU 最终全量 813（`p2c_cpu_full6.log`）已确认；
+> **正式签收待维护者确认**。Phase 3（独立 ToyMC + TGenPhaseSpace）尚未开始（`RuntimeSpec` 已预留
+> `ToyMC` 模式与独立 Batch 计划，`AmpEvaluator` 仍为 Phase 3 的公共窄接口基础）。
+
 1. 在最小 `RuntimeSpec`/Batch 计划上扩展 Fit/Resident `ExecutionPlan` 与完整 `RuntimeSpec`；每场景独立计划；
 2. 实际分配使用计划并完成完整内存账本；设备查询失败显式报错；
 3. backend 原语集中化但不搬物理 kernel；
@@ -1025,12 +1125,17 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 可检验结果：
 
-- Fit/ToyMC 计划分开；
-- 内存账本/失败路径/设备放置有测试；Phase 2B 临时 Fit 分配适配器已删除；
-- ToyMC 不构造 analysis、不读 data/phsp/bkg；
-- fit 与 ToyMC 使用同一 `ParameterizationSpec/ParameterPlan` 的参数向量有测试；
-- 相空间权重/顺序/参考系/RNG 语义明确；
-- 同一内建 generator 同 seed 可复现，外部 generator 按统计语义验证。
+- Fit/ToyMC 计划分开；**（2C 已实现并测试：`buildBatchExecutionPlan` 拒绝 FitResident，
+  `buildFitExecutionPlan` 仅接受 FitResident；ToyMC 模式计划独立构建）**
+- 内存账本/失败路径/设备放置有测试；Phase 2B 临时 Fit 分配适配器已删除；**（2C 已完成
+  CPU/纯 host + 单卡 GPU 证据：`test_p2c_execution_plan.py` 15 tests（GPU 15 passed）、
+  `test_fit_execution_plan.cpp`、`test_fit_workspace_bytes.cpp`、`test_backend.cpp`；
+  `scan_workspace`/`scan_runtime_cache` 未记录实际、JIT 未入账、真实多卡/大样本未跑——
+  见 2C notes §2.8/§6）**
+- ToyMC 不构造 analysis、不读 data/phsp/bkg；（**Phase 3 未开始**）
+- fit 与 ToyMC 使用同一 `ParameterizationSpec/ParameterPlan` 的参数向量有测试；（**Phase 3**）
+- 相空间权重/顺序/参考系/RNG 语义明确；（**Phase 3**）
+- 同一内建 generator 同 seed 可复现，外部 generator 按统计语义验证。（**Phase 3**）
 
 ### M4 — G4（Phase 4）
 
@@ -1063,7 +1168,11 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       non-owning view 或 `shared_ptr<AmplitudeRuntime>`？RuntimeBuilder 是否无全局单例？
 - [ ] 是否引入函数级 static buffer 或共享可变设备状态？
 - [ ] runtime 的公共窄接口是否仍只有 `intensity`？workspace 是否被误暴露？
-- [ ] Phase 2A 是否使用最小 `RuntimeSpec`/`BatchExecutionPlan`；Phase 2C 是否在其上扩展而非另算一套布局？
+- [ ] 是否使用计划层作为唯一尺寸/布局来源（Phase 2A 最小 `RuntimeSpec`/`BatchExecutionPlan`；
+      Phase 2C 的 `FitExecutionPlan`/`MemoryLedger`；不得另算一套布局或回退 `MemoryLayout`/
+      `FitAllocationAdapter`）？
+- [ ] 实际分配是否经 `ExecutionPlanApply` 并记账（exact `resident_a` 严格相等、budget
+      `actual <= planned`；未记录 budget 是否明确说明）？分块是否来自计划而非查询空闲显存？
 - [ ] θ/A/Gram 是否通过 `ensureAmplitudes`/`ensureGram` 更新？输出是否使用一致 `FitSnapshot`？
 - [ ] `FitSnapshot` 是否只用于调用作用域内、非 owning、带 version 检查，且未进入公共 API？
       Writer 长期保存时是否使用 host `FitResult`？
@@ -1073,12 +1182,18 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 - [ ] 是否使用 backend 原语处理 device guard、alloc/copy/query、transfer/reduce 和 launch，
       没有在业务层直接 set device/copy/query？
+- [ ] 设备查询失败是否显式失败/告警（`query_device_memory` 返回 false 不得当成 0 或回退
+      `total_memory`）；跨设备拷贝/归约是否走 `peer_copy`/`peer_reduce_sum`（或保持既有的
+      持久 scratch 语义）？
 - [ ] 物理 kernel 是否仍在对应数值模块，没有被错误搬进 backend？
 - [ ] 是否避免逐事件 virtual dispatch？
 - [ ] buffer 所属设备、跨设备传输和 launch/grid/batch 策略是否显式？
 - [ ] 设备 module/handle/workspace 是否逐 runtime 管理，而非放进 `AmpProgram` 或全局共享？
 - [ ] 是否有小输入正确性测试、CPU/GPU parity、性能基准和失败路径测试？
 - [ ] `ExecutionPlan` 是否按 Fit/ToyMC 场景构建，而非全局单例？
+- [ ] 新增/调整计划公式、region、chunk 或 env 读取时，是否同步更新 `MemoryLedger` 对账、
+      `test_fit_execution_plan`/`test_p2c_execution_plan`/`test_fit_workspace_bytes`，并说明
+      哪些 region 无实际报告（如 `scan_workspace`/`scan_runtime_cache`）以及 JIT 是否入账？
 
 ### 新增拟合目标或统计量时
 
@@ -1102,3 +1217,51 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - [ ] 是否在独立文件里能编译和测试？
 - [ ] 是否保留旧 API 的适配层，而不是一次性切断外部脚本？
 - [ ] xfail/skip 是否遵守 §7.4，并已绑定 issue 与修复退出条件？
+
+### Phase 2C / G2C 完成检查单（2026-12-19 归档；GPU/A-B/benchmark 已补）
+
+> 状态说明：以下 `[x]` 表示**实现 / 门禁 / 证据已确认**；`[ ]` 表示**未运行 / 未验证 /
+> 待维护者签收**。
+> 详细证据见 [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §3/§4。
+
+- [x] `RuntimeSpec` v2（`Batch`/`FitResident`/`ToyMC`、`streaming`、`event_layout`、
+      `batchMode` 兼容；去掉 `batch_mode`）与精度/设备/模式 fail-fast；
+- [x] `FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`（15 regions）在 `ExecutionPlan.cu`
+      唯一派生；Batch/ToyMC 计划独立构建；Fit 计划放置/分块/公式自洽校验；
+- [x] `MemoryLedger`（exact `resident_a`；budget 对账；未记录 budget 明确跳过）与
+      `ExecutionPlanApply` 消费计划；`Initialize` 顺序锁定；
+- [x] `analysis` 写出/扫描 chunk 来自计划；`getNLL/getHessian/reCalcAmp/computeMatrixErrors/
+      writeResult/writeInterfResult` 后刷新并 `verify`；`release` 清空 plan/ledger；
+- [x] 删除 `FitAllocationAdapter`/`MemoryLayout` 及旧 C++/Python 测试；无第二套布局 token；
+- [x] B3：`free_memory_known` + `query_device_memory` + 无 `total_memory` 回退；
+      `checkCapacity(FitExecutionPlan)`/`evaluate_plan_capacity` fake 测试；
+- [x] Backend `peer_copy`/`peer_reduce_sum`/`PeerElemType`；`MultiGpuStorage` 用 `peer_copy`
+      + 持久 scratch；迁移模块无裸 `cudaMemGetInfo`/`cudaMemcpyPeer`；
+- [x] `AmpCasDecay`/`AmpCalc`/`NLL`/`Fit`/`Hessian`/`Output` 实际内存报告与 fit runtime 逐卡
+      报告；账本映射与测试（`test_fit_workspace_bytes` 90 checks 等）；
+- [x] CPU 最终全量 **813 passed / 0 failed / 63 skipped / 0 errors** + 既有 1 xfailed
+      （`p2c_cpu_full6.log`，全部测试改动定稿、host 空闲；`full5` 新增静态测试前为
+      812/0/63/0）；CPU slow 1 passed；纯 host **11975 checks**；state **611 checks**；
+      golden **34 configs**；
+      `build_and_run.sh` 全量 rc=0；`test_fit_execution_plan` all passed；
+      `test_fit_workspace_bytes` 90 checks；`test_backend` ALL PASSED；
+- [x] `test_p2c_execution_plan.py` 静态/行为覆盖（15 tests；**CPU final full6 row 15 passed /
+      29 s** 与 **GPU 15 passed / 84.79 s** 双日志确认）；
+- [x] **CUDA 构建**：`CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST=12.0 MAX_JOBS=3 python3 setup.py
+      build_ext --inplace`，RC=0；`_cuda.so` `06402a7-dirty / 2026-12-18T18:13:47Z`；
+- [x] **GPU 单卡门禁**：12 批合计 **794 passed / 10 skipped / 1 xfailed**（约 45.8 min；
+      `scripts/run_tests_gpu.sh` 含 Phase 2C 批；`p2c_gpu_*.log`）；
+- [x] **GPU golden/fingerprint**：golden 4 配置 CHECK OK；fingerprint 7/7 一致（nll ≤2.274e-13、
+      grad ≤6.366e-12、hess ≤6.403e-10，0 坏点）；
+- [x] **Phase 2C GPU benchmark**：`tests/baselines/benchmark_baseline_gpu_sm120.json` 已重跑写回
+      （captured `2026-12-18T19:16:18Z`；simple/with_trans/eff2/ident4 17.38/34.20/25.01/19.66 s；
+      单卡小样本，非 G0/多卡）；
+- [x] **M1-M2 A/B（CPU）**：overall PASS；fingerprint 7/7、静态 17 配置 expected=57/
+      unexpected=0、ROOT 4/4 逐位一致（`build/p2c_ab/out/summary.txt`）；
+- [ ] 真实多卡 GPU/集群/大样本基线（G0 缺口；本机仅 1 卡，fake 2/3 卡仅纯 host）— 未运行；
+- [ ] 原生 float `.so` 验证；`CTPWA_ALLOC_LEDGER=1` 的 CUDA 构建（GPU ledger 门禁，若需要）；
+      `test_memory_monitor`（~40 GB）— 未运行；
+- [ ] GPU 覆盖边界：`test_cpu_*`（CPU-only）、GPU 脚本外个别文件未在 GPU 跑（CPU 已覆盖）—
+      不宣称 GPU 全仓无遗漏；
+- [ ] **正式签收**：G2C（及 G0/G1/G2A/G2B）由维护者确认；本计划不代签；G0 缺口（大样本/
+      真实多卡）补齐前不写成“G2C 已签收”或“Phase 2 全部完成”。
