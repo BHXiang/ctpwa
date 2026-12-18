@@ -4,12 +4,80 @@
 
 ### Changed
 
+- **M2 hotfix 与最新独立评审核验（2026-12-18；session-69ecb 在 `50b00aa` 上评审；代码/测试
+  提交 `42a9921`，文档/门禁脚本提交紧随其后）**：
+  - **G2A INV-01（模型只展开一次）**：`DecayInfo`/`ChainInfo` 构造期唯一展开并保存每 JP 的
+    `nodes_per_jp`/`sl_combinations_per_jp`/`resonance_combos_per_jp`（`{tag,name}` 引用）与
+    `identical_groups`（`resolvedResonanceCombos` 查表解析）；`ModelHost` 仅 `Info.cu`
+    构造期调用（`buildChainNodes` 仅测试/诊断）；`AmpProgram` 只消费 `ChainInfo` 并预计算
+    置换拓扑（`sl_combinations`/`perm_index_space`/`perm_maps`/`perm_signs`）；`AmpCasDecay`
+    通过 `setSLCombinations`/`setPermTopology` 消费预计算（未设置/索引空间或全同组不一致时
+    fallback）；`FitAllocationAdapter::planCasKeep` 改用 `resonance_combos_per_jp` 计数。
+    旧的“Info/AmpProgram 共用 ModelHost 推导、计算两遍”表述不再成立。
+  - **G2A INV-05（workspace 布局唯一来源）**：`BatchExecutionPlan` 新增
+    `WorkspaceLayout{theta_off,v_ext_off,upcast_off,total}` 与 `workspace_layouts_per_gpu`；
+    `ExecutionPlan.cu` 唯一计算 workspace offsets/预算（theta|v_ext|upcast 三区，256B 对齐）；
+    workspace 预算仅 theta+v_ext+upcast，intensity 输出仍为独立预算；删除 Runtime 第二套
+    `make_workspace_layout`/`align_up`/`max` 兜底，runtime 直接消费 plan 的 layouts/bytes/
+    offsets；`plan_info_dict` 暴露 `workspaceLayoutsPerGpu`（`thetaOff/vExtOff/upcastOff/total`）。
+  - **G2B 写结果异常路径/快照作用域/FitResult 统一**：`writeInterfResult` 设备缓冲全部
+    `DevBuffer`/`OutputWorkspace`/`MultiGpuStorage` RAII；`ResultBuilder` 裸 `cudaMalloc`/
+    动量列表 RAII 化（`writeResult` 同类风险一并消除）；`writeInterfResult` 的 `FitSnapshot`
+    缩为内层计算作用域，结束后才构造 `RootResultWriter`（`writeResult` 同）；`FitResult`
+    成为统一 host 载体（`parameters`、`interference_rec/gen`、`have_rec/have_truth`、
+    `error_matrices`、`integrals`、`interf_weights`），Writer 新增
+    `writeDerivedResults(const FitResult&)` 与 `writeInterfWeights(const FitResult&,
+    const SavedWeightInputs&)`（旧 5 参签名删除），只消费 `FitResult`；测试用窄故障注入
+    `CTPWA_TEST_FAIL_WRITE_INTERF=<after_buffers|in_stream_chunk|before_writer>`、
+    `CTPWA_TEST_FAIL_WRITE_RESULT=<after_buffers|in_gpu_loop|before_release|before_writer>`
+    （默认零行为）。
+  - **G2B EventData 生命周期令牌**：新增 `EventDataEpoch`（`EventData::Impl` 持 shared_ptr；
+    `release()`/move 推进 generation）；`FitSnapshot` 记录弱令牌 + generation，`events()` 在
+    解引用前校验（EventData 析构/release/move 后抛 `std::logic_error`，而非 UAF）；`valid()`
+    仍只查 state token/epoch（保持既有合同）；C++ state 单测 539→611 checks（含 ASAN 验证）。
+  - **API 定位**：稳定公共窄接口是 `AmpEvaluator.intensity`；`AmplitudeRuntime`（含
+    `evaluateAmplitudes`/`amplitudeDerivatives`）与 `RuntimeBuilder.makeRuntime` 保留绑定
+    供内部隔离测试，但明确标为“内部/不稳定测试 API（非稳定公共接口）”；`Runtime.h`/
+    `ExecutionPlan.h`/`main.cu` docstring 同步；`RuntimeSpec`/`BatchExecutionPlan`/
+    `WorkspaceLayout` 为内部计划元数据。
+  - **验证（2026-12-18 收口；最终门禁通过）**：构建：CPU `_cpu.so` `50b00aa-dirty /
+    2026-12-18T11:56:41Z`（本地 19:58；常规 `MAX_JOBS=6`），CUDA `_cuda.so` `50b00aa-dirty /
+    2026-12-18T12:42:25Z`（本地 20:43；高负载下 setup.py 后台构建多次被终止，最终改直接 ninja
+    25 targets + setup.py link；日志 `build/m2_hotfix_cuda_ninja.log`/`m2_hotfix_cuda_link.log`）；
+    先构建后提交，源码树=`42a9921`。纯 host `--pure-host-only` **11975 checks / 0 failures**；
+    state **611 checks**；`build_and_run.sh` 全量 rc=0；golden **CHECK OK: 34 configs match**；
+    CPU 全量（`JOBS=4`）**794 passed, 63 skipped, 0 failed, 0 errors** + 既有 1 xfailed
+    （`test_nll_finite_with_deep_trans`，不计入 passed）；CPU slow 7 配置 1 passed（1:59）；
+    2A runtime 5 文件 126 passed；m2-write 4 文件 42 passed/3 skipped；模型/计划 247 passed/
+    1 skipped；ROOT A/B 对象/数值逐位一致（除 upstream 并发归约 ~1e-15 噪声）；单卡 GPU
+    （去重）**775 passed, 10 skipped, 1 xfailed**（旧 6 批 269/9/1 + M1 模型/计划 234 + M2
+    运行期 126 + M2 状态/写结果 45 + `test_device_leak.py` 8 + M1 基线 92/1 + slow 1）；
+    post-hotfix M1 回归 PASS（`build/m2_post_hotfix_ab/out`：fingerprint 7/7（NLL Δ0、grad
+    ≤1.364e-11、hess ≤2.274e-13）、静态 17 配置 expected=57/unexpected=0、ROOT 4/4 逐位
+    一致）；GPU benchmark 重跑覆盖（captured `2026-12-18T13:49:45Z`，cuda `50b00aa-dirty/
+    12:42:25Z`，4 配置耗时 19.32/38.79/27.61/21.33 s；仍单卡小样本，非大样本/多卡 Gate）。
+  - **GPU b4 / ledger 说明**：8GB 单卡上 b4 七文件同进程复现既有显存压力（`test_interp`/
+    `test_nested_resonances` slamp OOM；旧 M2 日志 `build/m2_2b_gpu_old_batch4.log` 也曾整批
+    41 passed + 2 errors、rerun 通过），本次拆为 b4a 38 + b4b 5 = 43 passed；`scripts/run_tests_gpu.sh`
+    已拆批并注明，**非 hotfix 引入**，建议后续批次拆分/显存隔离。`CTPWA_ALLOC_LEDGER=1` 的
+    链接期 wrap 仅用于开发/测试构建，默认 CUDA 构建未开启；故障注入/ledger 用例在 CPU 构建
+    （ledger 始终生效）验证 live_count 归零，在 GPU 构建上验证异常恢复/状态一致/不崩溃
+    （默认 CUDA 构建上 ledger 断言为平凡通过）；如需 CUDA 侧 ledger 门禁须单独
+    `CTPWA_ALLOC_LEDGER=1 CTPWA_BACKEND=cuda` 构建；**不得夸大为“GPU ledger 已验证”**。
+  - **明确未修复/保留**：Phase 2C（Fit/Resident ExecutionPlan、完整内存账本、删除
+    `FitAllocationAdapter`、`DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等）；
+    `intensity()` 仍无条件 `reComputeAmps` 生成 dF（功能正确、非 G2A 硬阻断；2C/ToyMC 前
+    性能债，建议补 big-batch benchmark）；AmpCalc 内部 SL/dF/kin/static 缓存是否纳入 2A 账本
+    需 2C 明确；批扫描不建 dF 优化留 2C。**G2A/G2B 阻断项已修、最终门禁通过；正式签收由
+    维护者确认（本条目不代签）；Phase 2 不应说成全部完成。** M1 历史 clean-parent A/B
+    归档不变，post-hotfix M1 回归 PASS。
 - **M1 复核与底座修复（2026-12-17 夜间 ~ 12-18；代码/测试提交 `364aaaf`，A/B 与证据归档见后续提交）**：
   - **纯 host 模型层**：`CouplingMatrix` 相关 host 结构从 `parameters/Parameters.cuh` 拆到
     `config/CouplingMatrix.h/.cu`；`Resonance.cuh` 去掉未使用的设备头；`slCombinations`
     下沉为 host-only（`config/DecayDesc`）；`Info.cu` 移除对 `AmpGen/AmpCasDecay` 的依赖；
-    新增 `config/ModelHost.h/.cu`，`DecayInfo` 与 `AmpProgram` 共用同一份 host Amp2BD/SL
-    构建；新增纯 host C++ 测试 `tests/cpu_backend/test_model_host_only.cpp` 与
+    新增 `config/ModelHost.h/.cu`（host-only Amp2BD/SL/全同组/nSigma 单份实现；M2 hotfix/INV-01
+    起生产路径仅 `Info.cu` 构造期调用，`AmpProgram` 改消费 `ChainInfo`，见上方 M2 hotfix 条目）；
+    新增纯 host C++ 测试 `tests/cpu_backend/test_model_host_only.cpp` 与
     `tests/test_pure_host_model.py`。→ 关闭 G1 的纯 host 阻断（最终重建后纯 host 5940 checks /
     0 failures；`build_and_run.sh` 全量 rc=0，含 precheck）。
   - **`analysis.setFitMode` 一致化（有意行为变化）**：fit_mode 由构造期 `ParameterPlan`
@@ -26,9 +94,11 @@
     7 配置 fingerprint 全部一致；17 配置静态/打印仅预期差异（B2 theta 修正、`print(3)`
     Theta params 段、`K1_1410` 恢复）；4 配置 `writeResult` ROOT 输出数值逐位相同；
     详见 `doc/architecture-m1-ab.md`、`tests/baselines/ab_m1/`。GPU 单卡小样本 benchmark
-    已归档 `tests/baselines/benchmark_baseline_gpu_sm120.json`（captured 2026-12-17T17:23:08Z；
-    cuda build `60d3296-dirty / 16:54:56Z`；`simple`/`with_trans`/`eff2`/`ident4`；非大样本/
-    多卡 Gate）；`benchmark_baseline.py` 的 `multi_gpu_boundary.note` 已按 backend 区分。
+    已归档 `tests/baselines/benchmark_baseline_gpu_sm120.json`（`simple`/`with_trans`/`eff2`/
+    `ident4`；非大样本/多卡 Gate）；该 JSON 后由 M2 hotfix 构建重跑覆盖为 captured
+    `2026-12-18T13:49:45Z` / cuda `50b00aa-dirty / 12:42:25Z`（见上方 M2 hotfix 条目；M1 时
+    首次归档值 captured `2026-12-17T17:23:08Z` / `60d3296-dirty` 仅作历史）。
+    `benchmark_baseline.py` 的 `multi_gpu_boundary.note` 已按 backend 区分。
   - **最终门禁与签收状态（2026-12-18 收口）**：最终构建 CPU `60d3296-dirty / 16:34:18Z`、
     CUDA `60d3296-dirty / 16:54:56Z`（先构建后提交，源码树=最终提交树）。CPU 全量
     `JOBS=5 scripts/run_tests_parallel.sh` → **781 passed, 63 skipped, 0 failed, 0 errors**
@@ -37,7 +107,9 @@
     **756 passed, 10 skipped, 1 xfailed**（含 slow 1；不含 slow 755/10/1；M2 历史 717/10/1
     保留）；clean-parent A/B final PASS（unexpected=0）；单卡小样本 GPU benchmark 已归档。
     **G1 阻断项已关闭、验收条件已具备；G0 仍缺大样本性能基线与真实多卡 GPU 门禁，
-    G0/G1 尚未正式签收（正式签收由维护者确认）。**
+    G0/G1 尚未正式签收（正式签收由维护者确认）。** 以上为 M1 底座修复（hotfix 前）的历史
+    门禁；M2 hotfix 后最终门禁见上方 M2 hotfix 条目（CPU 794/63/1、纯 host 11975 checks、
+    单卡 GPU 775/10/1、post-hotfix M1 A/B PASS）。
   - 文档状态统一：`doc/architecture-m1-notes.md` §7、`doc/architecture-m1-baseline.md`
     （B4 已修、单卡 CUDA 已验/多卡未验、§8.1 xfail/skip 现状、最终门禁表）、
     `ARCHITECTURE_REFACTOR_PLAN.md` 顶部、`doc/architecture-m2-notes.md` §3/§3.5 与
@@ -158,8 +230,9 @@
   `doc/architecture-m1-ab.md`、纯 host 测试 `tests/cpu_backend/test_model_host_only.cpp` /
   `tests/test_pure_host_model.py`、预检单测 `tests/cpu_backend/test_precheck_plan.cpp` /
   `tests/test_m2_precheck_plan.py`、`tests/baselines/benchmark_baseline_gpu_sm120.json`
-  （GPU 单卡小样本 benchmark，已归档：`simple`/`with_trans`/`eff2`/`ident4`，
-  captured 2026-12-17T17:23:08Z）。
+  （GPU 单卡小样本 benchmark：`simple`/`with_trans`/`eff2`/`ident4`；最新 captured
+  `2026-12-18T13:49:45Z`（M2 hotfix 构建重跑覆盖）；M1 首次归档 captured
+  `2026-12-17T17:23:08Z` 仅作历史）。
 
 ## [v0.3.30] - 2026-12-16
 

@@ -1,21 +1,33 @@
 # CTPWA 模型-运行期架构演进计划
 
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
-> 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复与证据归档状态）
+> 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复；2026-12-18 晚更新 M2 hotfix 与最新
+> 独立评审核验状态）
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
 > **实施状态（代码/测试）**：M1（Phase 0 + Phase 1）与 M2（Phase 2A + Phase 2B）已实施于
-> 分支 `refactor/model-runtime-m1`；G2A/G2B 的验证结果见 M2 notes §3。M1 复核确认的底座
-> 修复（纯 host 模型层、`setFitMode`/显存预检/K1_1410 小修、clean-parent A/B 与证据归档）
-> 已并入本轮（代码/测试提交 `364aaaf`，A/B 与文档见后续证据提交），见
+> 分支 `refactor/model-runtime-m1`（M1 收口提交 `364aaaf`/`50b00aa`；M2 hotfix 代码/测试提交
+> `42a9921`，文档/门禁脚本提交紧随其后）。M1 复核确认的底座修复（纯 host 模型层、
+> `setFitMode`/显存预检/K1_1410 小修、clean-parent A/B 与证据归档）已并入本轮，见
 > [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md) 与
 > [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) §7。
-> **G1 状态**：**阻断项已关闭、验收条件已具备**——纯 host 模型层/测试、clean-parent
-> 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
+> **M2 hotfix 状态（2026-12-18）**：session-69ecb 在 `50b00aa` 上最新评审指出的问题已修并提交
+> `42a9921`——G2A INV-01（Info 唯一展开、AmpProgram 只消费并预计算置换拓扑）、G2A INV-05
+> （`WorkspaceLayout` 唯一计划来源，intensity 独立输出预算）、G2B 写结果异常路径 RAII、
+> FitSnapshot 内层作用域、FitResult 统一 host 载体、FitSnapshot EventData 生命周期令牌、
+> API 定位（稳定公共窄接口 `AmpEvaluator.intensity`；`AmplitudeRuntime`/`makeRuntime` 标为
+> 内部/不稳定测试 API）。**G2A/G2B 阻断项已修、最终门禁通过**（CPU 全量 794/63/1、纯 host
+> 11975 checks、state 611、golden 34、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；详见 M2 notes
+> §3.6/§4.3）；**正式签收由维护者确认；Phase 2C 未完成**（Fit/Resident ExecutionPlan、
+> 完整内存账本、删除 FitAllocationAdapter、DeviceManager 查询失败回退 total_memory、多卡/
+> 大样本等），**不得把 Phase 2 说成全部完成**。详见 M2 notes §4/§3.6。
+> **G1 状态**：**阻断项已关闭、验收条件已具备**（M1 底座修复/hotfix 前历史）——纯 host
+> 模型层/测试、clean-parent 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
 > 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
 > 配置 `--check` 与单卡 GPU 门禁（756 passed/10 skipped/1 xfailed，含 slow 1）全过。
 > **G0 状态**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark）与**真实多卡 GPU
-> 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。G2A/G2B 以 M2 notes §3 的最终门禁
-> 记录为准（重建后最终门禁另见 M2 notes §3.5；M2 历史 717/10/1 保留）。
+> 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。G2A/G2B 以 M2 notes §4/§3.6 与最终
+> 门禁记录为准（M2 合并时历史记录保留在 M2 notes §3；M1 clean-parent A/B 证据不受 M2 hotfix
+> 影响）。
 > M1 接口合同/基线/复核见 [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
 > [doc/architecture-m1-baseline.md](doc/architecture-m1-baseline.md) /
 > [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md)；M2 运行期与状态协议实现、
@@ -95,6 +107,10 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 1. 公共静态模型统一叫 `DecayInfo`。内部用不可变 PImpl `Plan`；内部实现名可叫 `ModelPlan`，
    但不再作为第二个公共模型或另一套入口。`DecayInfo` 持有物理模型、模式无关参数元数据、
    默认 `ParameterPlan`（保持当前默认 FREEPARAMS 行为）和 `Profile`。物理链只展开一次。
+   **M2 hotfix（INV-01）**：每 JP 的节点 `DecayNodeHost`/Amp2BD、SL 组合表、共振组合、全同组
+   与 nSigma 也只在 `DecayInfo` 构造期展开一次并保存在 `ChainInfo`（`nodes_per_jp`/
+   `sl_combinations_per_jp`/`resonance_combos_per_jp`/`identical_groups`）；`AmpProgram` 只
+   消费这些结果并预计算置换拓扑，不重新推导；`ModelHost` 的 host 推导仅由 `Info.cu` 调用。
 2. `ParameterizationSpec` 表示 `FREEPARAMS` / `VSPACE` / 未来其他参数化；
    `DecayInfo::parameterPlan(spec)` 返回不可变 `ParameterPlan`。VSPACE 不得重新展开
    JP/SL/共振组合；`ParameterizationSpec` 不属于 `RuntimeSpec`。使用同一参数向量跨
@@ -112,8 +128,12 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
    对外只暴露 `intensity` 及必要只读元信息。
 6. `AmplitudeRuntime` 的设备 buffer、batch offsets、振幅输出、求导临时区和异步状态属于单个
    消费者。runtime 第一版声明为不可重入/非线程安全；不同 runtime 实例之间不得共享函数级
-   static buffer。拟合内部接口 `evaluateAmplitudes` / `amplitudeDerivatives` /
-   batch/workspace 管理不暴露为公共 API。
+   static buffer。**API 定位（M2 hotfix，2026-12-18 决定）**：稳定公共窄接口是
+   `AmpEvaluator.intensity`；`AmplitudeRuntime`（含 `evaluateAmplitudes`/
+   `amplitudeDerivatives`/batch/workspace 管理）与 `RuntimeBuilder.makeRuntime` 保留 Python
+   绑定供内部隔离测试与 2C 接线，但明确标为**内部/不稳定测试 API（非稳定公共接口）**，
+   接口可能随 2C 调整；`RuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout` 属内部计划元数据；
+   workspace 与内部设备 buffer 不进入稳定公共接口。
 7. `∂A/∂θ` 属于 `AmplitudeRuntime`；NLL gradient/Hessian 属于 `Objective`/拟合内部层。
    两者不能混称为“梯度”。
 8. `ParameterPlan` 分成两类映射：
@@ -133,9 +153,13 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 10. `ExecutionPlan` 按运行场景构建：Fit 和 ToyMC 各自从
     `DecayInfo::Profile + ParameterPlan + RuntimeSpec` 生成。Phase 2A 先定义最小
     `RuntimeSpec`（batch/backend/precision/batch size）和 `BatchExecutionPlan`
-    （batch offsets、A/intensity 输出尺寸、batch workspace）；Phase 2C 再扩展完整
-    `RuntimeSpec`、Fit/Resident 计划、Gram/Hessian workspace、完整内存账本和实际分配对账。
-    不承载唯一的全局布局。
+    （batch offsets、A 表字节、intensity 独立输出预算、workspace 布局）；**M2 hotfix
+    （INV-05）**：`BatchExecutionPlan` 新增 `WorkspaceLayout{theta_off,v_ext_off,upcast_off,
+    total}` 与 `workspace_layouts_per_gpu`，由 `ExecutionPlan.cu` 唯一计算 workspace
+    offsets/预算（theta|v_ext|upcast 三区，256B 对齐；intensity 输出为独立预算），runtime
+    只校验并消费 plan 的 layouts/bytes/offsets，不再另算第二套布局公式。Phase 2C 再扩展
+    完整 `RuntimeSpec`、Fit/Resident 计划、Gram/Hessian workspace、完整内存账本和实际分配
+    对账。不承载唯一的全局布局。
 11. Backend 统一提供 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 等
     可移植原语以及 grid/batch/placement 策略；物理 kernel 保留在 amplitude/fit 等数值模块，
     不搬进 `src/device`，也不在逐事件热路径引入 virtual dispatch。
@@ -335,6 +359,12 @@ batch / workspace management
 - 公众 API 不暴露 workspace 和内部设备 buffer。
 - `∂A/∂θ` 由 `AmplitudeRuntime` 提供；NLL gradient/Hessian 由 `Objective`/拟合层提供。
 - 不为了“统一接口”把 workspace 或批次状态拿到 `DecayInfo` 上。
+- **M2 hotfix API 定位（2026-12-18）**：稳定公共窄接口是 `AmpEvaluator.intensity`；
+  `AmplitudeRuntime`（含 `evaluateAmplitudes`/`amplitudeDerivatives`）与
+  `RuntimeBuilder.makeRuntime` 保留 Python 绑定供内部隔离测试与 2C 接线，但明确标为
+  **内部/不稳定测试 API（非稳定公共接口）**；`FitSnapshot`/`FitResult` 不进入公共 API；
+  `RuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout` 为内部计划元数据。详见
+  [doc/architecture-m2-notes.md](doc/architecture-m2-notes.md) §4。
 
 #### 3.3.4 ExecutionPlan 按场景构建
 
@@ -348,8 +378,11 @@ Fit 和 ToyMC 各自创建自己的 `ExecutionPlan`：
 实现顺序必须避免再制造临时布局：
 
 - **Phase 2A** 先定义最小 `RuntimeSpec`（batch/backend/precision/batch size）和
-  `BatchExecutionPlan`（batch offsets、A/intensity 输出尺寸、batch workspace），供独立
-  `AmplitudeRuntime` 使用；
+  `BatchExecutionPlan`（batch offsets、A 表字节、intensity 独立输出预算、workspace 布局
+  `WorkspaceLayout{theta_off,v_ext_off,upcast_off,total}` + `workspace_layouts_per_gpu`），
+  供独立 `AmplitudeRuntime` 使用；**M2 hotfix（INV-05）**已把 workspace 布局与 offsets 的
+  唯一计算点收口到 `ExecutionPlan.cu`，runtime 只校验并消费 plan 的 layouts/bytes/offsets，
+  不再另算第二套公式；workspace 预算仅 theta+v_ext+upcast，intensity 输出独立预算；
 - **Phase 2C** 再扩展完整 `RuntimeSpec`、Fit/Resident 计划、data/phsp/bkg、Gram/Hessian
   workspace、完整内存账本、host 流式/placement 和实际分配对账。
 
@@ -595,8 +628,10 @@ fix_var/var_equal/trans 的 `DecayInfo` 输出与实际 slots 一致（这是有
 
 - P2A.1 `RuntimeBuilder` 从 `DecayInfo + ParameterPlan` 构建内部不可变 `AmpProgram`
   （block/slot/模板），不依赖数据样本或 `EventLayout` 内容；先定义最小 `RuntimeSpec`
-  （batch/backend/precision/batch size）和 `BatchExecutionPlan`（batch offsets、
-  A/intensity 输出尺寸、batch workspace），供 Phase 2A runtime 使用，不允许临时另算一套布局。
+  （batch/backend/precision/batch size）和 `BatchExecutionPlan`（batch offsets、A 表字节、
+  intensity 独立输出预算、workspace 布局 `WorkspaceLayout{theta_off,v_ext_off,upcast_off,
+  total}` 与 `workspace_layouts_per_gpu`），供 Phase 2A runtime 使用，不允许临时另算一套布局
+  （M2 hotfix/INV-05 已把 workspace 布局与 offsets 的唯一计算点收口到 `ExecutionPlan.cu`）。
 - P2A.2 拆分“模型 block/slot 注册”和“对一批四动量的 SL 振幅求值”；`AmplitudeRuntime`
   持有自己的设备 buffer、batch offset、振幅输出、求导临时区和 workspace；
   `makeRuntime`/`makeEvaluator` 每次创建独立 runtime，不设全局单例。
@@ -613,6 +648,15 @@ Gate G2A：可在没有 `analysis`、没有 data/phsp 文件的情况下从 `Dec
 并对任意四动量返回强度；同一模型/参数下与基线强度一致；两个 runtime 实例交替使用不互相
 污染；`AmpEvaluator` 为 owning facade 且 workspace 不暴露出公开接口；最小
 `RuntimeSpec`/`BatchExecutionPlan` 已用于实际分配。NLL 的集成留到 Phase 2B。
+
+> **M2 hotfix 状态（2026-12-18）**：G2A 阻断项已修并提交 `42a9921`——INV-01（`Info` 唯一
+> 展开、`AmpProgram` 消费 `ChainInfo` 并预计算置换拓扑；`ModelHost` 仅 `Info` 调用）、INV-05
+> （`WorkspaceLayout` 唯一计划来源，runtime 无第二套 workspace 公式；intensity 独立输出预算）。
+> API 定位：稳定公共窄接口 `AmpEvaluator.intensity`；`AmplitudeRuntime`/`makeRuntime` 为
+> 内部/不稳定测试 API。**G2A 阻断项已修、最终门禁通过**（纯 host 11975 checks、CPU 全量
+> 794/63/1、单卡 GPU 775/10/1；M2 notes §3.6/§4.3）；**正式签收由维护者确认**；
+> `intensity()` 仍无条件 `reComputeAmps` 生成 dF（功能正确、非 G2A 硬阻断，2C/ToyMC 前
+> 性能债）；AmpCalc 内部缓存账本与批扫描不建 dF 优化留 2C。详见 M2 notes §4/§3.6。
 
 ### Phase 2B — analysis 使用 Runtime；EventData/AnalysisState/FitSnapshot（Gate G2B）
 
@@ -649,6 +693,18 @@ Gate G2B：同一模型/参数下 NLL/梯度/Hessian/fit fraction 与基线一�
 runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”有测试；`writeInterfResult`
 仍可用且标记 deprecated；临时 Fit 分配适配器有明确边界/移除计划；`ToyMC` 的正式独立入口
 仍在 Phase 3，但模型共享规则已经固定。
+
+> **M2 hotfix 状态（2026-12-18）**：G2B 确定问题已修并提交 `42a9921`——
+> `writeInterfResult`/`writeResult` 设备缓冲异常路径 RAII（`DevBuffer`/`OutputWorkspace`/
+> `MultiGpuStorage`；`ResultBuilder` 裸 `cudaMalloc` RAII 化；窄故障注入 env）；`FitSnapshot`
+> 内层计算作用域（结束后才构造 `RootResultWriter`）；`FitResult` 统一 host 载体与
+> `writeDerivedResults`/`writeInterfWeights(const FitResult&, SavedWeightInputs&)`；`FitSnapshot`
+> 增加 `EventDataEpoch` 生命周期令牌（`events()` 解引用前校验；`valid()` 仍只查 state
+> token/epoch）；C++ state 单测 539→611 checks（含 ASAN）。**G2B 阻断项已修、最终门禁通过**
+> （CPU 全量 794/63/1、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；M2 notes §3.6/§4.3）；
+> **正式签收由维护者确认**；**Phase 2C 未完成**（Fit/Resident ExecutionPlan、完整内存账本、
+> 删除 FitAllocationAdapter、`DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等）；
+> 不要把 Phase 2 说成全部完成。详见 M2 notes §4/§3.6。
 
 ### Phase 2C — Fit/Resident ExecutionPlan / RuntimeSpec / Backend 原语（Gate G2C）
 
@@ -898,8 +954,17 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
    conditioning；哪些条件变量进入 `EventData`？
 2. **未来 `ParameterizationSpec` 模式**：第一版只覆盖 FREEPARAMS/VSPACE；未来参数化模式如何
    表示、如何兼容已有参数向量/输出，是否需要单独 ADR？
-3. **Python 公开 API 形态**：`DecayInfo`、`ParameterizationSpec`、`AmpEvaluator` 与独立 ToyMC
-   在 Python 层如何暴露；哪些仅 C++ internal？`FitSnapshot` 明确不暴露。
+3. **Python 公开 API 形态（2026-12-18 已决定）**：稳定公共窄接口是
+   **`AmpEvaluator.intensity`**（`AmpEvaluator` 为 move-only owning facade；
+   `RuntimeBuilder.makeEvaluator` 创建它）；`DecayInfo`/`ParameterizationSpec`/
+   `ParameterPlan`/`analysis` 等既有公开 API 保持兼容。**`AmplitudeRuntime`（含
+   `evaluateAmplitudes`/`amplitudeDerivatives`）与 `RuntimeBuilder.makeRuntime` 保留 Python
+   绑定供内部隔离测试与 2C 接线，但明确标为“内部/不稳定测试 API（非稳定公共接口）”**；
+   `RuntimeSpec`/`ResolvedRuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout` 为内部计划
+   元数据（可能随 2C 调整）；`FitSnapshot`/`FitResult` 明确不进入公共 API；独立 ToyMC 的
+   Python 入口留待 Phase 3。`Runtime.h`/`ExecutionPlan.h`/`main.cu` docstring 已同步标注，
+   `tests/test_runtime_boundaries.py::test_internal_runtime_api_is_marked_unstable_in_python_docs`
+   守护。
 4. **真正 CPU/GPU 同时执行的 ADR**：当前单进程只加载一个后端 `.so`，需要决定未来是否支持
    双后端加载、类型注册和调度；第一阶段不做。
 5. **后续 feature track 的优先级**：F1 条件似然、F2 CPU-GPU 内存分级、F3 特殊振幅基；

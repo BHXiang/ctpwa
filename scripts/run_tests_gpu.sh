@@ -48,7 +48,10 @@ BATCHES=(
   "数值核心:test_numerical.py test_hessian_diagnostics.py test_hessian_bwr_spec.py"
   "精度档:test_float_mode.py test_precision.py test_native_float.py"
   "份额/矩阵/写出:test_efficiency.py test_identical.py test_matrix_errors.py test_matrix_validation.py test_write_result_robustness.py test_data_weights_write.py"
-  "模型/约束:test_constraints.py test_barrier.py test_custom.py test_custom_models.py test_custom_q0.py test_interp.py test_nested_resonances.py"
+  "模型/约束:test_constraints.py test_barrier.py test_custom.py test_custom_models.py test_custom_q0.py"
+  # 8 GiB 单卡上 interp/nested 与上一批同进程累计分配易触发既有显存压力（slamp OOM）；
+  # 拆成独立批次后稳定（旧 M2 日志 m2_2b_gpu_old_batch4.log 也曾整批失败、rerun 通过）。
+  "插值/嵌套:test_interp.py test_nested_resonances.py"
   "phsp/干涉:test_free_phsp.py test_free_phsp_matrix.py test_static_budget.py test_interference.py test_legends.py test_plot_obs.py"
   "端到端/其它:test_endtoend.py test_ownership.py test_structure.py test_reparam.py test_fit_mode.py test_theta_propagation.py test_fd_utils.py test_mod_kernel_local_mem.py test_trans_host.py test_deep_chains.py test_mc.py test_mc_amplitude.py test_read_interference_example.py"
   "M1 模型/计划:test_parameter_plan.py test_architecture_boundaries.py test_model_host_only.py test_pure_host_model.py test_m2_precheck_plan.py test_config_validation.py"

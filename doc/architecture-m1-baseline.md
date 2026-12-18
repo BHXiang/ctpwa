@@ -17,7 +17,10 @@
 > 保留 Phase 0 历史捕获时间线，并在对应位置补充后续状态；**G1 阻断项已关闭、验收条件已具备**
 > （纯 host + clean-parent/ROOT/print A/B + CPU/GPU 最终门禁全过），**G0 仍缺大样本性能基线
 > 与真实多卡 GPU 门禁，G0/G1 尚未正式签收**（正式签收由维护者确认；见 §7.2/§11 与
-> `ARCHITECTURE_REFACTOR_PLAN.md` 顶部）。
+> `ARCHITECTURE_REFACTOR_PLAN.md` 顶部）。M2 hotfix（2026-12-18，代码/测试提交 `42a9921`）
+> 后的最终门禁（CPU 794/63/1、纯 host 11975 checks、GPU 775/10/1、post-hotfix M1 A/B PASS）
+> 与 benchmark 重跑覆盖见 [doc/architecture-m2-notes.md](architecture-m2-notes.md)
+> §3.6/§4.3；M1 历史捕获与 A/B 归档保持不动。
 
 ---
 
@@ -70,7 +73,7 @@ Phase 0 工作期间 `_cpu.so` 发生过一次重建，这里完整记录两套�
 | `scripts/ab_m1_capture.py` | （复核新增）单侧 A/B 捕获：DecayInfo 静态摘要/打印/ROOT 输出 |
 | `scripts/ab_m1_parent_vs_head.py` | （复核新增）clean-parent `b901672` vs HEAD 驱动+比较器（fingerprint/静态/打印/ROOT 分类） |
 | `tests/baselines/ab_m1/` | （复核新增，紧凑）parent/HEAD 7 配置 fingerprint、静态/打印/ROOT 比较、manifest/summary |
-| `tests/baselines/benchmark_baseline_gpu_sm120.json` | （后续 M2 轮补充，**已归档**）单卡 RTX 5060 小样本 GPU benchmark（`simple`/`with_trans`/`eff2`/`ident4`；captured 2026-12-17T17:23:08Z，cuda build `60d3296-dirty / 16:54:56Z`）；**非大样本/多卡 Gate** |
+| `tests/baselines/benchmark_baseline_gpu_sm120.json` | （后续 M2 轮补充，**已归档并随后由 M2 hotfix 重跑覆盖**）单卡 RTX 5060 小样本 GPU benchmark（`simple`/`with_trans`/`eff2`/`ident4`；最新 captured `2026-12-18T13:49:45Z`，cuda build `50b00aa-dirty / 12:42:25Z`；M1 首次 captured `2026-12-17T17:23:08Z` / `60d3296-dirty` 仅作历史）；**非大样本/多卡 Gate** |
 | `doc/architecture-m1-ab.md` | （复核新增）clean-parent A/B 详细报告：命令、构建、差异分类、未覆盖项 |
 
 > **git 注意**：仓库 `.gitignore` 以 `*` 开头且只白名单了部分 `scripts/` 与 `tests/`；
@@ -479,30 +482,34 @@ ident4 NLL=643.435798、grad L2=4088.543（H 14×14）。
 
 **GPU 小样本 benchmark（后续 M2 轮，已归档；非大样本/多卡 Gate）**：
 
-- 归档（**已生成并校验**）：`tests/baselines/benchmark_baseline_gpu_sm120.json`
-  （19,388 B；`captured_at_utc=2026-12-17T17:23:08Z`；`backend=cuda`；
-  `build_info={backend:cuda, precision:double, complex_bytes:16, git_revision:60d3296-dirty,
-  build_time:2026-12-17T16:54:56Z, has_cuda:true}`；环境：单卡 NVIDIA GeForce RTX 5060
-  8 GB（sm_120，cc 12.0），torch 2.12.0+cu132，ROOT 6.40.02，16 CPU 线程）。
-  此前 `build/benchmark_baseline_gpu.json`（`32803dd-dirty`, simple/eff2）仅为过程版本，
-  不作最终归档。
+- 归档（**已生成并校验；2026-12-18 M2 hotfix 构建重跑覆盖**）：
+  `tests/baselines/benchmark_baseline_gpu_sm120.json`
+  （19,410 B；最新 `captured_at_utc=2026-12-18T13:49:45Z`；`backend=cuda`；
+  `build_info={backend:cuda, precision:double, complex_bytes:16, git_revision:50b00aa-dirty,
+  build_time:2026-12-18T12:42:25Z, has_cuda:true}`；环境：单卡 NVIDIA GeForce RTX 5060
+  8 GB（sm_120，cc 12.0），torch 2.12.0+cu132，ROOT 6.40.02，16 CPU 线程；4 配置耗时
+  19.32/38.79/27.61/21.33 s）。
+  **M1 时首次归档值**：`captured_at_utc=2026-12-17T17:23:08Z`、19,388 B、cuda build
+  `60d3296-dirty / 16:54:56Z`（旧 NLL 中位数 1.259/2.421/1.389/2.086 ms），已被本次重跑
+  覆盖，仅作历史。此前 `build/benchmark_baseline_gpu.json`（`32803dd-dirty`, simple/eff2）
+  仅为过程版本，不作最终归档。
 - 方法：`tests/baselines/benchmark_baseline.py` 默认 4 配置、固定 seed 20240917、每配置独立
   子进程；`repeats_nll=5 / repeats_grad=5 / repeats_hessian=3`；采集 init/NLL/grad/Hessian/
   FF/writeResult 耗时、RSS 与 CUDA 峰值分配。
-- 结果（中位数，ms；NLL 值为固定 seed 参数下的数值）：
+- 结果（中位数，ms；NLL 值为固定 seed 参数下的数值；**2026-12-18 M2 hotfix 构建**）：
 
 | 配置 | 事件数 phsp/data/bkg/truth（总） | nAmp/nPolar | nVec/nTheta | init | NLL | grad | Hess | FF | writeResult | RSS delta (MB) | CUDA peak alloc (B) | NLL 值 |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| simple | 10000/1000/100/—（11100） | 1/3 | 1/2 | 11885 | 1.259 | 1.497 | 20.55 | — | 190.6 | 878 | 5120 | 1195.621162 |
-| with_trans | 10000/1000/100/—（11100） | 6/3 | 4/4 | 31642 | 2.421 | 1.613 | 21.59 | — | 413.7 | 1132 | 6656 | 302.878996 |
-| eff2 | 10000/1000/100/10000（21100） | 2/3 | 2/4 | 16471 | 1.389 | 1.661 | 17.42 | 89.84 | 266.5 | 1144 | 9216 | 741.889220 |
-| ident4 | 10000/800/100/—（10900） | 6/9 | 5/4 | 14392 | 2.086 | 2.553 | 31.71 | — | 423.0 | 1131 | 7680 | 643.435802 |
+| simple | 10000/1000/100/—（11100） | 1/3 | 1/2 | 11781 | 1.188 | 1.529 | 21.004 | — | 207.2 | 878 | 5120 | 1195.621162 |
+| with_trans | 10000/1000/100/—（11100） | 6/3 | 4/4 | 31844 | 1.257 | 1.714 | 22.763 | — | 477.0 | 1132 | 6656 | 302.878996 |
+| eff2 | 10000/1000/100/10000（21100） | 2/3 | 2/4 | 16432 | 1.253 | 1.625 | 17.046 | 86.59 | 259.7 | 1144 | 9216 | 741.889220 |
+| ident4 | 10000/800/100/—（10900） | 6/9 | 5/4 | 14307 | 2.046 | 3.222 | 32.391 | — | 502.9 | 1131 | 7680 | 643.435802 |
 
 - **范围与边界**：这是**单卡小样本 GPU benchmark**，**不是大样本性能基线，也不是多卡
   Gate**；`multi_gpu_boundary={num_devices:1, backend:cuda, gpu_path_tested:true,
   multi_gpu_tested:false}`，note 已按 backend 区分（CUDA 写明 single-GPU small-sample、非
-  多卡 Gate；CPU 原说明保留；结构化字段不变）。GPU `init` 含首次 JIT/module 加载（12–32 s），
-  与 CPU `init`（0.8–4.3 s）不可直接比；本小样本下 NLL/grad（1.3–2.6 ms）与 CPU
+  多卡 Gate；CPU 原说明保留；结构化字段不变）。GPU `init` 含首次 JIT/module 加载（11.8–31.8 s），
+  与 CPU `init`（0.8–4.3 s）不可直接比；本小样本下 NLL/grad（1.2–3.2 ms）与 CPU
   （1.4–5.4 ms）同量级，不代表大样本性能；未做 profiler 核实的完整 per-cas launch 配置与
   GPU 峰值显存/多卡注释。
 - 交叉核对：同口径 GPU vs CPU benchmark（`benchmark_baseline_cpu.json`）NLL 相对差
@@ -560,12 +567,22 @@ ident4 NLL=643.435798、grad L2=4088.543（H 14×14）。
     - M1 基线批：92 passed, 1 skipped（sampling 6 + static 86/1）；M2 运行期批：121 passed；
       M2 状态/G2B 批：40 passed；GPU slow 7 配置：1 passed（5:16）。
     - 合计：269+233+92+121+40=755；+slow 1=756；skip 9+1=10；xfail 1。
+    - **M2 hotfix 后最终门禁（2026-12-18，代码/测试提交 `42a9921`；M1 底座修复的
+      781/756 记录保留为 hotfix 前历史）**：CPU 全量 `JOBS=4` → **794 passed, 63 skipped,
+      0 failed, 0 errors** + 1 xfailed；纯 host **11975 checks / 0 failures**；state **611
+      checks**；golden 34 configs match；单卡 GPU **775 passed, 10 skipped, 1 xfailed**
+      （旧 6 批 269/9/1 + M1 模型/计划 234 + M2 运行期 126 + M2 状态/写结果 45 + device_leak
+      8 + M1 基线 92/1 + slow 1；b4 在 8GB 卡上拆为 b4a 38+b4b 5，既有显存压力非 hotfix
+      引入）；**post-hotfix M1 回归 PASS**（`build/m2_post_hotfix_ab/out`：fingerprint 7/7、
+      静态 expected=57/unexpected=0、ROOT 4/4 逐位一致；历史 `tests/baselines/ab_m1/` 不变）。
+      详见 m2-notes §3.6/§4.3。
   - GPU 7 配置 fingerprint 对 `fingerprint-baseline-gpu-sm120.json` 一致
     （NLL ≤4.5e-13、grad ≤2.7e-12、hess ≤2.5e-10，坏点数 0；lead 轮记录）；
-  - GPU 小样本 benchmark **已归档** `tests/baselines/benchmark_baseline_gpu_sm120.json`
-    （captured `2026-12-17T17:23:08Z`；cuda build `60d3296-dirty / 16:54:56Z`；
-    `simple`/`with_trans`/`eff2`/`ident4`；范围/数值/边界见 §6）。它是**小样本单卡**
-    benchmark，不是大样本/多卡 Gate。
+  - GPU 小样本 benchmark **已归档并由 M2 hotfix 构建重跑覆盖**
+    `tests/baselines/benchmark_baseline_gpu_sm120.json`（最新 captured
+    `2026-12-18T13:49:45Z`；cuda build `50b00aa-dirty / 12:42:25Z`；M1 首次值 captured
+    `2026-12-17T17:23:08Z` / `60d3296-dirty` 仅作历史；`simple`/`with_trans`/`eff2`/`ident4`；
+    范围/数值/边界见 §6）。它是**小样本单卡** benchmark，不是大样本/多卡 Gate。
   - 详见 `doc/architecture-m2-notes.md` §3、`doc/architecture-m1-ab.md` §9/§11。
 - **仍未验证（不得宣称通过）**：
   - **多 GPU**：真实多卡机器上的 `getNDevices()>1`、按卡 `getPhspTensor(gpu)`/合并 Gram、
@@ -695,6 +712,13 @@ vs HEAD + 小修）。
     - **G1 阻断项已关闭、验收条件已具备**（纯 host + clean-parent/ROOT/print A/B + CPU/单卡
       GPU 门禁全过）；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
       （正式签收由维护者确认）。
+    - **M2 hotfix 后最终状态（2026-12-18，代码/测试提交 `42a9921`；M1 历史记录保留）**：
+      CPU 全量 `JOBS=4` **794 passed, 63 skipped, 0 failed, 0 errors** + 1 xfailed；纯 host
+      **11975 checks / 0 failures**；state **611 checks**；`build_and_run.sh` 全量 rc=0；
+      golden 34 configs match；单卡 GPU **775 passed, 10 skipped, 1 xfailed**；**post-hotfix
+      M1 回归 PASS**（fingerprint 7/7、静态 expected=57/unexpected=0、ROOT 4/4 逐位一致；
+      `build/m2_post_hotfix_ab/out`）；GPU benchmark 重跑覆盖（§6）。G2A/G2B 阻断项已修、
+      最终门禁通过；**正式签收由维护者确认；Phase 2C 未完成**。详见 m2-notes §3.6/§4.3。
 
 ---
 
@@ -716,10 +740,12 @@ vs HEAD + 小修）。
    已由 `DecayInfo.profile().nsigmaPerJp/nSigmaTotal` 补齐全模型计数；`getFreeBlockInfo()`
    的 free-block-only 限制仍保留（M1 未扩大该 API 范围）。
 5. **GPU / 多卡 baseline**：**单卡 CUDA 已在 M2 轮补跑**（RTX 5060 8 GB / sm_120：
-   GPU 门禁 M2 合并时 717 passed/10 skipped/1 xfailed、GPU 7 配置 fingerprint 一致）；
-   单卡小样本 GPU benchmark **已归档** `tests/baselines/benchmark_baseline_gpu_sm120.json`
-   （captured 2026-12-17T17:23:08Z；cuda build `60d3296-dirty / 16:54:56Z`；4 配置；见 §6/§7.2
-   与 m2-notes §3）。**仍未完成**：
+   GPU 门禁 M2 合并时 717 passed/10 skipped/1 xfailed、M2 hotfix 后最终 775/10/1；GPU 7 配置
+   fingerprint 一致）；单卡小样本 GPU benchmark **已归档并由 M2 hotfix 构建重跑覆盖**
+   `tests/baselines/benchmark_baseline_gpu_sm120.json`（最新 captured `2026-12-18T13:49:45Z`；
+   cuda build `50b00aa-dirty / 12:42:25Z`；M1 首次 captured `2026-12-17T17:23:08Z` /
+   `60d3296-dirty` 仅作历史；4 配置；NLL 值与旧 benchmark 一致；见 §6/§7.2 与 m2-notes
+   §3.6/§4.3）。**仍未完成**：
    - 真实多卡机器上的 GPU 分组+多卡用例（`getNDevices()>1`、多卡 Gram/Hessian/归约等）；
    - 大样本 `benchmark_baseline.py`（GPU 峰值显存、profiler 核实 launch 配置、多卡注释）；
    - 原生 float `.so` 构建与 GPU 路径；
@@ -738,7 +764,8 @@ vs HEAD + 小修）。
      （既有 `with_deep_trans`，不计入 passed）；CPU slow 7 配置 1 passed；C++ host 纯 host
      5940 checks / 0 failures、state 539 checks、`build_and_run.sh` 全量 rc=0（含 precheck；最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）；golden `--check` 34 configs match；GPU 单卡 **756 passed,
      10 skipped, 1 xfailed**（含 slow 1；分解见 §7.2）；clean-parent A/B final PASS
-     （`tests/baselines/ab_m1/`）；GPU 小样本 benchmark 已归档（§6）。
+     （`tests/baselines/ab_m1/`）；GPU 小样本 benchmark 已归档（§6；后由 M2 hotfix 构建重跑
+     覆盖，见 §6 与 m2-notes §3.6/§4.3）。
    - **G1 阻断项已关闭、验收条件已具备**（纯 host + clean-parent/ROOT/print A/B + CPU/单卡
      GPU 门禁全过）；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
      （正式签收由维护者确认）。
@@ -765,7 +792,9 @@ vs HEAD + 小修）。
 | **最终重建后 C++ host / golden** | 纯 host `build_and_run.sh --pure-host-only` → **5940 checks, 0 failures**；`run_state_tests.sh` → **539 checks**；`build_and_run.sh` 全量 rc=0（含 precheck；最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）；`capture_static_model_baseline.py --check` → **CHECK OK: 34 configs match** |
 | **后续 M2 轮**：GPU 门禁（单卡 RTX 5060） | **717 passed, 10 skipped, 1 xfailed**（M2 合并时历史记录：旧 6 批 264/9/1 + M1 计划 200 + runtime/M1 基线 213/1 + G2B 40）；slow 7 配置 GPU 1 passed（m2-notes §3.2–3.4） |
 | **最终重建后 GPU 门禁**（单卡 RTX 5060，`60d3296-dirty / 16:54:56Z`） | 去重后 **756 passed, 10 skipped, 1 xfailed**（不含 slow 755/10/1）；旧 6 批 269/9/1（b1 48+1xfail、b2 12+2skip、b3 45+3skip、b4 43、b5 22、b6 99+4skip）+ M1 模型/计划批 233 + M1 基线批 92/1 + M2 运行期 121 + M2 G2B 40 + GPU slow 1；构建：常规 bash `TORCH_CUDA_ARCH_LIST=12.0 MAX_JOBS=6`（`gpu_run` 后台构建会被 ~5 min 信号终止；日志 `build/m1_foundation_cuda_build4.log`） |
-| **后续 M2 轮**：GPU 小样本 benchmark | **已归档** `tests/baselines/benchmark_baseline_gpu_sm120.json`（captured 2026-12-17T17:23:08Z；cuda build `60d3296-dirty / 16:54:56Z`；`simple`/`with_trans`/`eff2`/`ident4` 各 ~11k–21k 事件；单卡 RTX 5060；**非大样本/多卡 Gate**；见 §6） |
+| **后续 M2 轮**：GPU 小样本 benchmark | **已归档并由 M2 hotfix 构建重跑覆盖** `tests/baselines/benchmark_baseline_gpu_sm120.json`（最新 captured `2026-12-18T13:49:45Z`；cuda build `50b00aa-dirty / 12:42:25Z`；`simple`/`with_trans`/`eff2`/`ident4` 各 ~11k–21k 事件；耗时 19.32/38.79/27.61/21.33 s；单卡 RTX 5060；**非大样本/多卡 Gate**；见 §6。M1 首次 archived captured `2026-12-17T17:23:08Z` / `60d3296-dirty` 仅作历史） |
+| **M2 hotfix 后最终门禁**（2026-12-18 收口；代码/测试提交 `42a9921`；构建 `50b00aa-dirty`：CPU `11:56:41Z` / CUDA `12:42:25Z`） | CPU 全量 `JOBS=4` **794 passed, 63 skipped, 0 failed, 0 errors** + 1 xfailed（`test_nll_finite_with_deep_trans`）；CPU slow 7 配置 **1 passed**（1:59）；纯 host **11975 checks / 0 failures**；state **611 checks**；`build_and_run.sh` 全量 rc=0；golden **CHECK OK: 34 configs match**；单卡 GPU **775 passed, 10 skipped, 1 xfailed**（旧 6 批 269/9/1 + M1 模型/计划 234 + M2 运行期 126 + M2 状态/写结果 45 + device_leak 8 + M1 基线 92/1 + slow 1；b4 在 8GB 卡上拆 b4a 38+b4b 5，非 hotfix 引入）；**post-hotfix M1 回归 PASS**（`build/m2_post_hotfix_ab/out`：fingerprint 7/7、静态 expected=57/unexpected=0、ROOT 4/4 逐位一致；历史 `tests/baselines/ab_m1/` 不变）；详见 m2-notes §3.6/§4.3 |
+| **M1 历史门禁（hotfix 前，保留）** | 见上表：CPU 781/63/0/0、纯 host 5940、state 539、GPU 756/10/1；M1 A/B final PASS（`tests/baselines/ab_m1/`） |
 | **复核 A/B（prefinal）**：`scripts/ab_m1_parent_vs_head.py`（clean `b901672` vs `090e63a-dirty`） | fingerprint 7/7 一致（NLL max|Δ|=0、grad ≤5.9e-11、hess ≤2.3e-13）；17 配置静态/打印仅预期差异（B2 / `print(3)` Theta 段 / example K1_1410），unexpected=0；4 配置 ROOT（含 `saved_weight` 树）数值逐位相同；详见 `doc/architecture-m1-ab.md` |
 | **复核 A/B（final）**：`scripts/ab_m1_parent_vs_head.py`（parent `b901672 / 16:08:11Z` vs HEAD `60d3296-dirty / 16:34:18Z`，`git describe v0.3.30-22-g60d3296-dirty`） | fingerprint 7/7 一致（NLL max\|Δ\|=0、grad ≤2.092e-11、hess ≤2.274e-13，坏点数 0）；17 配置静态/打印仅预期差异（expected=57、unexpected=0）；4 配置 ROOT（`_0`/`_sw`，含 10000 行 `saved_weight` 树）max\|Δ\|=0、branch sha256 全等；归档 `tests/baselines/ab_m1/`（manifest 含 build_info/命令/容差/分类规则）；报告 `doc/architecture-m1-ab.md`。**PASS（unexpected=0）** |
 
@@ -774,9 +803,14 @@ vs HEAD + 小修）。
 与并行构建冲突；相关既有测试仅作静态审查/引用，Phase 0 新增文件独立运行）。
 
 **后续补充（M2 轮 + 2026-12-18 收口）**：CUDA 单卡、GPU benchmark、最终重建后 CPU/GPU/C++
-host 门禁与 final A/B 均已补齐（见上表/§7.2/§11）；**G1 阻断项已关闭、验收条件已具备**；
-仍未完成真实多卡、大样本 GPU 基准、原生 float `.so`、`test_memory_monitor`；**G0 仍缺
-大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**（正式签收由维护者确认）。
+host 门禁与 final A/B 均已补齐（见上表/§7.2/§11）。**M2 hotfix 后（提交 `42a9921`）最终门禁**：
+CPU 794/63/0/0 + 1 xfailed、纯 host 11975 checks、state 611、golden 34、单卡 GPU 775/10/1；
+post-hotfix M1 回归 PASS（`build/m2_post_hotfix_ab/out`）；GPU benchmark 已由 hotfix 构建重跑
+覆盖（captured `2026-12-18T13:49:45Z`，§6）；M1 历史门禁/A-B 归档保留。**G1 阻断项已关闭、
+验收条件已具备**；仍未完成真实多卡、大样本 GPU 基准、原生 float `.so`、
+`test_memory_monitor`；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
+（正式签收由维护者确认）。G2A/G2B 阻断项已修、最终门禁通过，正式签收由维护者确认；
+Phase 2C 未完成。
 
 ---
 

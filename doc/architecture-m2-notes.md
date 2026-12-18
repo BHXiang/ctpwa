@@ -1,10 +1,18 @@
 # M2 实施记录：Phase 2A（G2A）与 Phase 2B（G2B）
 
-> 分支：`refactor/model-runtime-m1`（M2 在 M1 提交 `32803dd`/`a2cbc88` 上继续）
-> 日期：2026-12-17
+> 分支：`refactor/model-runtime-m1`（M2 在 M1 提交 `32803dd`/`a2cbc88` 上继续；M1 收口提交
+> `364aaaf`/`50b00aa`）。M2 hotfix 代码/测试提交 `42a9921`（`fix(architecture): M2 hotfix 关闭
+> G2A/G2B 评审阻断项`）；文档/门禁脚本提交紧随其后（最终 HEAD 为文档提交）。
+> 日期：2026-12-17（2026-12-18 追加 M2 hotfix 与最新独立评审核验，见 §4/§3.6）
 > 依据：`ARCHITECTURE_REFACTOR_PLAN.md` §5 Phase 2A/2B、§3.3.4/§3.3.5、§7；
-> M1 交接：[doc/architecture-m1-notes.md](architecture-m1-notes.md) §5；
+> M1 交接：[doc/architecture-m1-notes.md](architecture-m1-notes.md) §5/§7；
 > G2A/G2B 设计侦察：[doc/architecture-m2-phase2b-design.md](architecture-m2-phase2b-design.md)。
+>
+> **状态（2026-12-18）**：M2 Phase 2A/2B 主体与最新评审 hotfix 已落地并提交（代码/测试
+> `42a9921`，文档/门禁脚本提交紧随其后）；**G2A/G2B 阻断项已修、最终门禁通过**（CPU 全量
+> 794/63/1、纯 host 11975 checks、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；详见 §3.6/§4.3）；
+> **正式签收由维护者确认；Phase 2C 未完成**。M2 合并时的历史验证记录保留在
+> §1.3/§2.4/§3.1–§3.5；当前权威状态与 hotfix 清单见 §4。
 
 ## 1. Phase 2A（G2A）交付摘要
 
@@ -12,31 +20,57 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/runtime/ExecutionPlan.h` / `src/runtime/ExecutionPlan.cu` | `RuntimeBackend`/`RuntimePrecision`、`RuntimeSpec`、`ResolvedRuntimeSpec`、`BatchExecutionPlan`、`resolveRuntimeSpec()`、`buildBatchExecutionPlan()`；运行期尺寸/偏移/字节预算的唯一来源 |
-| `include/runtime/AmpProgram.h` / `src/runtime/AmpProgram.cu` | 不可变 host `AmpProgram`（chain×JP 节点/Amp2BD、共振组合模板、fix_var/free_var/trans/var_equal 绑定、`var_range_override`、final state order、polarization map）；`MomentaBatch` |
-| `include/runtime/Runtime.h` / `src/runtime/Runtime.cu` | `RuntimeBuilder`（持有 `shared_ptr<const AmpProgram>`）、`AmplitudeRuntime`（独占 AmpCalc/AmpCasDecay/A 表/workspace）、`AmpEvaluator`（move-only owning PImpl） |
-| `src/app/main.cu` | Python 绑定：`RuntimeSpec`、`RuntimeBuilder`、`AmpEvaluator`、`AmplitudeRuntime`、`AmplitudeDerivativeBlock`；`THPVariable_Check` 支持 torch.Tensor 入参 |
-| `include/config/Info.cuh` / `.cu` | 只读视图 `configParser()`/`dataOrder()`/`globalMaxL()`（供 `AmpProgram` 读取元数据，不读数据文件） |
-| `include/amplitude/AmpGen.cuh` / `.cu` | 支撑接口：`AmpCasDecay::setNGpuTables()`/`prepareModelIndices()`；`nGpuTables()` hint；`computeSLAmps` 清空 `nEvents_` 并校验 prepared 索引；`AmpCalc::invalidateBatchCaches()` 与 `reComputeAmps` 容量不足重分配 |
-| `setup.py` | `SOURCES_CORE` 加入三个 runtime TU；CPU/CUDA include 路径加入 `include/runtime` |
+| `include/runtime/ExecutionPlan.h` / `src/runtime/ExecutionPlan.cu` | `RuntimeBackend`/`RuntimePrecision`、`RuntimeSpec`、`ResolvedRuntimeSpec`、`BatchExecutionPlan`、`resolveRuntimeSpec()`、`buildBatchExecutionPlan()`；**M2 hotfix(INV-05)：新增 `WorkspaceLayout{theta_off,v_ext_off,upcast_off,total}` 与 `workspace_layouts_per_gpu`；A 表 / 强度输出（独立预算）/ workspace 三类预算与偏移的唯一计算来源**；计划层类型为内部/不稳定元数据 |
+| `include/runtime/AmpProgram.h` / `src/runtime/AmpProgram.cu` | 不可变 host `AmpProgram`；**M2 hotfix(INV-01)：只消费 `ChainInfo` 构造期已展开的 `nodes_per_jp`/`sl_combinations_per_jp`/`resonance_combos_per_jp`/`identical_groups`（不重建节点/SL/共振组合/全同组/nSigma）；`AmpProgramChain` 保存 `sl_combinations` + 预计算置换拓扑 `perm_index_space`/`perm_maps`/`perm_signs`**；block/slot/模板、fix_var/free_var/trans/var_equal 绑定、`var_range_override`、final state order、polarization map；`MomentaBatch` |
+| `include/runtime/Runtime.h` / `src/runtime/Runtime.cu` | `RuntimeBuilder`（持有 `shared_ptr<const AmpProgram>`）、`AmplitudeRuntime`（独占 AmpCalc/AmpCasDecay/A 表/workspace；**直接消费 plan 的 layouts/bytes/offsets，删除第二套 workspace 布局公式**）、`AmpEvaluator`（稳定公共 move-only owning PImpl）；**`AmplitudeRuntime` 与 `RuntimeBuilder.makeRuntime` 标为内部/不稳定测试 API（非稳定公共接口）** |
+| `src/app/main.cu` | Python 绑定：`RuntimeSpec`、`RuntimeBuilder`、`AmpEvaluator`、`AmplitudeRuntime`、`AmplitudeDerivativeBlock`；`THPVariable_Check` 支持 torch.Tensor 入参；**`plan_info_dict` 增 `workspaceLayoutsPerGpu`（`thetaOff/vExtOff/upcastOff/total`）；docstring 明确稳定公共窄接口 `AmpEvaluator.intensity` 与内部/不稳定测试 API** |
+| `include/config/Info.cuh` / `.cu` | **M2 hotfix(INV-01)：模型唯一展开**——`ChainInfo` 保存 `nodes_per_jp`、`sl_combinations_per_jp`、`resonance_combos_per_jp`（`{tag,name}` 引用）、`identical_groups` 与 `resolvedResonanceCombos(jp)`；构造期完成模型级表一致性校验；只读视图 `configParser()`/`dataOrder()`/`globalMaxL()`（不读数据文件） |
+| `include/config/ModelHost.h` / `.cu` | host-only 单份 Amp2BD/SL/全同组/nSigma 推导 helper；**M2 hotfix(INV-01)：生产路径仅由 `Info.cu` 构造期调用；`AmpProgram` 不再调用；`buildChainNodes` 仅测试/诊断对照** |
+| `include/amplitude/AmpGen.cuh` / `.cu` | **M2 hotfix(INV-01)：`AmpCasDecay` 新增 `setSLCombinations`/`setPermTopology` 消费预计算 SL/置换拓扑（`applyPrecomputedPermTopology`/`checkPrecomputedSLCombinations`）；未设置或索引空间/全同组不一致时回退旧 host 推导**；`setNGpuTables()`/`prepareModelIndices()`、`nGpuTables()` hint、`computeSLAmps` 清空 `nEvents_` 并校验 prepared 索引、`AmpCalc::invalidateBatchCaches()` 与 `reComputeAmps` 容量不足重分配仍保留 |
+| `include/output/FitResult.h`、`RootResultWriter.h` / `.cu` | **M2 hotfix：`FitResult` 统一 host 结果载体**（`parameters`、`interference_rec/gen`、`have_rec/have_truth`、`error_matrices`、`integrals`、`interf_weights`）；Writer 只消费 `FitResult`，新增 `writeDerivedResults(const FitResult&)` 与 `writeInterfWeights(const FitResult&, const SavedWeightInputs&)`（旧 5 参签名删除） |
+| `include/app/EventData.h` / `.cu`、`FitSnapshot.h` | **M2 hotfix：`EventDataEpoch` 生命周期令牌**（`EventData::Impl` 持 shared_ptr；`release()`/move 推进 generation）；`FitSnapshot` 记录弱令牌 + generation，`events()` 解引用前校验（destroyed/released/moved 抛 `std::logic_error`）；`valid()` 仍仅查 state token/epoch |
+| `include/app/FitAllocationAdapter.h` | 临时 Fit 分配适配器（`PHASE 2B TEMPORARY`）；**M2 hotfix(INV-01)：`planCasKeep` 改用 `ChainInfo::resonance_combos_per_jp` 计数**，不再重乘 `intermediate_combs × intermediate_resonance_map` |
+| `setup.py` | `SOURCES_CORE` 加入 runtime TU；CPU/CUDA include 路径加入 `include/runtime` |
 
 ### 1.2 合同与语义
 
 - **独立于数据/analysis**：`RuntimeBuilder` 只从 `DecayInfo + ParameterPlan` 构建；不读 data/phsp/bkg、
   不依赖 `EventData`、不构造 `analysis`；`AmpProgram` 为不可变 host 蓝图，不含设备指针。
+- **INV-01 模型只展开一次（M2 hotfix）**：物理链、每 JP 的节点/SL 组合/共振组合/全同组/nSigma
+  只在 `DecayInfo`（`Info.cu`）构造期展开一次，保存到 `ChainInfo::nodes_per_jp`、
+  `sl_combinations_per_jp`、`resonance_combos_per_jp`（`{tag,name}` 引用）与
+  `identical_groups`；`AmpProgram` 只消费这些结果（共振组合经 `resolvedResonanceCombos()`
+  查表解析），不重建节点/SL/共振笛卡尔积/全同组/nSigma；置换拓扑在 `AmpProgram` 构建期用
+  `buildPermTopology` 预计算一次（`perm_index_space/perm_maps/perm_signs`）并透传给
+  `AmpCasDecay`。`ModelHost` 的 host 推导只在 `Info.cu` 构造期调用（`buildChainNodes` 仅
+  测试/诊断对照）；`AmpCasDecay` 优先消费 `setSLCombinations`/`setPermTopology`，仅在
+  未设置或运行期索引空间/全同组与预计算不一致时回退旧 host 推导（fallback 为语义安全保留）。
 - **RuntimeSpec / BatchExecutionPlan**：
   - Phase 2A 只支持 `device=0, n_gpus=1, batch_mode=true`；多卡/Fit/Resident 计划留待 2C；
   - CPU 构建：`auto/hybrid/float/double` 均归一到 `double`（`float_amps=false`）；
     CUDA double `.so`：`auto/hybrid`→`hybrid`（`float_amps=true`），`double`→全 double，
     `float` 显式抛错（全 float 档 Phase 2A 未接）；后端不符/多设备/device!=0 显式抛 `RuntimeError`；
   - `batch_size > 0` 为固定上限：`N > batch_size` 显式抛错，不在内部再分块；`N=0` 合法；
-  - A 表、强度输出、workspace 的实际分配全部取自 `BatchExecutionPlan` 的字节数/偏移；
+  - **预算/布局分离（INV-05，M2 hotfix）**：`buildBatchExecutionPlan` 是唯一计算点：
+    - A 表：`amp_bytes_per_gpu` / `amp_table_bytes`；
+    - 强度输出：`intensity_bytes_per_gpu` / `intensity_bytes`（**独立输出预算，不计入 workspace**）；
+    - workspace：`workspace_layouts_per_gpu[g] = WorkspaceLayout{theta_off, v_ext_off,
+      upcast_off, total}`（theta | v_ext | upcast 三区，各 256B 对齐；`total ==
+      workspace_bytes_per_gpu[g]`、`workspace_bytes == Σ total`；upcast 区仅在 hybrid/auto
+      需 float2→double 上转时非零；`n_theta==0` 时 theta 区长度为 0）。
+    运行期只校验并消费 plan 的 offsets/bytes/预算，不再另算 `make_workspace_layout`/
+    `align_up`/`max` 等第二套布局公式；`plan_info_dict` 暴露 `workspaceLayoutsPerGpu`（§4.2）。
   - 偏移口径与旧 `getIntensity` 一致：`events_offsets[0]={0,N}`、`amp_offsets[0]={0,N*n_polar*n_amplitudes}`。
-- **Runtime 所有权**：
+- **Runtime 所有权与 API 定位**：
   - `RuntimeBuilder::makeRuntime/makeEvaluator` 每次创建独立 `AmplitudeRuntime`（独立 AmpCalc/cas/A 表/
     workspace/offset），无进程级 static 缓存/单例；
-  - `AmpEvaluator` PImpl + `unique_ptr<AmplitudeRuntime>`，move-only、不可 copy；公共窄接口只有
-    `intensity`（+ 只读 spec/plan/program 摘要）；不暴露 workspace/ampCalc/runtime 指针；
+  - **稳定公共窄接口是 `AmpEvaluator.intensity`**；`AmpEvaluator` 为 PImpl + `unique_ptr<AmplitudeRuntime>`
+    的 move-only owning facade，不暴露 workspace/ampCalc/runtime 指针；
+  - **`AmplitudeRuntime`（含 `evaluateAmplitudes`/`amplitudeDerivatives`/`intensity`）与
+    `RuntimeBuilder.makeRuntime` 保留 Python 绑定，但明确标为“内部/不稳定测试 API（非稳定公共
+    接口）”**，供内部隔离测试与 2C 接线；`RuntimeSpec`/`ResolvedRuntimeSpec`/
+    `BatchExecutionPlan`/`WorkspaceLayout` 为内部计划元数据；接口可能随 2C 调整，新代码用
+    `makeEvaluator`/`AmpEvaluator.intensity`（`Runtime.h`/`ExecutionPlan.h`/`main.cu` docstring 已标）；
   - `AmplitudeRuntime` 另提供内部拟合接口 `evaluateAmplitudes`/`amplitudeDerivatives`/`ampCalc()`：
     区分 ∂A/∂θ 与 NLL gradient/Hessian；`amplitudeDerivatives` 目前返回 block 布局描述，导数数值留在
     runtime workspace（Phase 2B/2C fit 层消费）。
@@ -46,11 +80,14 @@
 - **固定相位/耦合向量**：`intensity` 在 host 按 `ParameterPlan::coupling`（`CouplingMap`）重建
   `v_ext`（`v[a]=ratio[a]*p[chain[a]]*Π p[nChainFree+s]`，与 `multiplicativeCouplingKernel` 同序），
   不依赖 `Parameters` 的设备耦合矩阵；float2 A 经 `upcastAmpSegToDouble` 后走 `computeTotalIntensity`。
-- **model/plan 一致性**：`AmpProgram::build` 逐项校验 chain/block/site/nSL/free/fix_var/trans/var_equal/
-  极化/耦合尺寸；不一致显式抛 `std::runtime_error`（不产生半可用程序）。`Data.order` 为空时显式拒绝
+- **model/plan 一致性**：`AmpProgram::build` 消费 `ChainInfo` 并逐项校验 chain/block/site/nSL/free/
+  fix_var/trans/var_equal/极化/耦合尺寸，以及预计算 SL/置换拓扑/共振组合与 `nSigma` 的一致性；
+  不一致显式抛 `std::runtime_error`（不产生半可用程序）。`Data.order` 为空时显式拒绝
   （运行期需要最终态列序）。
 
-### 1.3 验证结果
+### 1.3 验证结果（M2 合并时记录）
+
+> 以下为 M2 合并时（2026-12-17）的验证记录；M2 hotfix 后的最终验证与门禁见 §4.3/§3.6。
 
 环境：Linux/WSL2，16 CPU 线程；GPU = NVIDIA RTX 5060 8GB（sm_120，CUDA 13.2）；Python 3.12，
 torch 2.12.0+cu132，ROOT 6.40.02。
@@ -94,18 +131,27 @@ torch 2.12.0+cu132，ROOT 6.40.02。
 
 ### 1.5 已知限制/未覆盖
 
-- **多 GPU**：本机仅 1 张 GPU；runtime Phase 2A 显式拒绝 `n_gpus>1`（2C 扩展）；多卡 GPU 门禁未运行。
+- **Phase 2C 未完成（明确保留）**：Fit/Resident ExecutionPlan、完整内存账本、删除
+  `FitAllocationAdapter`、`DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等仍属
+  Phase 2C；**不得把 Phase 2 说成全部完成**。
+- **多 GPU**：本机仅 1 张 GPU；`makeFitRuntime(n_gpus)`/resident/batch-scan 多卡逻辑用 CPU
+  harness 模拟 k=2/k=1 验证；真实多卡 GPU 门禁未运行（2C/集群补）。
 - **原生 float `.so`**：未构建/测试；`resolveRuntimeSpec` 已给出映射（auto/hybrid/float→float，
   double→报错），GPU 路径未验证。
-- **Phase 2A 不承诺**：Fit/Resident ExecutionPlan、显存预检（2C）、NLL 集成（2B）。
+- **`intensity()` 仍无条件 `reComputeAmps` 生成 dF**：功能正确、非 G2A 硬阻断；列为
+  2C/ToyMC 前性能债，建议补 big-batch benchmark 后再决定优化；批扫描不建 dF 的优化留 2C。
+- **AmpCalc 内部缓存账本**：SL/dF/kin/static 等内部缓存是否纳入 2A 账本仍需 2C 明确。
+- **API 定位**：稳定公共窄接口是 `AmpEvaluator.intensity`；`AmplitudeRuntime`（含
+  `evaluateAmplitudes`/`amplitudeDerivatives`）与 `RuntimeBuilder.makeRuntime` 为内部/不稳定
+  测试 API（非稳定公共接口）；`FitSnapshot`/`FitResult` 不进入公共 API。
+- **G2A/G2B 状态**：最新评审阻断项已修、**最终门禁通过**（§3.6/§4.3）；**正式签收由维护者
+  确认**；M2 合并时历史记录（743/63/1、717/10/1 等）保留在 §3。
+- **M1 证据不受影响**：M1 clean-parent A/B（`doc/architecture-m1-ab.md`）与 M1 最终门禁
+  （§3.5）在 M2 hotfix 前完成；hotfix 仅改 M2 runtime/state/output 路径，M1 A/B 证据保持有效。
 - **M1 旧 GPU 门禁复跑**：AmpGen 支撑改动后已在 2B 合并后完整复跑（结果记录于 §3.2；合计见 §3.3）。
 - **M1 复核底座修复（2026-12-17 夜间）**：纯 host 模型层、`setFitMode`/显存预检/K1_1410 等
-  小修后的最终构建与门禁复跑由 lead 收口；clean-parent `b901672` vs HEAD 的静态/打印/ROOT A/B
-  见 [doc/architecture-m1-ab.md](architecture-m1-ab.md) 与
-  [doc/architecture-m1-notes.md](architecture-m1-notes.md) §7；GPU 小样本 benchmark 已归档
-  `tests/baselines/benchmark_baseline_gpu_sm120.json`（captured 2026-12-17T17:23:08Z；
-  cuda build `60d3296-dirty / 16:54:56Z`；`simple`/`with_trans`/`eff2`/`ident4`；单卡小样本，
-  非大样本/多卡 Gate）。**M2 的结论与验证记录不变**。
+  小修与 clean-parent A/B、GPU 小样本 benchmark 已归档（§3.5；
+  `tests/baselines/benchmark_baseline_gpu_sm120.json`，单卡小样本，非大样本/多卡 Gate）。
 - 既有非本次引入：`src/model/JITCustom.cu` 的 `jitPrepareGrad` 每次调用 `cudaMalloc` 未释放旧指针
   （CUDA JIT 路径，长期多次调用累积小量泄漏；建议单独修）。
 
@@ -115,10 +161,10 @@ torch 2.12.0+cu132，ROOT 6.40.02。
 
 | 文件 | 职责 |
 |---|---|
-| `include/app/EventData.h` / `src/app/EventData.cu` | 不可变数据侧状态：四动量、设备权重所有权、Σw、resident layout/offsets、`AmplitudeLayout` 几何、data order/particles/data files；`EventDataBuilder` 唯一构造入口；`release()` 幂等且上下文失效只 disarm |
+| `include/app/EventData.h` / `src/app/EventData.cu` | 不可变数据侧状态：四动量、设备权重所有权、Σw、resident layout/offsets、`AmplitudeLayout` 几何、data order/particles/data files；`EventDataBuilder` 唯一构造入口；`release()` 幂等且上下文失效只 disarm；**M2 hotfix：拥有生命周期令牌 `EventDataEpoch`（shared_ptr 于 `Impl`；`release()`/move 推进 generation），供 `FitSnapshot::events()` 防悬空** |
 | `include/app/AnalysisState.h` / `src/app/AnalysisState.cu` | θ / 常驻 A（`AmplitudeCache`）/ phsp Gram（`GramCache`）+ epoch/版本/ready；`ensureAmplitudes(theta)`、`ensureGram()`、`snapshot(event_data)`、`invalidateAll()`、`release()`；ops 注入（不直接调 CUDA/kernel，不拥有数据/权重/模型/workspace） |
-| `include/app/FitSnapshot.h` | 调用作用域只读视图：非 owning、不可 copy/move、weak token 防 UAF、epoch+θ/A/Gram 版本检查；不进 pybind/Writer；失效后访问器抛 `std::logic_error` |
-| `tests/cpu_backend/test_analysis_state.cpp` | host/CPU C++ 单测（假 ops）：17 cases / **539 checks passed** |
+| `include/app/FitSnapshot.h` | 调用作用域只读视图：非 owning、不可 copy/move、weak token 防 UAF、epoch+θ/A/Gram 版本检查；**M2 hotfix：增加 EventData 生命周期弱令牌 + generation；`events()` 在解引用前校验（EventData 析构/release/move 后抛 `std::logic_error`），`valid()` 仍只查 state token/epoch**；不进 pybind/Writer；失效后访问器抛 `std::logic_error` |
+| `tests/cpu_backend/test_analysis_state.cpp` | host/CPU C++ 单测（假 ops）：M2 合并时 17 cases / 539 checks；**M2 hotfix 后 20 cases / 611 checks passed**（新增 EventData token destroyed/release/move/隔离；含 ASAN 验证） |
 
 同步与失效语义（详见 `AnalysisState.h` 头部表）：
 
@@ -128,6 +174,12 @@ torch 2.12.0+cu132，ROOT 6.40.02。
 - `ensureGram()`：仅当 `gram_ready==false` 时重建；成功后 `gram_version++/epoch++`；
   `phsp_freed` 流式模式不能从常驻 A 重建（构造期固定 Gram），显式报错并推进版本。
 - `FitSnapshot` 访问器先校验 token/epoch/版本；任何 ensure/invalidate/release 都使旧 snapshot 失效。
+- **EventData 生命周期（M2 hotfix）**：`snapshot.events()` 在 state token/epoch 校验之后、解引用
+  `events_` 之前校验 `EventDataEpoch` 弱令牌与创建时 generation：EventData 先析构 → 令牌过期
+  （`"EventData has been destroyed"`）；`release()`/move → generation 推进（报 released/moved）；
+  均为 `std::logic_error` 而非 UAF。`valid()` 保持 `noexcept` 的 state-only 轻量检查（不查
+  EventData 生命周期，EventData release 后仍可能为 true）；需要访问事件请直接调用 `events()`。
+  令牌不延长 EventData 生命周期、不进入公共 API。
 - 状态层无 NLL 热路径额外开销：free-θ NLL 只调用 `ensureAmplitudes`，不重建 Gram。
 
 ### 2.2 Runtime Fit/Resident 扩展
@@ -151,6 +203,23 @@ torch 2.12.0+cu132，ROOT 6.40.02。
 - `evaluateBatchAmplitudes(...)`：任意 batch 的 A 表写入调用方缓冲（`theta_dev` 可选）；不触碰 fit/resident。
 - 多 GPU：本机仅 1 卡；CPU harness 模拟 k=2/k=1 多卡上下文并验证逐 GPU 一致；GPU 多卡门禁未运行。
 
+**M2 hotfix（2026-12-18，详见 §4）**：
+
+- `RuntimeContext` 在 `prepareModelIndices(final_order)` **之前**把 `AmpProgramChain::sl_combinations`
+  与预计算置换拓扑（`perm_index_space`/`perm_maps`/`perm_signs`/`identical_groups`）通过
+  `AmpCasDecay::setSLCombinations`/`setPermTopology` 透传；运行期不再做 SL 笛卡尔积或
+  `buildPermTopology`（仅未设置/索引空间或全同组不一致时由 cas 内部回退）。
+- workspace 布局/字节全部来自 `BatchExecutionPlan::workspace_layouts_per_gpu`
+  （theta | v_ext | upcast）；Runtime 不再有 `make_workspace_layout`/`align_up`/`max` 兜底公式，
+  在 `allocate_buffers`/`validate_plan` 中只校验 plan 自洽并消费其 offsets/bytes；A 表、强度输出
+  （独立预算）、workspace 分别按 plan 字段分配与复用。`plan_info_dict` 暴露
+  `workspaceLayoutsPerGpu`（`{thetaOff,vExtOff,upcastOff,total}`）。
+- API 定位：稳定公共窄接口为 `AmpEvaluator.intensity`；`AmplitudeRuntime` 与
+  `RuntimeBuilder.makeRuntime` 为**内部/不稳定测试 API（非稳定公共接口）**；`RuntimeSpec`/
+  `BatchExecutionPlan`/`WorkspaceLayout` 属内部计划元数据。
+- **性能债（保留，非 2A 硬阻断）**：`intensity()` 仍无条件走 `AmpCalc::reComputeAmps` 生成 dF
+  （功能正确）；列为 2C/ToyMC 前性能债，建议补 big-batch benchmark；批扫描不建 dF 的优化留 2C。
+
 ### 2.3 analysis 集成（G2B 主体）
 
 - **成员归属**：`EventData event_data_`（四动量/权重/Σw/resident layout/几何）、`AnalysisState state_`
@@ -173,10 +242,32 @@ torch 2.12.0+cu132，ROOT 6.40.02。
   - `computeMatrixErrors`：先 ensure A/Gram 到 params θ；`MatrixErrors` 的 set/get_theta 改为局部 θ 镜像
     （不写 state/EventData）；批积分走 runtime batch eval + 局部 offsets；结束 state 保持 params θ。
   - `writeResult`/`writeInterfResult`：校验（非法 params/H dtype/shape 在任何状态/文件变更前抛错）→
-    ensure A/Gram → `FitSnapshot` 调用作用域内构建 `FitResult`（局部 `EventLayout` 副本 + 非 owning
-    `AmplitudeStore` 视图——`DevBuffer::view`/`MultiGpuStorage::set_views`——+ EventData 权重/四动量）→
-    MatrixIntegrator/computeMatrixErrors（显式 H）→ 关闭 snapshot → `RootResultWriter` 只写 host `FitResult`；
-    ResultBuilder 流式分支的 offset 改写只落在局部副本，EventData 保持不可变。
+    ensure A/Gram → **`FitSnapshot` 内层计算作用域**内只读 A/EventData/Gram 并组装 host `FitResult`
+    （局部 `EventLayout` 副本 + 非 owning `AmplitudeStore` 视图——`DevBuffer::view`/
+    `MultiGpuStorage::set_views`——+ EventData 权重/四动量；MatrixIntegrator/computeMatrixErrors
+    的显式 H 也在作用域内完成）→ **snapshot 作用域结束** → 之后才构造 `RootResultWriter` 并只
+    消费 host `FitResult`（+ host `SavedWeightInputs`）；ResultBuilder 流式分支的 offset 改写只
+    落在局部副本，EventData 保持不可变。**M2 hotfix**：`writeInterfResult` 的 `FitSnapshot` 已缩为
+    内层作用域，结束后才构造 Writer；`writeResult` 原本如此；测试
+    `test_write_paths_close_snapshot_before_writer` 静态校验两者顺序。
+  - **`FitResult` 统一 host 载体（M2 hotfix）**：`include/output/FitResult.h` 新增
+    `parameters{values,names,n_vector,n_theta}`、`interference_rec/gen`
+    （`FitInterferenceMatrix{diag,off,N,W,n_partials}`）、`have_rec/have_truth`、
+    `error_matrices`（`FitMatrixBlock{name,n,values}`）、`integrals`
+    （`FitIntegrals{N_rec,W_rec,N_gen,W_gen,n_partials,present}`）、`interf_weights`
+    （`FitInterfWeights{partial_names,pair_names,weights}`）。`RootResultWriter` 新增
+    `writeDerivedResults(const FitResult&)`（干涉矩阵按 W 归一化、非空误差矩阵、integrals 树）与
+    `writeInterfWeights(const FitResult&, const SavedWeightInputs&)`；**旧 5 参
+    `writeInterfWeights` 签名已删除**（内部仅 `AnalysisWrite`/`test_result_writer` 调用）；
+    `AnalysisWrite` 在 snapshot 内填 `FitResult`，Writer 只消费 `FitResult`，不再旁路接收
+    `mi`/`err_tensors`。
+  - **写结果异常路径 RAII（M2 hotfix）**：`writeInterfResult` 设备缓冲全部改
+    `DevBuffer`/`OutputWorkspace`/`MultiGpuStorage` RAII；`ResultBuilder` 的裸 `cudaMalloc`
+    （结果缓冲、`convertToLorentzVectors` 动量列表等）改 `DevBuffer`/`DeviceMomentaList` RAII
+    （`writeResult` 同类风险一并消除）。窄测试故障注入（默认零行为）：
+    `CTPWA_TEST_FAIL_WRITE_INTERF=<after_buffers|in_stream_chunk|before_writer>`、
+    `CTPWA_TEST_FAIL_WRITE_RESULT=<after_buffers|in_gpu_loop|before_release|before_writer>`；
+    测试校验注入异常后设备分配 ledger 无泄漏、state/θ/NLL/FF 一致且可恢复。
   - `getIntensity`/`generateMC`：走 fit runtime 的独立 batch 上下文（输入 CPU momenta/params → runtime
     `intensity`），返回 CPU float64 [N]；不触碰 state/A/Gram/EventData layout；保持 θ 依赖与
     writeResult totalweight 同比例。
@@ -185,13 +276,15 @@ torch 2.12.0+cu132，ROOT 6.40.02。
   - `writeInterfResult`：保留功能，C++ 注释与 Python docstring/help 标 `[deprecated]`（删除留 F4 兼容 PR）。
 - **分配适配器**：`include/app/FitAllocationAdapter.h`（header-only，`PHASE 2B TEMPORARY`）集中
   resident A/Gram、batch A、事件分卡、流式 phsp 批窗口、`MemoryLayout` 预检公式（原样迁移、不新增公式）；
+  **M2 hotfix(INV-01)**：`planCasKeep` 直接消费 `ChainInfo::resonance_combos_per_jp` 计数并校验与
+  `intermediate_combs` 一致，不再重乘 `intermediate_combs × intermediate_resonance_map`；
   删除条件：Phase 2C P2C.2/P2C.4 由 ExecutionPlan 接管后。
 - **fit 模块纯化**：`NLLFunction.h` 删除 forward 内 `reComputeAmps`；`FullHessian.cu` 删除内部
   `reComputeAmps` 与 `rebuildPhspGram`（`phsp_freed` 固定 Gram 守卫）；签名与数值计算不变。
 
 ### 2.4 G2B 验证结果
 
-> 下列为当前构建结果；最终 GPU 门禁数字见 §3 最终记录。
+> 下列为 M2 合并时（2026-12-17）的构建结果；M2 hotfix 后的新增/更新验证见本节末尾与 §4.3/§3.6。
 
 - **新增 G2B 验收测试**（`tests/test_state_interleaving.py` 改写 + `test_m2_state_protocol.py`、
   `test_m2_write_interf.py`、`test_m2_boundaries.py`，共 35 tests）：CPU **35 passed**。
@@ -213,6 +306,40 @@ torch 2.12.0+cu132，ROOT 6.40.02。
   其中原有 M1 测试与新增 M2 运行期/状态/G2B 测试均在全量内。
 - **GPU 门禁**：见 §3 最终记录（CUDA 构建成功，RTX 5060 sm_120；运行中）。
 
+**M2 hotfix 新增/更新验证（2026-12-18；新 CPU build2 19:58；最终门禁已复跑，详见 §3.6/§4.3）**：
+
+- 新增/扩展测试：
+  - `tests/test_m2_write_interf.py`：写结果 RAII/故障注入（writeInterfResult 计算与流式、writeResult
+    4 个注入点）、snapshot-before-writer 作用域、ROOT A/B（对象/数值口径）；
+  - `tests/test_m2_boundaries.py`：`FitResult` host-only、Writer 只消费 host `FitResult`、
+    AnalysisWrite 委托输出层、FitSnapshot 调用作用域/非 owning/不可 copy、单 runtime/无模型二次展开等；
+  - `tests/test_runtime_boundaries.py` / `test_runtime_core.py` / `test_runtime_evaluator.py` /
+    `test_runtime_isolation.py` / `test_runtime_program.py`：`workspaceLayoutsPerGpu` 自洽、
+    workspace 单一计划来源（无 runtime 公式）、precomputed SL/置换拓扑消费、零 theta 布局、
+    AmpProgram 消费 ChainInfo 不重展开、内部/不稳定 API 文档标记、实例隔离（126 passed）；
+  - `tests/test_pure_host_model.py` / `tests/cpu_backend/test_model_host_only.cpp` /
+    `test_precheck_plan.cpp` / `test_result_writer.cpp`：ModelHost 单次推导、ChainInfo 消费、
+    `planCasKeep` 计数、`writeDerivedResults`/`writeInterfWeights` 逐项一致性；
+  - `tests/cpu_backend/test_analysis_state.cpp`：EventData 生命周期令牌（destroyed/release/move/隔离），
+    **611 checks passed**（20 cases；539→611；含 ASAN 验证）。
+- 最终门禁数字（2026-12-18 收口；详见 §3.6/§4.3）：
+  - 纯 host `build_and_run.sh --pure-host-only` → **11975 checks / 0 failures**；`run_state_tests.sh`
+    → **611 checks**；`build_and_run.sh` 全量 rc=0（含 precheck/result_writer/pure-host）；
+    golden `--check` → **CHECK OK: 34 configs match**；
+  - CPU 全量（`JOBS=4 bash scripts/run_tests_parallel.sh`，load 正常）→ **794 passed, 63 skipped,
+    0 failed, 0 errors** + 既有 1 xfailed（`test_nll_finite_with_deep_trans`，不计入 passed）；
+    CPU slow 7 配置 1 passed（1:59）；
+  - runtime 5 文件 → **126 passed**（121→126）；m2-write 4 文件 → **42 passed, 3 skipped**；
+    模型/计划 247 passed/1 skipped；ROOT A/B（m2-write）对象/数值逐位一致（除 upstream 并发
+    归约 ~1e-15 噪声）；
+  - GPU 单卡 RTX 5060（去重）→ **775 passed, 10 skipped, 1 xfailed**（旧 6 批 269/9/1 + M1 模型/
+    计划 234 + M2 运行期 126 + M2 状态/写结果 45 + `test_device_leak.py` 8 + M1 基线 92/1 +
+    GPU slow 1；分项见 §3.6/§4.3）；
+  - post-hotfix M1 回归（`build/m2_post_hotfix_ab/out`）→ **PASS**（详见 §4.3）；
+  - GPU benchmark 重跑覆盖（captured `2026-12-18T13:49:45Z`，cuda build `50b00aa-dirty/12:42:25Z`；
+    `simple`/`with_trans`/`eff2`/`ident4`；耗时 19.32/38.79/27.61/21.33 s；仍单卡小样本，非大样本/
+    多卡 Gate）。
+
 ### 2.5 已知限制/交接
 
 1. **多 GPU**：本机仅 1 张 GPU；`makeFitRuntime(n_gpus)` 与 resident/batch-scan 多卡逻辑已用 CPU harness
@@ -230,8 +357,29 @@ torch 2.12.0+cu132，ROOT 6.40.02。
    `DecayInfo/AmpProgram` 共享规则已固定。
 8. **GPU 精度档（`test_float_mode`/`test_precision`/`test_native_float`）** 依赖 fit runtime 的 float/double
    映射；需在 GPU 门禁验证（本机 GPU 轮次结果见 §3）。
+9. **Phase 2C 未完成（M2 hotfix 后明确保留）**：Fit/Resident ExecutionPlan、完整内存账本、删除
+   `FitAllocationAdapter`、`DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等；不得把
+   Phase 2 说成全部完成。
+10. **`intensity()` 性能债**：仍无条件 `AmpCalc::reComputeAmps` 生成 dF（功能正确、非 G2A 硬阻断）；
+    列为 2C/ToyMC 前性能债，建议补 big-batch benchmark；批扫描不建 dF 的优化留 2C。
+11. **AmpCalc 内部缓存账本**：SL/dF/kin/static 等内部缓存是否纳入 2A 账本仍需 2C 明确。
+12. **API 稳定性**：稳定公共窄接口 `AmpEvaluator.intensity`；`AmplitudeRuntime`（含
+    `evaluateAmplitudes`/`amplitudeDerivatives`）与 `RuntimeBuilder.makeRuntime` 为内部/不稳定
+    测试 API；计划层类型（`RuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout`）为内部元数据，
+    可能随 2C 演进。
+13. **G2A/G2B 签收状态**：最新评审阻断项已修、**最终门禁通过**（§3.6/§4.3）；**正式签收由
+    维护者确认**；本文件不代签。
+14. **GPU 分配 ledger 范围**：`CTPWA_ALLOC_LEDGER=1` 的链接期 wrap 仅用于开发/测试构建，默认
+    CUDA 构建未开启；故障注入/ledger 用例在 CPU 构建（ledger 始终生效）上验证 live_count 归零，
+    在 GPU 构建上同一批用例验证异常恢复/状态一致/不崩溃（默认 CUDA 构建上 ledger 断言为平凡
+    通过）。如需 CUDA 侧 ledger 门禁，须单独 `CTPWA_ALLOC_LEDGER=1 CTPWA_BACKEND=cuda` 构建；
+    **不得表述为“GPU ledger 已验证”**。
 
 ## 3. 待办与最终合并前检查
+
+> **状态（2026-12-18）**：§3.1–§3.5 是 M2 合并时与 M1 底座修复后的历史记录，保留不改写；
+> M2 hotfix 重建后的门禁见 §3.6 与 §4。当前最终 GPU 门禁/benchmark 与最终 CPU 全量数字待
+> lead 复跑后补发，不提前写死。
 
 - [x] 全量 CPU 测试与 CUDA GPU 门禁（含 M1 旧批、M1 新测、M2 运行期、G2B 状态/写结果）记录到 §3。
 - [x] 更新 `ARCHITECTURE_REFACTOR_PLAN.md` 状态/勾选与 `CHANGELOG.md`。
@@ -246,9 +394,10 @@ torch 2.12.0+cu132，ROOT 6.40.02。构建：`_cpu.so`（backend=cpu, precision=
 > M1 复核补充证据（2026-12-18）：clean-parent `b901672` vs HEAD 的 7 配置 fingerprint、
 > 17 配置静态/打印、4 配置 ROOT 输出 A/B 见 [doc/architecture-m1-ab.md](architecture-m1-ab.md)
 > 与 `tests/baselines/ab_m1/`；单卡 RTX 5060 的 GPU 小样本 benchmark 已归档于
-> `tests/baselines/benchmark_baseline_gpu_sm120.json`（captured 2026-12-17T17:23:08Z；
+> `tests/baselines/benchmark_baseline_gpu_sm120.json`（当时 captured 2026-12-17T17:23:08Z；
 > cuda build `60d3296-dirty / 16:54:56Z`；`simple`/`with_trans`/`eff2`/`ident4`；
-> **小样本单卡，非大样本/多卡 Gate**）。
+> **小样本单卡，非大样本/多卡 Gate**；该 JSON 后由 M2 hotfix 构建重跑覆盖为 captured
+> `2026-12-18T13:49:45Z`，见 §3.6/§4.3）。
 > M1 复核底座修复后的最终重建门禁由 lead 收口，本节保留 M2 合并时的最终记录。
 
 | 门禁 | 命令/范围 | 结果 |
@@ -295,9 +444,11 @@ torch 2.12.0+cu132，ROOT 6.40.02。构建：`_cpu.so`（backend=cpu, precision=
 
 - 合并后 GPU 门禁合计：**717 passed, 10 skipped, 1 xfailed**（旧 6 批 264/9/1 + M1 计划 200 +
   runtime/M1 基线 213/1 + G2B 40；`test_static_model_baseline.py` slow 7 配置见 §3.4）。
-- GPU 小样本 benchmark：**已归档** `tests/baselines/benchmark_baseline_gpu_sm120.json`
-  （captured `2026-12-17T17:23:08Z`；cuda build `60d3296-dirty / 16:54:56Z`；RTX 5060 单卡；
-  `simple`/`with_trans`/`eff2`/`ident4` 小样本；**非大样本性能基线，也非多卡 Gate**；
+- GPU 小样本 benchmark：**已归档并随后由 M2 hotfix 构建重跑覆盖**
+  `tests/baselines/benchmark_baseline_gpu_sm120.json`（最新 captured `2026-12-18T13:49:45Z`；
+  cuda build `50b00aa-dirty / 12:42:25Z`；RTX 5060 单卡；`simple`/`with_trans`/`eff2`/`ident4`；
+  耗时 19.32/38.79/27.61/21.33 s；**非大样本性能基线，也非多卡 Gate**；M2 合并时旧值
+  captured `2026-12-17T17:23:08Z` / `60d3296-dirty` 见 `doc/architecture-m1-baseline.md` §6 历史注；
   大样本/profiler launch 配置/多卡性能仍待补，见 `doc/architecture-m1-ab.md` §10）。
 - 跳过项：GPU-only/双卡/原生 float 构建专属用例（`test_native_float` 在 double `.so` 上 skip 等）；
   `test_memory_monitor` 需 40GB 级显存，按既定门禁未跑。
@@ -309,12 +460,14 @@ torch 2.12.0+cu132，ROOT 6.40.02。构建：`_cpu.so`（backend=cpu, precision=
 `CTPWA_BASELINE_SLOW=1 pytest test_static_model_baseline.py -q -k slow`（GPU）→ **1 passed,
 86 deselected**（5:11；7 个 slow 配置的静态模型 golden 与 M1 基线一致）。
 
-### 3.5 M1 底座修复重建后最终门禁记录（2026-12-18；不改写 M2 结论）
+### 3.5 M1 底座修复重建后最终门禁记录（2026-12-18；hotfix 前；不改写 M2 结论）
 
 > 本节只追加 host-model/small-fixes 落盘并重建后的最终门禁记录。最终构建：CPU build_time
 > `2026-12-17T16:34:18Z`、CUDA build_time `2026-12-17T16:54:56Z`，`git_revision=60d3296-dirty`
 > （先构建后提交；源码树=最终提交树）。**M2 合并时历史记录（CPU 743/63/1、GPU 717/10/1）
 > 保留在 §2.4/§3.1–§3.4，不改写**。
+> 注：本节记录在 **M2 hotfix 之前**；M2 hotfix 后的门禁见 §3.6 与 §4（不沿用本节数字作为
+> hotfix 后最终值；M1 clean-parent A/B 证据本身保持有效）。
 
 - **CPU 全量**：`JOBS=5 bash scripts/run_tests_parallel.sh` → **781 passed, 63 skipped,
   0 failed, 0 errors**；另既有 `tests/test_numerical.py::test_nll_finite_with_deep_trans`
@@ -332,5 +485,179 @@ torch 2.12.0+cu132，ROOT 6.40.02。构建：`_cpu.so`（backend=cpu, precision=
   日志 `build/m1_foundation_cuda_build4.log`）。
 - **M1 clean-parent A/B final**：PASS，unexpected=0；GPU 小样本 benchmark 已归档（§3.3）。
   详见 `doc/architecture-m1-ab.md` §11、`doc/architecture-m1-baseline.md` §7.2/§11、
-  `doc/architecture-m1-notes.md` §7.5。**M2 结论不变；G1 阻断项已关闭、验收条件已具备，
-  G0 仍缺大样本性能基线与真实多卡 GPU 门禁，正式签收由维护者确认。**
+  `doc/architecture-m1-notes.md` §7.5。**本节为 hotfix 前记录；G1 阻断项已关闭、验收条件已
+  具备，G0 仍缺大样本性能基线与真实多卡 GPU 门禁，正式签收由维护者确认；M2 hotfix 后的
+  门禁/状态见 §3.6/§4。**
+
+### 3.6 M2 hotfix 重建后最终门禁记录（2026-12-18 晚；收口）
+
+> **提交**：M2 hotfix 代码/测试提交 `42a9921`（`fix(architecture): M2 hotfix 关闭 G2A/G2B
+> 评审阻断项`）；文档与门禁脚本提交紧随其后（最终 HEAD 为文档提交）。
+> **构建**（先构建后提交，故 build_info 保留 `50b00aa-dirty`，源码树=42a9921）：
+> - CPU `_cpu.so`：`build_time=2026-12-18T11:56:41Z`（本地 19:58），`git_revision=50b00aa-dirty`；
+>   常规 `MAX_JOBS=6` 构建；
+> - CUDA `_cuda.so`：`build_time=2026-12-18T12:42:25Z`（本地 20:43），`git_revision=50b00aa-dirty`；
+>   高负载下 `setup.py` 后台构建多次被终止，最终改用直接 ninja（25 targets）+ `setup.py` link
+>   （不影响产物；日志 `build/m2_hotfix_cuda_ninja.log` / `build/m2_hotfix_cuda_link.log`）。
+> 环境：Linux/WSL2 16 CPU 线程；单卡 NVIDIA RTX 5060 8GB（sm_120，CUDA 13.2）；torch
+> 2.12.0+cu132，ROOT 6.40.02。**M1 底座修复后旧记录（CPU 781/63/1、纯 host 5940、GPU
+> 756/10/1）保留为 hotfix 前历史，不当作 hotfix 后最终值。**
+
+| 门禁 | 命令/范围 | 最终结果 |
+|---|---|---|
+| 纯 host C++ | `build_and_run.sh --pure-host-only` | **11975 checks / 0 failures**（`test_model_host_only` 本体） |
+| C++ state | `bash scripts/run_state_tests.sh` | **611 checks passed**（20 cases；539→611；含 EventData 生命周期令牌；ASAN 验证） |
+| `build_and_run.sh` 全量 | 含 precheck / result_writer / pure-host | **rc=0**（无失败） |
+| golden 漂移 | `capture_static_model_baseline.py --check` | **CHECK OK: 34 configs match** |
+| CPU 全量（新 CPU build2，load 正常） | `JOBS=4 bash scripts/run_tests_parallel.sh` | **794 passed, 63 skipped, 0 failed, 0 errors** + 既有 1 xfailed（`test_nll_finite_with_deep_trans`，不计入 passed） |
+| CPU slow 7 配置 | `CTPWA_BASELINE_SLOW=1` | **1 passed**（1:59） |
+| 模型/计划 | `m2_hotfix_model_tests` | **247 passed, 1 skipped** |
+| 2A runtime（CPU） | 5 文件（evaluator/isolation/boundaries/core/program） | **126 passed**（121→126） |
+| G2B 写结果/边界（CPU） | m2-write 4 文件 | **42 passed, 3 skipped**；ROOT A/B（m2-write）对象/数值逐位一致（除 upstream 并发归约 ~1e-15 噪声） |
+| GPU 单卡（去重合计） | 单卡 RTX 5060 | **775 passed, 10 skipped, 1 xfailed** |
+| GPU 分项 | 旧 6 批 / M1 模型计划 / M2 运行期 / M2 状态写结果 / device_leak / M1 基线 / slow | **269/9/1**（b1 48+1xfail、b2 12+2skip、b3 45+3skip、b4 **43**、b5 22、b6 99+4skip）+ **234**（m1a 49 = pure_host 28+model_host 6+arch 10+precheck 5；m1b 185 = parameter_plan 96+config 89）+ **126** + **45** + **8** + **92/1** + **1** |
+| post-hotfix M1 回归 | `ab_m1_parent_vs_head.py` → `build/m2_post_hotfix_ab/out`（ignored） | **PASS**：fingerprint 7/7（NLL Δ0、grad ≤1.364e-11（simple；gs 1.182e-11）、hess ≤2.274e-13）、静态 17 配置 expected=57/unexpected=0、ROOT 4/4 逐位一致；head build_info `50b00aa-dirty/2026-12-18T11:56:41Z` |
+| GPU benchmark | `tests/baselines/benchmark_baseline_gpu_sm120.json` | **已用 hotfix 构建重跑覆盖**：captured `2026-12-18T13:49:45Z`；cuda build `50b00aa-dirty/12:42:25Z`；4 配置 `simple`/`with_trans`/`eff2`/`ident4`；耗时 19.32/38.79/27.61/21.33 s；仍单卡小样本，非大样本/多卡 Gate |
+
+**GPU b4 与 8GB 单卡既有显存压力**：`constraints/barrier/custom*/interp/nested_resonances`
+七文件同进程在 8GB 卡上复现既有显存压力（`test_interp`/`test_nested_resonances` 报 slamp OOM；
+旧 M2 日志 `build/m2_2b_gpu_old_batch4.log` 也曾整批 41 passed + 2 errors，随后 rerun 43 passed）。
+本次拆为 b4a（constraints/barrier/custom*/custom_models/custom_q0 → 38 passed）+ b4b
+（interp/nested_resonances → 5 passed）= 43 passed；**非 hotfix 引入**，`scripts/run_tests_gpu.sh`
+已拆批并注明原因；建议后续批次拆分或增加显存隔离。
+
+**GPU 分配 ledger 范围**：`CTPWA_ALLOC_LEDGER=1` 的链接期 wrap 仅用于开发/测试构建，默认 CUDA
+构建未开启；新建故障注入/ledger 用例在 CPU 构建（ledger 始终生效）上验证 live_count 归零，在
+GPU 构建上同一批注入用例验证异常恢复/状态一致/不崩溃（默认 CUDA 构建上 ledger 断言为平凡通过）。
+如需 CUDA 侧 ledger 门禁，须单独 `CTPWA_ALLOC_LEDGER=1 CTPWA_BACKEND=cuda` 构建；**不得表述为
+“GPU ledger 已验证”**。
+
+**CPU 全量过程记录**：新 build2 首次全量因多任务高负载 3 文件超时（`test_device_leak.py`/
+`test_efficiency.py`/`test_endtoend.py`，rc=124；已见 passed=775/63 skipped）；3 文件单独重跑
+27 passed/4 skipped；随后 load 正常下 `JOBS=4` 全量重跑 **794 passed/63 skipped/0 failed/
+0 errors**（`build/m2_hotfix_cpu_full3.log`）。**不把超时当通过或失败**。
+
+已知日志：`build/m2_hotfix_build_and_run.log`（纯 host 11975 / 全量 rc=0）、
+`m2_hotfix_state.log`（611）、`m2_hotfix_model_tests.log`（247/1）、`m2_hotfix_cpu_full.log`
+（hotfix 前旧 build 792）、`m2_hotfix_cpu_full3.log`（最终 794/63/0/0）、
+`m2_hotfix_cuda_ninja.log` / `m2_hotfix_cuda_link.log`（CUDA 构建）、
+`m2_hotfix_gpu_runtime.log`（126）、`m2_hotfix_gpu_m1a.log`（49）、`m2_hotfix_gpu_m1b.log`
+（185）、`m2_hotfix_gpu_g2b.log`（45）、`m2_hotfix_gpu_device_leak.log`（8）、
+`m2_hotfix_gpu_base.log`（92/1）、`m2_hotfix_gpu_slow.log`（1）、`m2_hotfix_gpu_old*.log`、
+`m2_hotfix_gpu_benchmark.log`；post-hotfix A/B 产物 `build/m2_post_hotfix_ab/out/`（ignored）。
+
+---
+
+## 4. M2 hotfix 与最新独立评审核验（2026-12-18）
+
+> 背景：session-69ecb 在 `50b00aa` 上做了最新独立评审（row 1249/1218/1231/1225），指出
+> G2A INV-01/INV-05、G2B 写结果设备缓冲异常路径泄漏、FitSnapshot 作用域、FitResult 载体、
+> FitSnapshot EventData 生命周期令牌与 API 定位等问题；lead 团队已修复并提交为 **`42a9921`**
+> （`fix(architecture): M2 hotfix 关闭 G2A/G2B 评审阻断项`；文档/门禁脚本提交紧随其后）。
+> **本节为当前权威状态；§1–§3 中 M2 合并时历史记录保留，冲突处以本节为准。**
+
+### 4.1 评审问题与修复清单
+
+| # | 评审项 | 修复 | 状态 |
+|---|---|---|---|
+| 1 | G2A INV-01：`AmpProgram` 重新展开 chain nodes/SL/共振组合/identical/nSigma | `ChainInfo` 构造期唯一展开并保存 `nodes_per_jp`/`sl_combinations_per_jp`/`resonance_combos_per_jp`/`identical_groups`；`AmpProgram` 只消费并预计算置换拓扑（`sl_combinations`/`perm_index_space`/`perm_maps`/`perm_signs`）；`AmpCasDecay` 经 `setSLCombinations`/`setPermTopology` 消费（未设置/不一致时 fallback）；`ModelHost` 仅 `Info.cu` 调用；`FitAllocationAdapter::planCasKeep` 改用 `resonance_combos_per_jp` | **阻断项关闭** |
+| 2 | G2A INV-05：`BatchExecutionPlan` 未唯一决定 workspace 布局/offsets | 新增 `WorkspaceLayout{theta_off,v_ext_off,upcast_off,total}` 与 `workspace_layouts_per_gpu`；`ExecutionPlan.cu` 唯一计算（theta\|v_ext\|upcast 三区，256B 对齐）；workspace 仅 theta+v_ext+upcast，intensity 为独立输出预算；删除 Runtime `make_workspace_layout`/`align_up`/`max` 兜底；`plan_info_dict` 增 `workspaceLayoutsPerGpu` | **阻断项关闭** |
+| 3 | G2B 确定 bug：`writeInterfResult` 设备缓冲异常路径泄漏（`writeResult` 同类风险） | `writeInterfResult` 全部 `DevBuffer`/`OutputWorkspace`/`MultiGpuStorage` RAII；`ResultBuilder` 裸 `cudaMalloc`/动量列表 RAII 化；故障注入 `CTPWA_TEST_FAIL_WRITE_INTERF`/`CTPWA_TEST_FAIL_WRITE_RESULT`（默认零行为）与异常恢复/ledger 测试 | **已修** |
+| 4 | G2B snapshot 作用域：`writeInterfResult` 先 Writer 后关 snapshot | 缩为内层计算作用域，结束后才构造 `RootResultWriter`；`writeResult` 原本如此；静态测试 `test_write_paths_close_snapshot_before_writer` | **已修** |
+| 5 | G2B `FitResult` 统一 host 载体 | `FitResult` 新增 `parameters`/`interference_rec/gen`/`have_rec/have_truth`/`error_matrices`/`integrals`/`interf_weights`；Writer 新增 `writeDerivedResults`、`writeInterfWeights(const FitResult&, const SavedWeightInputs&)`（旧 5 参删除）；`AnalysisWrite` snapshot 内填 FitResult，Writer 只消费 FitResult | **已修** |
+| 6 | G2B 风险：`FitSnapshot` 仅靠调用约定防 EventData 悬空 | 增加 `EventDataEpoch` 生命周期令牌（shared_ptr 于 `EventData::Impl`）；`FitSnapshot` 存弱令牌 + generation，`events()` 校验后解引用；release/move 推进 generation；`valid()` 仍只查 state token/epoch | **已修** |
+| 7 | API 定位未决（PLAN §9 第 3 项） | 稳定公共窄接口=`AmpEvaluator.intensity`；`AmplitudeRuntime`（含 `evaluateAmplitudes`/`amplitudeDerivatives`）与 `RuntimeBuilder.makeRuntime` 保留绑定但明确标为内部/不稳定测试 API；计划层类型为内部元数据；docstring 同步 | **已决定并落地** |
+| 8 | 未修复/保留项 | Phase 2C（Fit/Resident ExecutionPlan、完整内存账本、删除 FitAllocationAdapter、DeviceManager 查询失败回退 total_memory、多卡/大样本等）；`intensity()` 无条件 reComputeAmps 生成 dF 的性能债；AmpCalc 内部 SL/dF/kin/static 缓存账本归属；批扫描不建 dF 优化 | **保留至 2C** |
+
+### 4.2 合同细则（与旧文档不同之处）
+
+- **模型层**：`ModelHost` 不再是 Info 与 AmpProgram 共用的“两遍推导”；`Info.cu` 是唯一生产调用方，
+  `AmpProgram` 消费 `ChainInfo`。`ChainInfo::resolvedResonanceCombos(jp)` 按 `{tag,name}` 在对应
+  `intermediate_resonance_map` 槽内查表（越界/形状/查表失败抛 `runtime_error`）；`Info` 构造期校验
+  per-JP 表尺寸、步数、SL 计数、共振组合与 `slcombs_per_jp`/`nsigma_per_jp` 一致。`buildChainNodes`
+  仅测试/诊断对照（`test_model_host_only` 校验与 `nodes_per_jp` 一致）。`FitAllocationAdapter::planCasKeep`
+  直接读 `resonance_combos_per_jp[jp].size()`。
+- **预计算消费**：`AmpProgram::build` 用 `ctpwa::buildPermTopology` 预计算置换拓扑（索引空间=链节点
+  粒子∪finalStateOrder 字母序；`perm_maps[σ-1]`、`perm_signs[σ]`、`perm_signs[0]=+1`）；
+  `AmpCasDecay` 仅当自身 `particleToIndex_`/`identical_groups` 与预计算一致时复用，否则回退
+  `buildPermTopologies()`；`getSLCombinations()` 优先预计算并校验步数，未设置回退
+  `slCombinations(desc_.nodes())`。
+- **计划/预算**：`workspace_layouts_per_gpu[g]` 三区 256B 对齐（theta=|θ|·8、v_ext=nAmp·16、
+  upcast=需 hybrid/auto 上转时 n_g·nPolar·nAmp·16）；`workspace_bytes_per_gpu[g]==total`、
+  `workspace_bytes==Σ`；`intensity_bytes*` 独立；`amp_bytes*`/`amp_table_bytes` 独立。
+  `plan_info_dict` 字段：`ampElemBytes`、`eventsPerGpu/eventsOffsets/ampOffsets`、
+  `ampBytesPerGpu/ampTableBytes`、`intensityBytesPerGpu/intensityBytes`、
+  `workspaceBytesPerGpu/workspaceBytes`、`workspaceLayoutsPerGpu`（每项 `thetaOff/vExtOff/upcastOff/total`）。
+  `test_zero_theta_workspace_is_vector_region_only` 验证 `nTheta==0` 时 theta 区长度 0、v_ext 区仍 >0、
+  intensity 预算独立。
+- **写结果/状态**：`writeInterfResult` RAII + 内层 snapshot；`FitResult` 字段与 Writer API 见 §4.1；
+  `FitSnapshot::events()` 的 EventData 校验顺序为：state token/epoch → EventData 弱令牌/generation →
+  未 release → 版本；`valid()` 不查 EventData 生命周期（保持既有语义）。`EventData` 析构 → destroyed；
+  `release()`/move → generation 推进（released/moved_from）；snapshot 不延长 EventData 生命周期。
+- **API 定位**：稳定公共窄接口 `AmpEvaluator.intensity`；`AmpEvaluator`/`RuntimeBuilder.makeEvaluator`
+  为稳定 owning facade 入口；`AmplitudeRuntime`、`RuntimeBuilder.makeRuntime`、`RuntimeSpec`/
+  `ResolvedRuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout` 为内部/不稳定（测试/2C 接线）接口；
+  `FitSnapshot`/`FitResult` 不进入公共 API；`test_internal_runtime_api_is_marked_unstable_in_python_docs`
+  校验 docstring 标记。
+- **M1 A/B 不受影响**：M2 hotfix 只改 runtime/state/output 路径；历史 M1 clean-parent A/B
+  （`doc/architecture-m1-ab.md`、`tests/baselines/ab_m1/`；parent `b901672` vs 旧 build
+  `60d3296-dirty`）与 M1 最终门禁（§3.5）保持历史归档不变。**post-hotfix M1 回归已 PASS**：
+  `ab_m1_parent_vs_head.py`（out `build/m2_post_hotfix_ab/out`，ignored）fingerprint 7/7
+  （NLL Δ0、grad ≤1.364e-11、hess ≤2.274e-13）、静态 17 配置 expected=57/unexpected=0、
+  ROOT 4/4 逐位一致（§4.3）。
+
+### 4.3 验证与门禁（2026-12-18 最终）
+
+- 最终门禁见 §3.6（纯 host **11975** checks/0 failures；state 611 checks；CPU 全量
+  **794/63/0/0** + 1 xfailed；CPU slow 1 passed（1:59）；模型/计划 247/1；runtime 126；
+  m2-write 4 文件 42/3；golden **CHECK OK: 34 configs match**；单卡 GPU **775/10/1**；
+  post-hotfix M1 回归 PASS；GPU benchmark 重跑覆盖）。
+- **post-hotfix M1 回归（`build/m2_post_hotfix_ab/out`，ignored）**：parent `b901672`
+  （`16:08:11Z`）vs head `50b00aa-dirty`（`2026-12-18T11:56:41Z`，源码树=热修复提交
+  `42a9921`）：fingerprint 7/7 一致（NLL max|Δ|=0、grad ≤1.364e-11（simple；gs 1.182e-11）、
+  hess ≤2.274e-13，坏点 0）；静态/打印 17 配置 expected=57、unexpected=0；ROOT 4/4 配置
+  （`_0`/`_sw`）逐位一致、unexpected=0。**M1 历史归档 `tests/baselines/ab_m1/` 保持不动**。
+- **GPU benchmark（已用 hotfix 构建重跑覆盖）**：`tests/baselines/benchmark_baseline_gpu_sm120.json`
+  （19,410 B；captured `2026-12-18T13:49:45Z`；`backend=cuda`；build_info
+  `git_revision=50b00aa-dirty, build_time=2026-12-18T12:42:25Z, has_cuda=true`；4 配置
+  `simple`/`with_trans`/`eff2`/`ident4`；耗时 19.32/38.79/27.61/21.33 s；中位数表见
+  `doc/architecture-m1-baseline.md` §6 与 `doc/architecture-m1-ab.md` §9/§11）。**仍为单卡
+  小样本 benchmark，不是大样本性能基线、也不是多卡 Gate**；CPU/GPU NLL 相对差与旧值同
+  （≤6.8e-9；NLL 值与旧 benchmark 一致）。
+- **GPU b4 说明**：七文件同进程在 8GB 卡上复现既有显存压力（`test_interp`/`test_nested_resonances`
+  slamp OOM）；旧 M2 日志 `build/m2_2b_gpu_old_batch4.log` 也曾整批失败、rerun 通过。本次拆成
+  b4a 38 + b4b 5 = 43 passed，`scripts/run_tests_gpu.sh` 已拆分并注明原因；**非 hotfix 引入**；
+  建议后续批次拆分/显存隔离。详见 §3.6。
+- **GPU 分配 ledger 范围**：`CTPWA_ALLOC_LEDGER=1` 链接期 wrap 仅用于开发/测试构建，默认 CUDA
+  构建未开启；故障注入/ledger 用例在 CPU 构建（ledger 始终生效）验证 live_count 归零，在 GPU
+  构建上验证异常恢复/状态一致/不崩溃（默认 CUDA 构建上 ledger 断言为平凡通过）。如需 CUDA 侧
+  ledger 门禁，须单独 `CTPWA_ALLOC_LEDGER=1 CTPWA_BACKEND=cuda` 构建；**不得夸大为“GPU ledger
+  已验证”**。
+- 新增/更新测试覆盖：
+  - `tests/test_m2_write_interf.py`：writeInterfResult/writeResult 故障注入（`after_buffers`/
+    `in_stream_chunk`/`in_gpu_loop`/`before_release`/`before_writer`）、异常恢复、snapshot 作用域、
+    RAII 静态检查、ROOT A/B；
+  - `tests/cpu_backend/test_analysis_state.cpp`：EventData token destroyed/release/move/隔离；
+  - `tests/test_m2_boundaries.py`：FitResult host-only、Writer 只吃 FitResult、AnalysisWrite 委托；
+  - `tests/test_runtime_boundaries.py`：workspace 单一计划来源、内部 API 文档标记、预计算消费；
+  - `tests/test_runtime_core.py`：零 theta workspace 布局；`test_runtime_program.py`：
+    AmpProgram 消费 ChainInfo；`test_pure_host_model.py`/`test_model_host_only.cpp`：ModelHost
+    单次推导与 ChainInfo 消费；`test_result_writer.cpp`：writeDerivedResults/writeInterfWeights。
+- **签收**：G2A/G2B 阻断项已修、最终门禁通过；**正式签收由维护者确认**（本文件不代签）。
+
+### 4.4 G2A/G2B 状态与未完成项
+
+- **G2A/G2B**：最新评审阻断项已修（§4.1 1–7），**最终门禁通过**（§3.6/§4.3）；**正式签收
+  由维护者确认**（本文件不代签，不写成“G2A/G2B 已签收”）。
+- **Phase 2C 未完成**：Fit/Resident ExecutionPlan、完整内存账本、删除 `FitAllocationAdapter`、
+  `DeviceManager` 查询失败回退 `total_memory`、多卡/大样本等；**不要把 Phase 2 说成全部完成**。
+- **性能/账本债**：`intensity()` 仍无条件 `reComputeAmps` 生成 dF（功能正确、非 G2A 硬阻断；
+  2C/ToyMC 前性能债，建议补 big-batch benchmark）；AmpCalc 内部 SL/dF/kin/static 缓存是否纳入
+  2A 账本待 2C 明确；批扫描不建 dF 优化留 2C。
+- **GPU b4 / ledger 限制**：8GB 单卡 b4 需拆批（b4a 38 + b4b 5；既有显存压力，非 hotfix 引入）；
+  默认 CUDA 构建未开启 `CTPWA_ALLOC_LEDGER`，**GPU ledger 未作为门禁验证**（仅 CPU ledger +
+  GPU 异常恢复/状态一致测试；见 §4.3）。
+- **其他未验证**：真实多卡 GPU、原生 float `.so`、大样本性能/显存账本、真机 JIT 泄漏（既有）、
+  `test_memory_monitor`（~40 GB）。
+- **正式签收**：由维护者确认；此前 M1 的 G1/G0 状态见 `ARCHITECTURE_REFACTOR_PLAN.md` 顶部，
+  M1 clean-parent A/B 历史证据不受本次 hotfix 影响（post-hotfix M1 回归 PASS，见 §4.3）。
