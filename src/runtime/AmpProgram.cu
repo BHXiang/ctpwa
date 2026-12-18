@@ -462,6 +462,7 @@ std::shared_ptr<const AmpProgram> AmpProgram::build(const DecayInfo& info,
             chain_prog.perm_maps = chain_perm.maps;
             chain_prog.perm_signs = chain_perm.signs;
             chain_prog.n_slcombs = nsl;
+            chain_prog.n_sigma = nsigma;
             const int chain_prog_idx = static_cast<int>(program->chains_.size());
             program->chains_.push_back(std::move(chain_prog));
 

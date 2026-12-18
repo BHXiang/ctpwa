@@ -81,28 +81,34 @@ def test_plot_obs_2d_counts_and_obs3_dir(plot_result):
         assert 0.98 * N_DATA <= s_d <= N_DATA, f"dalitz2 总计数 {s_d} 越界"
 
 
-def test_write_result_batched_matches_unbatched(make_analysis, device, outputs_dir):
+def test_write_result_batched_matches_unbatched(make_analysis, device, outputs_dir,
+                                               monkeypatch):
     """writeResult 分批（CTPWA_WR_BATCH=500, phsp 1e4 → 20 批）与整批一致。
 
     回归: computeResults 改为未归一输出 + host 统一归一后, 批处理与整批的
     hfit 谱必须逐 bin 一致（相对差 < 1e-6; total 原子累加顺序差 ~1e-15）。
+
+    Phase 2C：写出 chunk 由 FitExecutionPlan 在 analysis 构造期从 CTPWA_WR_BATCH
+    解析（不再在 writeResult 调用时动态查询），因此两个 analysis 分别在“无覆盖”
+    与“构造前设置 CTPWA_WR_BATCH=500”下创建。
     """
-    ana = make_analysis("plot_obs")
+    monkeypatch.delenv("CTPWA_WR_BATCH", raising=False)
+    ana = make_analysis("plot_obs", reuse=False)
     params = make_params(ana, device)
     out_full = str(outputs_dir / "plot_obs_wr_full.root")
     if os.path.exists(out_full):
         os.remove(out_full)
-    os.environ.pop("CTPWA_WR_BATCH", None)
     ana.writeResult(params, out_full, 0)
 
     out_batch = str(outputs_dir / "plot_obs_wr_batch500.root")
     if os.path.exists(out_batch):
         os.remove(out_batch)
-    os.environ["CTPWA_WR_BATCH"] = "500"
-    try:
-        ana.writeResult(params, out_batch, 0)
-    finally:
-        del os.environ["CTPWA_WR_BATCH"]
+    monkeypatch.setenv("CTPWA_WR_BATCH", "500")
+    ana_batch = make_analysis("plot_obs", reuse=False)
+    if hasattr(ana_batch, "_fit_plan"):
+        assert ana_batch._fit_plan()["writeResultBatchEvents"] == 500
+    ana_batch.writeResult(params, out_batch, 0)
+    del ana_batch
 
     with uproot.open(out_full) as f1, uproot.open(out_batch) as f2:
         for d in ("m_KK", "cosbeta_KK", "obs3"):

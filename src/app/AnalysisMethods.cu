@@ -8,6 +8,8 @@
 //   * 批扫描（BatchIntegrals / MatrixErrors）走 runtime 的独立 batch 上下文
 //     （evaluateBatchAmplitudes），不触碰 resident A/dF/state；
 //   * B4 修复：getHessian 成功后 state θ/A/Gram 都在 params θ，不回退旧 θ。
+//   * Phase 2C：batch A 分配消费 FitExecutionPlan；getNLL/getHessian/reCalcAmp 之后
+//     刷新 MemoryLedger 并 verify（实际字节必须落在计划预算内，exact 必须相等）。
 #include <Analysis.h>
 #include <FitSnapshot.h>
 #include <ToyMC.h>
@@ -32,6 +34,11 @@ void analysis::release()
         event_data_.release();
         runtime_.reset();
         runtime_resident_ok_ = false;
+        // Phase 2C：释放后清空 plan/ledger/batch 峰值记（host 簿记；设备资源已由
+        // state/EventData/runtime/workspace 的析构或 disarm 路径处理）。
+        memory_ledger_ = ctpwa::MemoryLedger();
+        fit_plan_ = ctpwa::FitExecutionPlan{};
+        batch_a_peak_bytes_.clear();
 
         if (ctx_ok) {
             ctpwa::ensure_device(primary_dev_);
@@ -131,20 +138,146 @@ ctpwa::MultiGpuStorage<ctComplex> analysis::evaluateBatchStorage(
     const double* theta_dev)
 {
         TORCH_CHECK(runtime_ != nullptr, "analysis: runtime unavailable for batch evaluation");
+        TORCH_CHECK(fit_plan_.n_gpus > 0,
+            "analysis: FitExecutionPlan unavailable for batch evaluation");
         const auto& layout = event_data_.amplitudeLayout();
         TORCH_CHECK(vp4.size() == amp_offsets.size() && vp4.size() == events_offsets.size(),
             "evaluateBatchStorage: momenta/offsets size mismatch (momenta=", vp4.size(),
             ", events_offsets=", events_offsets.size(),
             ", amp_offsets=", amp_offsets.size(), ")");
-        // 输出 A 表由本层分配（FitAllocationAdapter 统一口径）；runtime 只写不拥有。
+        TORCH_CHECK(static_cast<int>(vp4.size()) <= fit_plan_.n_gpus,
+            "evaluateBatchStorage: batch GPUs (", vp4.size(),
+            ") exceed plan n_gpus (", fit_plan_.n_gpus, ")");
+        // 输出 A 表由本层按 FitExecutionPlan 的 batch_a 预算分配（计划消费者）；
+        // runtime 只写不拥有。超过计划预算在 allocateBatchAmplitudes 显式抛错。
         ctpwa::MultiGpuStorage<ctComplex> amps =
-            ctpwa::FitAllocationAdapter::allocateBatchAmplitudes(
-                amp_offsets, layout.float_amps);
+            ctpwa::ExecutionPlanApply::allocateBatchAmplitudes(
+                fit_plan_, amp_offsets, layout.float_amps);
+        // 记录本卡 batch A 峰值（budget region 对账；不参与尺寸公式）。
+        for (std::size_t g = 0; g < amps.size(); ++g) {
+            if (batch_a_peak_bytes_.size() <= g) batch_a_peak_bytes_.resize(g + 1, 0);
+            const std::size_t bytes = amps.at(g).bytes();
+            if (bytes > batch_a_peak_bytes_[g]) batch_a_peak_bytes_[g] = bytes;
+        }
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "batch_a", batch_a_peak_bytes_,
+                                  fit_plan_.n_gpus);
         std::vector<ctComplex*> out_ptrs = amps.data();
         ctpwa::ResidentMomentaBatchView view{&vp4, &events_offsets, &amp_offsets};
         runtime_->evaluateBatchAmplitudes(view, theta_dev, out_ptrs);
         ctpwa::ensure_device(primary_dev_);
         return amps;
+}
+
+// ============================================================================
+// Phase 2C：MemoryLedger 刷新（实际持有/峰值字节 → planned 对账）
+// ============================================================================
+
+void analysis::refreshMemoryLedger()
+{
+        if (fit_plan_.n_gpus <= 0 || memory_ledger_.rows().empty()) return;
+        const int n_gpus = fit_plan_.n_gpus;
+
+        // ---- 计划管理的 exact / 状态缓存 region（来自 AnalysisState）----
+        if (state_.initialized()) {
+            if (state_.amplitudesValid()) {
+                const auto& arcs = state_.amplitudes();
+                std::vector<std::size_t> resident(static_cast<std::size_t>(n_gpus), 0);
+                for (int g = 0; g < n_gpus; ++g) {
+                    if (static_cast<std::size_t>(g) < arcs.d_all_amplitudes.size())
+                        resident[static_cast<std::size_t>(g)] =
+                            arcs.d_all_amplitudes.at(static_cast<std::size_t>(g)).bytes();
+                }
+                ctpwa::ledgerRecordPerGpu(memory_ledger_, "resident_a", resident, n_gpus);
+            }
+            if (state_.gramValid()) {
+                const auto& gram = state_.gram();
+                ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram", fit_plan_.gram_device,
+                                             gram.d_phsp_matrix.bytes());
+                ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram_double",
+                                             fit_plan_.gram_device,
+                                             gram.d_phsp_matrix_double.bytes());
+            }
+            if (state_.thetaValid()) {
+                // 逻辑字节（不触发 D2H；NLL 热路径也不复制 θ）。
+                const torch::Tensor& theta = state_.theta();
+                const std::size_t theta_bytes =
+                    theta.defined()
+                        ? static_cast<std::size_t>(theta.numel()) * sizeof(double)
+                        : 0u;
+                ctpwa::ledgerRecordIfPresent(memory_ledger_, "theta",
+                                             fit_plan_.primary_device, theta_bytes);
+            }
+        }
+
+        // ---- input_weights：EventData 中实际存在的权重数组字节 ----
+        // 计划按全样本 (nPhsp+nData+nBkg)*8 上界；无权重样本为 nullptr，实际更小。
+        if (!event_data_.released() && event_data_.nGpus() > 0) {
+            const auto& ev = event_data_.events();
+            const auto& dw = event_data_.dataWeights();
+            const auto& pw = event_data_.phspWeights();
+            const auto& bw = event_data_.bkgWeights();
+            std::vector<std::size_t> wbytes(static_cast<std::size_t>(n_gpus), 0);
+            for (int g = 0; g < n_gpus; ++g) {
+                if (static_cast<std::size_t>(g) >= ev.size()) continue;
+                const auto& row = ev[static_cast<std::size_t>(g)];
+                std::size_t b = 0;
+                if (row.size() > 1 && static_cast<std::size_t>(g) < dw.size() &&
+                    dw[static_cast<std::size_t>(g)] != nullptr)
+                    b += static_cast<std::size_t>(row[1]) * sizeof(double);
+                if (!row.empty() && static_cast<std::size_t>(g) < pw.size() &&
+                    pw[static_cast<std::size_t>(g)] != nullptr)
+                    b += static_cast<std::size_t>(row[0]) * sizeof(double);
+                if (row.size() > 2 && static_cast<std::size_t>(g) < bw.size() &&
+                    bw[static_cast<std::size_t>(g)] != nullptr)
+                    b += static_cast<std::size_t>(row[2]) * sizeof(double);
+                wbytes[static_cast<std::size_t>(g)] = b;
+            }
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "input_weights", wbytes, n_gpus);
+        }
+
+        // ---- runtime 报告的 SL 表 / aux / cache / scratch 峰值 ----
+        // 峰值在 resident 物化与后续 reComputeAmps 期间可能上升，每次刷新重读。
+        if (runtime_ != nullptr && runtime_->hasFitPlan()) {
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "sl_table_peak",
+                                      runtime_->fitSlTablePeakBytesPerGpu(), n_gpus);
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "sl_table_aux",
+                                      runtime_->fitCasAuxPeakBytesPerGpu(), n_gpus);
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "sl_scratch_peak",
+                                      runtime_->fitSlScratchPeakBytesPerGpu(), n_gpus);
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "runtime_cache",
+                                      runtime_->fitAmpCalcCacheBytesPerGpu(), n_gpus);
+        }
+
+        // ---- NLL / Hessian / Output workspace ----
+        {
+            std::vector<std::size_t> nll;
+            if (nll_ws_) nll = nll_ws_->totalBytesPerGpu();
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "nll_workspace", nll, n_gpus);
+        }
+        ctpwa::ledgerRecordIfPresent(memory_ledger_, "hessian_workspace",
+                                     fit_plan_.primary_device,
+                                     hess_ws_ ? hess_ws_->totalBytes() : 0u);
+        {
+            std::vector<std::size_t> outb(static_cast<std::size_t>(n_gpus), 0);
+            for (int g = 0; g < n_gpus; ++g) {
+                if (static_cast<std::size_t>(g) < out_ws_.size() &&
+                    out_ws_[static_cast<std::size_t>(g)] != nullptr)
+                    outb[static_cast<std::size_t>(g)] =
+                        out_ws_[static_cast<std::size_t>(g)]->bytes();
+            }
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "output_workspace", outb, n_gpus);
+        }
+
+        // ---- batch scan / 流式写出 A 表峰值 ----
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "batch_a", batch_a_peak_bytes_, n_gpus);
+
+        // ---- scan_workspace / scan_runtime_cache ----
+        // 这两块是 BatchIntegrals/MatrixErrors 内部的瞬态 cudaMalloc 缓冲，当前没有
+        // 实际字节报告接口 → 保持未记录 budget（MemoryLedger::verify 允许跳过未记录
+        // 的 budget；预算仍由计划约束并在报告中说明）。
+
+        // 对账：exact 必须精确相等、已记录 budget 不得超限；不满足显式抛错。
+        memory_ledger_.verify();
 }
 
 void analysis::rebuildResidentGram(const ctpwa::AmplitudeCache& amps,
@@ -220,6 +353,9 @@ double analysis::computeFileBatchIntegralsAtTheta(
         ctx.n_gpus = event_data_.nGpus();
         ctx.primary_dev = primary_dev_;
         ctx.float_amps = layout.float_amps;
+        // Phase 2C：批扫描 chunk 来自 FitExecutionPlan（CTPWA_TRUTH_BATCH 已在
+        // buildFitExecutionPlan 构造期处理）；BatchIntegrals 不再自行查 env/空闲显存。
+        ctx.batch_size = fit_plan_.batch_scan_events;
         // 显式 θ（不再读全局 fit_state_.theta）；每批振幅走 runtime batch eval。
         ctx.current_theta_host = [&theta_host]() { return theta_host; };
         ctx.calculate_amplitudes =
@@ -309,12 +445,15 @@ torch::Tensor analysis::getNLL(torch::Tensor params)
 
         // NLLFunction 已移除内部 reComputeAmps/rebuildPhspGram（P2B.3/P2B.5）；
         // 前置条件由上面的 ensureAmplitudes（+ fixed-θ 的 ensureGram）满足。
-        return NLLFunction::apply(
+        torch::Tensor out = NLLFunction::apply(
             params, &params_, amp_ptrs, &runtime_->ampCalc(),
             d_gram, d_gram_double,
             event_data_.events(), event_data_.eventsOffsets(), event_data_.ampOffsets(),
             data_w, phsp_w, bkg_w, event_data_.bkgIntegral(),
             layout.n_amplitudes, layout.n_polar, &nllWorkspace());
+        // Phase 2C：NLL workspace / runtime 峰值增长后刷新账本并 verify（budget ≤计划）。
+        refreshMemoryLedger();
+        return out;
 }
 
 // ============================================================================
@@ -380,7 +519,10 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
             [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
         // FullHessian 已移除内部 reComputeAmps/rebuildPhspGram：A/∂A/∂θ 与 Gram
         // 已由上面的 ensure 步骤对齐到 params θ。
-        return ctpwa::getHessian(ctx, params);
+        torch::Tensor out = ctpwa::getHessian(ctx, params);
+        // Phase 2C：Hessian workspace 实际字节入账并 verify（仅 primary region）。
+        refreshMemoryLedger();
+        return out;
 }
 
 // ============================================================================
@@ -409,6 +551,8 @@ void analysis::reCalcAmp(torch::Tensor params)
             state_.ensureAmplitudes(torch::Tensor());
         }
         state_.ensureGram();
+        // Phase 2C：θ/A/Gram 变化后刷新账本（resident_a 等 exact 仍相等；峰值更新）。
+        refreshMemoryLedger();
 }
 
 // ============================================================================
@@ -527,7 +671,10 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
                 sample, mirror_theta, ev, ev_p, ev_m,
                 diag, off, sq, pp, ps, mp, ms, npart);
         };
-        return ctpwa::computeMatrixErrors(ctx, params, hessian_in);
+        std::vector<torch::Tensor> out = ctpwa::computeMatrixErrors(ctx, params, hessian_in);
+        // Phase 2C：矩阵误差扫描会刷新 A/Gram/Hessian 与 batch A；刷新账本并 verify。
+        refreshMemoryLedger();
+        return out;
 }
 
 // ============================================================================

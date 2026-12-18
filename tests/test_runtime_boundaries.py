@@ -137,6 +137,7 @@ def _runtime_sources() -> list[str]:
 def _runtime_all_files() -> list[str]:
     out = [
         "include/runtime/ExecutionPlan.h",
+        "include/runtime/MemoryLedger.h",
         "include/runtime/AmpProgram.h",
         "include/runtime/Runtime.h",
     ]
@@ -202,6 +203,7 @@ _MODEL_FILES = [
 ]
 _RUNTIME_HEADER_RELS = (
     "include/runtime/ExecutionPlan.h",
+    "include/runtime/MemoryLedger.h",
     "include/runtime/AmpProgram.h",
     "include/runtime/Runtime.h",
 )
@@ -387,6 +389,173 @@ def test_workspace_layout_has_single_plan_source_no_runtime_formula():
 
 
 # ---------------------------------------------------------------------------
+# 2b) Phase 2C：Fit/Resident 计划层、MemoryLedger、B3 与 RuntimeSpec 迁移
+# ---------------------------------------------------------------------------
+
+def test_fit_plan_layer_and_memory_ledger_are_host_only():
+    """G2C：ExecutionPlan v2 / MemoryLedger 纯 host、只声明、不含设备/求值器句柄。"""
+    plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
+    ledger_h = _code(INCLUDE / "runtime" / "MemoryLedger.h")
+    plan_cu = _code(SRC / "runtime" / "ExecutionPlan.cu")
+    ledger_path = INCLUDE / "runtime" / "MemoryLedger.h"
+
+    forbidden = {
+        "torch/types.h", "torch/extension.h", "cuda_runtime.h", "cublas_v2.h",
+        "AmpGen.cuh", "DevBuffer.h", "MultiGpuStorage.h", "DeviceManager.cuh",
+        "Analysis.h", "EventLayout.h", "DataReader.h",
+    }
+    for rel, code in (
+        ("include/runtime/ExecutionPlan.h", plan_h),
+        ("include/runtime/MemoryLedger.h", ledger_h),
+    ):
+        incs = _includes(REPO / rel)
+        bad = [
+            i for i in incs
+            if Path(_norm(i)).name in forbidden
+            or _norm(i).startswith(("app/", "amplitude/"))
+        ]
+        assert not bad, f"{rel} 含禁用依赖: {bad}"
+
+    # Phase 2C 计划层类型/函数/字段齐全
+    for tok in (
+        "RuntimeMode", "RuntimeEventLayout", "RegionBudget", "GpuMemoryPlan",
+        "FitExecutionPlan", "buildFitExecutionPlan", "splitEventsAcrossGpus",
+        "makeRuntimeEventLayout",
+    ):
+        assert re.search(rf"\b{tok}\b", plan_h), f"ExecutionPlan.h 缺少 {tok}"
+    for field in (
+        "resident_a_bytes", "sl_table_peak_bytes", "runtime_cache_bytes",
+        "nll_workspace_bytes", "hessian_workspace_bytes", "output_workspace_bytes",
+        "batch_a_bytes", "scan_workspace_bytes", "gram_bytes", "gram_double_bytes",
+    ):
+        assert field in plan_h, f"GpuMemoryPlan 缺少字段 {field}"
+    for field in (
+        "batch_scan_events", "phsp_gram_batch_events", "phsp_stream_batch_events",
+        "write_result_batch_events", "primary_device", "gram_device",
+        "early_sl_release", "phsp_freed", "per_gpu",
+    ):
+        assert field in plan_h, f"FitExecutionPlan 缺少字段 {field}"
+    assert re.search(r"std::vector\s*<\s*RegionBudget\s*>\s+regions", plan_h)
+
+    # MemoryLedger 接口齐全（host-only header）
+    for tok in (
+        "struct MemoryLedgerRow", "class MemoryLedger", "void record(",
+        "void verify()", "to_rows()", "plannedTotal()", "actualTotal()",
+        "MemoryLedger(const FitExecutionPlan&",
+    ):
+        assert tok in ledger_h, f"MemoryLedger.h 缺少 {tok}"
+
+    # 计划层无 virtual dispatch（逐事件热路径/计划结构均不引入虚函数）
+    for code in (plan_h, ledger_h, plan_cu):
+        assert "virtual" not in code, "计划层不得引入 virtual dispatch"
+    # 无独立 EventLayout token（RuntimeEventLayout 合法）
+    for rel in (
+        "include/runtime/ExecutionPlan.h",
+        "include/runtime/MemoryLedger.h",
+        "src/runtime/ExecutionPlan.cu",
+    ):
+        assert not re.search(r"\bEventLayout\b", _code(REPO / rel)), (
+            f"{rel} 出现独立 EventLayout token（应使用 RuntimeEventLayout）"
+        )
+    # 布局/对齐/公式只在 ExecutionPlan.cu 计算；头里只声明。
+    assert "align256" not in plan_h and "align256" not in ledger_h
+    assert "align256" in plan_cu
+    assert not re.search(r"\)\s*(?:const\s*)?\{", plan_h)
+    # regions 名称与字节必须由计划层唯一给出
+    for name in (
+        "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
+        "runtime_cache", "nll_workspace", "hessian_workspace",
+        "output_workspace", "batch_a", "scan_workspace", "scan_runtime_cache",
+        "gram", "gram_double", "input_weights", "theta",
+    ):
+        assert f'"{name}"' in plan_cu, f"ExecutionPlan.cu 缺少 region {name}"
+    # 不查空闲显存（chunk 策略）：ExecutionPlan.cu 不调用 query/GetInfo
+    assert "cudaMemGetInfo" not in plan_cu
+    assert "query_device_memory" not in plan_cu
+    assert "CTPWA_WR_BATCH" in plan_cu and "CTPWA_TRUTH_BATCH" in plan_cu
+    assert "CTPWA_JIT" in plan_cu and "CTPWA_KEEP_SLAMP" in plan_cu
+
+
+def test_device_manager_b3_query_failure_never_falls_back_to_total_memory():
+    """B3：设备查询失败必须显式 FAIL，不得回退 total_memory；capacity 走 plan。"""
+    dm_h = _code(INCLUDE / "device" / "DeviceManager.cuh")
+    dm_cu = _code(SRC / "device" / "DeviceManager.cu")
+    backend_h = _code(INCLUDE / "device" / "Backend.h")
+    backend_cpp = _code(SRC / "device" / "Backend.cpp")
+
+    assert "free_memory_known" in dm_h and "free_memory_known" in dm_cu
+    # 统一查询原语在 Backend；DeviceManager 不再直接 cudaMemGetInfo
+    assert re.search(r"query_device_memory\s*\(", backend_h)
+    assert re.search(r"query_device_memory\s*\(", backend_cpp)
+    assert "cudaMemGetInfo" not in dm_cu, "DeviceManager.cu 仍直接调用 cudaMemGetInfo"
+    assert "query_device_memory" in dm_cu
+    # peer 原语（供 MultiGpuStorage 迁移）
+    assert re.search(r"peer_copy\s*\(", backend_h)
+    assert re.search(r"peer_reduce_sum\s*\(", backend_h)
+    # 旧回退分支必须彻底消失
+    assert not re.search(r"free_memory\s*>\s*0", dm_cu), (
+        "DeviceManager.cu 仍有 free_memory>0 ? ... total_memory 回退"
+    )
+    assert "(free memory query failed)" in dm_cu
+    assert "free_memory_known=false" in dm_cu or "free_memory_known = false" in dm_cu
+    # 新 plan-based capacity 与纯 host 可测入口
+    assert re.search(
+        r"checkCapacity\s*\(\s*const\s+ctpwa::FitExecutionPlan\s*&", dm_h
+    ), "DeviceManager 缺少 checkCapacity(FitExecutionPlan)"
+    assert "evaluate_plan_capacity" in dm_h and "evaluate_plan_capacity" in dm_cu
+    assert "plan.per_gpu" in dm_cu or "per_gpu" in dm_cu
+    # MemoryLayout 依赖已移除（task-32 删除头文件后仍可编译）
+    assert "MemoryLayout.h" not in dm_h
+    assert "MemoryLayout.h" not in _code(SRC / "device" / "DeviceManager.cu")
+
+
+def test_runtime_spec_fit_plan_wiring_and_reports():
+    """Phase 2C：RuntimeSpec mode/streaming、makeFitRuntime(plan)、fit 报告、绑定。"""
+    plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
+    rt_h = _code(INCLUDE / "runtime" / "Runtime.h")
+    rt_cu = _code(SRC / "runtime" / "Runtime.cu")
+    main_cu = _code(SRC / "app" / "main.cu")
+
+    # batch_mode 字段已迁移为 mode/streaming/event_layout
+    assert "batch_mode" not in plan_h
+    assert "batch_mode" not in rt_cu
+    assert re.search(r"RuntimeMode\s+mode\s*=", plan_h)
+    assert re.search(r"bool\s+streaming\s*=\s*false", plan_h)
+    assert re.search(
+        r"std::optional\s*<\s*RuntimeEventLayout\s*>\s+event_layout", plan_h
+    )
+    assert "RuntimeEventLayout" in plan_h
+    # Runtime 消费计划：makeFitRuntime(plan)/fitPlan/报告接口
+    assert re.search(
+        r"makeFitRuntime\s*\(\s*const\s+FitExecutionPlan\s*&", rt_h
+    ), "RuntimeBuilder 缺少 makeFitRuntime(const FitExecutionPlan&)"
+    for tok in (
+        "hasFitPlan()", "fitPlan()", "fitSlTablePeakBytesPerGpu()",
+        "fitSlScratchPeakBytesPerGpu()", "fitCasAuxPeakBytesPerGpu()",
+        "fitAmpCalcCacheBytesPerGpu()", "fitRuntimeCacheBytesPerGpu()",
+    ):
+        assert tok in rt_h, f"Runtime.h 缺少 {tok}"
+    # 旧 resolve_fit_runtime_spec 已合并进 ExecutionPlan；runtime 调 resolveRuntimeSpec
+    assert "resolveRuntimeSpec" in rt_cu
+    assert "resolve_fit_runtime_spec" not in rt_cu
+    # runtime 不另算 Fit 计划/workspace 公式（buildFitExecutionPlan 由调用方/计划层）
+    assert "buildFitExecutionPlan" not in rt_cu
+    assert "AmpCalc" not in plan_h and "AmpProgram.h" not in plan_h
+    # Python 绑定：RuntimeSpec mode/streaming/hasEventLayout/batchMode + fit 报告 + analysis 诊断
+    for tok in (
+        'pybind11::arg("mode") = "batch"',
+        'pybind11::arg("streaming") = false',
+        '"hasEventLayout"', '"batchMode"',
+        "fitRuntimeCacheBytesPerGpu", "fitSlTablePeakBytesPerGpu",
+        "fitAmpCalcCacheBytesPerGpu", "fitCasAuxPeakBytesPerGpu",
+        "fitSlScratchPeakBytesPerGpu",
+        '"_fit_plan"', '"_memory_ledger"',
+        "deviceFreeMemoryKnown",
+    ):
+        assert tok in main_cu, f"main.cu 缺少绑定 {tok}"
+
+
+# ---------------------------------------------------------------------------
 # 3) 模型层 / ResultBuilder / PhspGramBuild：不反向依赖 runtime 上层
 # ---------------------------------------------------------------------------
 
@@ -482,6 +651,11 @@ def test_runtime_headers_do_not_expose_device_or_workspace_handles():
     assert declared <= {
         "RuntimeBackend", "RuntimePrecision", "RuntimeSpec",
         "ResolvedRuntimeSpec", "WorkspaceLayout", "BatchExecutionPlan",
+        # Phase 2C 计划层类型（允许面；纯 host 元数据，不含设备/求值器句柄）
+        "RuntimeMode", "RuntimeEventLayout", "RegionBudget", "GpuMemoryPlan",
+        "FitExecutionPlan",
+        # buildFitExecutionPlan 参数类型（仅前向声明；本头不 include AmpProgram.h）
+        "AmpProgram",
     }, f"ExecutionPlan.h 出现计划层之外的公共类型: {sorted(declared)}"
     assert not re.search(r"\)\s*(?:const\s*)?\{", plan_h), (
         "ExecutionPlan.h 应只声明接口，不应包含函数实现"
@@ -867,3 +1041,86 @@ def test_runtime_consumes_precomputed_sl_and_perm_topology():
     assert ampgen.count("if (!applyPrecomputedPermTopology()) buildPermTopologies();") >= 2, (
         "prepareModelIndices/computeSLAmps 应优先消费预计算、仅在不可用时回退"
     )
+
+
+# ---------------------------------------------------------------------------
+# 8) Phase 2C：RuntimeSpec mode/streaming、ToyMC 计划、FitResident 守卫、
+#    DeviceManager free_memory_known（B3 行为面）
+# ---------------------------------------------------------------------------
+def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
+    info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
+    assert info.isValid(), info.errors()
+    plan = info.parameterPlan(0)
+    builder = ctpwa.RuntimeBuilder(info)
+
+    # 默认/兼容属性
+    s0 = ctpwa.RuntimeSpec()
+    assert s0.mode == "batch" and s0.streaming is False
+    assert s0.hasEventLayout is False and s0.batchMode is True
+    assert ctpwa.RuntimeSpec("cpu", 0, "double", 32, 1).mode == "batch"
+
+    # mode/streaming/batchMode 语义（batchMode 只读 = mode != fit_resident）
+    s_fit = ctpwa.RuntimeSpec(backend=_runtime_backend(), mode="fit_resident",
+                              n_gpus=2, device=1, streaming=True)
+    assert s_fit.mode == "fit_resident" and s_fit.streaming is True
+    assert s_fit.batchMode is False and s_fit.hasEventLayout is False
+    s_toy = ctpwa.RuntimeSpec(backend=_runtime_backend(), mode="toymc",
+                              streaming=True)
+    assert s_toy.mode == "toymc" and s_toy.streaming is True
+    assert s_toy.batchMode is True
+    with pytest.raises(ValueError):
+        ctpwa.RuntimeSpec(mode="bogus")
+
+    # 运行时属性只读
+    for attr, value in (("mode", "batch"), ("streaming", False),
+                        ("hasEventLayout", True)):
+        with pytest.raises(AttributeError):
+            setattr(s_toy, attr, value)
+
+    # ToyMC 计划独立构建：普通 runtime 接受 toymc 单设备，lastPlan 保留 mode/streaming
+    rt = builder.makeRuntime(s_toy)
+    mom = _load_momenta(5)
+    params = _make_params(plan, seed=901, theta_shift=0.04)
+    out = rt.intensity(mom, params)
+    assert out.shape == (5,) and torch.isfinite(out).all()
+    lp = rt.lastPlan
+    assert lp["spec"].mode == "toymc" and lp["spec"].streaming is True
+    assert lp["nEvents"] == 5 and lp["nGpus"] == 1
+    assert rt.spec.mode == "toymc" and rt.spec.streaming is True
+    # 普通 batch/ToyMC runtime 不持有 FitExecutionPlan，fit 报告为空
+    assert rt.hasFitPlan is False and rt.fitPlan is None
+    assert list(rt.fitRuntimeCacheBytesPerGpu) == []
+    assert list(rt.fitSlTablePeakBytesPerGpu) == []
+
+    # FitResident 需 C++ 内部 makeFitRuntime(plan)；普通 makeRuntime/makeEvaluator 显式拒绝
+    for maker in (builder.makeRuntime, builder.makeEvaluator):
+        with pytest.raises(RuntimeError):
+            maker(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+                                    mode="fit_resident", n_gpus=1, device=0))
+        with pytest.raises(RuntimeError):
+            maker(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+                                    mode="fit_resident", n_gpus=2, device=1))
+    # Batch/ToyMC 仍限单设备
+    with pytest.raises(RuntimeError):
+        builder.makeRuntime(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+                                              mode="toymc", n_gpus=2))
+    with pytest.raises(RuntimeError):
+        builder.makeRuntime(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+                                              mode="batch", device=1))
+
+
+def test_device_manager_free_memory_known_and_capacity_b3():
+    dm = ctpwa.DeviceManager()
+    dm.detect()
+    assert dm.numDevices() >= 1
+    for i in range(dm.numDevices()):
+        known = dm.deviceFreeMemoryKnown(i)
+        assert isinstance(known, bool)
+        if known:
+            assert dm.deviceMemoryFree(i) > 0
+            assert dm.deviceMemoryFree(i) <= dm.deviceMemoryTotal(i)
+    # 旧标量入口行为保持：小样本 OK、超大 FAIL
+    status, *_ = dm.checkCapacity([1000], 4, 3, 1, 3, True)
+    assert status == 0
+    status, *_ = dm.checkCapacity([1000000000], 28, 3, 2, 3, True)
+    assert status == 2

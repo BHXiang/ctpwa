@@ -87,89 +87,32 @@ using Vp4Tables = std::vector<Vp4Table>;
 using MomentaTables = std::vector<std::map<std::string, std::vector<LorentzVector>>>;
 
 #if defined(CTPWA_HAS_CUDA)
-constexpr bool kCompiledCuda = true;
 constexpr bool kCompiledFloatSo = ctIsFloatComplex;
 #else
-constexpr bool kCompiledCuda = false;
 constexpr bool kCompiledFloatSo = false;
 #endif
 
-// Phase 2B Fit runtime 的精度/后端解析：与旧 Initialize.cu 完整映射一致，但允许
-// CUDA double .so 上的 precision=float（旧 analysis 全 float 存储档：A/dF 均 float2；
-// public makeRuntime/makeEvaluator 仍由 resolveRuntimeSpec 拒绝该档，保持 Phase 2A 合同）。
-ResolvedRuntimeSpec resolve_fit_runtime_spec(const RuntimeSpec& spec, int n_gpus,
-                                             int primary_dev)
+// Phase 2C：Fit runtime 的设备/精度由 ExecutionPlan.cu 的 resolveRuntimeSpec 统一
+// 解析（FitResident 允许 n_gpus>=1、device∈[0,n_gpus) 与 double .so 的
+// precision=float 全 float 档）。这里只做旧构造参数 → RuntimeSpec 的归一化。
+RuntimeSpec normalize_fit_spec(const RuntimeSpec& in, int n_gpus, int primary_dev)
 {
-    RuntimeBackend backend = spec.backend;
-    if (backend == RuntimeBackend::AUTO)
-        backend = kCompiledCuda ? RuntimeBackend::CUDA : RuntimeBackend::CPU;
-    if (backend != RuntimeBackend::CPU && backend != RuntimeBackend::CUDA)
-        throw std::runtime_error(
-            "resolveFitRuntimeSpec: unknown backend enum value " +
-            std::to_string(static_cast<int>(spec.backend)));
-    if (backend == RuntimeBackend::CUDA && !kCompiledCuda)
-        throw std::runtime_error(
-            "resolveFitRuntimeSpec: backend=cuda requested but this build is CPU-only");
-    if (backend == RuntimeBackend::CPU && kCompiledCuda)
-        throw std::runtime_error(
-            "resolveFitRuntimeSpec: backend=cpu requested but this build is CUDA-only");
     if (n_gpus < 1)
-        throw std::runtime_error("resolveFitRuntimeSpec: n_gpus must be >= 1 (got " +
+        throw std::runtime_error("makeFitRuntime: n_gpus must be >= 1 (got " +
                                  std::to_string(n_gpus) + ")");
-    if (primary_dev < 0)
+    if (primary_dev < 0 || primary_dev >= n_gpus)
         throw std::runtime_error(
-            "resolveFitRuntimeSpec: primary_dev must be >= 0 (got " +
-            std::to_string(primary_dev) + ")");
-    if (spec.batch_size < 0)
+            "makeFitRuntime: primary_dev must be in [0, n_gpus) (got " +
+            std::to_string(primary_dev) + ", n_gpus=" +
+            std::to_string(n_gpus) + ")");
+    if (in.batch_size < 0)
         throw std::runtime_error(
-            "resolveFitRuntimeSpec: batch_size must be >= 0 (got " +
-            std::to_string(spec.batch_size) + ")");
-
-    const RuntimePrecision req = spec.precision;
-    if (req != RuntimePrecision::AUTO && req != RuntimePrecision::FLOAT &&
-        req != RuntimePrecision::DOUBLE && req != RuntimePrecision::HYBRID)
-        throw std::runtime_error(
-            "resolveFitRuntimeSpec: unknown precision enum value " +
-            std::to_string(static_cast<int>(spec.precision)));
-
-    ResolvedRuntimeSpec out;
-    out.is_cuda = (backend == RuntimeBackend::CUDA);
+            "makeFitRuntime: batch_size must be >= 0 (got " +
+            std::to_string(in.batch_size) + ")");
+    RuntimeSpec out = in;
+    out.mode = RuntimeMode::FitResident;
     out.device = primary_dev;
     out.n_gpus = n_gpus;
-    if (!out.is_cuda) {
-        // CPU 后端固定全 double（与旧 Initialize.cu 一致；配置 precision 照收）。
-        out.float_amps = false;
-        out.d_f_float = false;
-        out.precision = "double";
-        return out;
-    }
-    if (!kCompiledFloatSo) {
-        // CUDA double .so（默认产物）。
-        if (req == RuntimePrecision::DOUBLE) {
-            out.float_amps = false;
-            out.d_f_float = false;
-            out.precision = "double";
-        } else if (req == RuntimePrecision::FLOAT) {
-            // fit runtime 允许旧 analysis 的"全 float 档"（存储 float2；核心/AD 走既有
-            // PrecMode::Float 接线，分析侧据 resolvedSpec 设 fit_state_.prec_mode）。
-            out.float_amps = true;
-            out.d_f_float = true;
-            out.precision = "float";
-        } else {
-            // auto / hybrid：A float2 + dF double。
-            out.float_amps = true;
-            out.d_f_float = false;
-            out.precision = "hybrid";
-        }
-        return out;
-    }
-    // CUDA 原生 float .so：auto/hybrid/float 均原生 float；double 不可提精度。
-    if (req == RuntimePrecision::DOUBLE)
-        throw std::runtime_error(
-            "resolveFitRuntimeSpec: precision=double requested on a native float build");
-    out.float_amps = true;
-    out.d_f_float = true;
-    out.precision = "float";
     return out;
 }
 
@@ -182,9 +125,11 @@ RuntimeSpec make_fit_batch_plan_spec(const RuntimeSpec& fit_spec,
                                      const ResolvedRuntimeSpec& fit_resolved)
 {
     RuntimeSpec bs = fit_spec;
+    bs.mode = RuntimeMode::Batch;
     bs.device = 0;
     bs.n_gpus = 1;
-    bs.batch_mode = true;
+    bs.streaming = false;
+    bs.event_layout.reset();
     if (fit_resolved.is_cuda && !kCompiledFloatSo &&
         fit_resolved.precision == "float" &&
         bs.precision == RuntimePrecision::FLOAT) {
@@ -676,9 +621,14 @@ RuntimeContext::~RuntimeContext()
 //       for block in chain.block_indices：cas.getAmps(A_ptrs, ...)；
 //       （early release 时）当前 cas 非 keep → cas.releaseStaticData()。
 // release_nonkeep_after_chain 为空 = 不做逐 JP 释放。
+// alive_sl_bytes / peak_sl_bytes（可选，Phase 2C 内存报告）：按 cas 已物化的 SL
+// 主表字节累计/记录同时峰值（early release 释放后从 alive 扣除）；用于
+// AmplitudeRuntime::fitSlTablePeakBytesPerGpu() 与计划 sl_table_peak 对账。
 void run_chains_blocks(RuntimeContext& ctx, const BatchInputs& batch,
                        const std::vector<ctComplex*>& A_ptrs,
-                       const std::vector<bool>* release_nonkeep_after_chain)
+                       const std::vector<bool>* release_nonkeep_after_chain,
+                       std::vector<std::size_t>* alive_sl_bytes = nullptr,
+                       std::vector<std::size_t>* peak_sl_bytes = nullptr)
 {
     const AmpProgram& program = *ctx.program;
     const auto& chains = program.chains();
@@ -692,9 +642,31 @@ void run_chains_blocks(RuntimeContext& ctx, const BatchInputs& batch,
             cas->getAmps(amp_ptrs, blk.resonances, blk.site, program.nAmplitudes(),
                          batch.events_offsets, batch.amp_offsets, ctx.float_amps);
         }
+        if (alive_sl_bytes != nullptr && peak_sl_bytes != nullptr) {
+            const std::vector<std::size_t> sl = cas->slTablePeakBytesPerGpu();
+            for (int g = 0; g < ctx.n_gpus; ++g) {
+                const std::size_t gi = static_cast<std::size_t>(g);
+                if (gi >= alive_sl_bytes->size()) break;
+                (*alive_sl_bytes)[gi] += gi < sl.size() ? sl[gi] : 0u;
+                if ((*alive_sl_bytes)[gi] > (*peak_sl_bytes)[gi])
+                    (*peak_sl_bytes)[gi] = (*alive_sl_bytes)[gi];
+            }
+        }
         if (release_nonkeep_after_chain != nullptr &&
             !(*release_nonkeep_after_chain)[ci]) {
+            std::vector<std::size_t> sl;
+            if (alive_sl_bytes != nullptr && peak_sl_bytes != nullptr)
+                sl = cas->slTablePeakBytesPerGpu();
             cas->releaseStaticData();
+            if (alive_sl_bytes != nullptr && peak_sl_bytes != nullptr) {
+                for (int g = 0; g < ctx.n_gpus; ++g) {
+                    const std::size_t gi = static_cast<std::size_t>(g);
+                    if (gi >= alive_sl_bytes->size()) break;
+                    const std::size_t b = gi < sl.size() ? sl[gi] : 0u;
+                    (*alive_sl_bytes)[gi] =
+                        (*alive_sl_bytes)[gi] > b ? (*alive_sl_bytes)[gi] - b : 0u;
+                }
+            }
         }
     }
 }
@@ -707,6 +679,7 @@ void run_chains_blocks(RuntimeContext& ctx, const BatchInputs& batch,
 
 struct AmplitudeRuntime::Impl {
     Impl(std::shared_ptr<const AmpProgram> program_in, const RuntimeSpec& spec_in);
+    Impl(std::shared_ptr<const AmpProgram> program_in, const FitExecutionPlan& plan_in);
     Impl(std::shared_ptr<const AmpProgram> program_in, int fit_n_gpus, int primary_dev);
     Impl(std::shared_ptr<const AmpProgram> program_in, int fit_n_gpus, int primary_dev,
          const RuntimeSpec& fit_spec);
@@ -732,6 +705,11 @@ struct AmplitudeRuntime::Impl {
     bool fit_mode = false;    // 由 makeFitRuntime 创建；普通 runtime 为 false
     int fit_n_gpus = 1;       // fit 上下文 GPU 数（非 fit 恒 1）
     int fit_primary_dev = 0;  // fit 上下文 θ 源/主设备
+    // Phase 2C：Fit runtime 持有的计划快照（旧 3/4 参 makeFitRuntime 路径为空计划）
+    // 与 resident 物化期间跟踪的 SL 主表同时峰值。
+    bool has_fit_plan = false;
+    FitExecutionPlan fit_plan;
+    std::vector<std::size_t> fit_sl_peak_bytes;
 
     // ---- 互相隔离的运行期上下文（每个独占 AmpCalc + 每 chain AmpCasDecay）----
     std::unique_ptr<RuntimeContext> batch_ctx;  // batch API（1 GPU, θ 源 device 0）
@@ -783,6 +761,8 @@ struct AmplitudeRuntime::Impl {
     RuntimeContext& scan_context(int n_gpus);
 
     // ---- 内部辅助 ----
+    void init_batch_state(const RuntimeSpec& spec_in);
+    void init_fit_state(const RuntimeSpec& fit_spec);
     void validate_inputs(const MomentaBatch& momenta,
                          const std::vector<double>& params) const;
     void validate_plan(const BatchExecutionPlan& plan) const;
@@ -810,26 +790,88 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
     if (!program)
         throw std::runtime_error("AmplitudeRuntime: null AmpProgram");
     validate_program_layout(*program);
+    if (spec.mode == RuntimeMode::FitResident)
+        init_fit_state(spec);
+    else
+        init_batch_state(spec);
+}
 
+AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
+                             int fit_n_gpus_in, int primary_dev_in)
+    : Impl(std::move(program_in),
+           normalize_fit_spec(RuntimeSpec{}, fit_n_gpus_in, primary_dev_in))
+{
+}
+
+AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
+                             int fit_n_gpus_in, int primary_dev_in,
+                             const RuntimeSpec& fit_spec)
+    : Impl(std::move(program_in),
+           normalize_fit_spec(fit_spec, fit_n_gpus_in, primary_dev_in))
+{
+}
+
+// Phase 2C：由 FitExecutionPlan 创建 Fit runtime：保存 plan 快照（fitPlan() 读回），
+// 不重读 env/chunk、不修改 plan；上下文/精度/设备全部消费 plan.spec/resolved。
+AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
+                             const FitExecutionPlan& plan_in)
+    : program(std::move(program_in)), fit_plan(plan_in)
+{
+    if (!program)
+        throw std::runtime_error("AmplitudeRuntime (fit plan): null AmpProgram");
+    validate_program_layout(*program);
+    fit_plan.validate();
+    if (fit_plan.spec.mode != RuntimeMode::FitResident)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit plan): plan.spec.mode must be fit_resident");
+    if (fit_plan.n_amplitudes != program->nAmplitudes() ||
+        fit_plan.n_polar != program->nPolarizations() ||
+        fit_plan.n_theta != program->nTheta())
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit plan): plan model dimensions disagree with "
+            "AmpProgram (nAmplitudes/nPolar/nTheta)");
+    init_fit_state(fit_plan.spec);
+    if (resolved.is_cuda != fit_plan.resolved.is_cuda ||
+        resolved.device != fit_plan.resolved.device ||
+        resolved.n_gpus != fit_plan.resolved.n_gpus ||
+        resolved.float_amps != fit_plan.resolved.float_amps ||
+        resolved.d_f_float != fit_plan.resolved.d_f_float ||
+        resolved.precision != fit_plan.resolved.precision)
+        throw std::runtime_error(
+            "AmplitudeRuntime (fit plan): plan.resolved disagrees with "
+            "resolveRuntimeSpec(plan.spec)");
+    has_fit_plan = true;
+}
+
+void AmplitudeRuntime::Impl::init_batch_state(const RuntimeSpec& spec_in)
+{
+    if (spec_in.mode == RuntimeMode::FitResident)
+        throw std::runtime_error(
+            "AmplitudeRuntime: mode=fit_resident requires RuntimeBuilder::makeFitRuntime "
+            "(batch/toymc runtime only supports mode=batch/toymc)");
+    spec = spec_in;
     // 1) 解析运行期档位（不可执行组合 → std::runtime_error，不静默 fallback）。
     resolved = resolveRuntimeSpec(spec);
-    // Phase 2A batch API 仅支持单设备 batch 模式；resolve 已校验，这里再兜一层防御。
-    if (!spec.batch_mode || resolved.n_gpus != 1 || resolved.device != 0)
+    // Batch/ToyMC API 仅支持单设备（resolve 已校验，这里再兜一层防御）。
+    if (resolved.n_gpus != 1 || resolved.device != 0 ||
+        spec.n_gpus != 1 || spec.device != 0)
         throw std::runtime_error(
-            "AmplitudeRuntime: Phase 2A requires batch_mode=true, n_gpus=1, device=0");
+            "AmplitudeRuntime: batch/toymc mode requires n_gpus=1, device=0");
     if (!resolved.is_cuda && ctIsFloatComplex)
         throw std::runtime_error(
             "AmplitudeRuntime: CPU runtime requires double complex build");
 
     batch_plan_spec = spec;
     batch_plan_resolved = resolved;
-
-    // 2) 独立 1-GPU batch API 上下文（普通 runtime 与 fit runtime 的 intensity/
-    //    evaluateAmplitudes 都只走它，不触碰 fit/resident 上下文）。
-    batch_ctx = std::make_unique<RuntimeContext>(*program, batch_plan_resolved, 1, 0);
     fit_mode = false;
     fit_n_gpus = 1;
     fit_primary_dev = 0;
+    has_fit_plan = false;
+    fit_plan = FitExecutionPlan{};
+    fit_sl_peak_bytes.clear();
+
+    // 2) 独立 1-GPU batch API 上下文。
+    batch_ctx = std::make_unique<RuntimeContext>(*program, batch_plan_resolved, 1, 0);
 
     need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
 
@@ -841,51 +883,35 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
     ws_layouts = base_plan.workspace_layouts_per_gpu;
 }
 
-AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
-                             int fit_n_gpus_in, int primary_dev_in)
-    : Impl(std::move(program_in), fit_n_gpus_in, primary_dev_in, RuntimeSpec{})
-{
-}
-
-// Phase 2B Fit runtime：
-//   * spec()/resolvedSpec() 反映 fit 口径（device=primary_dev, n_gpus=fit_n_gpus,
-//     精度按旧 Initialize 映射；fit 允许 double .so 的 precision=float 全 float 存储档）；
+// Phase 2B/2C Fit runtime：
+//   * spec()/resolvedSpec() 反映 fit 口径（device/n_gpus 来自 spec；精度经
+//     resolveRuntimeSpec，含 double .so 的 precision=float 全 float 档）；
 //   * 仍保留独立 1-GPU batch API 上下文与 lastPlan（batch 计划口径）；
 //   * fit 上下文按 n_gpus 建表，供 resident 物化/∂A/ampCalc()；batch-scan 上下文懒建。
-AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
-                             int fit_n_gpus_in, int primary_dev_in,
-                             const RuntimeSpec& fit_spec)
-    : program(std::move(program_in))
+void AmplitudeRuntime::Impl::init_fit_state(const RuntimeSpec& fit_spec_ref)
 {
-    if (!program)
-        throw std::runtime_error("AmplitudeRuntime (fit): null AmpProgram");
-    validate_program_layout(*program);
-    if (fit_n_gpus_in < 1)
+    RuntimeSpec norm = fit_spec_ref;
+    norm.mode = RuntimeMode::FitResident;
+    if (norm.n_gpus < 1)
         throw std::runtime_error(
             "AmplitudeRuntime (fit): n_gpus must be >= 1 (got " +
-            std::to_string(fit_n_gpus_in) + ")");
-    if (primary_dev_in < 0 || primary_dev_in >= fit_n_gpus_in)
+            std::to_string(norm.n_gpus) + ")");
+    if (norm.device < 0 || norm.device >= norm.n_gpus)
         throw std::runtime_error(
             "AmplitudeRuntime (fit): primary_dev must be in [0, n_gpus) (got " +
-            std::to_string(primary_dev_in) + ", n_gpus=" +
-            std::to_string(fit_n_gpus_in) + ")");
-
-    // 1) fit 口径 spec/resolved（设备/GPU 数以构造参数为准）。
-    RuntimeSpec norm = fit_spec;
-    norm.device = primary_dev_in;
-    norm.n_gpus = fit_n_gpus_in;
-    norm.batch_mode = true;
+            std::to_string(norm.device) + ", n_gpus=" +
+            std::to_string(norm.n_gpus) + ")");
     if (norm.batch_size < 0)
         throw std::runtime_error(
             "AmplitudeRuntime (fit): batch_size must be >= 0 (got " +
             std::to_string(norm.batch_size) + ")");
     spec = norm;
-    resolved = resolve_fit_runtime_spec(spec, fit_n_gpus_in, primary_dev_in);
+    resolved = resolveRuntimeSpec(spec);
     fit_mode = true;
-    fit_n_gpus = fit_n_gpus_in;
-    fit_primary_dev = primary_dev_in;
+    fit_n_gpus = spec.n_gpus;
+    fit_primary_dev = spec.device;
 
-    // 2) batch API 计划口径（1 GPU, device 0）：A 存储/upcast 必须与 fit 一致。
+    // batch API 计划口径（1 GPU, device 0）：A 存储/upcast 必须与 fit 一致。
     batch_plan_spec = make_fit_batch_plan_spec(spec, resolved);
     batch_plan_resolved = resolveRuntimeSpec(batch_plan_spec);
     if (batch_plan_resolved.is_cuda != resolved.is_cuda ||
@@ -893,16 +919,17 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
         throw std::runtime_error(
             "AmplitudeRuntime (fit): internal batch plan precision mismatch with fit spec");
 
-    // 3) 上下文：batch API（1 GPU, θ 源 device 0）与 fit（n_gpus, θ 源 primary_dev）。
-    //    batch API 上下文使用 fit resolved 的精度档（含 double .so 全 float 档的
-    //    dF_float，与旧 getIntensity 的临时 AmpCalc 设置一致）；其 A 布局与
-    //    batch_plan_resolved（hybrid 表达）一致。
+    // 上下文：batch API（1 GPU, θ 源 device 0）与 fit（n_gpus, θ 源 primary_dev）。
+    // batch API 上下文使用 fit resolved 的精度档（含 double .so 全 float 档的
+    // dF_float，与旧 getIntensity 的临时 AmpCalc 设置一致）；其 A 布局与
+    // batch_plan_resolved（hybrid 表达）一致。
     batch_ctx = std::make_unique<RuntimeContext>(*program, resolved, 1, 0);
     fit_ctx = std::make_unique<RuntimeContext>(*program, resolved, fit_n_gpus, fit_primary_dev);
     need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
+    fit_sl_peak_bytes.assign(static_cast<std::size_t>(fit_n_gpus), 0);
 
-    // 4) 初始 lastPlan = batch API 的零事件计划（fit 口径的 spec/resolved 留在
-    //    spec()/resolvedSpec()；lastPlan 是 batch API 计划快照）。
+    // 初始 lastPlan = batch API 的零事件计划（fit 口径的 spec/resolved 留在
+    // spec()/resolvedSpec()；lastPlan 是 batch API 计划快照）。
     base_plan =
         buildBatchExecutionPlan(batch_plan_spec, program->profile(), program->nPolarizations(), 0);
     validate_plan(base_plan);
@@ -1468,6 +1495,9 @@ void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatchView& b
     const bool early = program->earlyStaticSLReleaseEnabled();
     std::vector<bool> cas_keep;
     if (early) cas_keep = compute_cas_keep(*program);
+    // Phase 2C：跟踪 SL 主表同时峰值（供 fitSlTablePeakBytesPerGpu 对账）。
+    std::vector<std::size_t> alive_sl(static_cast<std::size_t>(fit_n_gpus), 0);
+    std::vector<std::size_t> peak_sl(static_cast<std::size_t>(fit_n_gpus), 0);
 
     resident_ready = false;
     resident_events_per_gpu.clear();
@@ -1478,13 +1508,15 @@ void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatchView& b
         fit_ctx->amp_calc.invalidateBatchCaches();
         // 与旧 calculateAmplitudes 的 chain×JP 顺序一致：computeSLAmps → 逐 block
         // getAmps；early 开启时每 JP 完成后释放当前非 keep cas 静态 SL 表（旧时机）。
-        run_chains_blocks(*fit_ctx, batch, d_all_amplitudes, early ? &cas_keep : nullptr);
+        run_chains_blocks(*fit_ctx, batch, d_all_amplitudes,
+                          early ? &cas_keep : nullptr, &alive_sl, &peak_sl);
         // 全部完成后统一 release：early 模式兜底；非 early 模式等价旧 Initialize
         // 末尾的 amp_calc_.releaseStaticCasData()（fit 上下文不参与 batch 扫描，故
         // 在 resident A 物化后立即释放安全；保留 free/conj cas 的表供 ∂A/∂θ 重算）。
         fit_ctx->amp_calc.releaseStaticCasData();
         ctpwa::ensure_device(fit_primary_dev);
         resident_events_per_gpu = events_per_gpu;
+        fit_sl_peak_bytes = peak_sl;
         resident_ready = true;
     } catch (...) {
         ctpwa::ensure_device(fit_primary_dev);
@@ -1694,6 +1726,12 @@ AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
 }
 
 AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                                   const FitExecutionPlan& plan)
+    : impl_(std::make_unique<Impl>(std::move(program), plan))
+{
+}
+
+AmplitudeRuntime::AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                                    int fit_n_gpus, int primary_dev)
     : impl_(std::make_unique<Impl>(std::move(program), fit_n_gpus, primary_dev))
 {
@@ -1765,6 +1803,61 @@ void AmplitudeRuntime::evaluateBatchAmplitudes(
 
 bool AmplitudeRuntime::fitMode() const { return impl_->fit_mode; }
 int AmplitudeRuntime::fitNGpus() const { return impl_->fit_n_gpus; }
+
+bool AmplitudeRuntime::hasFitPlan() const { return impl_->has_fit_plan; }
+
+const FitExecutionPlan& AmplitudeRuntime::fitPlan() const { return impl_->fit_plan; }
+
+std::vector<std::size_t> AmplitudeRuntime::fitSlTablePeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode) return {};
+    std::vector<std::size_t> out = impl_->fit_sl_peak_bytes;
+    out.resize(static_cast<std::size_t>(impl_->fit_n_gpus), 0);
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitSlScratchPeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->fit_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    for (const auto& cas : impl_->fit_ctx->cas_per_chain) {
+        const std::vector<std::size_t> v = cas->slScratchPeakBytesPerGpu();
+        for (std::size_t g = 0; g < ng && g < v.size(); ++g)
+            if (v[g] > out[g]) out[g] = v[g];
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitCasAuxPeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->fit_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    for (const auto& cas : impl_->fit_ctx->cas_per_chain) {
+        const std::vector<std::size_t> v = cas->slTableAuxPeakBytesPerGpu();
+        for (std::size_t g = 0; g < ng && g < v.size(); ++g) out[g] += v[g];
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitAmpCalcCacheBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->fit_ctx) return {};
+    std::vector<std::size_t> out =
+        impl_->fit_ctx->amp_calc.persistentCachePeakBytesPerGpu();
+    out.resize(static_cast<std::size_t>(impl_->fit_n_gpus), 0);
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitRuntimeCacheBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->fit_ctx) return {};
+    std::vector<std::size_t> amp = fitAmpCalcCacheBytesPerGpu();
+    std::vector<std::size_t> aux = fitCasAuxPeakBytesPerGpu();
+    for (std::size_t g = 0; g < amp.size() && g < aux.size(); ++g) amp[g] += aux[g];
+    return amp;
+}
 
 const RuntimeSpec& AmplitudeRuntime::spec() const { return impl_->spec; }
 const ResolvedRuntimeSpec& AmplitudeRuntime::resolvedSpec() const { return impl_->resolved; }
@@ -1902,6 +1995,11 @@ std::unique_ptr<AmplitudeRuntime> RuntimeBuilder::makeRuntime(
 {
     if (!program_)
         throw std::runtime_error("RuntimeBuilder: no AmpProgram");
+    if (spec.mode == RuntimeMode::FitResident)
+        throw std::runtime_error(
+            "RuntimeBuilder::makeRuntime: mode=fit_resident requires "
+            "RuntimeBuilder::makeFitRuntime(FitExecutionPlan) (C++ internal API); "
+            "batch/toymc runtimes are created via makeRuntime/makeEvaluator");
     // 每次调用新建独立 runtime/workspace（不缓存、不共享可变状态）。
     return std::unique_ptr<AmplitudeRuntime>(
         new AmplitudeRuntime(program_, spec));
@@ -1920,6 +2018,7 @@ std::unique_ptr<AmplitudeRuntime> RuntimeBuilder::makeFitRuntime(
         throw std::runtime_error("RuntimeBuilder: no AmpProgram");
     RuntimeSpec fit_spec;
     fit_spec.backend = RuntimeBackend::AUTO;
+    fit_spec.mode = RuntimeMode::FitResident;
     if (!runtimePrecisionFromString(precision, &fit_spec.precision))
         throw std::invalid_argument(
             "RuntimeBuilder::makeFitRuntime: invalid precision '" + precision +
@@ -1927,10 +2026,19 @@ std::unique_ptr<AmplitudeRuntime> RuntimeBuilder::makeFitRuntime(
     fit_spec.device = primary_dev;
     fit_spec.n_gpus = n_gpus;
     fit_spec.batch_size = 0;
-    fit_spec.batch_mode = true;
     // 每次调用新建独立 runtime（fit 上下文 + 独立 batch API/batch-scan 上下文）。
     return std::unique_ptr<AmplitudeRuntime>(
         new AmplitudeRuntime(program_, n_gpus, primary_dev, fit_spec));
+}
+
+std::unique_ptr<AmplitudeRuntime> RuntimeBuilder::makeFitRuntime(
+    const FitExecutionPlan& plan) const
+{
+    if (!program_)
+        throw std::runtime_error("RuntimeBuilder: no AmpProgram");
+    // 每次调用新建独立 runtime；plan 原样保存（fitPlan() 可读回），不重读 env。
+    return std::unique_ptr<AmplitudeRuntime>(
+        new AmplitudeRuntime(program_, plan));
 }
 
 const AmpProgram& RuntimeBuilder::program() const

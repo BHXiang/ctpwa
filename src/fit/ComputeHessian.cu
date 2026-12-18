@@ -19,11 +19,19 @@ static void hessCheckedMalloc(void** ptr, size_t bytes, const char* what)
         int dev = 0;
         cudaGetDevice(&dev);
         size_t mf = 0, mt = 0;
-        cudaMemGetInfo(&mf, &mt);
+        // Phase 2C（P2C.3）：统一走后端查询原语；失败时只标注未知（此信息仅用于
+        // 诊断打印，不参与任何容量决策；分配失败仍显式抛出）。
+        const bool mem_ok = ctpwa::query_device_memory(dev, &mf, &mt);
+        char meminfo[96];
+        if (mem_ok)
+            std::snprintf(meminfo, sizeof(meminfo), "可用 %zu / %zu MiB",
+                          mf >> 20, mt >> 20);
+        else
+            std::snprintf(meminfo, sizeof(meminfo), "可用未知(查询失败)");
         char msg[512];
         std::snprintf(msg, sizeof(msg),
-            "[ctpwa] cudaMalloc(%s) 失败: 需要 %zu MiB, gpu=%d 可用 %zu / %zu MiB (%s)",
-            what, bytes >> 20, dev, mf >> 20, mt >> 20, cudaGetErrorString(e));
+            "[ctpwa] cudaMalloc(%s) 失败: 需要 %zu MiB, gpu=%d %s (%s)",
+            what, bytes >> 20, dev, meminfo, cudaGetErrorString(e));
         std::fprintf(stderr, "%s\n", msg);
         throw std::runtime_error(msg);
     }
@@ -318,9 +326,14 @@ void computeDataHessianContrib(
     const int hess_sz   = n2 * n2;
     constexpr int kBlockSize = 256;
 
-    // 估算chunk大小（取1/4空闲内存）
-    size_t free_mem, total_mem;
-    cudaMemGetInfo(&free_mem, &total_mem);
+    // 估算 chunk 大小（取 1/4 空闲显存）。Phase 2C（P2C.3）：统一走后端查询
+    // 原语；查询失败显式报错，绝不把"未知"或 total_memory 当作可用显存。
+    size_t free_mem = 0, total_mem = 0;
+    if (!ctpwa::query_device_memory(ctpwa::current_device(), &free_mem, &total_mem)) {
+        throw std::runtime_error(
+            "computeDataHessianContrib: query_device_memory failed"
+            "（无法确定空闲显存，拒绝以 total_memory/未知值估算 chunk）");
+    }
     // per-event: B(n² complex) + localHess(4n² double)
     size_t per_event = stride_B * sizeof(ctComplex) + hess_sz * sizeof(double);
     int max_chunk = (free_mem / 4) / per_event;
@@ -333,13 +346,20 @@ void computeDataHessianContrib(
     const size_t bytes_B = (size_t)max_chunk * (size_t)stride_B * sizeof(ctComplex);
     const size_t bytes_H = (size_t)max_chunk * (size_t)hess_sz * sizeof(double);
     if (std::getenv("CTPWA_MEMPROBE") != nullptr) {
-        size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
+        size_t mf = 0, mt = 0;
+        const bool mem_ok =
+            ctpwa::query_device_memory(ctpwa::current_device(), &mf, &mt);
         std::printf("[UH] nEvents=%d n=%d hess_sz=%d max_chunk=%d chunk_x_hess=%.3g\n",
                     nEvents, n, hess_sz, max_chunk,
                     (double)max_chunk * (double)hess_sz);
-        std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB (free=%.1f MiB)\n",
-                    (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0,
-                    (double)mf / 1048576.0);
+        if (mem_ok)
+            std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB (free=%.1f MiB)\n",
+                        (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0,
+                        (double)mf / 1048576.0);
+        else
+            std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB "
+                        "(free=未知: query_device_memory 失败)\n",
+                        (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0);
         std::fflush(stdout);
     }
     ctComplex *d_B;

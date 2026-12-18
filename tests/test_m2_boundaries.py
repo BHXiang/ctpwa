@@ -10,7 +10,7 @@ doc/architecture-m2-phase2b-design.md §1.3, §2, §3.2-§3.5, §4):
 
   1. Public namespace: ``ctpwa`` does not export ``AnalysisState``,
      ``FitSnapshot``, ``EventData``, ``FitResult``, ``FitAmplitudeOps`` (nor
-     ``AmplitudeCache``/``GramCache``/``EventDataBuilder``/``FitAllocationAdapter``);
+     ``AmplitudeCache``/``GramCache``/``EventDataBuilder``);
      ``src/app/main.cu`` binds no state/snapshot/result type or method.
   2. FitSnapshot: call-scoped, non-owning, non-copyable/non-movable, private
      constructor, version-checked via weak token; not stored in containers /
@@ -30,8 +30,10 @@ doc/architecture-m2-phase2b-design.md §1.3, §2, §3.2-§3.5, §4):
      and launches no kernels; ``EventData`` exposes const accessors only (no
      writable setters); state headers do not include ``Analysis.h``; ``include/fit``
      does not reverse-include the app state headers.
-  6. ``FitAllocationAdapter`` (if present) is explicitly marked
-     ``PHASE 2B TEMPORARY`` with a Phase 2C deletion condition.
+  6. Phase 2C deletion is complete: the temporary ``FitAllocationAdapter`` and
+     the second layout type ``MemoryLayout`` no longer exist in ``include/`` /
+     ``src/`` (no headers, no includes, no code tokens).  Fit/Resident sizing,
+     allocation and chunking are consumed from ``FitExecutionPlan`` instead.
   7. ``writeInterfResult`` is marked deprecated in C++ comments and in the Python
      binding docstring.
   8. The m2-state C++ host test (``tests/cpu_backend/test_analysis_state.cpp``)
@@ -64,7 +66,6 @@ STATE_RESULT_TYPES = [
     "AmplitudeCache",
     "GramCache",
     "EventDataBuilder",
-    "FitAllocationAdapter",
     "StateEpoch",
 ]
 
@@ -428,7 +429,6 @@ def test_pybind_does_not_expose_state_snapshot_or_result_types():
         "FitSnapshot.h",
         "FitResult.h",
         "FitAmplitudeOps.h",
-        "FitAllocationAdapter.h",
     }
     bad_incs = [i for i in incs if Path(_norm_inc(i)).name in bind_forbidden]
     assert not bad_incs, f"main.cu must not include state/FitSnapshot/result headers: {bad_incs}"
@@ -642,7 +642,6 @@ def test_root_result_writer_consumes_only_host_fit_result():
             "FitAmplitudeOps",
             "AmplitudeCache",
             "GramCache",
-            "FitAllocationAdapter",
             "torch",
             "at::",
             "cuda",
@@ -1232,34 +1231,71 @@ def test_state_headers_do_not_include_analysis_and_fit_does_not_reverse_include_
 
 
 # ===========================================================================
-# 6) FitAllocationAdapter temporary marker + deletion condition
+# 6) Phase 2C deletion: no FitAllocationAdapter / MemoryLayout second layout
 # ===========================================================================
-def test_fit_allocation_adapter_marked_phase_2b_temporary():
-    candidates = sorted(
-        list((INCLUDE / "app").glob("*FitAllocationAdapter*"))
-        + list((SRC / "app").glob("*FitAllocationAdapter*"))
-    )
-    if not candidates:
-        pytest.skip("FitAllocationAdapter not introduced (P2B.7 optional); nothing to mark")
+def test_phase_2c_removed_fit_allocation_adapter_and_memory_layout():
+    """G2C: the Phase 2B TEMPORARY adapter and the MemoryLayout second layout are gone.
 
-    raw_all = "\n".join(_read(p) for p in candidates)
-    assert re.search(r"PHASE\s*2B\s+TEMPORARY", raw_all, re.I), (
-        "FitAllocationAdapter must be explicitly marked PHASE 2B TEMPORARY"
+    Fit/Resident sizing/allocation/chunking must be consumed from
+    ``FitExecutionPlan`` (ExecutionPlanApply.h); keeping either deleted header or
+    a stale include would silently reintroduce a second source of truth.
+    """
+    # 1) No header/source artifacts named after the deleted types.
+    adapter_files = sorted(
+        list(INCLUDE.rglob("*FitAllocationAdapter*"))
+        + list(SRC.rglob("*FitAllocationAdapter*"))
     )
-    assert re.search(r"Phase\s*2C", raw_all, re.I), (
-        "FitAllocationAdapter must state its Phase 2C deletion/replacement plan"
+    assert not adapter_files, f"FitAllocationAdapter artifacts still present: {adapter_files}"
+    layout_files = sorted(
+        list(INCLUDE.rglob("*MemoryLayout*")) + list(SRC.rglob("*MemoryLayout*"))
     )
-    assert re.search(r"删除|移除|remove|delete", raw_all, re.I), (
-        "FitAllocationAdapter must document the deletion condition"
-    )
+    assert not layout_files, f"MemoryLayout artifacts still present: {layout_files}"
+    assert not (INCLUDE / "app" / "FitAllocationAdapter.h").exists()
+    assert not (INCLUDE / "device" / "MemoryLayout.h").exists()
 
-    # It is actually wired into analysis (not dead code): some app file includes it.
+    # 2) No source file includes or references them in code (comments may mention
+    #    the historical removal; comments are stripped by _code()).
+    scan = (
+        list(INCLUDE.rglob("*.h"))
+        + list(INCLUDE.rglob("*.cuh"))
+        + list(SRC.rglob("*.cu"))
+        + list(SRC.rglob("*.cpp"))
+    )
+    for p in scan:
+        code = _code(p)
+        for token in ("FitAllocationAdapter", "MemoryLayout"):
+            assert not re.search(rf"\b{token}\b", code), (
+                f"{_rel(p)} still references deleted type {token} in code"
+            )
+        for inc in _includes(p):
+            norm = _norm_inc(inc)
+            assert not norm.endswith("FitAllocationAdapter.h"), (
+                f"{_rel(p)} still includes FitAllocationAdapter.h"
+            )
+            assert not norm.endswith("MemoryLayout.h"), (
+                f"{_rel(p)} still includes MemoryLayout.h"
+            )
+
+    # 3) The replacement consumer is wired in app/ (execution-plan allocations).
+    apply_hdr = INCLUDE / "app" / "ExecutionPlanApply.h"
+    assert apply_hdr.exists(), "missing include/app/ExecutionPlanApply.h (plan consumer)"
+    apply_code = _code(apply_hdr)
+    for needle in (
+        "allocateResidentAmplitudes",
+        "allocateGram",
+        "allocateBatchAmplitudes",
+        "resident_a_bytes",
+        "gram_bytes",
+        "gram_double_bytes",
+        "batch_a_bytes",
+    ):
+        assert needle in apply_code, f"ExecutionPlanApply.h missing plan consumer token {needle!r}"
     wired = [
         _rel(p)
         for p in _app_files(include_main=False)
-        if any(n.endswith("FitAllocationAdapter.h") for n in _norm_inc_all(_includes(p)))
+        if any(n.endswith("ExecutionPlanApply.h") for n in _norm_inc_all(_includes(p)))
     ]
-    assert wired, "FitAllocationAdapter.h is not included by any app source (dead adapter?)"
+    assert wired, "ExecutionPlanApply.h is not included by any app source (dead consumer?)"
 
 
 # ===========================================================================

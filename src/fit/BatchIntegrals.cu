@@ -1,6 +1,7 @@
 // src/BatchIntegrals.cu — 见 include/BatchIntegrals.h
 #include <BatchIntegrals.h>
 
+#include "Backend.h"
 #include "BackendHelpers.h"
 #include "DataReader.h"
 #include "DeviceGuard.h"
@@ -119,15 +120,14 @@ double computeFileBatchIntegrals(
             std::cout << "[" << file_key << "] theta override (n_free="
                       << h_theta.size() << ")" << std::endl;
 
-        // Batched accumulation（CTPWA_TRUTH_BATCH 可覆盖批大小: 小显存/极大数据集调优，
-        // 也是 batching 路径的回归开关）
-        int batch_size = 100000;
-        if (const char* env = std::getenv("CTPWA_TRUTH_BATCH")) {
-            const int v = std::atoi(env);
-            if (v > 0) batch_size = v;
+        // Batched accumulation：chunk 大小来自 FitExecutionPlan::batch_scan_events
+        // （由 analysis 经 ctx.batch_size 传入；CTPWA_TRUTH_BATCH 已在
+        // buildFitExecutionPlan 构造期读取，本层不再读 env / 查空闲显存）。
+        // ctx.batch_size==0（非 analysis 调用方）回退 100000（原静态默认值）。
+        const int batch_size = ctx.batch_size > 0 ? ctx.batch_size : 100000;
+        if (std::getenv("CTPWA_VERBOSE"))
             std::cout << "[" << file_key << "] batch_size = " << batch_size
-                      << " (CTPWA_TRUTH_BATCH)" << std::endl;
-        }
+                      << " (plan batch_scan_events)" << std::endl;
         auto saved_ev = (*ctx.events_offsets), saved_amp = (*ctx.amp_offsets);
         // 批扫描会临时改写 (*ctx.events_offsets)/(*ctx.amp_offsets)；任何异常（文件缺失、
         // cudaMalloc 失败、kernel 报错）都必须还原，否则 analysis 对象后续的
@@ -143,9 +143,15 @@ double computeFileBatchIntegrals(
         // → nullptr 进 kernel → illegal memory access（issue #3 ①）。
         auto memprobe = [&](const char* tag, int start) {
             if (std::getenv("CTPWA_MEMPROBE") == nullptr) return;
-            size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
-            printf("[memprobe] %-22s start=%7d free=%.1f MiB\n", tag, start,
-                   (double)mf / 1048576.0);
+            size_t mf = 0, mt = 0;
+            // Phase 2C（P2C.3）：统一走后端查询原语；仅 memprobe 诊断打印，查询
+            // 失败时标注"未知"（不参与分配/分块决策，也不回退 total）。
+            if (ctpwa::query_device_memory(ctx.primary_dev, &mf, &mt))
+                printf("[memprobe] %-22s start=%7d free=%.1f MiB\n", tag, start,
+                       (double)mf / 1048576.0);
+            else
+                printf("[memprobe] %-22s start=%7d free=未知(query_device_memory 失败)\n",
+                       tag, start);
         };
         memprobe("enter", -1);
         const size_t ws_cplx = (size_t)batch_size * (size_t)std::max(1, ctx.n_polar);

@@ -3,6 +3,10 @@
 // 从 writeResult 的 600 行编排中抽出：输入是 analysis 的上下文和两个回调
 // （分块缓冲、流式 phsp 的振幅重建），输出是 FitResult。ROOT 文件写出仍在
 // writeResult / RootResultWriter，结果构建不直接碰 ROOT 文件。
+//
+// Phase 2C：分块大小不再由本层按空闲显存/env 另算——调用方把 FitExecutionPlan
+// 的 write_result_batch_events / phsp_stream_batch_events 注入 ops（分块唯一
+// 来源）；ResultBuilder 只消费。
 #pragma once
 
 #include <AnalysisContext.h>
@@ -23,6 +27,11 @@ struct ResultBuilderOps {
     using Vp4All = std::vector<std::map<std::string, std::vector<LorentzVector>>>;
     std::function<OutputWorkspace&(int)> output_workspace;
     std::function<MultiGpuStorage<ctComplex>(const Vp4All&)> calculate_amplitudes;
+    // Phase 2C：分块事件数，来自 FitExecutionPlan（analysis 注入；必须 >0）。
+    //   write_result_batch_events  ：phsp 驻留模式的输出分块（原 writeResultWindowEvents）；
+    //   phsp_stream_batch_events   ：phsp 流式模式的流式振幅/写出分块。
+    int write_result_batch_events = 0;
+    int phsp_stream_batch_events = 0;
 };
 
 FitResult buildFitResult(const AnalysisContext& ctx,

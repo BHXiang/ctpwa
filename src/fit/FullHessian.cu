@@ -127,9 +127,11 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         int hmem_n = 0;
         auto hmem_snap = [&]() {
             if (!hprof || hmem_n >= 4) return;
-            ctpwa::ensure_device(ctx.primary_dev);
             size_t free_b = 0, tot_b = 0;
-            cudaMemGetInfo(&free_b, &tot_b);
+            // Phase 2C（P2C.3）：统一走后端查询原语；仅诊断用，查询失败时不猜
+            // 数值（不回退 total_memory），直接跳过本次快照。
+            if (!ctpwa::query_device_memory(ctx.primary_dev, &free_b, &tot_b))
+                return;
             hmem[hmem_n++] = (tot_b - free_b) / 1048576ULL;
         };
         hmem_snap();  // 基线（state 的 A/Gram 已就绪，vv 计算前）

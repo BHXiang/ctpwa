@@ -254,13 +254,24 @@ void computeResults(const ctComplex* d_matrix, const ctComplex* d_vector,
         cudaError_t e = cudaMalloc(p, bytes);
         if (e == cudaSuccess) return;
         size_t free_mem = 0, total_mem = 0;
-        cudaMemGetInfo(&free_mem, &total_mem);
+        // Phase 2C（P2C.3）：统一走后端查询原语；仅用于失败诊断，查询失败时
+        // 明确打印"未知"（不把 total 当可用显存）。
+        const bool mem_ok =
+            ctpwa::query_device_memory(ctpwa::current_device(), &free_mem, &total_mem);
         char buf[512];
-        snprintf(buf, sizeof(buf),
-                 "computeResults: cudaMalloc(%s, %.2f GB) 失败: %s"
-                 "（剩余 %.1f / 共 %.1f GB）——请减小批次/检查驻留表",
-                 what, (double)bytes / 1073741824.0, cudaGetErrorString(e),
-                 (double)free_mem / 1073741824.0, (double)total_mem / 1073741824.0);
+        if (mem_ok)
+            snprintf(buf, sizeof(buf),
+                     "computeResults: cudaMalloc(%s, %.2f GB) 失败: %s"
+                     "（剩余 %.1f / 共 %.1f GB）——请减小批次/检查驻留表",
+                     what, (double)bytes / 1073741824.0, cudaGetErrorString(e),
+                     (double)free_mem / 1073741824.0,
+                     (double)total_mem / 1073741824.0);
+        else
+            snprintf(buf, sizeof(buf),
+                     "computeResults: cudaMalloc(%s, %.2f GB) 失败: %s"
+                     "（剩余显存未知: query_device_memory 失败）"
+                     "——请减小批次/检查驻留表",
+                     what, (double)bytes / 1073741824.0, cudaGetErrorString(e));
         throw std::runtime_error(buf);
     };
     auto cublas_or_throw = [](cublasStatus_t st, const char* what) {
@@ -501,4 +512,3 @@ void computeTotalIntensity(const ctComplex* d_matrix, const ctComplex* d_vector,
     cublasDestroy(handle);
     if (e != cudaSuccess) fail("computeModTotalWeight", e);
 }
-

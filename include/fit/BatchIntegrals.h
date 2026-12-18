@@ -35,6 +35,10 @@ struct BatchIntegralCtx {
     int n_gpus = 0;
     int primary_dev = 0;
     bool float_amps = false;
+    // Phase 2C：批扫描 chunk 大小，由调用方从 FitExecutionPlan::batch_scan_events
+    // 传入（CTPWA_TRUTH_BATCH 已在计划构建期读取；本层不再读 env / 查空闲显存）。
+    // 0 = 未提供（兼容非 analysis 调用方）→ 使用 100000。
+    int batch_size = 0;
     // ---- 算法回调 ----
     std::function<std::vector<double>()> current_theta_host;
     // 用显式 θ 覆盖算振幅（Vp4 → 每 GPU 的振幅缓冲）

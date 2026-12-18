@@ -76,6 +76,48 @@ public:
              + quad_vec_.bytes() + quad_pr_.bytes() + quad_pi_.bytes() + grad_vec_.bytes();
     }
 
+    // Phase 2C（P2C.2）：分类明细（每项为 DevBuffer::bytes()；含 0 长度缓冲按
+    // DevBuffer 约定分配的 1 元素占位）。各分类之和 == totalBytes()。
+    struct Breakdown {
+        std::size_t hessian = 0;         // hess_：[(2n+P)^2] double
+        std::size_t mixed = 0;           // mixed_：(2*n_amp × P) double
+        std::size_t phsp_mixed_sum = 0;
+        std::size_t phsp_mixed_t3 = 0;
+        std::size_t phsp_I = 0;
+        std::size_t phsp_grad = 0;
+        std::size_t phsp_hess = 0;
+        std::size_t cons_ids = 0;        // cons_oids_ + cons_eids_
+        std::size_t cons_vals = 0;       // cons_re_ + cons_im_
+        std::size_t quadratic = 0;       // quad_vec_ + quad_pr_ + quad_pi_
+        std::size_t grad_vec = 0;
+        std::size_t total() const
+        {
+            return hessian + mixed + phsp_mixed_sum + phsp_mixed_t3 + phsp_I +
+                   phsp_grad + phsp_hess + cons_ids + cons_vals + quadratic +
+                   grad_vec;
+        }
+    };
+    Breakdown breakdown() const
+    {
+        Breakdown b;
+        b.hessian = hess_.bytes();
+        b.mixed = mixed_.bytes();
+        b.phsp_mixed_sum = phsp_mixed_sum_.bytes();
+        b.phsp_mixed_t3 = phsp_mixed_t3_.bytes();
+        b.phsp_I = phsp_I_.bytes();
+        b.phsp_grad = phsp_grad_.bytes();
+        b.phsp_hess = phsp_hess_.bytes();
+        b.cons_ids = cons_oids_.bytes() + cons_eids_.bytes();
+        b.cons_vals = cons_re_.bytes() + cons_im_.bytes();
+        b.quadratic = quad_vec_.bytes() + quad_pr_.bytes() + quad_pi_.bytes();
+        b.grad_vec = grad_vec_.bytes();
+        return b;
+    }
+    // 峰值口径：本 workspace 按"容量够就复用、只扩不缩"管理，已分配总量即
+    // 一次 getHessian 期间的高水位（clear() 后归零）。供 FitExecutionPlan
+    // hessian_workspace 预算对账（实际 ≤ 计划）。
+    std::size_t peakBytes() const { return totalBytes(); }
+
 private:
     // 容量复用：只有"没分配/设备变了/容量不够"才重新分配。
     // 注意 n==0 时也会分配一个占位元素，保持旧行为（返回非空指针）。

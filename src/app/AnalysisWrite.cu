@@ -12,6 +12,9 @@
 //     局部副本上，EventData 保持不可变；
 //   * 计算完成、snapshot 作用域结束后才打开 RootResultWriter 并写出 host FitResult；
 //     异常路径由 RAII 关闭文件（或从未创建），state 仍停在 params θ（A/Gram 一致）。
+//   * Phase 2C：输出/流式分块大小全部取 FitExecutionPlan 的 write_result_batch_events
+//     / phsp_stream_batch_events（不再查空闲显存或写第二套公式）；写出后刷新
+//     MemoryLedger（output_workspace / runtime 峰值等）并 verify。
 #include <Analysis.h>
 #include <EventCounts.h>
 #include <FitResult.h>
@@ -161,6 +164,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
         TORCH_CHECK(fit_state_.initialized && state_.initialized(),
             "writeResult: analysis not initialized");
+        TORCH_CHECK(fit_plan_.n_gpus > 0,
+            "writeResult: FitExecutionPlan unavailable (released?)");
         TORCH_CHECK(ctpwa_is_cuda_like(params),
             "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
         TORCH_CHECK(params.defined() && params.dim() == 1,
@@ -297,6 +302,9 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                         vp4, local_layout.events_offsets, local_layout.amp_offsets,
                         theta_dev_ptr);
                 };
+            // Phase 2C：输出分块大小唯一来源 = FitExecutionPlan。
+            rb_ops.write_result_batch_events = fit_plan_.write_result_batch_events;
+            rb_ops.phsp_stream_batch_events = fit_plan_.phsp_stream_batch_events;
             fit_result = ctpwa::buildFitResult(
                 actx, rb_ops, extended_vector, wave_mask_host, has_waves);
             fillFitParameters(fit_result, params, getParamNames(),
@@ -430,6 +438,8 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         }
         // ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
         // 这里**不能**再手动 Close+delete —— 双重关闭会让析构拿到已释放的 TFile。
+        // Phase 2C：写出路径会分配 OutputWorkspace / 可能增长 runtime 峰值 → 刷新账本。
+        refreshMemoryLedger();
         ctpwa::ensure_device(primary_dev_);
 }
 
@@ -450,6 +460,8 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
         TORCH_CHECK(fit_state_.initialized && state_.initialized(),
             "writeInterfResult: analysis not initialized");
+        TORCH_CHECK(fit_plan_.n_gpus > 0,
+            "writeInterfResult: FitExecutionPlan unavailable (released?)");
         TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
         TORCH_CHECK(params.defined() && params.dim() == 1,
             "writeInterfResult: params must be 1-dimensional");
@@ -553,8 +565,11 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 } else {
                     // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加。
                     // 局部 offsets（绝不改写 EventData resident 布局）。
-                    const int batch_cap = ctpwa::FitAllocationAdapter::phspStreamingBatchEvents(
-                        layout.n_polar, layout.n_amplitudes);
+                    // Phase 2C：流式分块来自 FitExecutionPlan（与初始化流式 Gram 同源）。
+                    const int batch_cap = fit_plan_.phsp_stream_batch_events;
+                    TORCH_CHECK(batch_cap > 0,
+                        "writeInterfResult: phsp_stream_batch_events must be > 0 "
+                        "(FitExecutionPlan)");
                     std::vector<std::vector<int>> local_ev_off((size_t)snap_events.nGpus());
                     std::vector<std::vector<int>> local_amp_off((size_t)snap_events.nGpus());
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
@@ -713,4 +728,6 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         writer.writeInterfWeights(fit_result, sw);
         std::cout << "writeInterfResult: " << filename
                   << " (pairs=" << npairs << ", events=" << N_phsp << ")" << std::endl;
+        // Phase 2C：写出后刷新 MemoryLedger（output_workspace / runtime 峰值等）并 verify。
+        refreshMemoryLedger();
 }

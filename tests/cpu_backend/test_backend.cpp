@@ -329,6 +329,102 @@ int main()
 #endif
     }
 
+    // ---- 8. query_device_memory（Phase 2C / B3：统一设备查询原语）----
+    std::printf("[8] query_device_memory\n");
+    {
+        std::size_t free_b = 0, total_b = 0;
+        T_CHECK(ctpwa::query_device_memory(0, &free_b, &total_b));
+        T_CHECK(total_b > 0);
+        T_CHECK(free_b > 0 && free_b <= total_b);
+        T_CHECK(ctpwa::query_device_memory(0, nullptr, nullptr));
+
+        // 失败时不修改输出（不得把失败当成 0 或回退 total）。
+        std::size_t f_sentinel = 12345, t_sentinel = 67890;
+        T_CHECK(!ctpwa::query_device_memory(1, &f_sentinel, &t_sentinel));
+        T_CHECK(f_sentinel == 12345 && t_sentinel == 67890);
+        T_CHECK(!ctpwa::query_device_memory(-1, &f_sentinel, &t_sentinel));
+        T_CHECK(f_sentinel == 12345 && t_sentinel == 67890);
+
+        // available_memory/total_memory 复用同一查询原语。
+        T_CHECK(ctpwa::total_memory() == total_b);
+        T_CHECK(ctpwa::available_memory() > 0);
+        T_CHECK(ctpwa::available_memory() <= ctpwa::total_memory());
+    }
+
+    // ---- 9. peer_copy（Phase 2C：跨设备拷贝原语）----
+    std::printf("[9] peer_copy\n");
+    {
+        double src[4] = {1.0, 2.0, 3.0, 4.0};
+        double dst[4] = {0.0, 0.0, 0.0, 0.0};
+        T_CHECK(ctpwa::peer_copy(dst, 1, src, 0, sizeof(src)));
+        bool ok = true;
+        for (int i = 0; i < 4; ++i) ok = ok && (dst[i] == src[i]);
+        T_CHECK(ok);
+        // 反方向 + 0 字节 + 失败路径。
+        double back[4] = {0.0, 0.0, 0.0, 0.0};
+        T_CHECK(ctpwa::peer_copy(back, 0, dst, 1, sizeof(dst)));
+        ok = true;
+        for (int i = 0; i < 4; ++i) ok = ok && (back[i] == src[i]);
+        T_CHECK(ok);
+        T_CHECK(ctpwa::peer_copy(nullptr, 0, nullptr, 1, 0));
+        T_CHECK(!ctpwa::peer_copy(nullptr, 1, src, 0, sizeof(src)));
+        T_CHECK(!ctpwa::peer_copy(dst, -1, src, 0, sizeof(src)));
+        T_CHECK(!ctpwa::peer_copy(dst, 0, src, -1, sizeof(src)));
+    }
+
+    // ---- 10. peer_reduce_sum（Phase 2C：跨设备归约原语 dst += alpha*src）----
+    std::printf("[10] peer_reduce_sum\n");
+    {
+        // double
+        double dst[3] = {1.0, 2.0, 3.0};
+        const double src[3] = {10.0, 20.0, 30.0};
+        T_CHECK(ctpwa::peer_reduce_sum(dst, 0, src, 1, 3,
+                                       ctpwa::PeerElemType::Double, 0.5));
+        T_CHECK_NEAR(dst[0], 6.0, 1e-15);
+        T_CHECK_NEAR(dst[1], 12.0, 1e-15);
+        T_CHECK_NEAR(dst[2], 18.0, 1e-15);
+
+        // ComplexDouble（cuDoubleComplex）
+        cuDoubleComplex cdst[2] = {make_cuDoubleComplex(1.0, 1.0),
+                                   make_cuDoubleComplex(2.0, -1.0)};
+        const cuDoubleComplex csrc[2] = {make_cuDoubleComplex(3.0, 4.0),
+                                         make_cuDoubleComplex(5.0, 6.0)};
+        T_CHECK(ctpwa::peer_reduce_sum(cdst, 0, csrc, 1, 2,
+                                       ctpwa::PeerElemType::ComplexDouble, 2.0));
+        T_CHECK_NEAR(cdst[0].x, 7.0, 1e-15);
+        T_CHECK_NEAR(cdst[0].y, 9.0, 1e-15);
+        T_CHECK_NEAR(cdst[1].x, 12.0, 1e-15);
+        T_CHECK_NEAR(cdst[1].y, 11.0, 1e-15);
+
+        // Float / ComplexFloat：CPU 后端支持；CUDA 后端对 Float 返回 false。
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            float fdst[2] = {1.0f, 2.0f};
+            const float fsrc[2] = {4.0f, 8.0f};
+            T_CHECK(ctpwa::peer_reduce_sum(fdst, 0, fsrc, 1, 2,
+                                           ctpwa::PeerElemType::Float, 0.25));
+            T_CHECK_NEAR(fdst[0], 2.0, 1e-6);
+            T_CHECK_NEAR(fdst[1], 4.0, 1e-6);
+            cuComplex cfdst[2] = {make_cuComplex(1.0f, 0.0f),
+                                  make_cuComplex(0.0f, 1.0f)};
+            const cuComplex cfsrc[2] = {make_cuComplex(2.0f, 4.0f),
+                                        make_cuComplex(6.0f, 8.0f)};
+            T_CHECK(ctpwa::peer_reduce_sum(cfdst, 1, cfsrc, 0, 2,
+                                           ctpwa::PeerElemType::ComplexFloat,
+                                           0.5));
+            T_CHECK_NEAR(cfdst[0].x, 2.0, 1e-6);
+            T_CHECK_NEAR(cfdst[0].y, 2.0, 1e-6);
+            T_CHECK_NEAR(cfdst[1].x, 3.0, 1e-6);
+            T_CHECK_NEAR(cfdst[1].y, 5.0, 1e-6);
+        }
+
+        // 边界：count==0 成功；空指针/非法设备失败。
+        T_CHECK(ctpwa::peer_reduce_sum(nullptr, 0, nullptr, 1, 0));
+        T_CHECK(!ctpwa::peer_reduce_sum(nullptr, 0, src, 1, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, nullptr, 1, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, -1, src, 0, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, src, -1, 3));
+    }
+
     if (g_failures == 0) {
         std::printf("\n[cpu-backend] ALL PASSED\n");
         return 0;

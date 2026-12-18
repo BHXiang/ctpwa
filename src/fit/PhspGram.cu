@@ -18,6 +18,8 @@
 
 #include <cmath>
 #include <complex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 // phsp Gram 的逐元素计算，两段式（双后端都能跑，且结果可复现）：
@@ -120,7 +122,15 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                 int kPhspBatch = batch_events();
                 {
                     size_t free_b = 0, tot_b = 0;
-                    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) free_b = 0;
+                    // Phase 2C（P2C.3）：统一走后端查询原语。chunk 大小直接受
+                    // 空闲显存约束；查询失败显式报错，不以未知/总显存估算。
+                    if (!ctpwa::query_device_memory(static_cast<int>(gpu), &free_b,
+                                                    &tot_b)) {
+                        throw std::runtime_error(
+                            "rebuildPhspGram: query_device_memory failed on GPU " +
+                            std::to_string(gpu) +
+                            "（无法按空闲显存收窄 chunk；拒绝以未知/总显存估算）");
+                    }
                     // 一块要两份：scratch（16B/元素）+ 可能的 float2 上转
                     const long long per_ev =
                         (long long)n_polar * n_amplitudes * (long long)sizeof(ctComplex) * 2;

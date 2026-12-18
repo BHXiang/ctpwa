@@ -204,11 +204,13 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 // 改按批（峰值 ~批内 2×PA×16B, 默认 100k 事件 ≈ 0.3GB）。
                 int ne = ctx.event_layout->events[gpu][0];
                 if (ne > 0) {
-                    // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
-                    //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
-                    long long per_ev_bytes = (long long)ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes * 8;
-                    int batch_cap = ctpwa::writeResultWindowEvents(
-                        (int)gpu, per_ev_bytes, npartials);
+                    // Phase 2C：批窗口来自 FitExecutionPlan::write_result_batch_events
+                    // （CTPWA_WR_BATCH / 200MB-per-ev 公式已在计划构建期处理；本层不再
+                    // 查询空闲显存或读 env）。
+                    const int batch_cap = ops.write_result_batch_events;
+                    TORCH_CHECK(batch_cap > 0,
+                        "buildFitResult: write_result_batch_events must be > 0 "
+                        "(FitExecutionPlan not injected into ResultBuilderOps)");
                     const ctComplex* d_amp_base = ctx.amplitudes->d_all_amplitudes[gpu];
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                         int nch = std::min(batch_cap, ne - c0);
@@ -262,14 +264,12 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
                 int ne = ctx.event_layout->events[gpu][0];
                 if (ne > 0) {
-                    const int PHSP_BATCH = 100000;
-                    long long per_ev_bytes = (long long)ctx.amplitudes->n_polar * ctx.amplitudes->n_amplitudes * 8;
-                    int batch_cap = PHSP_BATCH;
-                    if (per_ev_bytes > 0) {
-                        long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
-                        if (cap < 2000) cap = 2000;
-                        if (cap < batch_cap) batch_cap = (int)cap;
-                    }
+                    // Phase 2C：流式写出分块来自 FitExecutionPlan::phsp_stream_batch_events
+                    // （与初始化流式 Gram 同源；不再在 app 层写第二套公式/查空闲显存）。
+                    const int batch_cap = ops.phsp_stream_batch_events;
+                    TORCH_CHECK(batch_cap > 0,
+                        "buildFitResult: phsp_stream_batch_events must be > 0 "
+                        "(FitExecutionPlan not injected into ResultBuilderOps)");
                     auto saved_ev = ctx.event_layout->events_offsets, saved_amp = ctx.event_layout->amp_offsets;
                     for (int c0 = 0; c0 < ne; c0 += batch_cap) {
                         int nch = std::min(batch_cap, ne - c0);

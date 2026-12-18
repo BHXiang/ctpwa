@@ -63,6 +63,30 @@ public:
         return amp_dbl_.bytes() + chunk_t_.bytes() + chunk_p_.bytes() + chunk_i_.bytes();
     }
 
+    // Phase 2C（P2C.2）：分类明细（各分类之和 == bytes()；含 0 长度按 DevBuffer
+    // 约定分配的 1 元素占位）。供 FitExecutionPlan output_workspace 对账。
+    struct Breakdown {
+        std::size_t amp_upcast = 0;   // amp_dbl_（混合精度档的上转缓冲）
+        std::size_t chunk_total = 0;  // chunk_t_
+        std::size_t chunk_partial = 0;  // chunk_p_
+        std::size_t chunk_interf = 0;   // chunk_i_
+        std::size_t total() const
+        {
+            return amp_upcast + chunk_total + chunk_partial + chunk_interf;
+        }
+    };
+    Breakdown breakdown() const
+    {
+        Breakdown b;
+        b.amp_upcast = amp_dbl_.bytes();
+        b.chunk_total = chunk_t_.bytes();
+        b.chunk_partial = chunk_p_.bytes();
+        b.chunk_interf = chunk_i_.bytes();
+        return b;
+    }
+    // 峰值口径：容量够就复用、只扩不缩，bytes() 即预留高水位（无 clear API）。
+    std::size_t peakBytes() const { return bytes(); }
+
 private:
     int dev_ = 0;
     DevBuffer<ctComplex> amp_dbl_;

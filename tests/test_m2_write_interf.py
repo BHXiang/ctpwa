@@ -10,7 +10,9 @@ Covers (ARCHITECTURE_REFACTOR_PLAN.md §5 Phase 2B / G2B; design §2, §3.5, §4
      ``params``' theta (G3 stale-Gram regression).
   2. ``writeResult``'s streaming branches do not mutate the EventData resident
      layout:
-       * resident-phsp chunked path forced with ``CTPWA_WR_BATCH``:
+       * resident-phsp chunked path forced with ``CTPWA_WR_BATCH`` (Phase 2C:
+         read at analysis / ``FitExecutionPlan`` construction time; set it
+         before creating the analysis):
          consecutive getPhspTensor/getDataTensor/getBkgTensor/getFitFractions/
          getNLL calls do not drift;
        * ``Constraints.free_phsp_amplitudes`` streaming path (phsp_freed):
@@ -43,8 +45,10 @@ Covers (ARCHITECTURE_REFACTOR_PLAN.md §5 Phase 2B / G2B; design §2, §3.5, §4
 Runtime notes:
   * ``eff2`` reference points: coupling seed 2, theta1 = nominal, theta2 = 0.95 *
     nominal (both points have non-zero, Gram-sensitive fit-fraction errors).
-  * ``CTPWA_WR_BATCH`` is read by ``writeResultWindowEvents`` at call time; set
-    via ``monkeypatch`` to force multiple output chunks on the resident path.
+  * ``CTPWA_WR_BATCH`` is read at analysis / ``FitExecutionPlan`` construction
+    time (Phase 2C; no longer at ``writeResult`` call time); set it via
+    ``monkeypatch`` before creating the analysis to force multiple output
+    chunks on the resident path.
 """
 
 from __future__ import annotations
@@ -403,7 +407,11 @@ def test_write_interf_result_errors_then_recover(tmp_path, eff2_write_refs):
 def test_write_result_streaming_chunks_preserve_resident_layout(
     tmp_path, monkeypatch, eff2_write_refs
 ):
-    """Chunked writeResult (CTPWA_WR_BATCH) must not mutate EventData resident layout."""
+    """Chunked writeResult must not mutate EventData resident layout.
+
+    ``CTPWA_WR_BATCH`` is set before ``_fresh_eff2()`` because Phase 2C reads it
+    when the analysis / ``FitExecutionPlan`` is constructed.
+    """
     uproot = pytest.importorskip("uproot")
     refs = eff2_write_refs
     p2 = refs["p2"]

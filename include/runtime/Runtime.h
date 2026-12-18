@@ -118,6 +118,28 @@ public:
     bool fitMode() const;
     int fitNGpus() const;
 
+    // ---- Phase 2C 内部/不稳定接口：FitExecutionPlan 与内存报告 ----
+    // 由 RuntimeBuilder::makeFitRuntime(const FitExecutionPlan&) 构建的 fit runtime
+    // 持有该计划并可通过 fitPlan() 读回（旧 makeFitRuntime(n_gpus, primary_dev,
+    // precision) 路径 hasFitPlan()=false，fitPlan() 返回空计划）。普通 batch/
+    // ToyMC runtime 的 hasFitPlan()=false，fit* 报告返回空 vector。
+    bool hasFitPlan() const;
+    const FitExecutionPlan& fitPlan() const;
+    // 逐卡 Fit/Resident 实际/峰值报告（与 FitExecutionPlan::regions 对账用）：
+    //   fitSlTablePeakBytesPerGpu()       resident 物化期间跟踪的 SL 主表同时峰值
+    //   fitSlScratchPeakBytesPerGpu()     computeSLAmps 瞬时 scratch 峰值（max cas）
+    //   fitCasAuxPeakBytesPerGpu()        cas 辅助表峰值之和（momenta 等）
+    //   fitAmpCalcCacheBytesPerGpu()      AmpCalc 持久缓存峰值
+    //   fitRuntimeCacheBytesPerGpu()      = fitAmpCalcCacheBytesPerGpu() +
+    //                                       fitCasAuxPeakBytesPerGpu()
+    // 非 fit runtime 返回空 vector；fit runtime 在构造后即可读（物化前为 0/当前值），
+    // 随 resident 物化 / reComputeAmps / Hessian 调用更新峰值。
+    std::vector<std::size_t> fitSlTablePeakBytesPerGpu() const;
+    std::vector<std::size_t> fitSlScratchPeakBytesPerGpu() const;
+    std::vector<std::size_t> fitCasAuxPeakBytesPerGpu() const;
+    std::vector<std::size_t> fitAmpCalcCacheBytesPerGpu() const;
+    std::vector<std::size_t> fitRuntimeCacheBytesPerGpu() const;
+
     const RuntimeSpec& spec() const;
     const ResolvedRuntimeSpec& resolvedSpec() const;
     const BatchExecutionPlan& lastPlan() const;
@@ -136,6 +158,9 @@ private:
     struct Impl;
     explicit AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                               const RuntimeSpec& spec);
+    // Phase 2C internal：由已构建的 FitExecutionPlan 创建 Fit runtime（存计划快照）。
+    AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
+                     const FitExecutionPlan& plan);
     // Phase 2B internal：Fit runtime（fit 上下文 n_gpus/primary_dev；独立 1-GPU
     // batch 上下文供 intensity/getIntensity；batch-scan 上下文按批 GPU 数懒建）。
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
@@ -199,6 +224,10 @@ public:
     std::unique_ptr<AmplitudeRuntime> makeFitRuntime(
         int n_gpus, int primary_dev = 0,
         const std::string& precision = "auto") const;
+    // Phase 2C internal：先建 AmpProgram/FitExecutionPlan，再建 Fit runtime。
+    // 保存 plan 快照（fitPlan() 可读）；不重读 env/chunk、不修改 plan。
+    std::unique_ptr<AmplitudeRuntime> makeFitRuntime(
+        const FitExecutionPlan& plan) const;
 
     const AmpProgram& program() const;
 

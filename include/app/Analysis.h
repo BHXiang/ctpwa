@@ -65,8 +65,11 @@
 // M2 / Phase 2B：状态层与 fit runtime
 #include <EventData.h>          // 不可变数据侧状态（四动量/权重/Σw/resident 布局）
 #include <AnalysisState.h>      // θ/A/Gram 两级同步状态
-#include <FitAllocationAdapter.h> // PHASE 2B TEMPORARY：Fit/Resident 分配适配器
 #include <runtime/Runtime.h>    // AmplitudeRuntime / RuntimeBuilder / ResidentMomentaBatch
+// M2 / Phase 2C：Fit/Resident ExecutionPlan 与 MemoryLedger 的 app 层消费者
+// （替代 Phase 2B TEMPORARY 的 FitAllocationAdapter；A/Gram/batch A 分配与诊断
+//  dict 转换都在这里，尺寸唯一来自 FitExecutionPlan）。
+#include <ExecutionPlanApply.h>
 
 // ---------------------------------------------------------------------------
 // 后端无关的设备 helper：CPU 后端下所有张量都在 CPU 上，CUDA 后端保持原语义。
@@ -75,7 +78,6 @@
 #include <BackendHelpers.h>   // ctpwa_dev / ctpwa_is_cuda_like / makeScopeExit / CUDA_CHECK
 #include <DevBuffer.h>        // phsp Gram 矩阵的设备所有权
 #include <MultiGpuStorage.h>  // 每卡一份的振幅表及裸指针视图
-#include <MemoryLayout.h>     // 事件分布与 A/SL 显存布局
 
 #include <unordered_set>
 #include <vector>
@@ -754,21 +756,21 @@ public:
         }
     }
 
-    // phsp Gram 的 double 上转/缩放块不能超过 512 MiB，且至多占当前空闲显存的
-    // 1/8。大 nPolar×nAmp 模型若仍按固定 150k 事件分批，单块可达数 GB。
+    // Phase 2C 内部诊断（不进入稳定公共窄接口；main.cu 绑定为 _fit_plan /
+    // _memory_ledger）：本 analysis 的 Fit/Resident 执行计划与内存账本。
+    // plan 由 buildFitExecutionPlan 唯一派生；ledger 按 (region, device) 对账实际
+    // 分配。release() 后 plan 清空、ledger 行清空。
+    const ctpwa::FitExecutionPlan& fitPlan() const { return fit_plan_; }
+    const ctpwa::MemoryLedger& memoryLedger() const { return memory_ledger_; }
+
+    // phsp Gram 的分块事件数：唯一来源 = FitExecutionPlan::phsp_gram_batch_events
+    // （由 ExecutionPlan.cu 的 512MB/150k 公式派生，不查询空闲显存）。plan 未建/
+    // 已释放时回退 150000（兼容旧直接调用 rebuildPhspGram 的场景）。
     int phspGramBatchEvents() const
     {
-        const auto& layout = event_data_.amplitudeLayout();
-        const size_t per_event = (size_t)layout.n_polar * layout.n_amplitudes * sizeof(ctComplex);
-        size_t free_b = 0, total_b = 0;
-        cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
-        TORCH_CHECK(err == cudaSuccess,
-            "phspGramBatchEvents: cudaMemGetInfo 失败: ", cudaGetErrorString(err));
-        const size_t cap = 512ULL * 1024ULL * 1024ULL;
-        const size_t budget = std::min(cap, free_b / 8);
-        size_t n = per_event > 0 ? budget / per_event : 150000;
-        n = std::min<size_t>(150000, std::max<size_t>(1, n));
-        return static_cast<int>(n);
+        return fit_plan_.phsp_gram_batch_events > 0
+                   ? fit_plan_.phsp_gram_batch_events
+                   : 150000;
     }
 
     // 从常驻振幅重建 phsp 的 Gram B̄ = Σ_e (w_e/W_total) A_e A_e^H（唯一入口：
@@ -852,7 +854,13 @@ private:
 
     // 设备管理（GPU 枚举、内存预检；预留 CPU/双精度扩展）
     DeviceManager device_mgr_;
-    ctpwa::MemoryLayout memory_layout_;
+    // Phase 2C 执行计划与内存账本：plan 由 buildFitExecutionPlan 在 Initialize 中
+    // 唯一派生（预检/分配/分块/账本全部消费它）；ledger 记录实际分配并对账。
+    ctpwa::FitExecutionPlan fit_plan_;
+    ctpwa::MemoryLedger memory_ledger_;
+    // 内部 batch scan / 流式写出 A 表的每卡峰值字节（evaluateBatchStorage 更新；
+    // 供 ledger 的 batch_a region 对账，不参与任何尺寸公式）。
+    std::vector<std::size_t> batch_a_peak_bytes_;
 
     // amplitude 信息（静态模型只读视图；模型展开在 runtime_ 内唯一）
     std::vector<std::string> amplitude_names_;
@@ -910,7 +918,7 @@ private:
 
     void initialize(std::string config_file = "config.yml");
 
-    // 事件分卡（既有均分规则，经 FitAllocationAdapter::gpuEventSplit）。
+    // 事件分卡（均分规则集中在 ExecutionPlan.cu 的 splitEventsAcrossGpus）。
     std::vector<std::vector<int>> initializeMultiGPUs(std::vector<int> init_events);
 
     void initializeParticles()
@@ -965,6 +973,12 @@ private:
 
     // 用当前 resident A + EventData 权重重建 Gram（供 AnalysisState ops.rebuild_gram）。
     void rebuildResidentGram(const ctpwa::AmplitudeCache& amps, ctpwa::GramCache& gram);
+
+    // Phase 2C：把当前实际持有的设备缓冲 / 峰值刷进 memory_ledger_（只记录计划中
+    // 声明过的 region/device；未分配的 budget 记 0 或跳过；exact 必须精确相等）。
+    // 在 Initialize 末尾与 getNLL/getHessian/writeResult/writeInterfResult 之后调用；
+    // 不满足预算时由 memory_ledger_.verify() 显式抛 std::runtime_error。
+    void refreshMemoryLedger();
 
     // 显式 θ（host）版本的批积分：供 fitFractionCtx/MatrixIntegrator（state θ）与
     // computeMatrixErrors（局部 θ 镜像）复用；不读 state θ（只经回调）。

@@ -1,12 +1,19 @@
-// src/Initialize.cu — analysis 的初始化与强度原语（M2 / Phase 2B 状态与 runtime 接入）
+// src/Initialize.cu — analysis 的初始化与强度原语（M2 / Phase 2B 状态与 Phase 2C 计划接入）
 //
 // Phase 2B（P2B.1–P2B.3/P2B.7）后：
 //   * 数据侧（四动量/权重/Σw/resident 布局/几何）归不可变 EventData（EventDataBuilder）；
 //   * 常驻 A / phsp Gram / θ 归 AnalysisState（ensureAmplitudes/ensureGram 唯一入口）；
 //   * 模型只在 analysis 独占的 fit runtime（makeFitRuntime）里展开一次；
-//   * resident A/Gram/batch A/MemoryLayout 的尺寸与分配集中走 FitAllocationAdapter
-//     （PHASE 2B TEMPORARY；2C 删除）；
 //   * getIntensity 改走 fit runtime 的独立 batch 上下文（不碰 state/EventData layout）。
+//
+// Phase 2C（P2C.2/P2C.4；INV-05）后：
+//   * 初始化顺序：事件分卡（splitEventsAcrossGpus）→ 先建 EventData → 由 EventData
+//     构造 RuntimeEventLayout → RuntimeBuilder(program) → buildFitExecutionPlan →
+//     DeviceManager 预检（checkCapacity(plan)）→ makeFitRuntime(plan) → 按计划分配
+//     resident A / Gram（ExecutionPlanApply）→ 物化/构建 → AnalysisState::adoptCaches；
+//   * 所有尺寸/分块/放置/预算来自 FitExecutionPlan（ExecutionPlan.cu 唯一派生）；
+//     analysis 不另算布局公式、不查空闲显存；MemoryLedger 记录实际分配并 verify；
+//   * Phase 2B TEMPORARY 的 FitAllocationAdapter / MemoryLayout 已删除。
 #include <Analysis.h>
 #include <EventCounts.h>
 #include <PhspGramBuild.h>
@@ -134,8 +141,9 @@ void analysis::initialize(std::string config_file)
         //   .so 编译 float:  precision:float/hybrid/auto → 原生 float 行为;
         //                    precision:double → 报错（float .so 无法提精度）
         //
-        // M2/2B：同一套映射写入 geometry.float_amps / d_f_float，并以 precision
-        // 字符串创建 fit runtime，随后校验 runtime.resolvedSpec() 与解析结果一致。
+        // M2/2B：同一套映射写入 geometry.float_amps / d_f_float；M2/2C 起由
+        // buildFitExecutionPlan 用同一 resolveRuntimeSpec 解析并回填 plan.resolved，
+        // 随后与这里的期望逐项校验。
         std::string req = config_parser_.getPrecision();
         bool float_amps = false;
         bool d_f_float = false;
@@ -185,8 +193,6 @@ void analysis::initialize(std::string config_file)
             }
 #endif  // CTPWA_BACKEND_CPU
             geometry.float_amps = float_amps;
-            device_mgr_.setAmplitudeBytes(
-                ctpwa::FitAllocationAdapter::amplitudeElementBytes(float_amps));
         }
         // 运行时存储档位（打印在 DeviceManager 的 complex 编译精度行之后）:
         //   auto/hybrid: A float2(8B) + dF double2(16B) + double 核心
@@ -202,32 +208,13 @@ void analysis::initialize(std::string config_file)
             device_mgr_.setStorageNote(note);
         }
 
-        // ---- 本 analysis 唯一的 fit runtime（模型只展开一次；不读数据）----
-        // fit 上下文供 resident 物化/∂A/ampCalc；其独立 batch 上下文供
-        // evaluateBatchAmplitudes 与 getIntensity，不触碰 resident A/dF/state。
-        {
-            const auto& plan = decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
-            ctpwa::RuntimeBuilder builder(decay_info_, plan);
-            runtime_ = builder.makeFitRuntime(n_gpus, primary_dev_, req);
-            TORCH_CHECK(runtime_ != nullptr, "analysis: makeFitRuntime returned null");
-            TORCH_CHECK(runtime_->fitMode() && runtime_->fitNGpus() == n_gpus,
-                "analysis: fit runtime topology mismatch (fitMode=",
-                runtime_->fitMode(), ", fitNGpus=", runtime_->fitNGpus(),
-                ", expected n_gpus=", n_gpus, ")");
-            const auto& resolved = runtime_->resolvedSpec();
-            TORCH_CHECK(resolved.float_amps == float_amps && resolved.d_f_float == d_f_float,
-                "analysis: runtime resolved precision mismatch (resolved float_amps=",
-                resolved.float_amps, ", d_f_float=", resolved.d_f_float,
-                ", expected float_amps=", float_amps, ", d_f_float=", d_f_float,
-                ", precision=", req, ")");
-            TORCH_CHECK(runtime_->nTheta() == plan.nTheta(),
-                "analysis: runtime nTheta mismatch (runtime=", runtime_->nTheta(),
-                ", plan=", plan.nTheta(), ")");
-        }
+        // ---- 冻结的参数计划（模型只展开一次；FREEPARAMS/VSPACE 已由 DecayInfo 派生）----
+        const auto& plan = decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
 
         // ---- Constraints.free_phsp_amplitudes: phsp 流式（不驻留）模式判定 ----
         // 仅当所有共振态都没有 free 参数（质量/宽度全固定）时生效；
         // fix_var 只会移除、不会新增自由参数，故 config 层判定是保守且安全的。
+        // 必须在 EventData 之前确定：EventData 按 streaming 计算 resident amp_offsets。
         bool phsp_streamed = config_parser_.getFreePhspAmplitudes();
         if (phsp_streamed) {
             bool any_free_declared = false;
@@ -243,54 +230,18 @@ void analysis::initialize(std::string config_file)
             }
         }
         geometry.phsp_freed = phsp_streamed;
-        if (phsp_streamed && runtime_->nTheta() > 0) {
+        if (phsp_streamed && plan.nTheta() > 0) {
             throw std::runtime_error(
                 "free_phsp_amplitudes 与自由共振态参数检测不一致"
                 "（不应发生：free 参数只来自 Resonances.free）");
         }
 
-        // ---- 事件分卡（旧 initializeMultiGPUs 均分规则）----
+        // ---- 事件分卡（均分规则集中在 ExecutionPlan.cu::splitEventsAcrossGpus）----
         std::vector<std::vector<int>> events = initializeMultiGPUs(init_events);
-
-        // ---- 内存预检（布局公式集中在 FitAllocationAdapter；不新增估算项）----
-        // 静态 SL 保留量由本 analysis 实际使用的 ParameterPlan 推导（与 fit runtime
-        // 的 program().parameterPlan() 同源；fix_var/free_var/trans/var_equal 已在
-        // plan 中结算），不再读原始 config 的 Resonances.free。
-        {
-            const bool has_bkg = (init_events.size() > 2 && init_events[2] > 0);
-            const bool early_sl_release = runtime_->program().earlyStaticSLReleaseEnabled();
-            const auto& fit_plan = runtime_->program().parameterPlan();
-            memory_layout_ = ctpwa::FitAllocationAdapter::buildMemoryLayout(
-                geometry, chains_info_, fit_plan, events, phsp_streamed,
-                early_sl_release, device_mgr_.amplitudeBytes(), device_mgr_.complexSize(),
-                static_cast<int>(particles_.size()));
-            auto cap = device_mgr_.checkCapacity(
-                memory_layout_, has_bkg, params_.nFreeTheta());
-            // 预检后打印设备列表（含每 GPU 预计占用）
-            device_mgr_.print();
-            if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
-                std::cerr << "ERROR: 内存预检失败——GPU " << cap.failing_device
-                          << " 无法承载数据: " << cap.failing_buffer
-                          << " 预计总计 " << cap.required_bytes / 1e6
-                          << " MiB，可用 " << cap.available_bytes / 1e6
-                          << " MiB（事件数 " << memory_layout_.residentEvents(cap.failing_device)
-                          << "）。请减少事件数或使用多 GPU。" << std::endl;
-                for (const auto& [name, bytes] : cap.breakdown) {
-                    std::cerr << "    - " << name << ": "
-                              << bytes / 1048576.0 << " MiB" << std::endl;
-                }
-                if (std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr) {
-                    std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，跳过预检；"
-                                 "若实际显存不足会在 cudaMalloc 处报错。" << std::endl;
-                } else {
-                    throw std::runtime_error("input data exceeds device memory");
-                }
-            } else if (cap.overall == DeviceManager::CapacityStatus::WARN) {
-                std::cerr << "WARNING: 内存占用超过可用显存的 80%，"
-                             "建议减少事件数或增加 GPU。" << std::endl;
-            } else {
-                std::cout << "Memory check passed." << std::endl;
-            }
+        if (static_cast<int>(events.size()) != n_gpus) {
+            throw std::runtime_error(
+                "analysis: event split produced " + std::to_string(events.size()) +
+                " GPU rows, expected " + std::to_string(n_gpus));
         }
 
         // ---- 构造不可变 EventData（四动量 + 权重所有权 + Σw + resident 布局）----
@@ -352,11 +303,139 @@ void analysis::initialize(std::string config_file)
             event_data_ = ed_builder.build();
         }
 
-        // ---- resident A 物化（runtime fit 上下文；A 缓存由 state 拥有）----
+        // ---- RuntimeEventLayout：由 EventData 的 resident 布局构造（唯一来源）----
+        ctpwa::RuntimeEventLayout layout;
+        layout.events = event_data_.events();
+        layout.events_offsets = event_data_.eventsOffsets();
+        layout.amp_offsets = event_data_.ampOffsets();
+        layout.n_gpus = event_data_.nGpus();
+        if (layout.n_gpus != n_gpus || static_cast<int>(layout.events.size()) != n_gpus) {
+            throw std::runtime_error(
+                "analysis: EventData layout GPU count mismatch (event_data=" +
+                std::to_string(layout.n_gpus) + ", expected=" +
+                std::to_string(n_gpus) + ")");
+        }
+
+        // ---- Fit/Resident ExecutionPlan（唯一尺寸/布局来源）----
+        // 模型在此构建一次（AmpProgram 不可变；runtime 随后从同一 builder 创建）。
+        {
+            ctpwa::RuntimeBuilder builder(decay_info_, plan);
+            const ctpwa::AmpProgram& prog = builder.program();
+
+            ctpwa::RuntimePrecision req_precision = ctpwa::RuntimePrecision::AUTO;
+            if (!ctpwa::runtimePrecisionFromString(req, &req_precision)) {
+                throw std::runtime_error(
+                    "analysis: invalid precision in config (internal): " + req);
+            }
+            ctpwa::RuntimeSpec fit_spec;
+            fit_spec.backend = ctpwa::RuntimeBackend::AUTO;
+            fit_spec.precision = req_precision;
+            fit_spec.device = primary_dev_;
+            fit_spec.n_gpus = n_gpus;
+            fit_spec.mode = ctpwa::RuntimeMode::FitResident;
+            fit_spec.streaming = phsp_streamed;
+            fit_spec.event_layout = layout;
+
+            fit_plan_ = ctpwa::buildFitExecutionPlan(fit_spec, prog, layout);
+            TORCH_CHECK(fit_plan_.n_gpus == n_gpus &&
+                            fit_plan_.n_amplitudes == geometry.n_amplitudes &&
+                            fit_plan_.n_polar == geometry.n_polar &&
+                            fit_plan_.n_theta == plan.nTheta(),
+                "analysis: FitExecutionPlan geometry mismatch (n_gpus=",
+                fit_plan_.n_gpus, ", n_amplitudes=", fit_plan_.n_amplitudes,
+                ", n_polar=", fit_plan_.n_polar, ", n_theta=", fit_plan_.n_theta,
+                ")");
+            TORCH_CHECK(fit_plan_.phsp_freed == phsp_streamed,
+                "analysis: FitExecutionPlan streaming mismatch (plan=",
+                fit_plan_.phsp_freed, ", expected=", phsp_streamed, ")");
+            TORCH_CHECK(fit_plan_.resolved.float_amps == float_amps &&
+                            fit_plan_.resolved.d_f_float == d_f_float,
+                "analysis: FitExecutionPlan resolved precision mismatch (resolved "
+                "float_amps=", fit_plan_.resolved.float_amps, ", d_f_float=",
+                fit_plan_.resolved.d_f_float, ", expected float_amps=", float_amps,
+                ", d_f_float=", d_f_float, ", precision=", req, ")");
+            memory_ledger_.reset(fit_plan_);
+
+            // ---- 内存预检（B3）：用 plan per-GPU total 对比空闲显存；查询失败显式 FAIL ----
+            {
+                auto cap = device_mgr_.checkCapacity(fit_plan_);
+                // 预检后打印设备列表（含每 GPU 预计占用）
+                device_mgr_.print();
+                if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
+                    const int fd = cap.failing_device;
+                    const ctpwa::GpuMemoryPlan* fd_plan =
+                        (fd >= 0 && static_cast<std::size_t>(fd) < fit_plan_.per_gpu.size())
+                            ? &fit_plan_.per_gpu[static_cast<std::size_t>(fd)]
+                            : nullptr;
+                    const std::size_t fd_total =
+                        fd_plan ? fd_plan->total_bytes() : 0u;
+                    const int fd_events = fd_plan ? fd_plan->n_resident : 0;
+                    std::cerr << "ERROR: 内存预检失败——GPU " << fd
+                              << " 无法承载数据: " << cap.failing_buffer
+                              << " 预计总计 " << fd_total / 1e6
+                              << " MiB，可用 " << cap.available_bytes / 1e6
+                              << " MiB（事件数 " << fd_events
+                              << "）。请减少事件数或使用多 GPU。" << std::endl;
+                    for (const auto& [name, bytes] : cap.breakdown) {
+                        std::cerr << "    - " << name << ": "
+                                  << bytes / 1048576.0 << " MiB" << std::endl;
+                    }
+                    if (std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr) {
+                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，跳过预检；"
+                                     "若实际显存不足会在 cudaMalloc 处报错。" << std::endl;
+                    } else {
+                        throw std::runtime_error("input data exceeds device memory");
+                    }
+                } else if (cap.overall == DeviceManager::CapacityStatus::WARN) {
+                    std::cerr << "WARNING: 内存占用超过可用显存的 80%，"
+                                 "建议减少事件数或增加 GPU。" << std::endl;
+                } else {
+                    std::cout << "Memory check passed." << std::endl;
+                }
+            }
+
+            // ---- 本 analysis 唯一的 fit runtime（用同一 plan 构建；不重读 env/chunk）----
+            runtime_ = builder.makeFitRuntime(fit_plan_);
+            TORCH_CHECK(runtime_ != nullptr, "analysis: makeFitRuntime returned null");
+            TORCH_CHECK(runtime_->fitMode() && runtime_->fitNGpus() == n_gpus,
+                "analysis: fit runtime topology mismatch (fitMode=",
+                runtime_->fitMode(), ", fitNGpus=", runtime_->fitNGpus(),
+                ", expected n_gpus=", n_gpus, ")");
+            TORCH_CHECK(runtime_->hasFitPlan(),
+                "analysis: fit runtime did not retain FitExecutionPlan");
+            {
+                const auto& rp = runtime_->fitPlan();
+                TORCH_CHECK(rp.n_gpus == fit_plan_.n_gpus &&
+                                rp.n_amplitudes == fit_plan_.n_amplitudes &&
+                                rp.n_polar == fit_plan_.n_polar &&
+                                rp.n_theta == fit_plan_.n_theta &&
+                                rp.phsp_freed == fit_plan_.phsp_freed &&
+                                rp.total_bytes() == fit_plan_.total_bytes(),
+                    "analysis: runtime FitExecutionPlan mismatch (runtime n_gpus=",
+                    rp.n_gpus, ", total_bytes=", rp.total_bytes(), ", plan n_gpus=",
+                    fit_plan_.n_gpus, ", total_bytes=", fit_plan_.total_bytes(), ")");
+            }
+            const auto& resolved = runtime_->resolvedSpec();
+            TORCH_CHECK(resolved.float_amps == float_amps && resolved.d_f_float == d_f_float,
+                "analysis: runtime resolved precision mismatch (resolved float_amps=",
+                resolved.float_amps, ", d_f_float=", resolved.d_f_float,
+                ", expected float_amps=", float_amps, ", d_f_float=", d_f_float,
+                ", precision=", req, ")");
+            TORCH_CHECK(runtime_->nTheta() == plan.nTheta(),
+                "analysis: runtime nTheta mismatch (runtime=", runtime_->nTheta(),
+                ", plan=", plan.nTheta(), ")");
+        }
+
+        // ---- resident A 分配（ExecutionPlanApply::allocateResidentAmplitudes，exact）----
+        // 分配字节严格取 plan.per_gpu[g].resident_a_bytes；A 缓存由 state 拥有。
         std::cout << "Calculating amplitudes..." << std::endl;
         ctpwa::AmplitudeCache amps_cache;
-        ctpwa::FitAllocationAdapter::allocateResidentAmplitudes(
-            amps_cache, event_data_, geometry.float_amps);
+        ctpwa::ExecutionPlanApply::allocateResidentAmplitudes(
+            amps_cache, event_data_, fit_plan_);
+        ctpwa::ledgerRecordPerGpu(
+            memory_ledger_, "resident_a",
+            ctpwa::ExecutionPlanApply::residentAmpBytes(amps_cache, fit_plan_),
+            fit_plan_.n_gpus);
         {
             std::vector<ctComplex*> a_ptrs = amps_cache.d_all_amplitudes.data();
             if (geometry.phsp_freed) {
@@ -376,6 +455,11 @@ void analysis::initialize(std::string config_file)
             }
             runtime_resident_ok_ = true;
         }
+
+        // ---- 物化后刷新账本：runtime 报告 SL 表/aux/cache/scratch 峰值 + 权重 ----
+        // （Gram/θ 尚未分配 → 对应 budget 尚未记录，verify 跳过未记录 budget；exact
+        // resident_a 已记录并校验相等。）
+        refreshMemoryLedger();
 
 #if defined(CTPWA_BACKEND_CPU)
         // 诊断：CPU 后端振幅表填充检查（CTPWA_CPU_DEBUG=1）
@@ -410,12 +494,18 @@ void analysis::initialize(std::string config_file)
         }
 #endif
 
-        // ---- phsp Gram：分配（FitAllocationAdapter）→ 从 phsp 段构建 ----
+        // ---- phsp Gram：按计划分配（ExecutionPlanApply::allocateGram）→ 从 phsp 段构建 ----
         // 常驻 B̄ = Σ (w/W_total) A A^H，分块构建以压峰值显存；流式模式下按批重算
         // phsp 振幅并同时累加 float32 + double 两份矩阵（与旧 Initialize 同序）。
+        // 分块大小来自 plan.phsp_stream_batch_events / phsp_gram_batch_events
+        // （不再查空闲显存）。
         ctpwa::GramCache gram_cache;
-        ctpwa::FitAllocationAdapter::allocateGram(
-            gram_cache, primary_dev_, geometry.n_amplitudes, geometry.phsp_freed);
+        ctpwa::ExecutionPlanApply::allocateGram(gram_cache, fit_plan_);
+        ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram", fit_plan_.gram_device,
+                                     gram_cache.d_phsp_matrix.bytes());
+        ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram_double",
+                                     fit_plan_.gram_device,
+                                     gram_cache.d_phsp_matrix_double.bytes());
         ctpwa::ensure_device(primary_dev_);
         cudaMemset(gram_cache.d_phsp_matrix.data(), 0,
             (size_t)geometry.n_amplitudes * geometry.n_amplitudes * sizeof(ctComplex));
@@ -427,8 +517,9 @@ void analysis::initialize(std::string config_file)
         if (W_total <= 0.0) W_total = 1.0;
 
         if (geometry.phsp_freed) {
-            const int batch_cap = ctpwa::FitAllocationAdapter::phspStreamingBatchEvents(
-                geometry.n_polar, geometry.n_amplitudes);
+            const int batch_cap = fit_plan_.phsp_stream_batch_events;
+            TORCH_CHECK(batch_cap > 0,
+                "analysis: phsp_stream_batch_events must be > 0 (FitExecutionPlan)");
             std::cout << "[ctpwa] phsp 流式模式: 分块构建 phsp 矩阵 (batch="
                       << batch_cap << " 事件/批)..." << std::endl;
             // 局部 EventLayout 副本：buildPhspGramStreaming 会临时改写其 offsets；
@@ -575,6 +666,10 @@ void analysis::initialize(std::string config_file)
             params_.setGaussConstr(name_to_idx, sigma, mu);
         }
 
+        // ---- 最终账本对账：全部已记录 exact/budget 必须满足计划 ----
+        refreshMemoryLedger();
+        memory_ledger_.verify();
+
         // 静态 SL 缩减：固定链组合的 SL 表已在 evaluateResidentAmplitudes 结束时
         // 统一释放（含 trans/var_equal 的保留规则；CTPWA_KEEP_SLAMP=1 可关闭）。
         std::cout << "Number of GPUs available: " << event_data_.nGpus() << std::endl;
@@ -617,9 +712,9 @@ void analysis::initializeDecayChains(ctpwa::AmplitudeLayout& geometry)
 std::vector<std::vector<int>> analysis::initializeMultiGPUs(std::vector<int> init_events)
 {
         // 根据 GPU 个数均分事件（前 remainder 张卡各多 1 个）；规则集中在
-        // FitAllocationAdapter::gpuEventSplit。
+        // ExecutionPlan.cu::splitEventsAcrossGpus（FitAllocationAdapter 已删除）。
         if (device_mgr_.numDevices() > 0)
-            return ctpwa::FitAllocationAdapter::gpuEventSplit(
+            return ctpwa::splitEventsAcrossGpus(
                 init_events, device_mgr_.numDevices());
         std::cerr << "No GPUs available. Running on CPU." << std::endl;
         return {};

@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <Backend.h>
+
 #include <utility>
 
 // ---------------------------------------------------------------------------
@@ -52,10 +54,17 @@ inline void ctpwaCheckedMalloc(void** ptr, size_t bytes, const char* what)
     if (e != cudaSuccess) {
         int dev = 0;
         cudaGetDevice(&dev);
+        // Phase 2C / B3：统一走后端查询原语；查询失败只把容量标为未知，不回退总显存。
         size_t mf = 0, mt = 0;
-        cudaMemGetInfo(&mf, &mt);
-        TORCH_CHECK(false, "[ctpwa] cudaMalloc(", what, ") 失败: 需要 ", bytes >> 20,
-                    " MiB, GPU ", dev, " 空闲 ", mf >> 20, " / ", mt >> 20, " MiB: ",
-                    cudaGetErrorString(e));
+        const bool known = ctpwa::query_device_memory(dev, &mf, &mt);
+        if (known) {
+            TORCH_CHECK(false, "[ctpwa] cudaMalloc(", what, ") 失败: 需要 ",
+                        bytes >> 20, " MiB, GPU ", dev, " 空闲 ", mf >> 20, " / ",
+                        mt >> 20, " MiB: ", cudaGetErrorString(e));
+        } else {
+            TORCH_CHECK(false, "[ctpwa] cudaMalloc(", what, ") 失败: 需要 ",
+                        bytes >> 20, " MiB, GPU ", dev, " 空闲未知（query failed）: ",
+                        cudaGetErrorString(e));
+        }
     }
 }

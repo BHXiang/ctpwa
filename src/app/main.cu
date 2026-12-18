@@ -182,6 +182,66 @@ pybind11::dict plan_info_dict(const ctpwa::BatchExecutionPlan& p)
     return d;
 }
 
+// FitExecutionPlan 诊断视图（内部/不稳定；供后续 analysis 迁移/测试核对）。
+pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
+{
+    pybind11::dict d;
+    d["spec"] = p.spec;
+    d["resolved"] = resolved_spec_dict(p.resolved);
+    d["nGpus"] = p.n_gpus;
+    d["nAmplitudes"] = p.n_amplitudes;
+    d["nPolar"] = p.n_polar;
+    d["nTheta"] = p.n_theta;
+    d["nParticles"] = p.n_particles;
+    d["nSlPeak"] = p.n_sl_peak;
+    d["phspFreed"] = p.phsp_freed;
+    d["earlySlRelease"] = p.early_sl_release;
+    d["primaryDevice"] = p.primary_device;
+    d["gramDevice"] = p.gram_device;
+    d["batchScanEvents"] = p.batch_scan_events;
+    d["phspGramBatchEvents"] = p.phsp_gram_batch_events;
+    d["phspStreamBatchEvents"] = p.phsp_stream_batch_events;
+    d["writeResultBatchEvents"] = p.write_result_batch_events;
+    d["totalBytes"] = p.total_bytes();
+    pybind11::list gpus;
+    for (const auto& gpu : p.per_gpu) {
+        pybind11::dict g;
+        g["device"] = gpu.device;
+        g["nPhsp"] = gpu.n_phsp;
+        g["nData"] = gpu.n_data;
+        g["nBkg"] = gpu.n_bkg;
+        g["nResident"] = gpu.n_resident;
+        g["totalBytes"] = gpu.total_bytes();
+        g["residentABytes"] = gpu.resident_a_bytes;
+        g["slTablePeakBytes"] = gpu.sl_table_peak_bytes;
+        g["slTableAuxBytes"] = gpu.sl_table_aux_bytes;
+        g["slScratchPeakBytes"] = gpu.sl_scratch_peak_bytes;
+        g["runtimeCacheBytes"] = gpu.runtime_cache_bytes;
+        g["nllWorkspaceBytes"] = gpu.nll_workspace_bytes;
+        g["hessianWorkspaceBytes"] = gpu.hessian_workspace_bytes;
+        g["outputWorkspaceBytes"] = gpu.output_workspace_bytes;
+        g["batchABytes"] = gpu.batch_a_bytes;
+        g["scanWorkspaceBytes"] = gpu.scan_workspace_bytes;
+        g["scanRuntimeCacheBytes"] = gpu.scan_runtime_cache_bytes;
+        g["gramBytes"] = gpu.gram_bytes;
+        g["gramDoubleBytes"] = gpu.gram_double_bytes;
+        g["inputWeightsBytes"] = gpu.input_weights_bytes;
+        g["thetaBytes"] = gpu.theta_bytes;
+        pybind11::list regions;
+        for (const auto& r : gpu.regions) {
+            pybind11::dict rd;
+            rd["name"] = r.name;
+            rd["bytes"] = r.bytes;
+            rd["exact"] = r.exact;
+            regions.append(rd);
+        }
+        g["regions"] = regions;
+        gpus.append(g);
+    }
+    d["perGpu"] = gpus;
+    return d;
+}
+
 pybind11::dict program_summary_dict(const ctpwa::AmpProgram& p)
 {
     pybind11::dict d;
@@ -494,14 +554,19 @@ static void bind_ctpwa(pybind11::module_& m)
         // 注意：nvcc + pybind11 3 下 pybind11::init(factory) 存在模板二义性；
         // 这里用真实 C++ 构造函数绑定，避免 factory 特化。
         .def(pybind11::init<const std::string&, int, const std::string&,
-                            int64_t, int>(),
+                            int64_t, int, const std::string&, bool>(),
              pybind11::arg("backend") = "auto",
              pybind11::arg("device") = 0,
              pybind11::arg("precision") = "auto",
              pybind11::arg("batch_size") = 0,
              pybind11::arg("n_gpus") = 1,
+             pybind11::arg("mode") = "batch",
+             pybind11::arg("streaming") = false,
              "RuntimeSpec(backend='auto', device=0, precision='auto', "
-             "batch_size=0, n_gpus=1)：运行期策略；Phase 2A 仅单设备 batch 模式。")
+             "batch_size=0, n_gpus=1, mode='batch', streaming=False)：运行期策略。\n"
+             "**内部/不稳定计划元数据（Phase 2C）**：mode 支持 batch|fit_resident|toymc；"
+             "batch/toymc 仅单设备，fit_resident 允许 n_gpus>=1/device∈[0,n_gpus) 与"
+             "streaming；event_layout 仅 C++ 内部设置（hasEventLayout 只读）。")
         .def_property_readonly("backend", [](const ctpwa::RuntimeSpec& s) {
             return std::string(ctpwa::runtimeBackendName(s.backend));
         })
@@ -522,7 +587,16 @@ static void bind_ctpwa(pybind11::module_& m)
             return s.batch_size;
         })
         .def_property_readonly("batchMode", [](const ctpwa::RuntimeSpec& s) {
-            return s.batch_mode;
+            return s.mode != ctpwa::RuntimeMode::FitResident;
+        })
+        .def_property_readonly("mode", [](const ctpwa::RuntimeSpec& s) {
+            return std::string(ctpwa::runtimeModeName(s.mode));
+        })
+        .def_property_readonly("streaming", [](const ctpwa::RuntimeSpec& s) {
+            return s.streaming;
+        })
+        .def_property_readonly("hasEventLayout", [](const ctpwa::RuntimeSpec& s) {
+            return s.event_layout.has_value();
         })
         .def("__repr__", [](const ctpwa::RuntimeSpec& s) {
             return std::string("RuntimeSpec(backend=") +
@@ -530,7 +604,9 @@ static void bind_ctpwa(pybind11::module_& m)
                    ctpwa::runtimePrecisionName(s.precision) +
                    ", device=" + std::to_string(s.device) +
                    ", n_gpus=" + std::to_string(s.n_gpus) +
-                   ", batch_size=" + std::to_string(s.batch_size) + ")";
+                   ", batch_size=" + std::to_string(s.batch_size) +
+                   ", mode=" + ctpwa::runtimeModeName(s.mode) +
+                   ", streaming=" + (s.streaming ? "True" : "False") + ")";
         });
 
     pybind11::class_<ctpwa::AmplitudeDerivativeBlock>(m, "AmplitudeDerivativeBlock")
@@ -617,7 +693,31 @@ static void bind_ctpwa(pybind11::module_& m)
         })
         .def_property_readonly("programSummary", [](const ctpwa::AmplitudeRuntime& r) {
             return program_summary_dict(r.program());
-        });
+        })
+        // Phase 2C 内部/不稳定诊断：fit runtime 的计划快照与内存报告（普通
+        // batch/ToyMC runtime 返回 None / 空 list）。
+        .def_property_readonly("hasFitPlan", &ctpwa::AmplitudeRuntime::hasFitPlan,
+             "**内部/不稳定**：是否持有 FitExecutionPlan（makeFitRuntime(plan)）。")
+        .def_property_readonly("fitPlan", [](const ctpwa::AmplitudeRuntime& r) {
+            return r.hasFitPlan()
+                       ? pybind11::object(fit_plan_info_dict(r.fitPlan()))
+                       : pybind11::object(pybind11::none());
+        }, "**内部/不稳定**：FitExecutionPlan 诊断摘要（无计划为 None）。")
+        .def_property_readonly("fitRuntimeCacheBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitRuntimeCacheBytesPerGpu,
+             "**内部/不稳定**：AmpCalc 持久缓存峰值 + cas 辅助表峰值（逐卡）。")
+        .def_property_readonly("fitAmpCalcCacheBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitAmpCalcCacheBytesPerGpu,
+             "**内部/不稳定**：AmpCalc 持久缓存峰值（逐卡）。")
+        .def_property_readonly("fitCasAuxPeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitCasAuxPeakBytesPerGpu,
+             "**内部/不稳定**：cas 辅助表（momenta 等）峰值之和（逐卡）。")
+        .def_property_readonly("fitSlTablePeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitSlTablePeakBytesPerGpu,
+             "**内部/不稳定**：SL 主表同时峰值（逐卡；resident 物化后更新）。")
+        .def_property_readonly("fitSlScratchPeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitSlScratchPeakBytesPerGpu,
+             "**内部/不稳定**：computeSLAmps 瞬时 scratch 峰值（逐卡）。");
 
     pybind11::class_<ctpwa::RuntimeBuilder>(m, "RuntimeBuilder")
         // 同上：用重载构造函数而非 pybind11::init(factory)，兼容 nvcc 编译。
@@ -682,6 +782,9 @@ static void bind_ctpwa(pybind11::module_& m)
             return dm.device(i).total_memory; })
         .def("deviceMemoryFree", [](const DeviceManager& dm, int i) {
             return dm.device(i).free_memory; })
+        .def("deviceFreeMemoryKnown", [](const DeviceManager& dm, int i) {
+            return dm.device(i).free_memory_known; },
+             "detect() 时空闲显存查询是否成功（B3：未知不得回退总显存）")
         .def("deviceComputeCapability", [](const DeviceManager& dm, int i) {
             const auto& d = dm.device(i);
             return std::make_pair(d.cc_major, d.cc_minor); })
@@ -725,6 +828,15 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("release", &analysis::release,
              "释放本对象持有的全部设备资源并标记为不可用；析构时自动调用。"
              "长进程反复构造 analysis 时无需依赖进程退出回收显存。")
+        // Phase 2C 内部/不稳定诊断：Fit/Resident ExecutionPlan 与 MemoryLedger 对账。
+        .def("_fit_plan", [](const analysis& a) {
+                 return ctpwa::fitPlanDict(a.fitPlan());
+             },
+             "**内部/不稳定**：Fit/Resident ExecutionPlan 诊断视图（Phase 2C）。")
+        .def("_memory_ledger", [](const analysis& a) {
+                 return ctpwa::memoryLedgerDict(a.memoryLedger());
+             },
+             "**内部/不稳定**：MemoryLedger 对账视图（verify 不通过时抛 RuntimeError）。")
         .def("setFitMode", &analysis::setFitMode, pybind11::arg("mode"),
              "Set fit mode: 0=FREEPARAMS (chain×step, default), 1=VSPACE (direct amplitudes). "
              "fit_mode 在构造期由 ParameterPlan 固定：传入与构造期相同的模式为 no-op；"

@@ -60,6 +60,9 @@ struct AmpProgramChain {
     std::vector<std::map<std::string, int>> perm_maps;
     std::vector<double> perm_signs;
     int n_slcombs = 0;
+    // 全同粒子置换拓扑数（含恒等；对应 ChainInfo::nsigma_per_jp[jp_index]）。
+    // ExecutionPlan 的 SL 峰值 / runtime cache 预算按 chain×JP 消费它。
+    int n_sigma = 1;
     std::vector<int> block_indices;  // 指向 AmpProgram::blocks() 的下标（按注册顺序）
 };
 

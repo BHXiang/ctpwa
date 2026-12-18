@@ -79,8 +79,73 @@ build_test_model_host_only() {
     "${OUT}/test_model_host_only" "${ROOT}"
 }
 
+# ---- Phase 2C：ExecutionPlan v2 / MemoryLedger / B3（纯 host 逻辑，无 torch/CUDA 链接）----
+# 链接：Config/Info/ParameterPlan/CouplingMatrix/ModelHost/DecayDesc/Resonance/
+# CustomExpr/ResModel/PermTopology/Polarization/AmpProgram/ExecutionPlan/
+# DeviceManager + CPU Backend/AllocLedger + yaml-cpp。注意：Backend.h → ComplexType.h
+# 传递包含 torch/types.h（仅头文件常量，不链接 torch 库）；故与 test_backend 一样
+# 传 TORCH_INC，但不链接任何 torch 库。
+build_test_fit_execution_plan() {
+    local prefix="${CONDA_PREFIX:-$(python3 -c 'import sys; print(sys.prefix)' 2>/dev/null || true)}"
+    local inc_dir="" lib_dir=""
+    for d in "${prefix}/include" /usr/local/include /usr/include; do
+        if [[ -n "${d}" && -f "${d}/yaml-cpp/yaml.h" ]]; then inc_dir="${d}"; break; fi
+    done
+    for d in "${prefix}/lib" /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/lib; do
+        if [[ -n "${d}" && ( -e "${d}/libyaml-cpp.so" || -e "${d}/libyaml-cpp.a" ) ]]; then
+            lib_dir="${d}"; break
+        fi
+    done
+    if [[ -z "${inc_dir}" || -z "${lib_dir}" ]]; then
+        echo "[error] yaml-cpp not found (include=${inc_dir:-?}, lib=${lib_dir:-?})" >&2
+        return 1
+    fi
+
+    echo "[build] ${CXX} -> ${OUT}/test_fit_execution_plan (pure host: no torch/CUDA)"
+    # shellcheck disable=SC2086
+    "${CXX}" -std=c++17 -O2 -pthread -Wall -Wextra -Wno-unused-parameter \
+        -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX \
+        -I"${ROOT}/include/cpu_shims" \
+        -I"${ROOT}/include" \
+        -I"${ROOT}/include/config" \
+        -I"${ROOT}/include/model" \
+        -I"${ROOT}/include/device" \
+        -I"${ROOT}/include/amplitude" \
+        -I"${ROOT}/include/runtime" \
+        -I"${inc_dir}" ${TORCH_INC} \
+        -x c++ "${ROOT}/src/config/Config.cu" -x none \
+        -x c++ "${ROOT}/src/config/CouplingMatrix.cu" -x none \
+        -x c++ "${ROOT}/src/config/ModelHost.cu" -x none \
+        -x c++ "${ROOT}/src/config/DecayDesc.cu" -x none \
+        -x c++ "${ROOT}/src/config/ParameterPlan.cu" -x none \
+        -x c++ "${ROOT}/src/config/Info.cu" -x none \
+        -x c++ "${ROOT}/src/model/Resonance.cu" -x none \
+        -x c++ "${ROOT}/src/model/CustomExpr.cu" -x none \
+        -x c++ "${ROOT}/src/model/ResModel.cu" -x none \
+        -x c++ "${ROOT}/src/amplitude/PermTopology.cu" -x none \
+        -x c++ "${ROOT}/src/amplitude/Polarization.cu" -x none \
+        -x c++ "${ROOT}/src/runtime/AmpProgram.cu" -x none \
+        -x c++ "${ROOT}/src/runtime/ExecutionPlan.cu" -x none \
+        -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
+        -x c++ "${ROOT}/src/device/DeviceManager.cu" -x none \
+        "${ROOT}/src/device/Backend.cpp" \
+        "${ROOT}/tests/cpu_backend/test_fit_execution_plan.cpp" \
+        -L"${lib_dir}" -Wl,-rpath,"${lib_dir}" -lyaml-cpp \
+        -o "${OUT}/test_fit_execution_plan"
+
+    echo "[run] test_fit_execution_plan"
+    "${OUT}/test_fit_execution_plan" "${ROOT}/tests/configs"
+}
+
 if [[ "${HOST_ONLY}" == "1" ]]; then
     build_test_model_host_only
+    # 单纯 host-only 模式下若 torch 头不可用则跳过（本 target 因 Backend.h 传递包含
+    # torch/types.h 需要 TORCH_INC；不链接 torch 库）。
+    if [[ -n "${TORCH_INC}" ]]; then
+        build_test_fit_execution_plan
+    else
+        echo "[skip] torch headers unavailable; skip test_fit_execution_plan"
+    fi
     exit 0
 fi
 
@@ -123,15 +188,6 @@ echo "[build] ${CXX} -> ${OUT}/test_dev_buffer"
 
 echo "[run] test_dev_buffer"
 "${OUT}/test_dev_buffer"
-
-echo "[build] ${CXX} -> ${OUT}/test_memory_layout"
-"${CXX}" -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
-    -I"${ROOT}/include/device" \
-    "${ROOT}/tests/cpu_backend/test_memory_layout.cpp" \
-    -o "${OUT}/test_memory_layout"
-
-echo "[run] test_memory_layout"
-"${OUT}/test_memory_layout"
 
 # ---- 衰变描述类型（P3）：纯 host 单测，不链接 Backend.cpp、不需要 torch ----
 # 用 -x c++ 让 g++ 认 .cu 扩展名（与 setup.py 的 CPU 影子源文件同一手法）。
@@ -238,35 +294,28 @@ echo "[build] ${CXX} -> ${OUT}/test_perm_topology"
 echo "[run] test_perm_topology"
 "${OUT}/test_perm_topology"
 
-# ---- 显存预检消费 ParameterPlan（task-18 / small-fixes）----
-# 该 target 的 include 闭包含 torch 头（FitAllocationAdapter -> AnalysisState），
-# 但不需要链接 torch/CUDA 库；只链接 host 源 + EventCounts/AllocLedger/Backend.cpp。
-echo "[build] ${CXX} -> ${OUT}/test_precheck_plan"
+# ---- 模型层纯 host 单测（M1 底座修复）----
+build_test_fit_execution_plan
+
+# ---- Phase 2C：Fit 工作区字节/NLL workspace 报告 + MultiGpuStorage peer 迁移 ----
+# 纯 host（CPU 后端），不需要链接 torch/CUDA 库；ComplexType.h 仅需 torch 头。
+echo "[build] ${CXX} -> ${OUT}/test_fit_workspace_bytes"
 # shellcheck disable=SC2086
-"${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX \
-    -I"${ROOT}/include" -I"${ROOT}/include/config" -I"${ROOT}/include/model" \
-    -I"${ROOT}/include/device" -I"${ROOT}/include/amplitude" -I"${ROOT}/include/parameters" \
-    -I"${ROOT}/include/fit" -I"${ROOT}/include/io" -I"${ROOT}/include/output" \
-    -I"${ROOT}/include/app" -I"${ROOT}/include/cpu_shims" \
-    -I"${PREFIX}/include" ${TORCH_INC} \
-    -x c++ "${ROOT}/src/config/Config.cu" -x none \
-    -x c++ "${ROOT}/src/config/Info.cu" -x none \
-    -x c++ "${ROOT}/src/config/ParameterPlan.cu" -x none \
-    -x c++ "${ROOT}/src/config/CouplingMatrix.cu" -x none \
-    -x c++ "${ROOT}/src/config/ModelHost.cu" -x none \
-    -x c++ "${ROOT}/src/config/DecayDesc.cu" -x none \
-    -x c++ "${ROOT}/src/amplitude/PermTopology.cu" -x none \
-    -x c++ "${ROOT}/src/model/Resonance.cu" -x none \
-    -x c++ "${ROOT}/src/model/CustomExpr.cu" -x none \
-    -x c++ "${ROOT}/src/model/ResModel.cu" -x none \
-    -x c++ "${ROOT}/src/fit/EventCounts.cu" -x none \
+"${CXX}" -std=c++17 -O2 -fopenmp -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX \
+    -Wall -Wextra -Wno-unused-parameter \
+    -I"${ROOT}/include" \
+    -I"${ROOT}/include/device" \
+    -I"${ROOT}/include/fit" \
+    -I"${ROOT}/include/output" \
+    -I"${ROOT}/include/amplitude" \
+    -I"${ROOT}/include/cpu_shims" ${TORCH_INC} \
+    -x c++ "${ROOT}/src/output/OutputWorkspace.cu" -x none \
     -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
     "${ROOT}/src/device/Backend.cpp" \
-    "${ROOT}/tests/cpu_backend/test_precheck_plan.cpp" \
-    -L"${PREFIX}/lib" -Wl,-rpath,"${PREFIX}/lib" -lyaml-cpp \
-    -o "${OUT}/test_precheck_plan"
-echo "[run] test_precheck_plan"
-"${OUT}/test_precheck_plan"
+    "${ROOT}/tests/cpu_backend/test_fit_workspace_bytes.cpp" \
+    -o "${OUT}/test_fit_workspace_bytes"
+echo "[run] test_fit_workspace_bytes"
+"${OUT}/test_fit_workspace_bytes"
 
-# ---- 模型层纯 host 单测（M1 底座修复）----
+# 纯 host 模型层目标保持在默认路径末尾（test_pure_host_model 契约）。
 build_test_model_host_only

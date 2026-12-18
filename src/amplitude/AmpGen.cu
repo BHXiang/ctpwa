@@ -15,6 +15,8 @@
 #include <thrust/host_vector.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
+#include <cstddef>
 #include <iostream>
 #include <map>
 
@@ -412,6 +414,145 @@ void AmpCasDecay::disarmMomentaOwners() noexcept
     for (auto& b : d_mom_arrays_) b.disarm();
 }
 
+// ============================================================================
+// Phase 2C（P2C.2）：AmpCasDecay 设备内存报告实现
+//
+// 只读、幂等、不调用任何设备 API。字节数直接来自各 DevBuffer::bytes()（分配时
+// 记录的实际字节；0 长度也按 DevBuffer 约定计 1 元素）。d_mom_structs_/
+// d_mom_arrays_ 按条目自己的 device() 归卡（σ 段按 [σ*n_gpu + gpu] 顺序追加，
+// 不依赖固定步长）；其余表按 [gpu] 下标归卡。
+// ============================================================================
+namespace {
+
+template <class T>
+std::size_t cas_devbuf_bytes_at(const std::vector<ctpwa::DevBuffer<T>>& bufs,
+                                std::size_t gpu)
+{
+    return gpu < bufs.size() ? bufs[gpu].bytes() : 0;
+}
+
+template <class T>
+std::size_t cas_devbuf_bytes_on_device(
+    const std::vector<ctpwa::DevBuffer<T>>& bufs, int gpu)
+{
+    std::size_t total = 0;
+    for (const auto& b : bufs) {
+        if (b.device() == gpu) total += b.bytes();
+    }
+    return total;
+}
+
+}  // namespace
+
+std::vector<AmpCasDecay::DeviceBytesBreakdown>
+AmpCasDecay::deviceBytesBreakdownPerGpu() const
+{
+    std::size_t ng = static_cast<std::size_t>(nGpuTables() > 0 ? nGpuTables() : 0);
+    auto bump = [&ng](std::size_t n) {
+        if (n > ng) ng = n;
+    };
+    bump(d_slamp_tab_.size());
+    bump(d_sign_tab_.size());
+    bump(d_mom_tab_.size());
+    bump(d_slCombination_.size());
+    bump(d_decayNodes_.size());
+    bump(d_polarization_map_.size());
+    for (const auto& b : d_mom_structs_) {
+        if (b.device() >= 0) bump(static_cast<std::size_t>(b.device()) + 1);
+    }
+    for (const auto& b : d_mom_arrays_) {
+        if (b.device() >= 0) bump(static_cast<std::size_t>(b.device()) + 1);
+    }
+    std::vector<DeviceBytesBreakdown> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        DeviceBytesBreakdown& d = out[g];
+        d.sl_amp_table = cas_devbuf_bytes_at(d_slamp_tab_, g);
+        d.sign_table = cas_devbuf_bytes_at(d_sign_tab_, g);
+        d.mom_table = cas_devbuf_bytes_at(d_mom_tab_, g);
+        d.sl_combinations = cas_devbuf_bytes_at(d_slCombination_, g);
+        d.decay_nodes = cas_devbuf_bytes_at(d_decayNodes_, g);
+        d.polarization_map = cas_devbuf_bytes_at(d_polarization_map_, g);
+        d.momenta_structs =
+            cas_devbuf_bytes_on_device(d_mom_structs_, static_cast<int>(g));
+        d.momenta_arrays =
+            cas_devbuf_bytes_on_device(d_mom_arrays_, static_cast<int>(g));
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::currentDeviceBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    std::vector<std::size_t> out(bd.size(), 0);
+    for (std::size_t g = 0; g < bd.size(); ++g) out[g] = bd[g].total();
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slTablePeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), sl_table_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < sl_table_peak_bytes_.size() && g < ng; ++g)
+        out[g] = sl_table_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].sl_amp_table);
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slTableAuxPeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), aux_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < aux_peak_bytes_.size() && g < ng; ++g)
+        out[g] = aux_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].auxTotal());
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::devicePeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), device_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < device_peak_bytes_.size() && g < ng; ++g)
+        out[g] = device_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].total());
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slScratchPeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), sl_scratch_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < sl_scratch_peak_bytes_.size() && g < ng; ++g)
+        out[g] = sl_scratch_peak_bytes_[g];
+    return out;
+}
+
+void AmpCasDecay::updateMemoryPeaks()
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = bd.size();
+    auto ensure = [ng](std::vector<std::size_t>& v) {
+        if (v.size() < ng) v.resize(ng, 0);
+    };
+    ensure(sl_table_peak_bytes_);
+    ensure(aux_peak_bytes_);
+    ensure(device_peak_bytes_);
+    ensure(sl_scratch_peak_bytes_);
+    for (std::size_t g = 0; g < ng; ++g) {
+        sl_table_peak_bytes_[g] =
+            std::max(sl_table_peak_bytes_[g], bd[g].sl_amp_table);
+        aux_peak_bytes_[g] = std::max(aux_peak_bytes_[g], bd[g].auxTotal());
+        device_peak_bytes_[g] = std::max(device_peak_bytes_[g], bd[g].total());
+    }
+}
+
 std::vector<DeviceMomenta*> AmpCasDecay::convertToDeviceMomenta(
     const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta,
     const std::map<std::string, int>& particleToIndex,
@@ -669,17 +810,16 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
         size_t slamp_bytes = (size_t)nSigma * slamp_row * sizeof(thrust::complex<double>);
         {
             size_t free_b = 0, total_b = 0;
-            const cudaError_t mem_err = cudaMemGetInfo(&free_b, &total_b);
-            if (mem_err != cudaSuccess) {
+            // Phase 2C（P2C.3）：统一走后端查询原语；失败显式报错，绝不以
+            // total_memory 兜底（旧实现失败时 free_b=0，会被误报成 0 MiB）。
+            if (!ctpwa::query_device_memory(static_cast<int>(i), &free_b, &total_b)) {
                 // free_b 在调用失败时仍是初始值 0；不能把此前的 CUDA 错误
                 // 误报成"实际显存只剩 0 MiB"。保留真正的错误原因。
-                std::cerr << "ERROR: cudaMemGetInfo 在 GPU " << i << " 上失败: "
-                          << cudaGetErrorString(mem_err)
+                std::cerr << "ERROR: query_device_memory 在 GPU " << i << " 上失败"
                           << "（这不是显存为 0；请检查此前的 kernel/指针错误）"
                           << std::endl;
                 throw std::runtime_error(
-                    std::string("cudaMemGetInfo failed on GPU ") + std::to_string(i)
-                    + ": " + cudaGetErrorString(mem_err));
+                    std::string("query_device_memory failed on GPU ") + std::to_string(i));
             }
             if (slamp_bytes > free_b) {
                 std::cerr << "ERROR: 显存不足——GPU " << i << " 的 slamp 表需要 "
@@ -817,6 +957,27 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
         int blockSize = 256;
         int numBlocks = (nEvents_[i] + blockSize - 1) / blockSize;
 
+        // Phase 2C：记录 computeSLAmps 内临时 kernel scratch 峰值（d_amp_buffer
+        // 单批 n_events*scratch_per_sl*16B + 3*nNodes*4B 维度表）。该峰值不进
+        // slTablePeakBytesPerGpu()（主表口径），单独报告供 sl_scratch_peak 对账。
+        {
+            const std::size_t dimj_bytes = 3 * desc_.nodes().size() * sizeof(int);
+            std::size_t batch_bytes = 0;
+            for (int start = 0; start < nEvents_[i]; start += batch_size) {
+                const int n_events =
+                    (start + batch_size <= nEvents_[i]) ? batch_size
+                                                        : static_cast<int>(nEvents_[i]) - start;
+                batch_bytes = std::max(
+                    batch_bytes,
+                    static_cast<std::size_t>(n_events) * scratch_per_sl *
+                        sizeof(thrust::complex<double>));
+            }
+            if (sl_scratch_peak_bytes_.size() <= i)
+                sl_scratch_peak_bytes_.resize(static_cast<std::size_t>(i) + 1, 0);
+            sl_scratch_peak_bytes_[i] =
+                std::max(sl_scratch_peak_bytes_[i], batch_bytes + dimj_bytes);
+        }
+
         // 逐 σ 计算 SL 振幅（σ=0 恒等；σ≥1 用重建动量）
         for (int s = 0; s < nSigma; ++s)
         {
@@ -872,9 +1033,11 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
 
         // 注意: 这里**不能**释放本次分配的 momenta 缓冲——d_momenta_/d_mom_sigma_ 是
         // 成员，后续路径（reComputeAmps 等）仍会引用；实测在函数末尾 cudaFree 会让
-        // 上下文出现非法访问（后续 cudaMemGetInfo 返回 0 显存）。释放只能发生在
+        // 上下文出现非法访问（后续设备显存查询返回 0）。释放只能发生在
         // "确定该实例不再被使用"时（见 convertToDeviceMomenta 开头的上一轮释放）。
     }
+    // Phase 2C：本批表分配完成后更新 cas 持有量峰值（主表/辅助表分别记录）。
+    updateMemoryPeaks();
 }
 
 // 实现步长计算函数（逻辑不变，步长为int）
@@ -1378,6 +1541,9 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
 void AmpCasDecay::releaseStaticData()
 {
     if (slamp_released_) return;
+    // Phase 2C：释放前先把当前持有量计入峰值（之后被释放的表仍保留峰值报告，
+    // 供 FitExecutionPlan sl_table_peak 对账；current 则随释放下降）。
+    updateMemoryPeaks();
     // 释放 slamp 表（nSigma×nSL×nEv×nPol，本 cas 最大的常驻块）与 σ 相关表。
     // σ=0 恒等动量 d_momenta_ 保留（体积小；本轮只释放大表）。
     for (size_t g = 0; g < d_slamp_tab_.size(); ++g) {
@@ -2513,6 +2679,8 @@ void AmpCalc::release()
 {
     // 显式释放所有持久化缓冲。与析构函数不同：这里只应在进程仍持有有效
     // CUDA/CPU 后端上下文时调用（DIYMC 每批强度计算结束后）。
+    // Phase 2C：释放前把当前持有量计入峰值（之后报告仍可给出历史高水位）。
+    updatePersistentCachePeaks();
     int saved_dev = 0;
     cudaGetDevice(&saved_dev);
 
@@ -2585,6 +2753,8 @@ void AmpCalc::release()
     d_grad_per_gpu_.clear();
     free_int_vec(d_ev_off_cache_);
     free_int_vec(d_amp_off_cache_);
+    d_ev_off_bytes_.clear();
+    d_amp_off_bytes_.clear();
     free_ad_vec(d_ad_desc_);
     d_ad_desc_cap_ = 0;
 
@@ -2612,6 +2782,8 @@ void AmpCalc::release()
 // 计划与 batch 无关，保持不变。
 void AmpCalc::invalidateBatchCaches()
 {
+    // Phase 2C：清空 batch 相关缓存前记录高水位（之后峰值不归零）。
+    updatePersistentCachePeaks();
     for (auto& b : blocks_) {
         // ⚠ 保留各 vector 的长度（d_dF/d_prop6/d_T 的 size 在 addBlock 里已定为
         // n_gpu，下游 computeResonanceGradient/computeEffectiveCoupling 直接按 [gpu]
@@ -2989,6 +3161,9 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
                     j + 1 < bb.free_param_idx.size() ? "," : "");
         fprintf(stderr, "]\n");
     }
+    // Phase 2C：block 元数据（d_resonances/d_all_params/d_all_channels）已分配，
+    // 更新持久缓存峰值（nTheta==0 的配置不会走 reComputeAmps）。
+    updatePersistentCachePeaks();
 }
 
 void AmpCalc::applyVarEqual(const std::vector<std::vector<std::string>>& groups)
@@ -3213,6 +3388,181 @@ std::vector<AmpCalc::FreeBlockDesc> AmpCalc::describeFreeBlocks(int gpu) const
     return out;
 }
 
+// ============================================================================
+// Phase 2C（P2C.2）：AmpCalc 持久缓存设备内存报告实现
+//
+// 只读、幂等、不调用任何设备 API；不改变任何分配/释放行为。
+// 覆盖范围见 include/amplitude/AmpGen.cuh 中 CacheBytesBreakdown 注释。
+// 原始指针缓冲（d_resonances/d_all_params/d_all_channels/d_*_idx/d_param_map/
+// d_global_idx/d_ev_off_cache/d_amp_off_cache/d_ad_desc/JIT）按实际分配点记录的
+// 字节或模板尺寸求和；DevBuffer 成员直接取 bytes()。
+// ============================================================================
+namespace {
+
+template <class T>
+std::size_t amp_devbuf_bytes_at(const std::vector<ctpwa::DevBuffer<T>>& bufs,
+                                std::size_t gpu)
+{
+    return gpu < bufs.size() ? bufs[gpu].bytes() : 0;
+}
+
+std::size_t amp_ptr_bytes_at(const std::vector<int*>& ptrs,
+                             const std::vector<std::size_t>& bytes,
+                             std::size_t gpu)
+{
+    if (gpu >= ptrs.size() || ptrs[gpu] == nullptr) return 0;
+    return gpu < bytes.size() ? bytes[gpu] : 0;
+}
+
+}  // namespace
+
+std::vector<AmpCalc::CacheBytesBreakdown>
+AmpCalc::persistentCacheBreakdownPerGpu() const
+{
+    std::size_t ng = 0;
+    auto bump = [&ng](std::size_t n) {
+        if (n > ng) ng = n;
+    };
+    for (const auto& b : blocks_) {
+        bump(b.d_resonances.size());
+        bump(b.d_all_params.size());
+        bump(b.d_all_channels.size());
+        bump(b.d_T.size());
+        bump(b.d_dF.size());
+        bump(b.d_prop6.size());
+        bump(b.d_kin.size());
+        bump(b.d_static.size());
+        bump(b.d_res_idx_.size());
+        bump(b.d_param_idx_.size());
+        bump(b.d_global_offset_.size());
+        bump(b.d_param_map_.size());
+        bump(b.d_global_idx_.size());
+        bump(b.jit.grad_buf_sz.size());
+        bump(b.jit.full_buf_sz.size());
+        bump(b.jit.grad_slice.size());
+        bump(b.jit.res_off_dev.size());
+    }
+    bump(d_params_per_gpu_.size());
+    bump(d_grad_per_gpu_.size());
+    bump(d_ev_off_cache_.size());
+    bump(d_amp_off_cache_.size());
+    bump(d_ad_desc_.size());
+    bump(persistent_cache_peak_bytes_.size());
+    if (ng == 0) return {};
+
+    std::vector<CacheBytesBreakdown> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        CacheBytesBreakdown& d = out[g];
+        for (std::size_t bi = 0; bi < blocks_.size(); ++bi) {
+            const ResBlock& b = blocks_[bi];
+            d.dF += amp_devbuf_bytes_at(b.d_dF, g);
+            d.prop6 += amp_devbuf_bytes_at(b.d_prop6, g);
+            d.kin += amp_devbuf_bytes_at(b.d_kin, g);
+            d.static_factors += amp_devbuf_bytes_at(b.d_static, g);
+            d.d_T += amp_devbuf_bytes_at(b.d_T, g);
+            d.mapping += amp_ptr_bytes_at(b.d_res_idx_, b.d_res_idx_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_param_idx_, b.d_param_idx_bytes_, g);
+            d.mapping +=
+                amp_ptr_bytes_at(b.d_global_offset_, b.d_global_offset_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_param_map_, b.d_param_map_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_global_idx_, b.d_global_idx_bytes_, g);
+            if (g < b.d_resonances.size() && b.d_resonances[g] != nullptr) {
+                d.resonances +=
+                    static_cast<std::size_t>(b.resonance_count) * sizeof(DeviceResonance);
+            }
+            if (g < b.d_all_params.size() && b.d_all_params[g] != nullptr &&
+                bi < h_param_templates_.size()) {
+                d.all_params += h_param_templates_[bi].size() * sizeof(double);
+            }
+            if (g < b.d_all_channels.size() && b.d_all_channels[g] != nullptr &&
+                bi < h_channel_templates_.size()) {
+                const std::size_t all_ch =
+                    h_channel_templates_[bi].size() * sizeof(double);
+                std::size_t aux_doubles = 0;
+                if (bi < h_templates_.size()) {
+                    for (const auto& dr : h_templates_[bi]) {
+                        aux_doubles += static_cast<std::size_t>(dr.aux_size) +
+                                       static_cast<std::size_t>(dr.aux2_size);
+                    }
+                }
+                const std::size_t aux_bytes =
+                    std::min(all_ch, aux_doubles * sizeof(double));
+                d.model_aux += aux_bytes;
+                d.channel_masses += all_ch - aux_bytes;
+            }
+            // JIT per-GPU 物化缓冲（默认关闭；仅 CTPWA_JIT=1 时非零）。
+            if (g < b.jit.grad_buf.size() && b.jit.grad_buf[g] != nullptr &&
+                g < b.jit.grad_buf_sz.size()) {
+                d.jit += b.jit.grad_buf_sz[g];
+            }
+            if (g < b.jit.full_buf.size() && b.jit.full_buf[g] != nullptr &&
+                g < b.jit.full_buf_sz.size()) {
+                d.jit += b.jit.full_buf_sz[g];
+            }
+            if (g < b.jit.grad_slice.size() && b.jit.grad_slice[g] != nullptr &&
+                b.cas_idx >= 0 && b.cas_idx < static_cast<int>(cas_list_.size())) {
+                const int n_nodes = cas_list_[b.cas_idx]->getDecayChainSize();
+                if (n_nodes > 0) d.jit += static_cast<std::size_t>(n_nodes) * sizeof(int);
+            }
+            if (g < b.jit.res_off_dev.size() && b.jit.res_off_dev[g] != nullptr) {
+                d.jit += 256 * sizeof(int);
+            }
+        }
+        if (g < d_ev_off_cache_.size() && d_ev_off_cache_[g] != nullptr)
+            d.offset_cache += g < d_ev_off_bytes_.size() ? d_ev_off_bytes_[g] : 0;
+        if (g < d_amp_off_cache_.size() && d_amp_off_cache_[g] != nullptr)
+            d.offset_cache += g < d_amp_off_bytes_.size() ? d_amp_off_bytes_[g] : 0;
+        {
+            const auto params_b = d_params_per_gpu_.bytesPerDevice();
+            const auto grad_b = d_grad_per_gpu_.bytesPerDevice();
+            if (g < params_b.size()) d.params_per_gpu += params_b[g];
+            if (g < grad_b.size()) d.params_per_gpu += grad_b[g];
+            // MultiGpuStorage 的 reduce 中转缓冲（若曾分配）按 scratchDevice 归卡。
+            if (d_params_per_gpu_.scratchDevice() == static_cast<int>(g))
+                d.params_per_gpu += d_params_per_gpu_.scratchBytes();
+            if (d_grad_per_gpu_.scratchDevice() == static_cast<int>(g))
+                d.params_per_gpu += d_grad_per_gpu_.scratchBytes();
+        }
+        if (g < d_ad_desc_.size() && d_ad_desc_[g] != nullptr && d_ad_desc_cap_ > 0) {
+            d.ad_desc +=
+                static_cast<std::size_t>(d_ad_desc_cap_) * sizeof(ADBlockDesc);
+        }
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmpCalc::persistentCacheBytesPerGpu() const
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    std::vector<std::size_t> out(bd.size(), 0);
+    for (std::size_t g = 0; g < bd.size(); ++g) out[g] = bd[g].total();
+    return out;
+}
+
+std::vector<std::size_t> AmpCalc::persistentCachePeakBytesPerGpu() const
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), persistent_cache_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < persistent_cache_peak_bytes_.size() && g < ng; ++g)
+        out[g] = persistent_cache_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].total());
+    return out;
+}
+
+void AmpCalc::updatePersistentCachePeaks()
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    const std::size_t ng = bd.size();
+    if (persistent_cache_peak_bytes_.size() < ng)
+        persistent_cache_peak_bytes_.resize(ng, 0);
+    for (std::size_t g = 0; g < ng; ++g) {
+        persistent_cache_peak_bytes_[g] =
+            std::max(persistent_cache_peak_bytes_[g], bd[g].total());
+    }
+}
+
 void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                             const double* d_params,
                             int n_amplitudes,
@@ -3256,22 +3606,34 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
         cached_amp_off_.resize(n_gpu);
         d_ev_off_cache_.assign(n_gpu, nullptr);
         d_amp_off_cache_.assign(n_gpu, nullptr);
+        d_ev_off_bytes_.assign(n_gpu, 0);
+        d_amp_off_bytes_.assign(n_gpu, 0);
     }
     for (int gpu = 0; gpu < n_gpu; ++gpu) {
         if (cached_ev_off_[gpu] != event_offsets[gpu]) {
             ctpwa::ensure_device(gpu);
-            if (!d_ev_off_cache_[gpu])
-                cudaMalloc(&d_ev_off_cache_[gpu],
-                           std::max((size_t)1, event_offsets[gpu].size()) * sizeof(int));
+            if (!d_ev_off_cache_[gpu]) {
+                const std::size_t bytes =
+                    std::max((size_t)1, event_offsets[gpu].size()) * sizeof(int);
+                cudaMalloc(&d_ev_off_cache_[gpu], bytes);
+                if (d_ev_off_bytes_.size() != (size_t)n_gpu)
+                    d_ev_off_bytes_.assign(n_gpu, 0);
+                d_ev_off_bytes_[gpu] = bytes;
+            }
             cudaMemcpy(d_ev_off_cache_[gpu], event_offsets[gpu].data(),
                        event_offsets[gpu].size() * sizeof(int), cudaMemcpyHostToDevice);
             cached_ev_off_[gpu] = event_offsets[gpu];
         }
         if (cached_amp_off_[gpu] != amp_offsets[gpu]) {
             ctpwa::ensure_device(gpu);
-            if (!d_amp_off_cache_[gpu])
-                cudaMalloc(&d_amp_off_cache_[gpu],
-                           std::max((size_t)1, amp_offsets[gpu].size()) * sizeof(int));
+            if (!d_amp_off_cache_[gpu]) {
+                const std::size_t bytes =
+                    std::max((size_t)1, amp_offsets[gpu].size()) * sizeof(int);
+                cudaMalloc(&d_amp_off_cache_[gpu], bytes);
+                if (d_amp_off_bytes_.size() != (size_t)n_gpu)
+                    d_amp_off_bytes_.assign(n_gpu, 0);
+                d_amp_off_bytes_[gpu] = bytes;
+            }
             cudaMemcpy(d_amp_off_cache_[gpu], amp_offsets[gpu].data(),
                        amp_offsets[gpu].size() * sizeof(int), cudaMemcpyHostToDevice);
             cached_amp_off_[gpu] = amp_offsets[gpu];
@@ -3292,6 +3654,9 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 block.d_res_idx_.assign(n_gpu, nullptr);
                 block.d_param_idx_.assign(n_gpu, nullptr);
                 block.d_global_offset_.assign(n_gpu, nullptr);
+                block.d_res_idx_bytes_.assign(n_gpu, 0);
+                block.d_param_idx_bytes_.assign(n_gpu, 0);
+                block.d_global_offset_bytes_.assign(n_gpu, 0);
             }
             if (block.d_res_idx_[gpu]) continue;  // 映射已上传过（内容固定）
 
@@ -3316,9 +3681,19 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             int n_local = static_cast<int>(local_res_idx.size());
             if (n_local == 0) continue;
 
-            cudaMalloc(&block.d_res_idx_[gpu], std::max(1, n_local) * sizeof(int));
-            cudaMalloc(&block.d_param_idx_[gpu], std::max(1, n_local) * sizeof(int));
-            cudaMalloc(&block.d_global_offset_[gpu], std::max(1, n_local) * sizeof(int));
+            const std::size_t map_bytes =
+                std::max(1, n_local) * sizeof(int);
+            cudaMalloc(&block.d_res_idx_[gpu], map_bytes);
+            cudaMalloc(&block.d_param_idx_[gpu], map_bytes);
+            cudaMalloc(&block.d_global_offset_[gpu], map_bytes);
+            if (block.d_res_idx_bytes_.size() != (size_t)n_gpu) {
+                block.d_res_idx_bytes_.assign(n_gpu, 0);
+                block.d_param_idx_bytes_.assign(n_gpu, 0);
+                block.d_global_offset_bytes_.assign(n_gpu, 0);
+            }
+            block.d_res_idx_bytes_[gpu] = map_bytes;
+            block.d_param_idx_bytes_[gpu] = map_bytes;
+            block.d_global_offset_bytes_[gpu] = map_bytes;
             cudaMemcpy(block.d_res_idx_[gpu], local_res_idx.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
             cudaMemcpy(block.d_param_idx_[gpu], local_param_idx.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
             cudaMemcpy(block.d_global_offset_[gpu], local_global_offset.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
@@ -3568,9 +3943,13 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             }
             if (!block.d_param_map_.size()) block.d_param_map_.assign(n_gpu, nullptr);
             if (!block.d_param_map_[gpu]) {
-                cudaMalloc(&block.d_param_map_[gpu], block.nFree * sizeof(int));
+                const std::size_t pm_bytes = block.nFree * sizeof(int);
+                cudaMalloc(&block.d_param_map_[gpu], pm_bytes);
                 cudaMemcpy(block.d_param_map_[gpu], block.free_param_idx.data(),
                            block.nFree * sizeof(int), cudaMemcpyHostToDevice);
+                if (block.d_param_map_bytes_.size() != (size_t)n_gpu)
+                    block.d_param_map_bytes_.assign(n_gpu, 0);
+                block.d_param_map_bytes_[gpu] = pm_bytes;
             }
         }
 
@@ -4116,6 +4495,9 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
     prof_tick("tail");
     // 恢复 primary device
     ctpwa::ensure_device(primary_dev);
+    // Phase 2C：本批懒缓存（dF/prop6/kin/static/映射/desc/offset 缓存）已建立，
+    // 更新持久缓存峰值（供 FitExecutionPlan runtime_cache 对账）。
+    updatePersistentCachePeaks();
 }
 
 // ============================================================
@@ -4280,6 +4662,8 @@ void AmpCalc::computeEffectiveCoupling(const ctComplex* d_v, int n_amplitudes)
             d_v + block.site, nSL, nTotal, 0, nSL);
         // 无 sync：同 stream 隐式顺序；调用方负责最终同步
     }
+    // Phase 2C：d_T 懒分配完成，更新持久缓存峰值。
+    updatePersistentCachePeaks();
 }
 
 // 小 kernel：双精度数组累加 y[i] += alpha * x[i]
@@ -4381,10 +4765,14 @@ void AmpCalc::computeResonanceGradient(
             }
             int* d_global_idx = block.d_global_idx_[gpu];
             if (!d_global_idx) {
-                cudaMalloc(&d_global_idx, std::max(1, Nlocal) * sizeof(int));
+                const std::size_t gi_bytes = std::max(1, Nlocal) * sizeof(int);
+                cudaMalloc(&d_global_idx, gi_bytes);
                 cudaMemcpy(d_global_idx, block.free_global_idx.data(),
                            Nlocal * sizeof(int), cudaMemcpyHostToDevice);
                 const_cast<ResBlock&>(block).d_global_idx_[gpu] = d_global_idx;
+                auto& bvec = const_cast<ResBlock&>(block).d_global_idx_bytes_;
+                if (bvec.size() != (std::size_t)n_gpu) bvec.resize(n_gpu, 0);
+                bvec[gpu] = gi_bytes;
             }
 
             int nSigma = cas->getNSigma();
@@ -4437,6 +4825,8 @@ void AmpCalc::computeResonanceGradient(
     d_grad_per_gpu_.reduce_sum_to(primary_dev, d_grad_res, (size_t)n_free);
     ctpwa::ensure_device(primary_dev);
     cudaDeviceSynchronize();
+    // Phase 2C：d_grad_per_gpu_/d_global_idx_ 懒分配完成，更新持久缓存峰值。
+    updatePersistentCachePeaks();
 }
 
 void AmpCalc::computeUnifiedHessian(
@@ -4729,9 +5119,14 @@ void AmpCalc::computeUnifiedHessian(
                     const std::vector<int>& pm_host = is_conjugate
                         ? blocks_[ow_bi].free_param_idx : blk.free_param_idx;
                     int pm_n = std::min(Npr, (int)pm_host.size());
-                    cudaMalloc(&blk.d_param_map_[gpu], Npr * sizeof(int));
+                    const std::size_t pm_bytes =
+                        static_cast<std::size_t>(Npr) * sizeof(int);
+                    cudaMalloc(&blk.d_param_map_[gpu], pm_bytes);
                     cudaMemcpy(blk.d_param_map_[gpu], pm_host.data(),
                                pm_n * sizeof(int), cudaMemcpyHostToDevice);
+                    if (blk.d_param_map_bytes_.size() != (std::size_t)n_gpu)
+                        blk.d_param_map_bytes_.resize(n_gpu, 0);
+                    blk.d_param_map_bytes_[gpu] = pm_bytes;
                     d_pmap = blk.d_param_map_[gpu];
                 }
                 // ---- JIT full pass-1（物化目标节点 F/dF/d2F；失败 → 解释器）----
@@ -5039,6 +5434,8 @@ void AmpCalc::computeUnifiedHessian(
         }
     }
     ctpwa::ensure_device(primary_dev);
+    // Phase 2C：Hessian 路径懒分配的持久映射（d_param_map_ 等）已更新，记录峰值。
+    updatePersistentCachePeaks();
 }
 
 

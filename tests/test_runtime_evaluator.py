@@ -355,6 +355,9 @@ def test_runtime_spec_defaults_and_attribute_aliases():
     assert s.batchSize == 0
     assert s.batch_size == 0
     assert s.batchMode is True
+    assert s.mode == "batch"
+    assert s.streaming is False
+    assert s.hasEventLayout is False
 
     # 位置参数顺序 = (backend, device, precision, batch_size, n_gpus)
     s_pos = ctpwa.RuntimeSpec("cpu", 0, "double", 32, 1)
@@ -375,7 +378,9 @@ def test_runtime_spec_defaults_and_attribute_aliases():
     # RuntimeSpec 是值对象快照：属性只读（不可运行后修改策略）。
     for attr, value in (("backend", "cuda"), ("precision", "double"),
                         ("device", 1), ("n_gpus", 2), ("nGpus", 2),
-                        ("batch_size", 7), ("batchSize", 7), ("batchMode", False)):
+                        ("batch_size", 7), ("batchSize", 7), ("batchMode", False),
+                        ("mode", "fit_resident"), ("streaming", True),
+                        ("hasEventLayout", True)):
         with pytest.raises(AttributeError):
             setattr(s, attr, value)
 
@@ -390,6 +395,8 @@ def test_runtime_spec_defaults_and_attribute_aliases():
         {"precision": "single"},
         {"precision": "half"},
         {"precision": ""},
+        {"mode": "mcmc"},
+        {"mode": ""},
     ],
 )
 def test_runtime_spec_rejects_invalid_strings(kw):
@@ -410,6 +417,7 @@ def test_runtime_spec_rejects_invalid_strings(kw):
         {"n_gpus": None},
         {"batch_size": "10"},
         {"batch_size": 1.5},
+        {"mode": 1},
     ],
 )
 def test_runtime_spec_rejects_invalid_types(kw):
@@ -886,9 +894,15 @@ def test_amplitude_runtime_internal_interface(case, runtime_env):
                       "runtime", "impl", "program", "getAmpCalc", "getWorkspace"):
         assert forbidden not in public, f"AmplitudeRuntime 不应公开 {forbidden}"
         assert not hasattr(rt, forbidden), f"AmplitudeRuntime 不应有属性 {forbidden}"
+    # Phase 2C：FitExecutionPlan 只读诊断/字节报告（内部/不稳定；不含指针/缓冲）。
+    phase2c_reports = {
+        "hasFitPlan", "fitPlan", "fitRuntimeCacheBytesPerGpu",
+        "fitAmpCalcCacheBytesPerGpu", "fitCasAuxPeakBytesPerGpu",
+        "fitSlTablePeakBytesPerGpu", "fitSlScratchPeakBytesPerGpu",
+    }
     assert all(
         not any(tok in n.lower() for tok in ("workspace", "ampcalc", "amp_calc", "buffer"))
-        for n in public
+        for n in public if n not in phase2c_reports
     ), f"AmplitudeRuntime 公开面泄漏内部缓冲/workspace: {sorted(public)}"
 
     assert rt.nVector() == builder.nVector == plan.nVector()

@@ -1,0 +1,1245 @@
+// tests/cpu_backend/test_fit_execution_plan.cpp — Phase 2C / G2C 纯 host 计划层测试
+//
+// 覆盖（不依赖 torch / CUDA / GPU / 数据文件；只链接纯 host 源 + CPU Backend）：
+//   1) RuntimeSpec v2：mode/streaming/event_layout、resolveRuntimeSpec（Batch/ToyMC
+//      单设备限制、FitResident 多设备/精度映射、非法组合 fail-fast）；
+//   2) Batch/ToyMC 计划独立构建（buildBatchExecutionPlan）与 Fit 计划互斥 fail-fast；
+//   3) Fit 计划公式：resident A（exact）、SL 峰值、Gram（placement 到 primary）、
+//      runtime cache、NLL/Hessian/Output workspace、batch A/scan workspace、
+//      weights/theta、分块策略与 env 覆盖、总字节/regions 自洽；
+//   4) 2 卡 / 3 卡 fake layout 的事件拆分与放置（primary/gram 不在 0 号卡）；
+//   5) SL keep 规则（等价旧 planCasKeep）：no-fix_var=全表、fix_var 全固定/部分固定/
+//      free_var、with_trans/constraints_equal/trans_multi/with_deep_trans/example；
+//   6) 非法 layout / mode / n_gpus 不一致 / event_layout 不一致 / CTPWA_JIT=1 fail-fast；
+//   7) MemoryLedger：exact 必须相等、budget 不得超、未记录 exact 抛错、未知 region 抛错；
+//   8) B3/DeviceManager：evaluate_plan_capacity 的 OK/WARN/FAIL、free_memory_known=false
+//      或 free==0 必须显式 FAIL 且回退 total_memory 永不发生；旧 checkCapacity 不回退。
+//
+// 构建/运行：bash tests/cpu_backend/build_and_run.sh --pure-host-only 或全量
+//（target: test_fit_execution_plan）。
+
+#include <Backend.h>
+#include <DeviceManager.cuh>
+#include <Info.cuh>
+#include <runtime/AmpProgram.h>
+#include <runtime/ExecutionPlan.h>
+#include <runtime/MemoryLedger.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static int g_fail = 0;
+
+#define PLAN_CHECK(cond)                                                        \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);  \
+            ++g_fail;                                                      \
+        }                                                                  \
+    } while (0)
+
+#define PLAN_CHECK_MSG(cond, msg)                                               \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::printf("  FAIL %s:%d  %s\n    %s\n", __FILE__, __LINE__,  \
+                        #cond, std::string(msg).c_str());                  \
+            ++g_fail;                                                      \
+        }                                                                  \
+    } while (0)
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+bool throws_runtime_error(const std::function<void()>& fn)
+{
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+fs::path locate_configs(int argc, char** argv)
+{
+    std::vector<fs::path> candidates;
+    if (argc > 1) candidates.emplace_back(argv[1]);
+    std::error_code ec;
+    const auto src = fs::absolute(__FILE__, ec);
+    if (!ec) candidates.push_back(src.parent_path() / ".." / "configs");
+    auto cwd = fs::current_path(ec);
+    for (int i = 0; i < 6 && !ec; ++i) {
+        candidates.push_back(cwd / "tests" / "configs");
+        candidates.push_back(cwd / "configs");
+        if (cwd.has_parent_path()) cwd = cwd.parent_path();
+        else break;
+    }
+    for (const auto& c : candidates) {
+        const auto norm = c.lexically_normal();
+        if (fs::exists(norm / "simple.yml")) return norm;
+    }
+    std::fprintf(stderr, "test_fit_execution_plan: cannot locate tests/configs\n");
+    std::exit(2);
+}
+
+std::string write_text(const fs::path& dir, const std::string& name,
+                       const std::string& text)
+{
+    const auto p = dir / name;
+    std::ofstream out(p);
+    out << text;
+    out.close();
+    return p.string();
+}
+
+std::shared_ptr<const ctpwa::AmpProgram> build_program(const std::string& cfg,
+                                                       std::string* err = nullptr)
+{
+    try {
+        DecayInfo info(cfg);
+        if (!info.isValid()) {
+            if (err) *err = info.errors().empty() ? "invalid DecayInfo" : info.errors()[0];
+            return nullptr;
+        }
+        return ctpwa::AmpProgram::build(info, info.parameterPlan(0));
+    } catch (const std::exception& e) {
+        if (err) *err = e.what();
+        return nullptr;
+    }
+}
+
+ctpwa::RuntimePrecision parse_precision(const std::string& s)
+{
+    ctpwa::RuntimePrecision p = ctpwa::RuntimePrecision::AUTO;
+    if (!ctpwa::runtimePrecisionFromString(s, &p))
+        throw std::runtime_error("bad precision in test: " + s);
+    return p;
+}
+
+ctpwa::RuntimeSpec make_fit_spec(int n_gpus = 1, int primary = 0,
+                                 bool streaming = false,
+                                 const std::string& precision = "auto")
+{
+    ctpwa::RuntimeSpec s;
+    s.backend = ctpwa::RuntimeBackend::AUTO;
+    s.precision = parse_precision(precision);
+    s.device = primary;
+    s.n_gpus = n_gpus;
+    s.batch_size = 0;
+    s.mode = ctpwa::RuntimeMode::FitResident;
+    s.streaming = streaming;
+    return s;
+}
+
+ctpwa::RuntimeEventLayout make_layout(const ctpwa::AmpProgram& prog,
+                                      const std::vector<std::vector<int>>& events,
+                                      bool streaming = false)
+{
+    return ctpwa::makeRuntimeEventLayout(events, prog.nPolarizations(),
+                                         prog.nAmplitudes(), streaming);
+}
+
+const ctpwa::RegionBudget* find_region(const ctpwa::GpuMemoryPlan& gpu,
+                                       const std::string& name)
+{
+    for (const auto& r : gpu.regions)
+        if (r.name == name) return &r;
+    return nullptr;
+}
+
+void check_plan_invariants(const ctpwa::FitExecutionPlan& p, const char* ctx)
+{
+    PLAN_CHECK_MSG(p.per_gpu.size() == static_cast<std::size_t>(p.n_gpus), ctx);
+    PLAN_CHECK_MSG(p.primary_device == p.gram_device, ctx);
+    PLAN_CHECK_MSG(p.primary_device >= 0 && p.primary_device < p.n_gpus, ctx);
+    std::size_t sum = 0;
+    for (int g = 0; g < p.n_gpus; ++g) {
+        const auto& gpu = p.per_gpu[static_cast<std::size_t>(g)];
+        PLAN_CHECK_MSG(gpu.device == g, ctx);
+        std::size_t rsum = 0;
+        for (const auto& r : gpu.regions) rsum += r.bytes;
+        PLAN_CHECK_MSG(rsum == gpu.total_bytes(), ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "resident_a") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "sl_table_peak") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "runtime_cache") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "nll_workspace") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "hessian_workspace") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "output_workspace") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "batch_a") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "scan_workspace") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "gram") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "gram_double") != nullptr, ctx);
+        const auto* ra = find_region(gpu, "resident_a");
+        PLAN_CHECK_MSG(ra && ra->exact, ctx);
+        for (const auto& r : gpu.regions) {
+            if (r.name != "resident_a") PLAN_CHECK_MSG(!r.exact, ctx);
+        }
+        sum += gpu.total_bytes();
+    }
+    PLAN_CHECK_MSG(sum == p.total_bytes(), ctx);
+}
+
+// 与生产实现独立复算：batch_a 的每卡事件上限（max(ceil(scan/n_gpus),
+// min(phsp_stream, nPhsp))）；scan_workspace 用 raw batch_scan_events。
+int expected_scan_per_gpu(int batch_scan_events, int n_gpus)
+{
+    return batch_scan_events > 0
+               ? std::max(1, (batch_scan_events + n_gpus - 1) / n_gpus)
+               : 0;
+}
+
+std::size_t expected_hessian_bytes(int n_amp, int n_theta, std::size_t complex_elem)
+{
+    const std::size_t P = static_cast<std::size_t>(n_theta);
+    const std::size_t na = static_cast<std::size_t>(n_amp);
+    // 固定部分（vv 块）：quad_vec + quad_pr/pi + grad_vec；n_theta==0 时仍分配。
+    std::size_t total = na * complex_elem + 16 + 2 * na * 8;
+    if (n_theta <= 0) return total;
+    total += P * P * 8 + 2 * na * P * 8 + 2 * na * P * 8 + 2 * na * 8 + 8 +
+             P * 8 + P * P * 8 + 24 * na;
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// 1) RuntimeSpec v2 / resolveRuntimeSpec
+// ---------------------------------------------------------------------------
+void test_runtime_spec_and_resolve()
+{
+    std::printf("[1] RuntimeSpec v2 fields / resolveRuntimeSpec\n");
+    {
+        ctpwa::RuntimeSpec s;
+        PLAN_CHECK(s.mode == ctpwa::RuntimeMode::Batch);
+        PLAN_CHECK(!s.streaming);
+        PLAN_CHECK(!s.event_layout.has_value());
+        PLAN_CHECK(std::string(ctpwa::runtimeModeName(s.mode)) == "batch");
+    }
+    {
+        ctpwa::RuntimeSpec s("cpu", 0, "double", 32, 1);
+        PLAN_CHECK(s.batch_size == 32 && s.n_gpus == 1 && s.device == 0);
+        PLAN_CHECK(s.mode == ctpwa::RuntimeMode::Batch);
+        PLAN_CHECK(!s.streaming);
+    }
+    {
+        ctpwa::RuntimeSpec s("auto", 0, "auto", 0, 1, "toymc", true);
+        PLAN_CHECK(s.mode == ctpwa::RuntimeMode::ToyMC);
+        PLAN_CHECK(s.streaming);
+        PLAN_CHECK(std::string(ctpwa::runtimeModeName(s.mode)) == "toymc");
+    }
+    {
+        ctpwa::RuntimeSpec s;
+        ctpwa::RuntimeMode m = ctpwa::RuntimeMode::Batch;
+        PLAN_CHECK(ctpwa::runtimeModeFromString("fit_resident", &m));
+        PLAN_CHECK(m == ctpwa::RuntimeMode::FitResident);
+        PLAN_CHECK(!ctpwa::runtimeModeFromString("bogus", &m));
+    }
+    PLAN_CHECK(throws_runtime_error([] {
+        ctpwa::RuntimeSpec s("cpu", 0, "auto", 0, 1, "bogus");
+        (void)s;
+    }));
+    PLAN_CHECK(throws_runtime_error([] {
+        ctpwa::RuntimeSpec s("cpu", -1, "auto", 0, 1);
+        (void)s;
+    }));
+
+    // Batch/ToyMC 保持单设备限制。
+    for (auto mode : {ctpwa::RuntimeMode::Batch, ctpwa::RuntimeMode::ToyMC}) {
+        ctpwa::RuntimeSpec s = make_fit_spec(1, 0);
+        s.mode = mode;
+        const ctpwa::ResolvedRuntimeSpec r = ctpwa::resolveRuntimeSpec(s);
+        PLAN_CHECK(r.n_gpus == 1 && r.device == 0);
+        s.n_gpus = 2;
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+        s.n_gpus = 1;
+        s.device = 1;
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+    }
+    // FitResident 允许 n_gpus>=1、device∈[0,n_gpus)，CPU 构建映射 double。
+    {
+        ctpwa::RuntimeSpec s = make_fit_spec(3, 2);
+        const auto r = ctpwa::resolveRuntimeSpec(s);
+        PLAN_CHECK(r.n_gpus == 3 && r.device == 2);
+        PLAN_CHECK(r.precision == "double" && !r.float_amps && !r.d_f_float);
+        PLAN_CHECK(!r.is_cuda);
+        s.device = 3;
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+        s.device = -1;
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+    }
+    // 非法精度/后端仍显式失败。
+    {
+        ctpwa::RuntimeSpec s = make_fit_spec(1, 0);
+        s.backend = static_cast<ctpwa::RuntimeBackend>(99);
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+        s = make_fit_spec(1, 0);
+        s.precision = static_cast<ctpwa::RuntimePrecision>(99);
+        PLAN_CHECK(throws_runtime_error([&] { (void)ctpwa::resolveRuntimeSpec(s); }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2) Batch/ToyMC 计划独立构建；Fit 计划互斥
+// ---------------------------------------------------------------------------
+void test_batch_and_toymc_plan(const fs::path& configs)
+{
+    std::printf("[2] Batch/ToyMC plan independent build (mode checks)\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const auto& profile = prog->profile();
+    const int n_polar = prog->nPolarizations();
+    const int n_amp = prog->nAmplitudes();
+    const int n_theta = prog->nTheta();
+
+    ctpwa::RuntimeSpec batch;
+    batch.mode = ctpwa::RuntimeMode::Batch;
+    const auto bp = ctpwa::buildBatchExecutionPlan(batch, profile, n_polar, 17);
+    PLAN_CHECK(bp.spec.mode == ctpwa::RuntimeMode::Batch);
+    PLAN_CHECK(bp.n_events == 17 && bp.n_gpus == 1);
+    PLAN_CHECK(bp.events_per_gpu == std::vector<int>({17}));
+    PLAN_CHECK(bp.amp_elem_bytes == 16);  // CPU double
+    PLAN_CHECK(bp.amp_table_bytes == (std::size_t)17 * n_polar * n_amp * 16);
+    PLAN_CHECK(bp.intensity_bytes == (std::size_t)17 * 8);
+    PLAN_CHECK(bp.workspace_bytes == bp.workspace_layouts_per_gpu[0].total);
+    PLAN_CHECK(bp.workspace_bytes > 0);
+
+    ctpwa::RuntimeSpec toy;
+    toy.mode = ctpwa::RuntimeMode::ToyMC;
+    toy.streaming = true;
+    const auto tp = ctpwa::buildBatchExecutionPlan(toy, profile, n_polar, 17);
+    PLAN_CHECK(tp.spec.mode == ctpwa::RuntimeMode::ToyMC);
+    PLAN_CHECK(tp.n_events == 17 && tp.n_gpus == 1);
+    PLAN_CHECK(tp.amp_table_bytes == bp.amp_table_bytes);
+    PLAN_CHECK(tp.workspace_bytes == bp.workspace_bytes);
+    // 与 ToyMC 状态同序的 spec 也被计划保留（不修改 mode/streaming）。
+    PLAN_CHECK(tp.spec.mode == ctpwa::RuntimeMode::ToyMC);
+    PLAN_CHECK(tp.spec.streaming);
+
+    // Batch 计划拒绝 FitResident；Fit 计划拒绝 Batch/ToyMC。
+    ctpwa::RuntimeSpec fit = make_fit_spec(1, 0);
+    PLAN_CHECK(throws_runtime_error([&] {
+        (void)ctpwa::buildBatchExecutionPlan(fit, profile, n_polar, 17);
+    }));
+    const auto layout = make_layout(*prog, {{10, 20, 0}});
+    PLAN_CHECK(throws_runtime_error([&] {
+        (void)ctpwa::buildFitExecutionPlan(batch, *prog, layout);
+    }));
+    PLAN_CHECK(throws_runtime_error([&] {
+        (void)ctpwa::buildFitExecutionPlan(toy, *prog, layout);
+    }));
+
+    // Batch 计划带 event_layout：事件总数必须一致且单卡。
+    {
+        ctpwa::RuntimeSpec s = batch;
+        s.event_layout = layout;
+        const auto p = ctpwa::buildBatchExecutionPlan(s, profile, n_polar, 30);
+        PLAN_CHECK(p.n_events == 30);
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::buildBatchExecutionPlan(s, profile, n_polar, 31);
+        }));
+        auto bad_layout = layout;
+        bad_layout.n_gpus = 2;
+        bad_layout.events.push_back({1, 0, 0});
+        bad_layout.events_offsets.push_back({0, 1, 1, 1});
+        bad_layout.amp_offsets.push_back({0, n_polar * n_amp, n_polar * n_amp,
+                                          n_polar * n_amp});
+        s.event_layout = bad_layout;
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::buildBatchExecutionPlan(s, profile, n_polar, 30);
+        }));
+    }
+    (void)n_theta;
+}
+
+// ---------------------------------------------------------------------------
+// 3) Fit 计划公式与账本（1 GPU）
+// ---------------------------------------------------------------------------
+void test_fit_plan_single_gpu(const fs::path& configs)
+{
+    std::printf("[3] FitExecutionPlan formulas / regions / chunks (1 GPU)\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const auto& profile = prog->profile();
+    const int n_polar = prog->nPolarizations();
+    const int n_amp = prog->nAmplitudes();
+    const int n_theta = prog->nTheta();
+    const int n_partials = profile.n_sl_groups > 0 ? profile.n_sl_groups
+                                                   : std::max(1, profile.n_waves);
+
+    ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+    const auto layout = make_layout(*prog, {{10, 20, 0}});
+    spec.event_layout = layout;
+    const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+    plan.validate();
+    check_plan_invariants(plan, "simple 1gpu");
+
+    PLAN_CHECK(plan.n_gpus == 1 && plan.primary_device == 0 && plan.gram_device == 0);
+    PLAN_CHECK(plan.n_amplitudes == n_amp && plan.n_polar == n_polar &&
+          plan.n_theta == n_theta);
+    PLAN_CHECK(plan.n_particles >= 4);  // 节点粒子 ∪ 末态（Kp/Km/eta/Jpsi/R_KK/...）
+    PLAN_CHECK(!plan.phsp_freed);
+    PLAN_CHECK(plan.early_sl_release);  // simple 无 trans/var_equal 且未设 CTPWA_KEEP_SLAMP
+    PLAN_CHECK(plan.n_sl_peak == profile.n_sl_total);
+    PLAN_CHECK(plan.write_result_batch_events == 100000);  // env 已清空
+    // 默认 scan chunk = min(100000, max(已知样本总事件数)); simple 布局 10/20/0 → 20.
+    PLAN_CHECK(plan.batch_scan_events == 20);
+
+    const auto& gpu = plan.per_gpu[0];
+    PLAN_CHECK(gpu.device == 0);
+    PLAN_CHECK(gpu.n_phsp == 10 && gpu.n_data == 20 && gpu.n_bkg == 0 &&
+          gpu.n_resident == 30);
+    const std::size_t pa = static_cast<std::size_t>(n_polar) *
+                           static_cast<std::size_t>(n_amp);
+    PLAN_CHECK(gpu.resident_a_bytes == 30 * pa * 16);
+    PLAN_CHECK(gpu.sl_table_peak_bytes ==
+          (std::size_t)30 * n_polar * plan.n_sl_peak * 16);
+    PLAN_CHECK(gpu.gram_bytes == (std::size_t)n_amp * n_amp * 16);
+    PLAN_CHECK(gpu.gram_double_bytes == 0);
+    PLAN_CHECK(gpu.theta_bytes == (std::size_t)n_theta * 8);
+    PLAN_CHECK(gpu.input_weights_bytes == 30 * 8);
+    PLAN_CHECK(gpu.runtime_cache_bytes > 0);
+    PLAN_CHECK(gpu.sl_table_aux_bytes > 0);
+    PLAN_CHECK(gpu.sl_scratch_peak_bytes > 0);
+    PLAN_CHECK(gpu.nll_workspace_bytes > 0);
+    PLAN_CHECK(gpu.hessian_workspace_bytes ==
+          expected_hessian_bytes(n_amp, n_theta, 16));
+
+    // 分块公式（独立复算）
+    {
+        const long long per_ev = (long long)n_polar * n_amp * 8 +
+                                 (long long)n_partials * 8 + 8;
+        long long n = 200LL * 1024 * 1024 / per_ev;
+        if (n < 2000) n = 2000;
+        if (n > 100000) n = 100000;
+        PLAN_CHECK(plan.write_result_batch_events == (int)n);
+    }
+    {
+        const long long per_event = (long long)n_polar * n_amp * 16;
+        long long n = 512LL * 1024 * 1024 / per_event;
+        n = std::min<long long>(150000, std::max<long long>(1, n));
+        PLAN_CHECK(plan.phsp_gram_batch_events == (int)n);
+    }
+    {
+        long long cap = 200LL * 1024 * 1024 / ((long long)n_polar * n_amp * 8);
+        if (cap < 2000) cap = 2000;
+        if (cap > 100000) cap = 100000;
+        PLAN_CHECK(plan.phsp_stream_batch_events == (int)cap);
+    }
+    // Output workspace：chunk=min(write_result, nPhsp)；CPU double 无 upcast。
+    {
+        const int chunk = std::min(plan.write_result_batch_events, 10);
+        const std::size_t pairs =
+            n_partials > 1
+                ? (std::size_t)n_partials * (n_partials - 1) / 2
+                : 0;
+        const std::size_t expect =
+            (std::size_t)chunk * 8 +
+            (std::size_t)chunk * (std::size_t)std::max(1, n_partials) * 8 +
+            (std::size_t)chunk * pairs * 8;
+        PLAN_CHECK(gpu.output_workspace_bytes == expect);
+    }
+    // batch A / scan workspace
+    {
+        const int scan_gpu = expected_scan_per_gpu(plan.batch_scan_events, 1);
+        const int stream_gpu =
+            std::min(plan.phsp_stream_batch_events, gpu.n_phsp);
+        const int a_ev = std::max(scan_gpu, stream_gpu);
+        PLAN_CHECK(gpu.batch_a_bytes == (std::size_t)a_ev * pa * 16);
+        const std::size_t expect_ws =
+            (std::size_t)plan.batch_scan_events * n_polar * 16 +
+            (std::size_t)plan.batch_scan_events * n_polar * n_amp * 16 +
+            (std::size_t)plan.batch_scan_events * 8;
+        PLAN_CHECK(gpu.scan_workspace_bytes == expect_ws);
+        PLAN_CHECK(gpu.scan_runtime_cache_bytes > 0);
+    }
+    // regions 完整 + exact 语义
+    {
+        const char* names[] = {
+            "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
+            "runtime_cache", "nll_workspace", "hessian_workspace",
+            "output_workspace", "batch_a", "scan_workspace",
+            "scan_runtime_cache", "gram", "gram_double", "input_weights", "theta"};
+        PLAN_CHECK(gpu.regions.size() == sizeof(names) / sizeof(names[0]));
+        for (const char* nm : names) {
+            const auto* r = find_region(gpu, nm);
+            PLAN_CHECK_MSG(r != nullptr, std::string("missing region ") + nm);
+            if (r) {
+                PLAN_CHECK_MSG(r->exact == (std::string(nm) == "resident_a"),
+                          std::string("exact flag wrong for ") + nm);
+            }
+        }
+    }
+
+    // MemoryLedger：exact 必须记录且相等；budget 记录 ≤ planned；未知 region 抛错。
+    {
+        ctpwa::MemoryLedger ledger(plan);
+        PLAN_CHECK(ledger.plannedTotal() == plan.total_bytes());
+        PLAN_CHECK(!ledger.allRecorded());
+        PLAN_CHECK(throws_runtime_error([&] { ledger.verify(); }));  // exact 未记录
+        PLAN_CHECK(throws_runtime_error(
+            [&] { ledger.record("no_such_region", 0, 1); }));
+        ledger.record("resident_a", 0, gpu.resident_a_bytes);
+        ledger.verify();  // 其余 budget 未记录 → 跳过
+        PLAN_CHECK(ledger.actualTotal() == gpu.resident_a_bytes);
+        PLAN_CHECK(ledger.hasActual("resident_a", 0));
+        // budget 记录超预算 → verify 抛
+        ledger.record("sl_table_peak", 0, gpu.sl_table_peak_bytes + 1);
+        PLAN_CHECK(throws_runtime_error([&] { ledger.verify(); }));
+        ledger.record("sl_table_peak", 0, gpu.sl_table_peak_bytes);
+        ledger.verify();
+        // exact 记录不等 → verify 抛
+        ledger.record("resident_a", 0, gpu.resident_a_bytes + 1);
+        PLAN_CHECK(throws_runtime_error([&] { ledger.verify(); }));
+        ledger.record("resident_a", 0, gpu.resident_a_bytes);
+        ledger.verify();
+        PLAN_CHECK(ledger.to_rows().size() == gpu.regions.size());
+        // 默认构造/赋值/拷贝可用
+        ctpwa::MemoryLedger ledger2;
+        ledger2.reset(plan);
+        ctpwa::MemoryLedger ledger3 = ledger2;
+        ledger3.record("theta", 0, gpu.theta_bytes);
+        ledger3.record("resident_a", 0, gpu.resident_a_bytes);
+        ledger3.verify();
+        PLAN_CHECK(throws_runtime_error([&] { ledger2.verify(); }));
+        ledger2.record("resident_a", 0, gpu.resident_a_bytes);
+        ledger2.verify();
+    }
+
+    // event_layout 与 arg 不一致 → fail-fast；匹配则成功。
+    {
+        auto mismatch = layout;
+        mismatch.events[0][1] += 1;
+        mismatch.events_offsets[0][2] += 1;
+        mismatch.events_offsets[0][3] += 1;
+        mismatch.amp_offsets[0][2] += (int)pa;
+        mismatch.amp_offsets[0][3] += (int)pa;
+        ctpwa::RuntimeSpec s = spec;
+        s.event_layout = mismatch;
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(s, *prog, layout); }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) 多卡 fake layout：事件拆分、放置（primary/gram != 0）、公式
+// ---------------------------------------------------------------------------
+void test_fit_plan_multi_gpu(const fs::path& configs)
+{
+    std::printf("[4] FitExecutionPlan 2-GPU / 3-GPU fake layout & placement\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const int n_polar = prog->nPolarizations();
+    const int n_amp = prog->nAmplitudes();
+    const int n_theta = prog->nTheta();
+    const std::size_t pa = (std::size_t)n_polar * n_amp;
+
+    // ---- 2 卡，primary/gram 放 1 号卡 ----
+    {
+        const std::vector<std::vector<int>> events = {{10, 20, 0}, {30, 40, 5}};
+        const auto layout = make_layout(*prog, events);
+        ctpwa::RuntimeSpec spec = make_fit_spec(2, 1);
+        const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        plan.validate();
+        check_plan_invariants(plan, "2gpu");
+        PLAN_CHECK(plan.n_gpus == 2 && plan.primary_device == 1 &&
+              plan.gram_device == 1);
+        PLAN_CHECK(plan.event_layout.events == events);
+        const std::vector<int> expect_res = {30, 75};
+        for (int g = 0; g < 2; ++g) {
+            const auto& gpu = plan.per_gpu[static_cast<std::size_t>(g)];
+            PLAN_CHECK(gpu.n_phsp == events[g][0]);
+            PLAN_CHECK(gpu.n_data == events[g][1]);
+            PLAN_CHECK(gpu.n_bkg == events[g][2]);
+            PLAN_CHECK(gpu.n_resident == expect_res[g]);
+            PLAN_CHECK(gpu.resident_a_bytes == (std::size_t)expect_res[g] * pa * 16);
+            PLAN_CHECK(gpu.sl_table_peak_bytes ==
+                  (std::size_t)expect_res[g] * n_polar * plan.n_sl_peak * 16);
+            PLAN_CHECK(gpu.gram_bytes == (g == 1 ? (std::size_t)n_amp * n_amp * 16 : 0));
+            PLAN_CHECK(gpu.gram_double_bytes == 0);
+            PLAN_CHECK(gpu.theta_bytes == (g == 1 ? (std::size_t)n_theta * 8 : 0));
+            PLAN_CHECK(gpu.hessian_workspace_bytes ==
+                  (g == 1 ? expected_hessian_bytes(n_amp, n_theta, 16) : 0));
+            PLAN_CHECK(gpu.input_weights_bytes ==
+                  (std::size_t)(events[g][0] + events[g][1] + events[g][2]) * 8);
+        }
+        // 已知样本总事件数 = max(40 phsp, 60 data, 5 bkg) = 60 → batch_scan_events=60；
+        // batch_a 每卡 ceil(60/2)=30（流式 chunk 仅 10/30）。
+        PLAN_CHECK(plan.batch_scan_events == 60);
+        PLAN_CHECK(plan.per_gpu[0].batch_a_bytes == (std::size_t)30 * pa * 16);
+        PLAN_CHECK(plan.per_gpu[1].batch_a_bytes == (std::size_t)30 * pa * 16);
+        // scan workspace 每卡都按 raw batch_scan_events 全批
+        for (int g = 0; g < 2; ++g) {
+            const std::size_t expect_ws =
+                (std::size_t)plan.batch_scan_events * n_polar * 16 +
+                (std::size_t)plan.batch_scan_events * n_polar * n_amp * 16 +
+                (std::size_t)plan.batch_scan_events * 8;
+            PLAN_CHECK(plan.per_gpu[static_cast<std::size_t>(g)].scan_workspace_bytes ==
+                  expect_ws);
+        }
+    }
+
+    // ---- 3 卡：splitEventsAcrossGpus + makeRuntimeEventLayout ----
+    {
+        const std::vector<int> init = {100, 50, 20};
+        const auto split = ctpwa::splitEventsAcrossGpus(init, 3);
+        PLAN_CHECK(split.size() == 3);
+        for (const auto& row : split) PLAN_CHECK(row.size() == 3);
+        PLAN_CHECK(split[0] == std::vector<int>({34, 17, 7}));
+        PLAN_CHECK(split[1] == std::vector<int>({33, 17, 7}));
+        PLAN_CHECK(split[2] == std::vector<int>({33, 16, 6}));
+        // 每类样本 Σ 还原
+        for (std::size_t j = 0; j < init.size(); ++j) {
+            int s = 0;
+            for (int g = 0; g < 3; ++g) s += split[static_cast<std::size_t>(g)][j];
+            PLAN_CHECK(s == init[j]);
+        }
+        auto layout = make_layout(*prog, split);
+        PLAN_CHECK(layout.n_gpus == 3);
+        PLAN_CHECK(layout.events_offsets[0] == std::vector<int>({0, 34, 51, 58}));
+        PLAN_CHECK(layout.amp_offsets[0][1] == (int)(34 * pa));
+        PLAN_CHECK(layout.amp_offsets[0].back() == (int)(58 * pa));
+
+        ctpwa::RuntimeSpec spec = make_fit_spec(3, 2);
+        const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        plan.validate();
+        check_plan_invariants(plan, "3gpu");
+        PLAN_CHECK(plan.n_gpus == 3 && plan.primary_device == 2 &&
+              plan.gram_device == 2);
+        const std::vector<int> expect_res = {58, 57, 55};
+        for (int g = 0; g < 3; ++g) {
+            const auto& gpu = plan.per_gpu[static_cast<std::size_t>(g)];
+            PLAN_CHECK(gpu.n_resident == expect_res[g]);
+            PLAN_CHECK(gpu.resident_a_bytes ==
+                  (std::size_t)expect_res[g] * pa * 16);
+            PLAN_CHECK(gpu.gram_bytes == (g == 2 ? (std::size_t)n_amp * n_amp * 16 : 0));
+            PLAN_CHECK(gpu.theta_bytes == (g == 2 ? (std::size_t)n_theta * 8 : 0));
+        }
+        // 已知样本总事件数 = max(100 phsp, 50 data, 20 bkg) = 100 → batch_scan_events=100；
+        // batch_a 每卡 ceil(100/3)=34。
+        PLAN_CHECK(plan.batch_scan_events == 100);
+        PLAN_CHECK(plan.per_gpu[0].batch_a_bytes == (std::size_t)34 * pa * 16);
+    }
+
+    // placement 错误：spec.n_gpus != layout.n_gpus
+    {
+        const auto layout = make_layout(*prog, {{10, 20, 0}, {5, 5, 0}});
+        ctpwa::RuntimeSpec spec = make_fit_spec(3, 0);
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, layout); }));
+    }
+    // 空 GPU 分片（n_resident==0）显式 fail-fast：runtime 不支持空 shard，且
+    // 0 长度 DevBuffer 的占位会让按事件公式低估账本。
+    {
+        const auto layout = make_layout(*prog, {{10, 0, 0}, {0, 0, 0}});
+        ctpwa::RuntimeSpec spec = make_fit_spec(2, 0);
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, layout); }));
+        // 流式下 phsp 不驻留：只有 phsp 的卡 resident==0 同样拒绝
+        const auto layout_s = make_layout(*prog, {{10, 0, 0}, {10, 0, 0}},
+                                          /*streaming=*/true);
+        ctpwa::RuntimeSpec spec_s = make_fit_spec(2, 0, /*streaming=*/true);
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::buildFitExecutionPlan(spec_s, *prog, layout_s);
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5) streaming 布局 / 非法 layout fail-fast
+// ---------------------------------------------------------------------------
+void test_streaming_and_invalid_layouts(const fs::path& configs)
+{
+    std::printf("[5] streaming layout + invalid layout fail-fast\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const int n_polar = prog->nPolarizations();
+    const int n_amp = prog->nAmplitudes();
+    const std::size_t pa = (std::size_t)n_polar * n_amp;
+
+    // 流式：phsp 不驻留；amp_offsets = {0, 0, N_data*PA, (N_data+N_bkg)*PA}
+    {
+        const std::vector<std::vector<int>> events = {{10, 20, 5}};
+        const auto layout = make_layout(*prog, events, /*streaming=*/true);
+        PLAN_CHECK(layout.amp_offsets[0] == std::vector<int>({0, 0, (int)(20 * pa),
+                                                        (int)(25 * pa)}));
+        ctpwa::RuntimeSpec spec = make_fit_spec(1, 0, /*streaming=*/true);
+        const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        plan.validate();
+        check_plan_invariants(plan, "streaming");
+        PLAN_CHECK(plan.phsp_freed);
+        const auto& gpu = plan.per_gpu[0];
+        PLAN_CHECK(gpu.n_phsp == 10 && gpu.n_data == 20 && gpu.n_bkg == 5);
+        PLAN_CHECK(gpu.n_resident == 25);
+        PLAN_CHECK(gpu.resident_a_bytes == 25 * pa * 16);
+        PLAN_CHECK(gpu.gram_bytes == (std::size_t)n_amp * n_amp * 16);
+        PLAN_CHECK(gpu.gram_double_bytes == (std::size_t)n_amp * n_amp * 16);
+        PLAN_CHECK(gpu.output_workspace_bytes > 0);  // chunk=min(wr,10)
+
+        // streaming 标志与 layout 约定不符 → 显式失败
+        ctpwa::RuntimeSpec non_stream = make_fit_spec(1, 0, false);
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(non_stream, *prog, layout); }));
+        const auto non_stream_layout = make_layout(*prog, events, false);
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::buildFitExecutionPlan(spec, *prog, non_stream_layout);
+        }));
+    }
+
+    // 非法 layout 族
+    {
+        const auto good = make_layout(*prog, {{10, 20, 0}});
+        ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+        auto bad = good;
+        bad.events_offsets[0][2] += 1;  // 累积偏移错
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        bad = good;
+        bad.amp_offsets[0][2] += 1;
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        bad = good;
+        bad.events[0][1] = -1;
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        bad = good;
+        bad.events_offsets.clear();
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        bad = good;
+        bad.n_gpus = 2;
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        bad = good;
+        bad.events.clear();
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, bad); }));
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::makeRuntimeEventLayout({}, n_polar, n_amp, false);
+        }));
+        PLAN_CHECK(throws_runtime_error([&] {
+            (void)ctpwa::makeRuntimeEventLayout({{1, -1}}, n_polar, n_amp, false);
+        }));
+        PLAN_CHECK(ctpwa::splitEventsAcrossGpus({1, 2}, 0).empty());
+    }
+
+    // CTPWA_JIT=1：JIT 缓存未入账 → buildFitExecutionPlan 显式抛错。
+    {
+        const auto layout = make_layout(*prog, {{10, 20, 0}});
+        ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+        const char* old = std::getenv("CTPWA_JIT");
+        const std::string old_val = old ? old : "";
+        setenv("CTPWA_JIT", "1", 1);
+        PLAN_CHECK(throws_runtime_error(
+            [&] { (void)ctpwa::buildFitExecutionPlan(spec, *prog, layout); }));
+        if (old) setenv("CTPWA_JIT", old_val.c_str(), 1);
+        else unsetenv("CTPWA_JIT");
+        const auto ok = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        PLAN_CHECK(ok.n_gpus == 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6) 分块 env 覆盖 / runtime cache 开关
+// ---------------------------------------------------------------------------
+void test_chunks_and_env(const fs::path& configs)
+{
+    std::printf("[6] chunk env overrides / cache budget env switches\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const auto layout = make_layout(*prog, {{10, 20, 0}});
+    ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+
+    const auto base = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+    setenv("CTPWA_WR_BATCH", "1234", 1);
+    setenv("CTPWA_TRUTH_BATCH", "777", 1);
+    const auto over = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+    unsetenv("CTPWA_WR_BATCH");
+    unsetenv("CTPWA_TRUTH_BATCH");
+    PLAN_CHECK(over.write_result_batch_events == 1234);
+    PLAN_CHECK(over.batch_scan_events == 777);
+    PLAN_CHECK(over.per_gpu[0].batch_a_bytes ==
+          (std::size_t)777 * prog->nPolarizations() * prog->nAmplitudes() * 16);
+    PLAN_CHECK(over.total_bytes() != base.total_bytes());
+
+    // CTPWA_NO_PROP6 / CTPWA_NO_KIN 关闭对应 cache 项 → runtime_cache 下降；
+    // CTPWA_KEEP_SLAMP → early_sl_release=false（全表）。
+    {
+        setenv("CTPWA_NO_PROP6", "1", 1);
+        setenv("CTPWA_NO_KIN", "1", 1);
+        const auto off = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        unsetenv("CTPWA_NO_PROP6");
+        unsetenv("CTPWA_NO_KIN");
+        PLAN_CHECK(off.per_gpu[0].runtime_cache_bytes <
+              base.per_gpu[0].runtime_cache_bytes);
+        PLAN_CHECK(off.early_sl_release == base.early_sl_release);
+    }
+    {
+        setenv("CTPWA_KEEP_SLAMP", "1", 1);
+        const auto keep = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        unsetenv("CTPWA_KEEP_SLAMP");
+        PLAN_CHECK(!keep.early_sl_release);
+        PLAN_CHECK(keep.n_sl_peak == prog->profile().n_sl_total);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6b) 固定 θ（n_theta==0）预算：Hessian vv 固定部分 + NLL 固定-θ phsp scratch
+//     （p2c-cache 实测校准：free_phsp_off nPhsp=10000 nPol=3 nAmp=2 时
+//      HessianWorkspace=80B、NLL=528112B；计划须覆盖且与公式一致）
+// ---------------------------------------------------------------------------
+void test_fixed_theta_budgets(const fs::path& configs)
+{
+    std::printf("[6b] fixed-theta (n_theta==0) Hessian/NLL budget\n");
+    const auto prog = build_program((configs / "free_phsp.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    PLAN_CHECK(prog->nTheta() == 0);
+    const int n_polar = prog->nPolarizations();
+    const int n_amp = prog->nAmplitudes();
+    const auto layout = make_layout(*prog, {{200, 50, 0}});
+    ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+    const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+    plan.validate();
+    const auto& gpu = plan.per_gpu[0];
+    // Hessian vv 固定部分：quad_vec(nAmp)+quad_r/i+grad_vec(2*nAmp) 即使 n_theta=0 也分配
+    const std::size_t expect_hess = expected_hessian_bytes(n_amp, 0, 16);
+    PLAN_CHECK(expect_hess == (std::size_t)n_amp * 16 + 16 + 2 * (std::size_t)n_amp * 8);
+    PLAN_CHECK_MSG(gpu.hessian_workspace_bytes == expect_hess,
+                   "n_theta=0 hessian budget must include vv fixed part");
+    // NLL 非流式固定 θ 仍分配 phsp scratch：n_phsp*nPolar*ctComplex + 8
+    const std::size_t phsp_scratch =
+        (std::size_t)200 * static_cast<std::size_t>(n_polar) * 16 + 8;
+    PLAN_CHECK_MSG(gpu.nll_workspace_bytes >= phsp_scratch,
+                   "n_theta=0 non-streaming NLL budget must include phsp scratch");
+    // 流式固定 θ 不分配 phsp scratch（走 double_* 小项），预算仍 >0。
+    const auto layout_s = make_layout(*prog, {{200, 50, 0}}, /*streaming=*/true);
+    ctpwa::RuntimeSpec spec_s = make_fit_spec(1, 0, /*streaming=*/true);
+    const auto plan_s = ctpwa::buildFitExecutionPlan(spec_s, *prog, layout_s);
+    plan_s.validate();
+    PLAN_CHECK(plan_s.per_gpu[0].hessian_workspace_bytes == expect_hess);
+    PLAN_CHECK(plan_s.per_gpu[0].nll_workspace_bytes > 0);
+    PLAN_CHECK_MSG(plan_s.per_gpu[0].nll_workspace_bytes <
+                       plan.per_gpu[0].nll_workspace_bytes,
+                   "streaming fixed-theta NLL should not reserve resident phsp scratch");
+}
+
+// ---------------------------------------------------------------------------
+// 7) SL keep 规则（等价旧 planCasKeep，经 FitExecutionPlan.n_sl_peak /
+//    sl_table_peak_bytes 验证）+ 合成 fix_var 配置
+// ---------------------------------------------------------------------------
+struct PlanKeepView {
+    int n_sl_peak = 0;
+    bool early = false;
+    std::size_t full_rows = 0;
+    std::size_t sl_peak_bytes_0 = 0;
+    std::size_t sl_bytes_full_0 = 0;
+    bool ok = false;
+};
+
+PlanKeepView plan_keep_view(const ctpwa::AmpProgram& prog)
+{
+    PlanKeepView v;
+    std::vector<std::vector<int>> events = {{30, 0, 0}};
+    const auto layout = make_layout(prog, events);
+    const ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+    const auto plan = ctpwa::buildFitExecutionPlan(spec, prog, layout);
+    v.ok = true;
+    v.n_sl_peak = plan.n_sl_peak;
+    v.early = plan.early_sl_release;
+    for (const auto& c : prog.chains())
+        v.full_rows += (std::size_t)c.n_slcombs * (std::size_t)c.n_sigma;
+    v.sl_peak_bytes_0 = plan.per_gpu[0].sl_table_peak_bytes;
+    v.sl_bytes_full_0 = (std::size_t)30 * prog.nPolarizations() * v.full_rows * 16;
+    return v;
+}
+
+// 生成双链（chain×JP 各 1 个）合成配置（与旧 test_precheck_plan 相同）：
+//   R_KK: Jpsi→eta+r1, r1→Kp+Km；R_Keta: Jpsi→Kp+r2, r2→Km+eta
+static std::string fix_config_text(const std::string& constraints)
+{
+    std::string y = R"YAML(Particles:
+  Jpsi: {J: 1, P: -1, mass: 3.0969}
+  eta: {J: 0, P: -1, mass: 0.5478}
+  Kp: {J: 0, P: -1, mass: 0.4937}
+  Km: {J: 0, P: -1, mass: 0.4937}
+
+Data:
+  order: [Kp, Km, eta]
+  data: [dat, "/__ctpwa_plan_missing__/data.dat"]
+  phsp: [dat, "/__ctpwa_plan_missing__/phsp.dat"]
+
+DecayChains:
+  decay1:
+    Jpsi:
+      - [eta, R_KK]
+      - [Kp, R_Keta]
+    R_KK: [Kp, Km]
+    R_Keta: [Km, eta]
+    intermediates:
+      R_KK:
+        - [J: 1, P: -1]: [r1]
+      R_Keta:
+        - [J: 1, P: -1]: [r2]
+)YAML";
+    if (!constraints.empty()) y += "\n" + constraints + "\n";
+    y += R"YAML(
+Resonances:
+  r1:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.66, 0.125]
+    free: [0, 1]
+  r2:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.55, 0.15]
+    free: [0, 1]
+)YAML";
+    return y;
+}
+
+void test_sl_keep_rules(const fs::path& configs, const fs::path& tmpdir)
+{
+    std::printf("[7] SL keep rules (no-fix_var / fix_var / free_var / trans / var_equal)\n");
+
+    // 7a) 无 fix_var 的现有配置：early peak == full == profile.n_sl_total
+    for (const char* name : {"simple.yml", "no_trans.yml", "constraints_fix.yml",
+                             "constraints_range.yml", "dupjp.yml"}) {
+        const auto prog = build_program((configs / name).string());
+        PLAN_CHECK_MSG(prog != nullptr, name);
+        if (!prog) continue;
+        const auto v = plan_keep_view(*prog);
+        PLAN_CHECK_MSG(v.n_sl_peak == prog->profile().n_sl_total,
+                  std::string(name) + ": peak " + std::to_string(v.n_sl_peak) +
+                      " != profile.n_sl_total " +
+                      std::to_string(prog->profile().n_sl_total));
+        PLAN_CHECK_MSG(v.n_sl_peak == static_cast<int>(v.full_rows),
+                  std::string(name) + ": peak != full rows");
+        PLAN_CHECK_MSG(v.sl_peak_bytes_0 == v.sl_bytes_full_0,
+                  std::string(name) + ": sl bytes != full formula");
+        PLAN_CHECK_MSG(v.early, std::string(name) + ": expected early=true");
+    }
+
+    // 7b) 合成 fix_var/free_var：keep 由 ParameterPlan 推导（sl_peak = 1/2/2/2）
+    struct Case {
+        const char* name;
+        std::string constraints;
+        int expect_peak;
+        bool expect_early;
+    };
+    const std::vector<Case> cases = {
+        {"fix_all.yml",
+         "Constraints:\n  fix_var: {r1_mass: 1.66, r1_width: 0.125}", 1, true},
+        {"fix_partial.yml",
+         "Constraints:\n  fix_var: {r1_mass: 1.66}", 2, true},
+        {"fix_freevar.yml",
+         "Constraints:\n  fix_var: {r1_mass: 1.66, r1_width: 0.125}\n"
+         "  free_var: [r1_mass]", 2, true},
+        {"no_fix.yml", "", 2, true},
+    };
+    for (const Case& c : cases) {
+        const auto path = write_text(tmpdir, c.name, fix_config_text(c.constraints));
+        const auto prog = build_program(path);
+        PLAN_CHECK_MSG(prog != nullptr, c.name);
+        if (!prog) continue;
+        const auto v = plan_keep_view(*prog);
+        PLAN_CHECK_MSG(v.full_rows == 2, std::string(c.name) + ": full rows != 2");
+        PLAN_CHECK_MSG(v.n_sl_peak == c.expect_peak,
+                  std::string(c.name) + ": n_sl_peak " +
+                      std::to_string(v.n_sl_peak) + " != " +
+                      std::to_string(c.expect_peak));
+        PLAN_CHECK_MSG(v.early == c.expect_early,
+                  std::string(c.name) + ": early_sl_release mismatch");
+        const std::size_t exp_bytes =
+            (std::size_t)30 * prog->nPolarizations() * (std::size_t)c.expect_peak * 16;
+        PLAN_CHECK_MSG(v.sl_peak_bytes_0 == exp_bytes,
+                  std::string(c.name) + ": sl_table_peak_bytes mismatch");
+    }
+    // 7b-2) CTPWA_KEEP_SLAMP 强制全表：fix_all 的 peak 应回到 2
+    {
+        const auto path = write_text(
+            tmpdir, "keep_all.yml",
+            fix_config_text("Constraints:\n  fix_var: {r1_mass: 1.66, r1_width: 0.125}"));
+        const auto prog = build_program(path);
+        PLAN_CHECK(prog != nullptr);
+        if (prog) {
+            setenv("CTPWA_KEEP_SLAMP", "1", 1);
+            const auto v = plan_keep_view(*prog);
+            unsetenv("CTPWA_KEEP_SLAMP");
+            PLAN_CHECK(!v.early);
+            PLAN_CHECK(v.n_sl_peak == 2);
+            PLAN_CHECK(v.sl_peak_bytes_0 == v.sl_bytes_full_0);
+        }
+    }
+
+    // 7c) trans / var_equal：keep 为保守 superset；early=false 时全表
+    {
+        const auto prog = build_program((configs / "with_trans.yml").string());
+        PLAN_CHECK(prog != nullptr);
+        if (prog) {
+            const auto v = plan_keep_view(*prog);
+            PLAN_CHECK(v.full_rows == 3);
+            PLAN_CHECK(v.n_sl_peak == 3);
+            PLAN_CHECK(v.n_sl_peak <= static_cast<int>(v.full_rows));
+        }
+    }
+    {
+        const auto prog = build_program((configs / "constraints_equal.yml").string());
+        PLAN_CHECK(prog != nullptr);
+        if (prog) {
+            const auto v = plan_keep_view(*prog);
+            PLAN_CHECK(v.full_rows == 1);
+            PLAN_CHECK(v.n_sl_peak == 1);
+        }
+    }
+    for (const char* name : {"trans_multi.yml", "with_deep_trans.yml"}) {
+        const auto prog = build_program((configs / name).string());
+        PLAN_CHECK_MSG(prog != nullptr, name);
+        if (!prog) continue;
+        const auto v = plan_keep_view(*prog);
+        PLAN_CHECK_MSG(v.full_rows > 0, std::string(name) + ": full rows 0");
+        PLAN_CHECK_MSG(v.n_sl_peak > 0 &&
+                      v.n_sl_peak <= static_cast<int>(v.full_rows),
+                  std::string(name) + ": peak out of range");
+        PLAN_CHECK_MSG(v.sl_peak_bytes_0 ==
+                      (std::size_t)30 * prog->nPolarizations() *
+                          (std::size_t)v.n_sl_peak * 16,
+                  std::string(name) + ": sl bytes != n_sl_peak formula");
+        if (!v.early)
+            PLAN_CHECK_MSG(v.n_sl_peak == static_cast<int>(v.full_rows),
+                      std::string(name) + ": early=false must keep full table");
+    }
+
+    // 7d) example/config.yml（R_Keta / K1_1410 物理恢复，全保留）
+    {
+        fs::path example = configs.parent_path().parent_path() / "example" / "config.yml";
+        if (!fs::exists(example)) example = configs / "example" / "config.yml";
+        if (!fs::exists(example)) {
+            std::printf("  (skip: example/config.yml not found)\n");
+        } else {
+            const auto prog = build_program(example.string());
+            PLAN_CHECK_MSG(prog != nullptr, "example/config.yml");
+            if (prog) {
+                const auto v = plan_keep_view(*prog);
+                PLAN_CHECK_MSG(v.full_rows == 4, "example: full rows " +
+                                                std::to_string(v.full_rows) + " != 4");
+                PLAN_CHECK_MSG(v.n_sl_peak == 4,
+                          "example: n_sl_peak " + std::to_string(v.n_sl_peak) +
+                              " != 4");
+                PLAN_CHECK(v.n_sl_peak <= static_cast<int>(v.full_rows));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8) B3 / DeviceManager capacity（fake free 查询失败绝不回退 total_memory）
+// ---------------------------------------------------------------------------
+DeviceInfo fake_device(int index, std::size_t total, std::size_t free_b,
+                       bool available = true, bool free_known = true)
+{
+    DeviceInfo d;
+    d.index = index;
+    d.name = "fake" + std::to_string(index);
+    d.cc_major = 0;
+    d.cc_minor = 0;
+    d.total_memory = total;
+    d.free_memory = free_b;
+    d.available = available;
+    d.type = DeviceType::GPU;
+    d.free_memory_known = free_known;
+    return d;
+}
+
+void test_device_manager_b3(const fs::path& configs)
+{
+    std::printf("[8] B3 / DeviceManager evaluate_plan_capacity & checkCapacity\n");
+    const auto prog = build_program((configs / "simple.yml").string());
+    PLAN_CHECK(prog != nullptr);
+    if (!prog) return;
+    const auto layout = make_layout(*prog, {{10, 20, 0}});
+    ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+    const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+    const std::size_t need = plan.per_gpu[0].total_bytes();
+    PLAN_CHECK(need > 0);
+
+    // 正常：free 充足 → OK；80% 阈值 → WARN；不足 → FAIL
+    {
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, 10ULL << 30)};
+        const auto ok = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(ok.overall == DeviceManager::CapacityStatus::OK);
+    }
+    {
+        // free 恰为 need*1.1（>need 但 >80% 占用）→ WARN
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, need + need / 10)};
+        const auto warn = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(warn.overall == DeviceManager::CapacityStatus::WARN);
+    }
+    {
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, need - 1)};
+        const auto fail = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(fail.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(fail.failing_device == 0);
+        PLAN_CHECK(fail.required_bytes == static_cast<double>(need));
+        PLAN_CHECK(fail.available_bytes == static_cast<double>(need - 1));
+        PLAN_CHECK(!fail.failing_buffer.empty());
+        PLAN_CHECK(fail.breakdown.size() == plan.per_gpu[0].regions.size());
+        // 最大 region 作为 failing_buffer
+        const ctpwa::RegionBudget* worst = nullptr;
+        for (const auto& r : plan.per_gpu[0].regions)
+            if (!worst || r.bytes > worst->bytes) worst = &r;
+        PLAN_CHECK(worst && fail.failing_buffer == worst->name);
+    }
+    // B3 核心：free 查询失败（known=false）即使 free 数值看似足够也必须 FAIL，
+    // 且不得回退 total_memory（total 很大）。
+    {
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, 10ULL << 30, /*available=*/true,
+                        /*free_known=*/false)};
+        const auto fail = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(fail.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(fail.failing_device == 0);
+        PLAN_CHECK(fail.failing_buffer == "(free memory query failed)");
+        PLAN_CHECK(fail.available_bytes == 0.0);
+    }
+    // B3：free==0（即使 total 很大）也显式 FAIL，绝不使用 total_memory。
+    {
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, 0, /*available=*/true,
+                        /*free_known=*/true)};
+        const auto fail = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(fail.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(fail.failing_buffer == "(free memory query failed)");
+        PLAN_CHECK(fail.available_bytes == 0.0);
+    }
+    // 不可用设备 / 缺设备 / 空设备列表
+    {
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, 10ULL << 30, /*available=*/false)};
+        const auto fail = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(fail.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(fail.failing_buffer == "(device unavailable)");
+    }
+    {
+        const auto empty = evaluate_plan_capacity(plan, {}, 0.8);
+        PLAN_CHECK(empty.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(empty.failing_buffer == "(no devices)");
+    }
+    {
+        // 2 卡计划（primary=1）只有 1 个设备 → FAIL 缺设备 1
+        const auto layout2 = make_layout(*prog, {{10, 20, 0}, {5, 5, 0}});
+        ctpwa::RuntimeSpec s2 = make_fit_spec(2, 1);
+        const auto plan2 = ctpwa::buildFitExecutionPlan(s2, *prog, layout2);
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, 10ULL << 30)};
+        const auto miss = evaluate_plan_capacity(plan2, devs, 0.8);
+        PLAN_CHECK(miss.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(miss.failing_device == 1);
+        PLAN_CHECK(miss.failing_buffer == "(device missing)");
+        // 补上 device 1（free 足够）→ OK
+        devs.push_back(fake_device(1, 100ULL << 30, 10ULL << 30));
+        const auto ok2 = evaluate_plan_capacity(plan2, devs, 0.8);
+        PLAN_CHECK(ok2.overall == DeviceManager::CapacityStatus::OK);
+        // device 1 查询失败 → FAIL 1（device 0 正常也不掩盖）
+        devs[1] = fake_device(1, 100ULL << 30, 10ULL << 30, true, false);
+        const auto fail1 = evaluate_plan_capacity(plan2, devs, 0.8);
+        PLAN_CHECK(fail1.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(fail1.failing_device == 1);
+        PLAN_CHECK(fail1.failing_buffer == "(free memory query failed)");
+    }
+    // 旧标量 checkCapacity(events_per_gpu,...) 在 CPU 真设备上仍 OK / 超大 FAIL，
+    // 且 DeviceManager::detect() 的 CPU 伪设备 free_memory_known=true。
+    {
+        DeviceManager dm;
+        dm.detect();
+        PLAN_CHECK(dm.numDevices() >= 1);
+        if (dm.numDevices() >= 1) {
+            PLAN_CHECK(dm.device(0).free_memory_known);
+            PLAN_CHECK(dm.device(0).free_memory > 0);
+        }
+        const auto small = dm.checkCapacity(std::vector<int>{1000}, 4, 3, 1, 3,
+                                            true);
+        PLAN_CHECK(small.overall == DeviceManager::CapacityStatus::OK);
+        const auto huge = dm.checkCapacity(std::vector<int>{1000000000}, 28, 3,
+                                           2, 3, true);
+        PLAN_CHECK(huge.overall == DeviceManager::CapacityStatus::FAIL);
+        // 新入口：合法 plan → OK
+        const auto cap = dm.checkCapacity(plan, 0.8);
+        PLAN_CHECK(cap.overall == DeviceManager::CapacityStatus::OK);
+        // 非法 plan（篡改 region 外字段）→ checkCapacity(plan) 先 validate 抛错
+        ctpwa::FitExecutionPlan bad = plan;
+        bad.per_gpu[0].resident_a_bytes += 1;
+        PLAN_CHECK(throws_runtime_error([&] { (void)dm.checkCapacity(bad, 0.8); }));
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    // 测试默认 chunk 公式前清掉可能影响的外部 env（测试内部会显式 set/unset）。
+    unsetenv("CTPWA_WR_BATCH");
+    unsetenv("CTPWA_TRUTH_BATCH");
+    unsetenv("CTPWA_NO_PROP6");
+    unsetenv("CTPWA_NO_KIN");
+    unsetenv("CTPWA_NO_STATIC");
+    unsetenv("CTPWA_KEEP_SLAMP");
+    unsetenv("CTPWA_JIT");
+    unsetenv("CTPWA_NO_JIT");
+    unsetenv("CTPWA_SL_BATCH_MB");
+
+    const fs::path configs = locate_configs(argc, argv);
+    const fs::path tmpdir = fs::temp_directory_path() /
+        ("ctpwa_fit_plan_" + std::to_string(std::random_device{}()));
+    fs::create_directories(tmpdir);
+    std::printf("configs: %s\ntmpdir: %s\n", configs.string().c_str(),
+                tmpdir.string().c_str());
+
+    try {
+        test_runtime_spec_and_resolve();
+        test_batch_and_toymc_plan(configs);
+        test_fit_plan_single_gpu(configs);
+        test_fit_plan_multi_gpu(configs);
+        test_streaming_and_invalid_layouts(configs);
+        test_chunks_and_env(configs);
+        test_fixed_theta_budgets(configs);
+        test_sl_keep_rules(configs, tmpdir);
+        test_device_manager_b3(configs);
+    } catch (const std::exception& e) {
+        std::printf("  FAIL unexpected exception: %s\n", e.what());
+        ++g_fail;
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmpdir, ec);
+
+    if (g_fail == 0) {
+        std::printf("all fit execution plan tests passed\n");
+        return 0;
+    }
+    std::printf("%d check(s) failed\n", g_fail);
+    return 1;
+}

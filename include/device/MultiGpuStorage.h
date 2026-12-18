@@ -17,6 +17,12 @@
 
 namespace ctpwa {
 
+// Phase 2C（P2C.3）：MultiGpuStorage 的跨设备路径统一经 Backend peer 原语。
+//   * broadcast / multi_gpu_add_peer：peer_copy；
+//   * reduce：先用持久 reduce_scratch_ 做 peer_copy，再在 dst 设备本地
+//     add_scaled_inplace（保持旧实现的"按容量复用、不逐次 malloc"语义，避免
+//     拟合内循环里反复分配）；Backend 提供的 peer_reduce_sum 供其它调用方使用。
+
 template <class T>
 class MultiGpuStorage {
 public:
@@ -111,12 +117,12 @@ public:
         if (n > 0) {
             const std::size_t bytes = n * sizeof(T);
             for (std::size_t g = 0; g < bufs_.size(); ++g) {
-                DeviceGuard guard(static_cast<int>(g));
-                if (static_cast<int>(g) == src_dev) {
-                    cudaMemcpy(bufs_[g].data(), src, bytes, cudaMemcpyDeviceToDevice);
-                } else {
-                    cudaMemcpyPeer(bufs_[g].data(), static_cast<int>(g),
-                                   src, src_dev, bytes);
+                const int gd = static_cast<int>(g);
+                // Phase 2C（P2C.3）：统一 peer 原语；同卡/跨卡都由 peer_copy 处理
+                // （CUDA 同卡走 D2D、跨卡走 backend peer 拷贝；CPU 同一地址空间）。
+                if (!ctpwa::peer_copy(bufs_[g].data(), gd, src, src_dev, bytes)) {
+                    throw std::runtime_error(
+                        "MultiGpuStorage::broadcast_from_pointer: peer_copy failed");
                 }
             }
         }
@@ -143,7 +149,8 @@ public:
 
         bool need_scratch = false;
         for (std::size_t g = 0; g < bufs_.size(); ++g) {
-            if (static_cast<int>(g) != dst_dev && bufs_[g] && bufs_[g].size() >= n) {
+            if (static_cast<int>(g) != dst_dev && bufs_[g] &&
+                bufs_[g].size() >= n) {
                 need_scratch = true;
                 break;
             }
@@ -155,12 +162,19 @@ public:
 
         for (std::size_t g = 0; g < bufs_.size(); ++g) {
             if (!bufs_[g] || bufs_[g].size() < n) continue;
-            DeviceGuard guard(dst_dev);
             if (static_cast<int>(g) == dst_dev) {
+                DeviceGuard guard(dst_dev);
                 add_scaled_inplace(dst, bufs_[g].data(), n, alpha);
             } else {
-                cudaMemcpyPeer(reduce_scratch_.data(), dst_dev, bufs_[g].data(),
-                               static_cast<int>(g), n * sizeof(T));
+                // peer_copy 到持久 scratch 再本地加（与旧实现相同的数值路径，
+                // 不额外 malloc；Backend peer 原语统一跨设备拷贝）。
+                if (!ctpwa::peer_copy(reduce_scratch_.data(), dst_dev,
+                                      bufs_[g].data(), static_cast<int>(g),
+                                      n * sizeof(T))) {
+                    throw std::runtime_error(
+                        "MultiGpuStorage::reduce_scaled_to: peer_copy failed");
+                }
+                DeviceGuard guard(dst_dev);
                 add_scaled_inplace(dst, reduce_scratch_.data(), n, alpha);
             }
         }
@@ -183,6 +197,8 @@ public:
     }
 
     std::size_t scratchBytes() const { return reduce_scratch_.bytes(); }
+    // reduce 中转缓冲所在设备（未分配时 -1）；供内存报告按卡归属。
+    int scratchDevice() const { return reduce_scratch_.device(); }
 
     // 既有 kernel 的只读视图：不转移所有权；本对象 clear/resize/move 后需重新获取。
     std::vector<T*>& data() { refreshViews(); return views_; }
@@ -250,8 +266,11 @@ void multi_gpu_add_peer(int src_dev, const T* src, int dst_dev, T* dst,
     }
     if (!scratch || scratch.device() != dst_dev || scratch.size() < n)
         scratch.allocate(dst_dev, n);
+    // Phase 2C（P2C.3）：用后端 peer_copy 替换裸跨卡拷贝；调用方提供的
+    // scratch 继续复用（零额外分配），随后本地按 alpha 累加（支持复 alpha）。
+    if (!ctpwa::peer_copy(scratch.data(), dst_dev, src, src_dev, n * sizeof(T)))
+        throw std::runtime_error("multi_gpu_add_peer: peer_copy failed");
     DeviceGuard guard(dst_dev);
-    cudaMemcpyPeer(scratch.data(), dst_dev, src, src_dev, n * sizeof(T));
     MultiGpuStorage<T>::add_scaled_inplace(dst, scratch.data(), n, alpha);
 }
 

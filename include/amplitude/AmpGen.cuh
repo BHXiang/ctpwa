@@ -13,6 +13,7 @@
 
 #include <array>
 #include "ComplexType.h"
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -128,12 +129,19 @@ private:
     // prepareModelIndices 已建立权威 particleToIndex_/置换拓扑：computeSLAmps 会
     // 校验其与本次最终态一致（不一致显式抛错，避免 addBlock 的 particle_idx 失配）。
     bool model_indices_prepared_ = false;
+    // Phase 2C（P2C.2）：内存报告峰值（仅分配/释放路径更新；报告方法只读）。
+    std::vector<std::size_t> sl_table_peak_bytes_;    // [gpu] d_slamp_tab_ 峰值
+    std::vector<std::size_t> aux_peak_bytes_;         // [gpu] 辅助表峰值
+    std::vector<std::size_t> device_peak_bytes_;      // [gpu] 主表+辅助表峰值
+    std::vector<std::size_t> sl_scratch_peak_bytes_;  // [gpu] computeSLAmps 临时 scratch 峰值
 
     void addParticleIfNotExists(const std::string& name, int spin, int parity, double mass);
     // 释放本实例此前分配的每-GPU 四动量缓冲（一批 computeSLAmps 开头调用一次）
     void releaseMomentaBuffers();
     // 只释放 σ≥1 的置换拓扑动量（σ=0 保留）——构造期物化完 A 之后省内存用
     void releasePermMomenta();
+    // Phase 2C：按当前各缓冲字节更新峰值记录（不分配、不访问设备）。
+    void updateMemoryPeaks();
     // 进程退出期：丢弃所有权但不 free（上下文可能已销毁）
     void disarmMomentaOwners() noexcept;
     std::vector<DeviceMomenta*> convertToDeviceMomenta(
@@ -211,6 +219,56 @@ public:
     // 释放后 hasSLAmps()==false；若之后有代码读 slamp 属编程错误（会得到空指针）。
     void releaseStaticData();
     bool hasSLAmps() const { return !slamp_released_; }
+
+    // ---- Phase 2C（P2C.2）：实际设备内存报告（只读；无设备调用/分配）----
+    // 供 FitExecutionPlan/MemoryLedger 对账与 plan 公式校准。所有权范围：
+    //   d_slamp_tab_（SL 振幅主表）、d_sign_tab_、d_mom_tab_、d_slCombination_、
+    //   d_decayNodes_、d_polarization_map_、d_mom_structs_、d_mom_arrays_
+    //   （computeSLAmps 建立、DevBuffer 唯一所有；releaseStaticData 会释放其中
+    //    大片表，d_mom_structs_/d_mom_arrays_ 的 σ=0 段保留）。
+    // 不含：getAmps 内即用即弃的 d_resonances/d_all_params/d_all_channels 等
+    //   临时指针、kernel 局部内存与 JIT（JIT 归 AmpCalc 报告）。
+    struct DeviceBytesBreakdown {
+        std::size_t sl_amp_table = 0;       // d_slamp_tab_：nSigma*nEv*nPolar*nSL*16B
+        std::size_t sign_table = 0;         // d_sign_tab_：nSigma*8B
+        std::size_t mom_table = 0;          // d_mom_tab_：nSigma*sizeof(DeviceMomenta)
+        std::size_t sl_combinations = 0;    // d_slCombination_：nSL*nNodes*sizeof(SL)
+        std::size_t decay_nodes = 0;        // d_decayNodes_：nNodes*sizeof(DecayNode)
+        std::size_t polarization_map = 0;   // d_polarization_map_：nPolMap*4B
+        std::size_t momenta_structs = 0;    // d_mom_structs_：每 σ 一份 DeviceMomenta
+        std::size_t momenta_arrays = 0;     // d_mom_arrays_：每 σ/卡 nEv*nParticles*16B
+        std::size_t total() const
+        {
+            return sl_amp_table + sign_table + mom_table + sl_combinations +
+                   decay_nodes + polarization_map + momenta_structs + momenta_arrays;
+        }
+        std::size_t auxTotal() const
+        {
+            return sign_table + mom_table + sl_combinations + decay_nodes +
+                   polarization_map + momenta_structs + momenta_arrays;
+        }
+    };
+    // 每卡当前持有的全部 cas 设备缓冲（明细）。
+    std::vector<DeviceBytesBreakdown> deviceBytesBreakdownPerGpu() const;
+    // 每卡当前持有的 cas 设备缓冲总字节（= deviceBytesBreakdownPerGpu 的 total 之和）。
+    std::vector<std::size_t> currentDeviceBytesPerGpu() const;
+    // 每卡 SL 振幅主表 d_slamp_tab_ 的峰值字节（= nSigma*nEv*nPolar*nSL*16B 的
+    // 历史最大值）。**只含主表**，对应 MemoryLayout/FitExecutionPlan 的
+    // sl_table_peak 公式 nEv*nPolar*slPeakCount*16（slPeakCount 已含 nSigma）；
+    // sign/mom_tab/slComb/decayNodes/polMap/momenta 等辅助表见
+    // auxDevicePeakBytesPerGpu()/currentDeviceBytesPerGpu()。
+    std::vector<std::size_t> slTablePeakBytesPerGpu() const;
+    // 每卡辅助表（total - sl_amp_table）的峰值字节；供 FitExecutionPlan 的
+    // sl_table_aux_bytes 对账（momenta 数组占大头：nSigma*nEv*nParticles*16B）。
+    // 与 slTablePeakBytesPerGpu() 一样是历史峰值（releaseStaticData 后不归零）。
+    std::vector<std::size_t> slTableAuxPeakBytesPerGpu() const;
+    // 每卡主表+辅助表持有总量峰值（不含 computeSLAmps 内临时 kernel scratch）。
+    std::vector<std::size_t> devicePeakBytesPerGpu() const;
+    // 每卡 computeSLAmps 内临时 kernel scratch 峰值（d_amp_buffer：单批
+    // n_events*scratch_per_sl*16B；d_dimj/d_dimj1/d_dimj2：3*nNodes*4B）。
+    // 该峰值不进入 slTablePeakBytesPerGpu()，也不由旧 MemoryLayout 公式预算；
+    // 单独报告供诊断/可选入账（CTPWA_SL_BATCH_MB 控制单批上限）。
+    std::vector<std::size_t> slScratchPeakBytesPerGpu() const;
 
     // Getter函数
     size_t getNSLCombs() const { return desc_.nSLCombs(); }
@@ -338,6 +396,13 @@ public:
         std::vector<int*> d_global_offset_;           // 每 GPU：本块 slot → 全局 slot 下标
         std::vector<int*> d_param_map_;               // 每 GPU：free_param_idx 设备副本（符号微分 kernel 用）
         std::vector<int*> d_global_idx_;              // 每 GPU：free_global_idx 设备副本（梯度累加用）
+        // Phase 2C：上述原始指针持久缓冲的实际分配字节/卡（报告用；0=未分配；
+        // DevBuffer 成员直接由 bytes() 给出，不需要记录）。
+        std::vector<std::size_t> d_res_idx_bytes_;
+        std::vector<std::size_t> d_param_idx_bytes_;
+        std::vector<std::size_t> d_global_offset_bytes_;
+        std::vector<std::size_t> d_param_map_bytes_;
+        std::vector<std::size_t> d_global_idx_bytes_;
         // ---- JIT（NVRTC 字节码→原生代码物化；失败回退解释器）----
         JitBlockState jit;
     };
@@ -364,6 +429,52 @@ public:
         std::vector<double> all_params;           // 该 block 的 flat 参数（d_all_params 的 host 副本）
     };
     std::vector<FreeBlockDesc> describeFreeBlocks(int gpu = 0) const;
+
+    // ---- Phase 2C（P2C.2）：AmpCalc 持久缓存设备内存报告（只读；无设备调用）----
+    // 范围（每 GPU）：
+    //   dF/prop6/kin/static_factors：reComputeAmps 懒分配的 batch 相关缓存；
+    //   d_T：computeEffectiveCoupling 懒分配的耦合表；
+    //   block_metadata：d_resonances + d_all_params + d_all_channels；
+    //   mapping：d_res_idx_/d_param_idx_/d_global_offset_/d_param_map_/d_global_idx_；
+    //   offset_cache：d_ev_off_cache_ + d_amp_off_cache_；
+    //   params_per_gpu：d_params_per_gpu_ + d_grad_per_gpu_（MultiGpuStorage）；
+    //   ad_desc：d_ad_desc_（统一符号微分 kernel 的描述数组）；
+    //   jit：per-GPU JIT 物化缓冲（默认关闭；仅 CTPWA_JIT=1 时非零）。
+    // 不含：cas 的 SL 表/动量（见 AmpCasDecay::currentDeviceBytesPerGpu /
+    //       slTablePeakBytesPerGpu，由 runtime/ledger 汇总）、computeUnifiedHessian
+    //       内即用即弃的瞬时缓冲（归 Hessian/scan workspace 预算）、JIT 进程级
+    //       module 缓存。
+    struct CacheBytesBreakdown {
+        std::size_t dF = 0;
+        std::size_t prop6 = 0;
+        std::size_t kin = 0;
+        std::size_t static_factors = 0;
+        std::size_t d_T = 0;
+        std::size_t resonances = 0;        // d_resonances（DeviceResonance 数组）
+        std::size_t all_params = 0;        // d_all_params（flat 参数数组）
+        std::size_t channel_masses = 0;    // d_all_channels 中的 Flatte 道质量（2*8B/道）
+        std::size_t model_aux = 0;         // d_all_channels 中的模型 AST aux + aux2
+        std::size_t mapping = 0;           // d_res_idx_/d_param_idx_/d_global_offset_/d_param_map_/d_global_idx_
+        std::size_t offset_cache = 0;      // d_ev_off_cache_ + d_amp_off_cache_
+        std::size_t params_per_gpu = 0;    // d_params_per_gpu_ + d_grad_per_gpu_
+        std::size_t ad_desc = 0;           // d_ad_desc_
+        std::size_t jit = 0;               // per-GPU JIT 物化缓冲（默认关闭）
+        std::size_t blockMetadata() const
+        {
+            return resonances + all_params + channel_masses + model_aux;
+        }
+        std::size_t total() const
+        {
+            return dF + prop6 + kin + static_factors + d_T + blockMetadata() +
+                   mapping + offset_cache + params_per_gpu + ad_desc + jit;
+        }
+    };
+    std::vector<CacheBytesBreakdown> persistentCacheBreakdownPerGpu() const;
+    // 每卡当前持久缓存总字节（= persistentCacheBreakdownPerGpu 的 total）。
+    std::vector<std::size_t> persistentCacheBytesPerGpu() const;
+    // 每卡持久缓存峰值（高水位；在 reComputeAmps/computeEffectiveCoupling/
+    // computeResonanceGradient/computeUnifiedHessian 及释放前更新；不含 cas 表）。
+    std::vector<std::size_t> persistentCachePeakBytesPerGpu() const;
 
     // 参数槽：一个自由参数 → 对应哪个 block 的哪个共振态的哪个 params 下标
     struct ParamSlot {
@@ -484,6 +595,9 @@ public:
     bool floatOutput() const { return float_out_; }
 
 private:
+    // Phase 2C：更新持久缓存峰值（分配/释放路径调用；不访问设备）。
+    void updatePersistentCachePeaks();
+
     bool float_out_ = false;
     bool dF_float_ = false;   // d_dF 表 float2 存储（precision:float 全 float 档）
     std::vector<std::shared_ptr<AmpCasDecay>> cas_list_;   // 持有所有权，SL 数据不释放
@@ -514,9 +628,15 @@ private:
     std::vector<std::vector<int>> cached_amp_off_;    // 每 GPU 上次上传的 amp_offsets 副本
     std::vector<int*> d_ev_off_cache_;                // 每 GPU 设备端 event_offsets（懒分配）
     std::vector<int*> d_amp_off_cache_;               // 每 GPU 设备端 amp_offsets（懒分配）
+    // Phase 2C：上述 offset 缓存与 Hessian 路径懒分配的 d_param_map_ 字节记录
+    // （供 persistentCacheBreakdownPerGpu 精确报告；0=未分配）。
+    std::vector<std::size_t> d_ev_off_bytes_;
+    std::vector<std::size_t> d_amp_off_bytes_;
     // 合并符号微分 kernel 的 block 描述缓冲（每 GPU 一份，懒分配）
     std::vector<ADBlockDesc*> d_ad_desc_;             // 每 GPU：desc 数组
     int d_ad_desc_cap_ = 0;                           // 每 GPU 已分配容量（block 数）
+    // Phase 2C：持久缓存峰值高水位（每 GPU 总字节；分配/释放路径更新，报告只读）。
+    mutable std::vector<std::size_t> persistent_cache_peak_bytes_;
 };
 
 // 核函数声明

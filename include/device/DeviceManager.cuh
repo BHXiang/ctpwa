@@ -15,11 +15,14 @@
 
 #pragma once
 
-#include <MemoryLayout.h>
 #include <string>
 #include <vector>
 #include <utility>
 #include <cstddef>
+
+namespace ctpwa {
+struct FitExecutionPlan;  // include/runtime/ExecutionPlan.h（仅 Capacity 预检参数）
+}
 
 // 设备类型
 //   GPU: CUDA 设备（CTPWA_BACKEND_CUDA 构建）
@@ -46,6 +49,10 @@ struct DeviceInfo {
     size_t free_memory;        // detect() 时的空闲显存快照 (bytes)；CPU 为可用 RAM
     bool   available;          // 是否可达
     DeviceType type = DeviceType::GPU;  // 设备类型（CPU 后端为 CPU）
+    // B3 修复（Phase 2C）：free_memory 是否来自成功的内存查询。detect() 查询
+    // 失败（cudaMemGetInfo/query_device_memory 返回 false）时置 false 且
+    // free_memory=0；checkCapacity 必须显式 FAIL，**不得**回退到 total_memory。
+    bool   free_memory_known = true;
 };
 
 class DeviceManager {
@@ -112,7 +119,9 @@ public:
         std::vector<std::pair<std::string, double>> breakdown;  // 明细
     };
 
-    // 估算单个 GPU 的内存需求。
+    // 估算单个 GPU 的内存需求（旧式标量估算；公式与旧 MemoryLayout 预检口径
+    // 保持一致，供 Python estimateMemory / 兼容调用使用；Fit/Resident 预检请用
+    // FitExecutionPlan + evaluate_plan_capacity / checkCapacity(plan)）。
     //   n_events_per_gpu: 该 GPU 的事件数（data + phsp 分开后按 GPU 分到的最大者）
     //   n_amplitudes: 振幅总数
     //   n_polar: 极化数
@@ -122,10 +131,6 @@ public:
     //   n_theta: 自由共振态参数数（d_grad_res 用）
     MemEstimate estimate(int n_events_per_gpu, int n_amplitudes,
                          int n_polar, int n_slcombs, int n_particles,
-                         bool has_bkg, int n_theta = 0) const;
-
-    // 新入口：布局由 MemoryLayout 统一提供；旧签名保留用于兼容与对照。
-    MemEstimate estimate(const ctpwa::MemoryLayout& layout, int gpu,
                          bool has_bkg, int n_theta = 0) const;
 
     enum class CapacityStatus { OK = 0, WARN = 1, FAIL = 2 };
@@ -149,8 +154,12 @@ public:
                                   int n_particles, bool has_bkg, int n_theta = 0,
                                   double warn_fraction = 0.8) const;
 
-    CapacityResult checkCapacity(const ctpwa::MemoryLayout& layout, bool has_bkg,
-                                  int n_theta = 0, double warn_fraction = 0.8) const;
+    // Phase 2C / B3：用 FitExecutionPlan 的 per-GPU 总预算（含 gram 所在卡、
+    // 所有 region）对比 detect() 的空闲显存快照。要求每张涉及设备
+    // free_memory_known=true 且 free_memory>0；否则显式 FAIL（failing_buffer
+    // 为 "(free memory query failed)"），绝不回退 total_memory。
+    CapacityResult checkCapacity(const ctpwa::FitExecutionPlan& plan,
+                                  double warn_fraction = 0.8) const;
 
 private:
     std::vector<DeviceInfo> devices_;
@@ -162,3 +171,17 @@ private:
     ComplexPrecision complex_precision_ = ComplexPrecision::Float;
     std::string storage_note_;   // 运行时存储档位（analysis 注入; 空则不打印）
 };
+
+// 纯 host 可测的容量预检入口（Phase 2C / B3）：
+//   * 输入 plan 来自 buildFitExecutionPlan，devices 可来自 DeviceManager::detect()
+//     或测试构造的 fake DeviceInfo 向量（含 free_memory_known=false / free=0）；
+//   * 每张卡 need = plan.per_gpu[g].total_bytes()（plan 已把 gram 归到 gram_device）；
+//   * 设备缺失 / 不可用 / free_memory_known=false / free_memory==0 → FAIL
+//     （failing_buffer 分别为 "(device missing)" / "(device unavailable)" /
+//      "(free memory query failed)"），任何情况下都不使用 total_memory 兜底；
+//   * need > free → FAIL（failing_buffer 为最大 region 名）；need > warn_fraction*free
+//     → WARN（overall 仍为 OK 时升级）。
+DeviceManager::CapacityResult evaluate_plan_capacity(
+    const ctpwa::FitExecutionPlan& plan,
+    const std::vector<DeviceInfo>& devices,
+    double warn_fraction = 0.8);

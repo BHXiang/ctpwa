@@ -139,6 +139,40 @@ std::size_t available_memory();
 // 总内存（CUDA: 当前设备总显存；CPU: 总 RAM）。单位 byte。
 std::size_t total_memory();
 
+// 统一设备内存查询原语（Phase 2C / B3）：
+//   * 成功返回 true，并把该设备的空闲/总内存写入 free_bytes / total_bytes
+//     （输出指针可为 nullptr；失败时不修改输出）；
+//   * 失败返回 false（例如 device 越界、cudaMemGetInfo 失败、CPU 侧 total==0）；
+//     调用方必须显式失败/告警，**不得**把失败当成 0 或回退到总显存；
+//   * CUDA: 临时切到目标设备做 cudaMemGetInfo 后恢复当前设备；
+//     CPU: 仅 device==0，free=可用 RAM、total=总 RAM。
+bool query_device_memory(int device, std::size_t* free_bytes,
+                         std::size_t* total_bytes);
+
+// 跨设备拷贝原语（CPU 后端同一地址空间，等价 memmove）：
+//   * 成功返回 true；bytes==0 时无操作返回 true；空指针/非法设备返回 false；
+//   * CUDA: dst_dev==src_dev 走 cudaMemcpy(D2D)，否则 cudaMemcpyPeer；
+//     CPU: 任意非负 device 均可（退化 memmove），失败时打印并返回 false。
+bool peer_copy(void* dst, int dst_device, const void* src, int src_device,
+               std::size_t bytes);
+
+// 跨设备归约元素类型（peer_reduce_sum 用）。
+enum class PeerElemType : int {
+    Double = 0,         // double           (8 B)
+    ComplexDouble = 1,  // cuDoubleComplex  (16 B)
+    Float = 2,          // float            (4 B)
+    ComplexFloat = 3,   // cuComplex/float2 (8 B)
+};
+
+// 跨设备逐元素累加：dst[dst_device] += alpha * src[src_device]，共 count 个元素，
+// 元素类型由 elem 指定、alpha 为实数标量。
+//   * CUDA: 先用临时缓冲 peer_copy 到 dst 设备再本地累加（double/复数用 hw::daxpy /
+//     hw::axpy_z；Float 暂不支持，返回 false）；CPU: 直接逐元素累加；
+//   * 成功返回 true；空指针/非法设备/不支持的 elem 返回 false（不静默跳过）。
+bool peer_reduce_sum(void* dst, int dst_device, const void* src, int src_device,
+                     std::size_t count, PeerElemType elem = PeerElemType::Double,
+                     double alpha = 1.0);
+
 // 当前设备"最大常驻线程数" = SM 数 × 每 SM 线程上限（CPU 后端返回 1）。
 // 用途: CUDA 的局部内存按"每线程局部字节 × 本值"整块预留、与 grid 无关，
 // 因此它是估算 kernel 局部内存占用的乘数。

@@ -22,6 +22,12 @@ struct FitWorkspace {
     DevBuffer<ctPhspReal> d_phsp_r;
     DevBuffer<ctPhspReal> d_phsp_i;
 
+    // Phase 2C（P2C.2）：当前已分配字节（P_vec + phsp 标量；只读、无设备调用）。
+    std::size_t bytes() const
+    {
+        return d_P_vec.bytes() + d_phsp_r.bytes() + d_phsp_i.bytes();
+    }
+
     void clear()
     {
         d_phsp_i.reset();
@@ -93,6 +99,19 @@ struct NLLDeviceScratch {
         gradpf_s.reset(); gradpf_v.reset(); gradpf_p.reset(); gradpf_sum.reset();
         factor_nchunks = 0;
     }
+
+    // Phase 2C（P2C.2）：本节（单卡）已分配 scratch 字节；cublas handle 为不透明
+    // 句柄，不在此计数（见 NLLPersistentWorkspace::totalBytes 注释）。
+    std::size_t bytes() const
+    {
+        return factor_s.bytes() + factor_nll.bytes() + phsp_s.bytes() +
+               phsp_sum.bytes() + gradp_s.bytes() + gradp_sum.bytes() +
+               double_vr.bytes() + double_vi.bytes() + double_out.bytes() +
+               factorf_s.bytes() + factorf_v.bytes() + factorf_g.bytes() +
+               factorf_nll.bytes() + phspf_s.bytes() + phspf_v.bytes() +
+               phspf_sum.bytes() + gradpf_s.bytes() + gradpf_v.bytes() +
+               gradpf_p.bytes() + gradpf_sum.bytes();
+    }
 };
 
 // NLL 跨 forward 复用的缓存。对象本身不在析构中调用 CUDA；正常生命周期由
@@ -123,6 +142,96 @@ struct NLLPersistentWorkspace {
         if ((int)device_scratch.size() <= dev)
             device_scratch.resize((size_t)dev + 1);
         return device_scratch[(size_t)dev];
+    }
+
+    // ---- Phase 2C（P2C.2）：NLL 持久工作区实际字节报告（只读、幂等、无设备调用）----
+    // 范围：
+    //   * device_scratch[dev] 的全部 DevBuffer（computeFactorNLL/PhspMean 等 scratch）；
+    //   * 持久缓冲：d_S_bufs / d_P_part / d_w_bufs / d_w_bkg_bufs /
+    //     d_grad_global / d_grad_res / d_grad_per_gpu / d_grad_bkg_per_gpu；
+    //   * MultiGpuStorage 的 reduce 中转缓冲（scratchBytes）计入 total，并按
+    //     scratchDevice() 归卡。
+    // 不含：phsp_handles / scratch(NLLDeviceScratch) 里的 cublasHandle_t 句柄
+    //   （不透明库对象，大小不可知，通常远小于数据缓冲）；torch 张量（extended_vector
+    //   等由 NLLFunction 局部持有，不属于 NLLPersistentWorkspace）。
+    // 不变量：totalBytes() == sum(totalBytesPerGpu())。
+    std::size_t totalBytes() const
+    {
+        std::size_t out = 0;
+        for (const auto& s : device_scratch) out += s.bytes();
+        for (const auto& b : d_S_bufs) out += b.bytes();
+        out += d_P_part.bytes() + d_P_part.scratchBytes();
+        out += d_grad_global.bytes() + d_grad_res.bytes();
+        out += d_grad_per_gpu.bytes() + d_grad_per_gpu.scratchBytes();
+        out += d_grad_bkg_per_gpu.bytes() + d_grad_bkg_per_gpu.scratchBytes();
+        for (const auto& b : d_w_bufs) out += b.bytes();
+        for (const auto& b : d_w_bkg_bufs) out += b.bytes();
+        return out;
+    }
+
+    // 每卡字节（按 DevBuffer::device() / MultiGpuStorage 下标与 scratchDevice()
+    // 归属；d_grad_global/d_grad_res 归到其实际分配设备）。容器大小取所有来源的
+    // 最大设备号+1；未分配的设备为 0。
+    std::vector<std::size_t> totalBytesPerGpu() const
+    {
+        std::size_t ng = 0;
+        auto bump = [&ng](std::size_t n) {
+            if (n > ng) ng = n;
+        };
+        bump(device_scratch.size());
+        bump(d_S_bufs.size());
+        bump(d_P_part.size());
+        bump(d_grad_per_gpu.size());
+        bump(d_grad_bkg_per_gpu.size());
+        bump(d_w_bufs.size());
+        bump(d_w_bkg_bufs.size());
+        auto bump_dev = [&](const auto& buf) {
+            if (buf.device() >= 0)
+                bump(static_cast<std::size_t>(buf.device()) + 1);
+        };
+        bump_dev(d_grad_global);
+        bump_dev(d_grad_res);
+        if (ng == 0) return {};
+        std::vector<std::size_t> out(ng, 0);
+        auto add_at = [&out](std::size_t g, std::size_t bytes) {
+            if (g < out.size()) out[g] += bytes;
+        };
+        for (std::size_t g = 0; g < device_scratch.size(); ++g)
+            add_at(g, device_scratch[g].bytes());
+        for (std::size_t g = 0; g < d_S_bufs.size(); ++g)
+            add_at(g, d_S_bufs[g].bytes());
+        {
+            const auto per = d_P_part.bytesPerDevice();
+            for (std::size_t g = 0; g < per.size(); ++g) add_at(g, per[g]);
+            if (d_P_part.scratchDevice() >= 0)
+                add_at(static_cast<std::size_t>(d_P_part.scratchDevice()),
+                       d_P_part.scratchBytes());
+        }
+        if (d_grad_global.device() >= 0)
+            add_at(static_cast<std::size_t>(d_grad_global.device()),
+                   d_grad_global.bytes());
+        if (d_grad_res.device() >= 0)
+            add_at(static_cast<std::size_t>(d_grad_res.device()),
+                   d_grad_res.bytes());
+        {
+            const auto per = d_grad_per_gpu.bytesPerDevice();
+            for (std::size_t g = 0; g < per.size(); ++g) add_at(g, per[g]);
+            if (d_grad_per_gpu.scratchDevice() >= 0)
+                add_at(static_cast<std::size_t>(d_grad_per_gpu.scratchDevice()),
+                       d_grad_per_gpu.scratchBytes());
+        }
+        {
+            const auto per = d_grad_bkg_per_gpu.bytesPerDevice();
+            for (std::size_t g = 0; g < per.size(); ++g) add_at(g, per[g]);
+            if (d_grad_bkg_per_gpu.scratchDevice() >= 0)
+                add_at(static_cast<std::size_t>(d_grad_bkg_per_gpu.scratchDevice()),
+                       d_grad_bkg_per_gpu.scratchBytes());
+        }
+        for (std::size_t g = 0; g < d_w_bufs.size(); ++g)
+            add_at(g, d_w_bufs[g].bytes());
+        for (std::size_t g = 0; g < d_w_bkg_bufs.size(); ++g)
+            add_at(g, d_w_bkg_bufs[g].bytes());
+        return out;
     }
 
     void release()
