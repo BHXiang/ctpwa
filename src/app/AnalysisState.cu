@@ -6,7 +6,9 @@
 //   * 正常释放路径释放 state 拥有的缓存；退出期 CUDA 上下文已销毁时只 disarm
 //     （Gram 缓冲直接 disarm；MultiGpuStorage 无 disarm()，放弃释放由驱动回收），
 //     与 analysis::release()/DevBuffer::disarm() 的既有约定一致；
-//   * 非线程安全；FitSnapshot 只允许存在于同步调用栈，不能存入长期对象/异步任务。
+//   * 非线程安全；FitSnapshot 只允许存在于同步调用栈，不能存入长期对象/异步任务；
+//     FitSnapshot 除 state 弱令牌外还记录 EventData 生命周期弱令牌，events() 在
+//     解引用前校验（EventData 析构/release/move 后抛 std::logic_error 而非 UAF）。
 #include <AnalysisState.h>
 #include <FitSnapshot.h>
 #include <EventData.h>
@@ -513,6 +515,8 @@ FitSnapshot::FitSnapshot(const AnalysisState& state, const EventData& events)
     : token_(state.impl_->token),
       state_(&state),
       events_(&events),
+      event_token_(events.lifecycleToken()),
+      event_generation_(event_token_.lock() ? event_token_.lock()->generation : 0),
       theta_version_(state.impl_->theta_version),
       amp_version_(state.impl_->amp_version),
       gram_version_(state.impl_->gram_version),
@@ -547,6 +551,9 @@ void FitSnapshot::requireEpoch(const char* what) const
     }
 }
 
+// valid() 仅检查 state token/epoch（noexcept，不解引用 EventData）；EventData 的
+// 生命周期由 events() 在访问时校验（EventData release/析构后 valid() 仍可能为 true，
+// 保持既有语义：state/epoch 未变即视为有效）。
 bool FitSnapshot::valid() const noexcept
 {
     if (token_.expired() || state_ == nullptr || !state_->impl_) return false;
@@ -558,6 +565,25 @@ const EventData& FitSnapshot::events() const
     requireEpoch("events");
     if (events_ == nullptr) {
         throw std::logic_error("FitSnapshot::events: no EventData bound");
+    }
+    // EventData 生命周期检查（在解引用 events_ 之前完成）：
+    //   * 弱令牌过期 → EventData 已析构（或 move 赋值销毁了旧 Impl），裸指针不可
+    //     解引用 → 报 "destroyed" 而不是 UAF；
+    //   * generation 不一致 → release() 或 move 使创建时的绑定失效（令牌可能仍由
+    //     其它对象持有，故此处同样不得解引用 events_）；
+    //   * 最后保留原有 released() 检查作为兜底（generation 校验已覆盖 release）。
+    const std::shared_ptr<const EventDataEpoch> event_token = event_token_.lock();
+    if (!event_token) {
+        throw std::logic_error(
+            "FitSnapshot::events: EventData has been destroyed");
+    }
+    if (event_token->generation != event_generation_) {
+        if (event_token->state == EventDataEpoch::State::released) {
+            throw std::logic_error(
+                "FitSnapshot::events: EventData has been released");
+        }
+        throw std::logic_error(
+            "FitSnapshot::events: EventData has been moved from or replaced");
     }
     if (events_->released()) {
         throw std::logic_error(

@@ -3,25 +3,57 @@
 
 #include <Config.cuh>
 #include <CouplingMatrix.h>
+#include <DecayDesc.h>
 #include <ParameterPlan.cuh>
 #include <Resonance.cuh>
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
-// Built by DecayInfo, consumed by Analysis::calculateAmplitudes
+// Built by DecayInfo, consumed by Analysis::calculateAmplitudes / AmpProgram.
+//
+// INV-01（模型只展开一次）：物理链、每步 Amp2BD/DecayNodeHost、SL 组合表、
+// 共振组合与全同粒子组只在 DecayInfo 构造期展开一次，结果保存在下列 *per_jp /
+// identical_groups 字段中；runtime/AmpProgram 只消费这些不可变 host 结果，
+// 不得重新推导 SL/共振组合。
 struct ChainInfo {
+    // 共振组合项：{tag, name}（tag 为 intermediate 名；用于查表解析 const Resonance*）。
+    using ResonanceRef = std::pair<std::string, std::string>;
+    using ResonanceCombo = std::vector<ResonanceRef>;
+    using SLCombo = std::vector<SL>;
+
     std::string name;
     std::map<std::pair<std::string, std::vector<int>>, std::vector<Resonance>>
         intermediate_resonance_map;
     std::vector<std::vector<Particle>> intermediate_combs;
+    // 与 intermediate_combs 对齐：第 jp 个 JP 组合的每步 DecayNodeHost。
+    std::vector<std::vector<DecayNodeHost>> nodes_per_jp;
+    // 与 intermediate_combs 对齐：第 jp 个 JP 组合共享的 SL 组合表；
+    // sl_combinations_per_jp[jp].size() == slcombs_per_jp[jp]。
+    std::vector<std::vector<SLCombo>> sl_combinations_per_jp;
+    // 与 intermediate_combs 对齐：第 jp 个 JP 组合的共振组合；每项按
+    // intermediate_combs[jp] 的中介态顺序保存 {tag, name}（不再做笛卡尔积）。
+    std::vector<std::vector<ResonanceCombo>> resonance_combos_per_jp;
+    // 每链一次的全同粒子组（与 collectIdenticalGroups 结果一致）。
+    std::vector<std::pair<std::vector<std::string>, bool>> identical_groups;
     // 每个 JP 组合对应一张由全部共振态组合共享的 SL 表；逐项为 nSLCombs。
     // 显存预检应累计这里的值，不能用包含共振态重复展开的总振幅数。
     std::vector<int> slcombs_per_jp;
     // 与 slcombs_per_jp 对齐：全同粒子置换拓扑数（含恒等）；无全同粒子为 1。
     std::vector<int> nsigma_per_jp;
     std::vector<std::string> amplitude_names;  // 该链的振幅名(_LS 格式)
+
+    // 将已保存的共振组合按 tag/name 查表解析为 const Resonance*（不做笛卡尔积）。
+    // 每个 combo 的第 k 项对应 intermediate_combs[jp_index][k] 的
+    // (name, spin, parity) JP 槽，只在该槽的 intermediate_resonance_map 列表内
+    // 按 {tag, name} 查找。返回指针指向 intermediate_resonance_map 内元素
+    // （与 ChainInfo 同生命周期，只读）。
+    // jp_index 越界、combo 形状或查表失败时抛 std::runtime_error。
+    std::vector<std::vector<const Resonance*>> resolvedResonanceCombos(
+        std::size_t jp_index) const;
 };
 
 // 用户侧链视图（分层浏览用）: 一条展开链的只读结构 + 按需取完整链串/波名

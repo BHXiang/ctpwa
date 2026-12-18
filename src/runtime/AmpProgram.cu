@@ -11,13 +11,18 @@
 // 物理/顺序语义与旧 `Analysis::calculateAmplitudes` 逐项对齐：
 //   1) chain 顺序 = ConfigParser::getDecayChains()（= DecayInfo::chainInfos()）；
 //   2) 每条 chain 的 JP 组合 = ChainInfo::intermediate_combs；
-//   3) 每步 Amp2BD 的 spins/parities（particles + JP 覆盖）、全同子粒子判定、sl_filter、
-//      maxL=DecayInfo::globalMaxL()、p_break/has_bf/bf_d 与旧路径相同；
-//   4) 共振组合 = (comb 中各中间态) × intermediate_resonance_map[key] 的笛卡尔积，
-//      顺序为旧 calculateAmplitudes 的嵌套顺序（前一个中间态变化最慢）；
+//   3) 每步 Amp2BD/DecayNodeHost、SL 组合表、全同粒子组与 nSigma、共振组合全部
+//      直接消费 ChainInfo 在 DecayInfo 构造期保存的展开结果（INV-01：模型只展开
+//      一次，本文件不重建节点/SL/全同组/nSigma/共振笛卡尔积，仅做查表解析与
+//      与 ParameterPlan 的一致性校验）；
+//   4) 共振组合由 ChainInfo::resonance_combos_per_jp 的 {tag,name} 按
+//      resolvedResonanceCombos() 查表解析为 const Resonance*，顺序与旧展开一致；
 //   5) fix_var 覆盖：对每个 Resonance 副本按 `name_param` 写入（free_var 取消）；
 //   6) trans 折叠 skip/conjugate、同名共振共享、var_equal owner/ghost 与
-//      ParameterPlan::theta 槽逐项校验。
+//      ParameterPlan::theta 槽逐项校验；
+//   7) SL 组合由 ChainInfo::sl_combinations_per_jp 透传；置换拓扑在 build 期用
+//      ctpwa::buildPermTopology（与旧运行期同输入/算法）预计算一次并透传给
+//      AmpCasDecay（索引空间/全同组不一致时由 cas 内部回退旧推导）。
 //
 // 不读数据文件、不建任何设备资源；模型与 plan 不一致时显式抛 std::runtime_error，
 // 不生成半可用程序。
@@ -25,7 +30,7 @@
 #include <runtime/AmpProgram.h>
 
 #include <Info.cuh>
-#include <ModelHost.h>
+#include <PermTopology.h>
 #include <Polarization.h>
 
 #include <algorithm>
@@ -33,7 +38,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -56,17 +60,6 @@ std::string joinInts(const std::vector<int>& v)
     for (std::size_t i = 0; i < v.size(); ++i) {
         if (i) s += ",";
         s += std::to_string(v[i]);
-    }
-    s += "]";
-    return s;
-}
-
-std::string joinNames(const std::vector<std::string>& v)
-{
-    std::string s = "[";
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        if (i) s += ",";
-        s += v[i];
     }
     s += "]";
     return s;
@@ -116,22 +109,6 @@ std::vector<int> expandedFreeParams(const Resonance& res,
 }
 
 
-// 与 AmpCasDecay::getSLCombinations().size() 等价：任一步无合法 SL → 0；无节点 → 1。
-int countSLCombinations(const std::vector<DecayNodeHost>& nodes)
-{
-    if (nodes.empty()) return 1;
-    std::int64_t n = 1;
-    for (const auto& node : nodes) {
-        const std::size_t m = node.amp.getSL().size();
-        if (m == 0) return 0;
-        n *= static_cast<std::int64_t>(m);
-        if (n > std::numeric_limits<int>::max())
-            fail("SL combination count overflows int");
-    }
-    return static_cast<int>(n);
-}
-
-
 // 跨链 trans 链接（与 Info.cu buildBlocksAndTheta 同一算法）。
 std::map<std::string, std::set<std::string>> buildChainLinked(
     const std::vector<ConstraintConfig>& constraints,
@@ -156,32 +133,6 @@ std::map<std::string, std::set<std::string>> buildChainLinked(
     return chain_linked;
 }
 
-// 该 JP 组合下的共振组合（与 old calculateAmplitudes 的笛卡尔积顺序一致）。
-std::vector<std::vector<const Resonance*>> buildResonanceCombinations(
-    const ChainInfo& chain_info, const std::vector<Particle>& comb)
-{
-    std::vector<std::vector<const Resonance*>> combos = {{}};
-    for (const auto& particle : comb) {
-        const std::pair<std::string, std::vector<int>> key = {
-            particle.name, {particle.spin, particle.parity}};
-        std::vector<const Resonance*> rlist;
-        auto it = chain_info.intermediate_resonance_map.find(key);
-        if (it != chain_info.intermediate_resonance_map.end())
-            for (const auto& r : it->second) rlist.push_back(&r);
-        std::vector<std::vector<const Resonance*>> next;
-        next.reserve(combos.size() * rlist.size());
-        for (const auto& rc : combos) {
-            for (const Resonance* r : rlist) {
-                std::vector<const Resonance*> nc = rc;
-                nc.push_back(r);
-                next.push_back(std::move(nc));
-            }
-        }
-        combos = std::move(next);
-    }
-    return combos;
-}
-
 // fix_var 覆盖：对 block 的 Resonance 模板副本按 `resName_paramName` 写值；
 // free_var 取消（与旧 calculateAmplitudes 相同；作用于所有参数，不限 free）。
 void applyFixVarOverrides(std::vector<Resonance>& resonances,
@@ -198,6 +149,48 @@ void applyFixVarOverrides(std::vector<Resonance>& resonances,
                 res.setParam(static_cast<int>(pi), it->second);
         }
     }
+}
+
+// 预计算置换拓扑（INV-01）：与 AmpCasDecay::prepareModelIndices/buildPermTopologies
+// 使用完全相同的输入语义：
+//   * 索引空间 = 链节点粒子 ∪ finalStateOrder，按名字字母序 0..N-1（= std::set 顺序）；
+//   * 拓扑算法 = ctpwa::buildPermTopology（同一份子树感知/稳定子/费米符号实现）。
+// 运行期 AmpCasDecay 仅在自身 particleToIndex_/identical_groups 与预计算一致时复用，
+// 否则回退旧 host 推导（不会语义错位）。
+struct PrecomputedPermTopology {
+    std::map<std::string, int> index_space;
+    std::vector<std::map<std::string, int>> maps;
+    std::vector<double> signs;
+};
+
+PrecomputedPermTopology precomputeChainPermTopology(
+    const DecayChainConfig& chain_cfg,
+    const std::vector<std::string>& final_state_order,
+    const std::vector<std::pair<std::vector<std::string>, bool>>& identical_groups,
+    const std::string& chain_name)
+{
+    PrecomputedPermTopology out;
+    std::set<std::string> all;
+    std::vector<ctpwa::PermChainNode> perm_nodes;
+    perm_nodes.reserve(chain_cfg.decay_steps.size());
+    for (const auto& step : chain_cfg.decay_steps) {
+        all.insert(step.mother);
+        for (const auto& d : step.daughters) all.insert(d);
+        if (step.daughters.size() >= 2)
+            perm_nodes.push_back({step.mother, step.daughters[0], step.daughters[1]});
+    }
+    for (const auto& name : final_state_order) all.insert(name);
+    int index = 0;
+    for (const auto& name : all) out.index_space[name] = index++;
+    // 空链 + 非空全同组时 buildPermTopology 会解引用 decayChain[0]；留空让
+    // 后续 JP 循环先给出原有 "chain has no decay steps" 错误（Info 通常已拦截）。
+    if (perm_nodes.empty() && !identical_groups.empty()) return out;
+    ctpwa::PermTopology topo = ctpwa::buildPermTopology(
+        ctpwa::PermTopologyNameInputs{perm_nodes, out.index_space, identical_groups,
+                                      chain_name, /*quiet=*/false});
+    out.maps = std::move(topo.maps);
+    out.signs = std::move(topo.signs);
+    return out;
 }
 
 }  // namespace
@@ -363,43 +356,96 @@ std::shared_ptr<const AmpProgram> AmpProgram::build(const DecayInfo& info,
                  std::to_string(ci_info.slcombs_per_jp.size()) + "/" +
                  std::to_string(ci_info.nsigma_per_jp.size()) + ")");
         }
+        // INV-01：以下已展开字段均由 Info 构造期唯一一次生成，此处只校验对齐并消费。
+        if (ci_info.nodes_per_jp.size() != ci_info.intermediate_combs.size() ||
+            ci_info.sl_combinations_per_jp.size() != ci_info.intermediate_combs.size() ||
+            ci_info.resonance_combos_per_jp.size() != ci_info.intermediate_combs.size()) {
+            fail(chain_ctx + ": ChainInfo expanded JP arrays are inconsistent "
+                 "(intermediate_combs/nodes_per_jp/sl_combinations_per_jp/"
+                 "resonance_combos_per_jp sizes = " +
+                 std::to_string(ci_info.intermediate_combs.size()) + "/" +
+                 std::to_string(ci_info.nodes_per_jp.size()) + "/" +
+                 std::to_string(ci_info.sl_combinations_per_jp.size()) + "/" +
+                 std::to_string(ci_info.resonance_combos_per_jp.size()) + ")");
+        }
 
-        const auto identical_groups =
-            ctpwa::collectIdenticalGroups(particles, chain_cfg);
-        const int expected_nsigma =
-            ctpwa::computeChainNSigma(chain_cfg, identical_groups);
+        const auto& identical_groups = ci_info.identical_groups;
+        const int chain_nsigma =
+            ci_info.nsigma_per_jp.empty() ? 1 : ci_info.nsigma_per_jp.front();
+        if (chain_nsigma < 1) {
+            fail(chain_ctx + ": ChainInfo nsigma_per_jp entries must be >= 1 (got " +
+                 std::to_string(chain_nsigma) + ")");
+        }
+        if (identical_groups.empty() && chain_nsigma != 1) {
+            fail(chain_ctx + ": ChainInfo nsigma_per_jp=" +
+                 std::to_string(chain_nsigma) +
+                 " != 1 (chain has no identical groups)");
+        }
+        // 置换拓扑预计算（INV-01）：每链一次；运行期 AmpCasDecay 直接消费。
+        const PrecomputedPermTopology chain_perm =
+            precomputeChainPermTopology(chain_cfg, program->final_state_order_,
+                                        identical_groups, ci_info.name);
+        if (!chain_perm.signs.empty() &&
+            static_cast<int>(chain_perm.signs.size()) != chain_nsigma) {
+            fail(chain_ctx + ": precomputed permutation topology nSigma=" +
+                 std::to_string(chain_perm.signs.size()) +
+                 " != ChainInfo nsigma_per_jp=" + std::to_string(chain_nsigma));
+        }
         int chain_amp_names = 0;
 
         for (std::size_t jp_idx = 0; jp_idx < ci_info.intermediate_combs.size(); ++jp_idx) {
-            const std::vector<Particle>& comb = ci_info.intermediate_combs[jp_idx];
             const std::string jp_ctx = chain_ctx + " JP[" + std::to_string(jp_idx) + "]";
 
-            std::vector<DecayNodeHost> nodes;
-            try {
-                nodes = ctpwa::buildChainNodes(particles, chain_cfg, comb,
-                                               info.globalMaxL());
-            } catch (const std::invalid_argument& e) {
-                // 保持与旧 AmpProgram::build 完全一致的错误前缀/文本。
-                fail(e.what());
-            }
+            // 节点/SL 表/共振组合全部直接取自 ChainInfo（不重建、不重新展开）。
+            const std::vector<DecayNodeHost>& nodes = ci_info.nodes_per_jp[jp_idx];
             if (nodes.empty())
                 fail(jp_ctx + ": chain has no decay steps (Amp2BD node list is empty)");
-            const int nsl = countSLCombinations(nodes);
-
-            if (ci_info.slcombs_per_jp[jp_idx] != nsl) {
-                fail(jp_ctx + ": ChainInfo slcombs_per_jp=" +
-                     std::to_string(ci_info.slcombs_per_jp[jp_idx]) +
-                     " != rebuilt SL combinations " + std::to_string(nsl));
+            if (nodes.size() != chain_cfg.decay_steps.size()) {
+                fail(jp_ctx + ": ChainInfo nodes_per_jp has " +
+                     std::to_string(nodes.size()) + " steps != config decay_steps " +
+                     std::to_string(chain_cfg.decay_steps.size()));
             }
-            if (ci_info.nsigma_per_jp[jp_idx] != expected_nsigma) {
+            const int nsl = ci_info.slcombs_per_jp[jp_idx];
+            const int saved_nsl =
+                static_cast<int>(ci_info.sl_combinations_per_jp[jp_idx].size());
+            if (nsl != saved_nsl) {
+                fail(jp_ctx + ": ChainInfo slcombs_per_jp=" +
+                     std::to_string(nsl) + " != sl_combinations_per_jp size " +
+                     std::to_string(saved_nsl));
+            }
+            for (const auto& slcombo : ci_info.sl_combinations_per_jp[jp_idx]) {
+                if (slcombo.size() != nodes.size()) {
+                    fail(jp_ctx + ": ChainInfo sl_combinations_per_jp entry has " +
+                         std::to_string(slcombo.size()) + " steps != node count " +
+                         std::to_string(nodes.size()));
+                }
+            }
+            const int nsigma = ci_info.nsigma_per_jp[jp_idx];
+            if (nsigma != chain_nsigma) {
                 fail(jp_ctx + ": ChainInfo nsigma_per_jp=" +
-                     std::to_string(ci_info.nsigma_per_jp[jp_idx]) +
-                     " != rebuilt nSigma " + std::to_string(expected_nsigma));
+                     std::to_string(nsigma) + " != chain nSigma " +
+                     std::to_string(chain_nsigma));
             }
             expected_slcombs_flat.push_back(nsl);
-            expected_nsigmas_flat.push_back(expected_nsigma);
+            expected_nsigmas_flat.push_back(nsigma);
 
-            auto res_combos = buildResonanceCombinations(ci_info, comb);
+            if (chain_perm.signs.empty()) {
+                fail(jp_ctx + ": precomputed permutation topology is empty "
+                     "(expected signs[0] == +1)");
+            }
+            if (static_cast<int>(chain_perm.signs.size()) != nsigma) {
+                fail(jp_ctx + ": ChainInfo nsigma_per_jp=" +
+                     std::to_string(nsigma) +
+                     " != precomputed permutation topology nSigma=" +
+                     std::to_string(chain_perm.signs.size()));
+            }
+
+            std::vector<std::vector<const Resonance*>> res_combos;
+            try {
+                res_combos = ci_info.resolvedResonanceCombos(jp_idx);
+            } catch (const std::exception& e) {
+                fail(e.what());
+            }
             chain_amp_names += nsl * static_cast<int>(res_combos.size());
 
             // 每条 chain×JP 对应一个 AmpCasDecay（即使该 JP 无共振组合/无 block，
@@ -410,6 +456,11 @@ std::shared_ptr<const AmpProgram> AmpProgram::build(const DecayInfo& info,
             chain_prog.chain_name = ci_info.name;
             chain_prog.nodes = nodes;
             chain_prog.identical_groups = identical_groups;
+            // INV-01：SL 组合与置换拓扑从 Info 已展开结果透传到运行期 AmpCasDecay。
+            chain_prog.sl_combinations = ci_info.sl_combinations_per_jp[jp_idx];
+            chain_prog.perm_index_space = chain_perm.index_space;
+            chain_prog.perm_maps = chain_perm.maps;
+            chain_prog.perm_signs = chain_perm.signs;
             chain_prog.n_slcombs = nsl;
             const int chain_prog_idx = static_cast<int>(program->chains_.size());
             program->chains_.push_back(std::move(chain_prog));

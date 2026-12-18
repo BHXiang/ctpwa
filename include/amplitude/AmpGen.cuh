@@ -106,6 +106,15 @@ private:
     std::vector<std::pair<std::vector<std::string>, bool>> identical_groups_;
     std::vector<std::map<std::string, int>> h_perm_maps_;  // host: [σ≥1] name→idx（重建动量用）
     std::vector<double> h_signs_;                // host: [nSigma]（σ=0 恒等 +1）
+    // M2 hotfix(INV-01)：AmpProgramChain 透传的预计算 SL 组合/置换拓扑。
+    // 未设置（或运行期索引空间/全同组与预计算不一致）时保持原有 host 推导 fallback。
+    std::vector<std::vector<SL>> precomputed_sl_combinations_;
+    bool has_precomputed_sl_combinations_ = false;
+    std::map<std::string, int> precomputed_perm_index_space_;
+    std::vector<std::map<std::string, int>> precomputed_perm_maps_;
+    std::vector<double> precomputed_perm_signs_;
+    std::vector<std::pair<std::vector<std::string>, bool>> precomputed_perm_identical_groups_;
+    bool has_precomputed_perm_topology_ = false;
     // // 每批数据大小
     // int* batchSizes_;
 
@@ -131,15 +140,39 @@ private:
         const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta,
         const std::map<std::string, int>& particleToIndex,
         const std::vector<DecayNodeHost>& decayChain);
-    // 生成全同粒子置换拓扑（coset）；computeSLAmps 内调用
+    // 旧 host 推导 fallback：生成全同粒子置换拓扑（coset）。仅当未设置预计算
+    // 置换拓扑、或索引空间/全同组与预计算不一致时调用；预计算路径见
+    // applyPrecomputedPermTopology()。
     void buildPermTopologies();
+    // 若预计算置换拓扑可用（索引空间与 identical_groups 均一致）则应用到
+    // h_perm_maps_/h_signs_ 并返回 true（不重算 buildPermTopology）；否则返回
+    // false，由调用方回退 buildPermTopologies()。
+    bool applyPrecomputedPermTopology();
+    // 校验预计算 SL 组合：每个 combo 的步数必须 == desc_.nodes().size()。
+    void checkPrecomputedSLCombinations() const;
 
 public:
     AmpCasDecay(const std::vector<Particle>& particles);
     ~AmpCasDecay();
 
     void addDecay(const Amp2BD& amp, const std::string& mother, const std::string& daug1, const std::string& daug2);
+    // SL 组合：优先返回预计算值（校验每个 combo 步数 == 节点数）；未设置时
+    // 回退 host-only slCombinations(desc_.nodes())。
     std::vector<std::vector<SL>> getSLCombinations() const;
+    // M2 hotfix(INV-01)：透传 AmpProgramChain 预计算的 SL 组合/置换拓扑。
+    // 设置后 computeSLAmps/getSLCombinations 直接消费，不再做 SL 笛卡尔积或
+    // 置换拓扑重算；未设置时保持原有 host 推导 fallback。
+    void setSLCombinations(std::vector<std::vector<SL>> combos);
+    // index_space/maps/signs 与 ctpwa::buildPermTopology 输出同构（maps[σ-1] 为
+    // name→idx 重建映射，signs[0] 恒 +1）；identical_groups 为生成时的全同组。
+    // 运行期仅当自身索引空间/全同组与预计算一致时复用，否则回退旧推导。
+    void setPermTopology(
+        std::map<std::string, int> index_space,
+        std::vector<std::map<std::string, int>> maps,
+        std::vector<double> signs,
+        std::vector<std::pair<std::vector<std::string>, bool>> identical_groups);
+    bool hasPrecomputedSLCombinations() const { return has_precomputed_sl_combinations_; }
+    bool hasPrecomputedPermTopology() const { return has_precomputed_perm_topology_; }
     // int computeNPolarizations(const std::map<std::string, std::vector<LorentzVector>>& finalMomenta);
     void setNPolarizations(const int nPolarizations) { nPolarizations_ = nPolarizations; }
     void setNPolarizationsTotal(const int nTotal) { nPolarizations_total_ = nTotal; }
@@ -154,7 +187,8 @@ public:
     // computeSLAmps 收到的 finalMomenta 键集合一致（否则 computeSLAmps 抛错）。
     void prepareModelIndices(const std::vector<std::string>& final_state_order);
     void setPolarizationMap(const std::vector<int>& map);
-    // 全同粒子组：(成员名, is_boson)；computeSLAmps 时生成置换拓扑（coset）
+    // 全同粒子组：(成员名, is_boson)；置换拓扑优先消费 setPermTopology 预计算，
+    // 未设置时在 prepareModelIndices/computeSLAmps 回退生成（coset）。
     void setIdenticalGroups(const std::vector<std::pair<std::vector<std::string>, bool>>& groups);
     void setBatchSizes(const std::vector<int>& batchSizes);
 

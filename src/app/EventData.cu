@@ -303,7 +303,10 @@ struct EventData::Impl {
     double bkg_integral = 0.0;
     bool released = false;
 
-    Impl() { layout.n_gpus = 0; }
+    // 生命周期令牌：由 Impl 拥有（随 Impl 一起析构/转移）；FitSnapshot 只持 weak_ptr。
+    std::shared_ptr<EventDataEpoch> token;
+
+    Impl() : token(std::make_shared<EventDataEpoch>()) { layout.n_gpus = 0; }
     ~Impl() { release(); }
 
     void release() noexcept
@@ -322,6 +325,12 @@ struct EventData::Impl {
         phsp_total_weight = 0.0;
         bkg_integral = 0.0;
         released = true;
+        // 推进令牌 generation：已绑定 snapshot 的 events() 立即失效（与 released()
+        // 检查双保险）；令牌本身保留到 Impl 析构，便于区分 released 与 destroyed。
+        if (token) {
+            token->generation++;
+            token->state = EventDataEpoch::State::released;
+        }
     }
 };
 
@@ -388,13 +397,27 @@ const std::vector<double*>& empty_weights() noexcept
 EventData::EventData() : impl_(std::make_unique<Impl>()) {}
 EventData::~EventData() = default;
 
-EventData::EventData(EventData&& other) noexcept : impl_(std::move(other.impl_)) {}
+EventData::EventData(EventData&& other) noexcept : impl_(std::move(other.impl_))
+{
+    // 令牌随 Impl 转移到新对象；推进 generation 使绑定到 moved-from 对象的旧
+    // snapshot 立即失效（无需解引用源对象），目标对象持有效令牌。
+    if (impl_ && impl_->token) {
+        impl_->token->generation++;
+        impl_->token->state = EventDataEpoch::State::moved_from;
+    }
+}
 
 EventData& EventData::operator=(EventData&& other) noexcept
 {
     if (this != &other) {
         if (impl_) impl_->release();
+        // 旧 Impl（及其令牌）在 unique_ptr 赋值时销毁：绑定到本对象的旧 snapshot
+        // 弱令牌过期（报 destroyed）；随后接收 other 的令牌并推进 generation。
         impl_ = std::move(other.impl_);
+        if (impl_ && impl_->token) {
+            impl_->token->generation++;
+            impl_->token->state = EventDataEpoch::State::moved_from;
+        }
     }
     return *this;
 }
@@ -492,6 +515,12 @@ void EventData::release()
 bool EventData::released() const
 {
     return !impl_ || impl_->released;
+}
+
+std::weak_ptr<const EventDataEpoch> EventData::lifecycleToken() const noexcept
+{
+    if (!impl_ || !impl_->token) return {};
+    return impl_->token;
 }
 
 // ============================================================================

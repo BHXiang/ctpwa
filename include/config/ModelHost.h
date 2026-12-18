@@ -6,6 +6,12 @@
 // 统一到本模块后，SL 列表/计数/顺序与全同粒子 nSigma 只有一份实现：
 //   * buildChainSteps / buildChainNodes：每步 Amp2BD + DecayNodeHost；
 //   * collectIdenticalGroups / computeChainNSigma：链级全同组与置换拓扑 nSigma。
+//
+// INV-01（M2 hotfix）：模型只在 DecayInfo 构造期展开一次，结果保存在
+// ChainInfo 的 nodes_per_jp / sl_combinations_per_jp / resonance_combos_per_jp /
+// identical_groups / nsigma_per_jp；AmpProgram（及其它运行期消费者）直接读取，
+// 不得再调用本模块重建。Info.cu 是 buildChainSteps / collectIdenticalGroups /
+// computeChainNSigma 的唯一生产调用方；buildChainNodes 仅测试/诊断对照使用。
 // 仅依赖 Config.cuh / DecayDesc.h / 标准库；不 include torch/CUDA/AmpGen。
 #ifndef CTPWA_MODEL_HOST_H
 #define CTPWA_MODEL_HOST_H
@@ -45,7 +51,9 @@ std::vector<ChainStepModel> buildChainSteps(
     const std::vector<Particle>& jp_comb,
     int global_max_l);
 
-// 同 buildChainSteps，只保留 DecayNodeHost 列表（AmpProgram/AmpCasDecay 路径）。
+// 同 buildChainSteps，只保留 DecayNodeHost 列表。
+// 注意：仅测试/诊断对照用（校验 ChainInfo::nodes_per_jp 与重新推导一致）；
+// 生产运行期路径直接消费 ChainInfo::nodes_per_jp，不得调用本函数重建节点。
 std::vector<DecayNodeHost> buildChainNodes(
     const std::vector<Particle>& particles,
     const DecayChainConfig& chain,

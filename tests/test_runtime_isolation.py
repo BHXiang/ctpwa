@@ -19,7 +19,8 @@
 5. builder 与 Python DecayInfo 被销毁后，evaluator/runtime 仍可独立求值（owning
    生命周期，不反向依赖外部对象）；
 6. 单实例跨 batch 尺寸（5/12/23）复用内部缓冲/偏移时，逐事件结果与更大 batch 的
-   前缀一致，不残留旧 batch offset。
+   前缀一致，不残留旧 batch offset；lastPlan 的 workspace 布局（theta|v_ext|upcast）
+   与 intensity 独立输出预算随各 batch 计划正确刷新。
 
 全部测试不构造 analysis、不读 data/phsp 文件（momenta 由测试自行读取后显式传入）。
 
@@ -131,6 +132,50 @@ def _assert_same(got: torch.Tensor, ref: torch.Tensor, precision: str, ctx: str)
             f"{ctx}: 交错/复用后结果不一致 (precision={precision}, rtol={rtol}, atol={atol}); "
             f"max_abs={diff.max().item():.3e}\n{exc}"
         ) from exc
+
+
+def _align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def _expected_workspace_layout(p: dict) -> dict:
+    """独立复算 workspace=theta+v_ext+upcast 三区口径（不引用生产实现）。"""
+    theta_region = _align256(p["nTheta"] * 8)
+    v_ext_elem = 8 if (p["floatAmps"] and p["dFFloat"]) else 16
+    v_ext_region = _align256(p["nAmplitudes"] * v_ext_elem)
+    needs_upcast = p["floatAmps"] and not p["dFFloat"]
+    upcast_region = (
+        _align256(p["nEvents"] * p["nPolar"] * p["nAmplitudes"] * 16)
+        if needs_upcast else 0
+    )
+    v_ext_off = theta_region
+    upcast_off = v_ext_off + v_ext_region
+    return {
+        "thetaOff": 0,
+        "vExtOff": v_ext_off,
+        "upcastOff": upcast_off,
+        "total": upcast_off + upcast_region,
+    }
+
+
+def _assert_workspace_layout(p: dict, ctx: str) -> None:
+    """校验 lastPlan 的 workspaceLayoutsPerGpu 与 workspaceBytes*/intensityBytes* 自洽。"""
+    layouts = p["workspaceLayoutsPerGpu"]
+    assert isinstance(layouts, list) and len(layouts) == p["nGpus"] == 1, (
+        f"{ctx}: workspaceLayoutsPerGpu 应为长度 nGpus=1 的 list，实际 {layouts!r}"
+    )
+    lay = layouts[0]
+    assert isinstance(lay, dict) and set(lay) == {"thetaOff", "vExtOff", "upcastOff", "total"}, (
+        f"{ctx}: workspaceLayoutsPerGpu[0] 键集合异常: {sorted(lay)}"
+    )
+    assert 0 <= lay["thetaOff"] <= lay["vExtOff"] <= lay["upcastOff"] <= lay["total"]
+    expected = _expected_workspace_layout(p)
+    assert lay == expected, (
+        f"{ctx}: workspace layout {lay} != 期望 {expected} (theta+v_ext+upcast; intensity 独立)"
+    )
+    assert p["workspaceBytes"] == lay["total"] == p["workspaceBytesPerGpu"][0]
+    assert p["intensityBytes"] == p["nEvents"] * 8
+    assert p["intensityBytesPerGpu"] == [p["nEvents"] * 8]
 
 
 def _build_evaluator_only(cfg: Path, spec) -> ctpwa.AmpEvaluator:
@@ -474,22 +519,48 @@ def test_batch_plan_isolation_across_batch_sizes():
     assert e.lastPlan["ampTableBytes"] == 23 * builder.nPolarizations * builder.nAmplitudes * (
         8 if precision != "double" else 16
     )
+    _assert_workspace_layout(e.lastPlan, "isolation N=23")
+    assert e.lastPlan["intensityBytes"] == 23 * 8
+    lay23 = e.lastPlan["workspaceLayoutsPerGpu"][0]
 
     I5 = e.intensity(mom5, p)
     assert e.lastPlan["nEvents"] == 5
     assert e.lastPlan["eventsPerGpu"] == [5]
+    _assert_workspace_layout(e.lastPlan, "isolation N=5")
+    assert e.lastPlan["intensityBytes"] == 5 * 8
+    lay5 = e.lastPlan["workspaceLayoutsPerGpu"][0]
     _assert_same(I5, I_ref23[:5], precision, "N=5 应为 N=23 的前缀")
 
     I23b = e.intensity(mom23, p)
     _assert_same(I23b, I_ref23, precision, "N=23 再次求值")
     assert e.lastPlan["nEvents"] == 23
+    _assert_workspace_layout(e.lastPlan, "isolation N=23 再次求值")
+    assert e.lastPlan["workspaceLayoutsPerGpu"][0] == lay23
 
     I12 = e.intensity(mom12, p)
     assert e.lastPlan["nEvents"] == 12
     assert e.lastPlan["eventsPerGpu"] == [12]
+    _assert_workspace_layout(e.lastPlan, "isolation N=12")
+    assert e.lastPlan["intensityBytes"] == 12 * 8
+    lay12 = e.lastPlan["workspaceLayoutsPerGpu"][0]
     _assert_same(I12, I_ref23[:12], precision, "N=12 应为 N=23 的前缀")
 
     I23c = e.intensity(mom23, p)
     _assert_same(I23c, I_ref23, precision, "N=23 第三次求值")
     assert e.lastPlan["nEvents"] == 23
     assert e.lastPlan["workspaceBytes"] > 0
+    _assert_workspace_layout(e.lastPlan, "isolation N=23 第三次求值")
+    assert e.lastPlan["workspaceLayoutsPerGpu"][0] == lay23
+
+    # 不同 batch 下布局/预算随计划正确变化：
+    #   - double/原生 float：无 upcast 区，workspace 仅 theta+v_ext，与 N 无关；
+    #   - hybrid（double .so + float2 A）：upcast 区随 N 增长，total 随 N 增大；
+    #   - intensity 输出预算独立于 workspace，始终等于 8*N。
+    if e.lastPlan["floatAmps"] and not e.lastPlan["dFFloat"]:
+        assert lay5["upcastOff"] < lay5["total"]
+        assert lay23["upcastOff"] < lay23["total"]
+        assert lay5["total"] < lay12["total"] < lay23["total"]
+        assert lay5["thetaOff"] == lay12["thetaOff"] == lay23["thetaOff"] == 0
+        assert lay5["vExtOff"] == lay12["vExtOff"] == lay23["vExtOff"]
+    else:
+        assert lay5 == lay12 == lay23

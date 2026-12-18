@@ -44,8 +44,21 @@ struct AmpProgramChain {
     int chain_index = -1;       // DecayInfo::chainInfos() 下标
     int jp_index = -1;          // 该链 intermediate_combs 下标
     std::string chain_name;
-    std::vector<DecayNodeHost> nodes;  // 每步 Amp2BD + 母/子粒子名
-    std::vector<std::pair<std::vector<std::string>, bool>> identical_groups;
+    // 以下两项直接消费 ChainInfo 的已展开结果（INV-01：不重新推导）。
+    std::vector<DecayNodeHost> nodes;  // 每步 Amp2BD + 母/子粒子名（ChainInfo::nodes_per_jp）
+    std::vector<std::pair<std::vector<std::string>, bool>> identical_groups;  // ChainInfo::identical_groups
+    // 预计算 SL 组合（INV-01：消费自 ChainInfo::sl_combinations_per_jp）。
+    // 运行期 AmpCasDecay 直接使用，不再做 SL 笛卡尔积；size == n_slcombs。
+    std::vector<std::vector<SL>> sl_combinations;
+    // 预计算置换拓扑（INV-01：运行期不再重算 buildPermTopology）。
+    // perm_index_space = 生成时的权威索引空间（链节点粒子 ∪ finalStateOrder 字母序）；
+    // perm_maps[σ-1] 为 name→idx 重建映射（σ=0 恒等不在 maps 中）；
+    // perm_signs[σ] 为置换符号（perm_signs[0] 恒为 +1）。
+    // AmpCasDecay 仅在其 particleToIndex_ / identical_groups 与生成时一致时复用，
+    // 否则回退旧 host 推导（语义安全）。
+    std::map<std::string, int> perm_index_space;
+    std::vector<std::map<std::string, int>> perm_maps;
+    std::vector<double> perm_signs;
     int n_slcombs = 0;
     std::vector<int> block_indices;  // 指向 AmpProgram::blocks() 的下标（按注册顺序）
 };

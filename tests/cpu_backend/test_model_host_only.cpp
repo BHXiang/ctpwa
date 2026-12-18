@@ -6,15 +6,18 @@
 // 与 yaml-cpp。
 // 覆盖：
 //   * host-only slCombinations 的笛卡尔积顺序与 Amp2BD 分波顺序；
-//   * ModelHost 共享 helper（buildChainSteps/buildChainNodes、全同组与 nSigma）
-//     与旧 Info/AmpProgram 逐项一致；
+//   * ModelHost helper（buildChainSteps/buildChainNodes、全同组与 nSigma）与
+//     ChainInfo 保存的已展开结果逐项一致（INV-01：Info 是唯一展开点）；
 //   * DecayInfo 在 simple / with_trans / custom / constraints_fix / example 等
 //     配置上的 isValid / chain / amplitude / exactchains / parameterPlan /
 //     slcombs / profile 字段（与 tests/baselines/static_model_baseline.json
 //     及旧实现一致）；
+//   * ChainInfo 的 nodes_per_jp / sl_combinations_per_jp / resonance_combos_per_jp /
+//     identical_groups / nsigma_per_jp 与 ModelHost/旧笛卡尔积独立推导逐项一致；
 //   * AmpProgram（纯 host 不可变蓝图）在代表性配置 × FREEPARAMS/VSPACE 下
-//     可由 Info/ParameterPlan 成功构建，chain×JP nodes/nSL/全同组与 block
-//     绑定逐项等于 ModelHost / ParameterPlan（验证单份模型推导）；
+//     由 Info/ParameterPlan 成功构建，chain×JP nodes/nSL/全同组/共振组合顺序
+//     逐项等于 ChainInfo 已展开结果与 ParameterPlan（验证 AmpProgram 只消费、
+//     不重新展开）；
 //   * CouplingMatrixResult::print 与 DecayInfo::print 系列输出可运行且格式不变；
 //   * 全部 34 个 golden 配置的通用不变量（FREEPARAMS/VSPACE）。
 //
@@ -262,6 +265,152 @@ static std::string pairsOfComb(const std::vector<SL>& comb)
     return s;
 }
 
+// 测试侧独立 oracle：按旧 Info/AmpProgram 的笛卡尔积顺序展开某 chain×JP 的
+// 共振组合（{tag, name}），用于校验 ChainInfo::resonance_combos_per_jp 的内容。
+static std::vector<std::vector<std::pair<std::string, std::string>>>
+expandResonanceRefs(const ChainInfo& ci, std::size_t jp)
+{
+    std::vector<std::vector<std::pair<std::string, std::string>>> combos = {{}};
+    for (const auto& p : ci.intermediate_combs[jp]) {
+        const auto key = std::make_pair(p.name, std::vector<int>{p.spin, p.parity});
+        std::vector<std::pair<std::string, std::string>> rlist;
+        auto it = ci.intermediate_resonance_map.find(key);
+        if (it != ci.intermediate_resonance_map.end())
+            for (const auto& r : it->second)
+                rlist.push_back({r.getTag(), r.getName()});
+        std::vector<std::vector<std::pair<std::string, std::string>>> next;
+        for (const auto& rc : combos)
+            for (const auto& r : rlist) {
+                auto nc = rc;
+                nc.push_back(r);
+                next.push_back(std::move(nc));
+            }
+        combos = std::move(next);
+    }
+    return combos;
+}
+
+// INV-01 核心：ChainInfo 保存的已展开 host 结果必须与独立推导逐项一致
+// （nodes/SL 表/共振组合/全同组/nSigma 均来自 Info 构造期唯一一次展开）。
+static void checkChainInfoExpanded(const DecayInfo& info, const std::string& label)
+{
+    const auto& decay_chains = info.configParser().getDecayChains();
+    const auto& chain_infos = info.chainInfos();
+    CHECK_L(decay_chains.size() == chain_infos.size(), label);
+    for (std::size_t ci = 0; ci < chain_infos.size() && ci < decay_chains.size(); ++ci) {
+        const ChainInfo& c_info = chain_infos[ci];
+        const DecayChainConfig& chain_cfg = decay_chains[ci];
+        const std::size_t n_jp = c_info.intermediate_combs.size();
+        CHECK_INT_L(static_cast<int>(c_info.nodes_per_jp.size()),
+                    static_cast<int>(n_jp), label);
+        CHECK_INT_L(static_cast<int>(c_info.sl_combinations_per_jp.size()),
+                    static_cast<int>(n_jp), label);
+        CHECK_INT_L(static_cast<int>(c_info.resonance_combos_per_jp.size()),
+                    static_cast<int>(n_jp), label);
+        CHECK_INT_L(static_cast<int>(c_info.slcombs_per_jp.size()),
+                    static_cast<int>(n_jp), label);
+        CHECK_INT_L(static_cast<int>(c_info.nsigma_per_jp.size()),
+                    static_cast<int>(n_jp), label);
+
+        // identical_groups / nSigma：Info 保存值 == 独立 ModelHost 推导
+        const auto want_ident =
+            ctpwa::collectIdenticalGroups(info.particles(), chain_cfg);
+        const int want_nsigma =
+            ctpwa::computeChainNSigma(chain_cfg, want_ident);
+        CHECK_INT_L(static_cast<int>(c_info.identical_groups.size()),
+                    static_cast<int>(want_ident.size()), label);
+        for (std::size_t gi = 0; gi < c_info.identical_groups.size() &&
+                                  gi < want_ident.size(); ++gi) {
+            CHECK_L(c_info.identical_groups[gi].first == want_ident[gi].first,
+                    label);
+            CHECK_L(c_info.identical_groups[gi].second == want_ident[gi].second,
+                    label);
+        }
+
+        for (std::size_t jp = 0; jp < n_jp; ++jp) {
+            const std::string jp_label = label + " ci" + std::to_string(ci) +
+                                         "/jp" + std::to_string(jp);
+            CHECK_INT_L(c_info.nsigma_per_jp[jp], want_nsigma, jp_label);
+
+            // nodes_per_jp：== ModelHost::buildChainNodes 独立重建结果
+            const auto want_nodes = ctpwa::buildChainNodes(
+                info.particles(), chain_cfg, c_info.intermediate_combs[jp],
+                info.globalMaxL());
+            const auto& saved_nodes = c_info.nodes_per_jp[jp];
+            CHECK_INT_L(static_cast<int>(saved_nodes.size()),
+                        static_cast<int>(want_nodes.size()), jp_label);
+            for (std::size_t ni = 0; ni < saved_nodes.size() &&
+                                      ni < want_nodes.size(); ++ni) {
+                const auto& got = saved_nodes[ni];
+                const auto& want = want_nodes[ni];
+                CHECK_L(got.mother == want.mother, jp_label);
+                CHECK_L(got.daug1 == want.daug1, jp_label);
+                CHECK_L(got.daug2 == want.daug2, jp_label);
+                CHECK_L(got.amp.getJValues() == want.amp.getJValues(), jp_label);
+                CHECK_L(got.amp.getParities() == want.amp.getParities(), jp_label);
+                CHECK_L(got.amp.getPbreak() == want.amp.getPbreak(), jp_label);
+                CHECK_L(got.amp.getHasBf() == want.amp.getHasBf(), jp_label);
+                CHECK_L(got.amp.getBfD() == want.amp.getBfD(), jp_label);
+                CHECK_L(pairsOf(got.amp.getSL()) == pairsOf(want.amp.getSL()),
+                        jp_label);
+            }
+
+            // sl_combinations_per_jp：== slCombinations(nodes)，且 size == 计数
+            const auto want_sl = slCombinations(saved_nodes);
+            const auto& saved_sl = c_info.sl_combinations_per_jp[jp];
+            CHECK_INT_L(static_cast<int>(saved_sl.size()),
+                        c_info.slcombs_per_jp[jp], jp_label);
+            CHECK_INT_L(static_cast<int>(saved_sl.size()),
+                        static_cast<int>(want_sl.size()), jp_label);
+            for (std::size_t si = 0; si < saved_sl.size() &&
+                                      si < want_sl.size(); ++si) {
+                CHECK_L(pairsOfComb(saved_sl[si]) == pairsOfComb(want_sl[si]),
+                        jp_label);
+            }
+
+            // resonance_combos_per_jp：== 旧笛卡尔积展开顺序/内容
+            const auto want_refs = expandResonanceRefs(c_info, jp);
+            const auto& saved_refs = c_info.resonance_combos_per_jp[jp];
+            CHECK_INT_L(static_cast<int>(saved_refs.size()),
+                        static_cast<int>(want_refs.size()), jp_label);
+            for (std::size_t rci = 0; rci < saved_refs.size() &&
+                                       rci < want_refs.size(); ++rci) {
+                CHECK_L(saved_refs[rci] == want_refs[rci], jp_label);
+            }
+
+            // resolvedResonanceCombos：查表解析结果与保存的 {tag,name} 逐项一致
+            const auto resolved = c_info.resolvedResonanceCombos(jp);
+            CHECK_INT_L(static_cast<int>(resolved.size()),
+                        static_cast<int>(saved_refs.size()), jp_label);
+            for (std::size_t rci = 0; rci < resolved.size() &&
+                                       rci < saved_refs.size(); ++rci) {
+                CHECK_INT_L(static_cast<int>(resolved[rci].size()),
+                            static_cast<int>(saved_refs[rci].size()), jp_label);
+                for (std::size_t k = 0; k < resolved[rci].size() &&
+                                         k < saved_refs[rci].size(); ++k) {
+                    CHECK_L(resolved[rci][k] != nullptr, jp_label);
+                    if (!resolved[rci][k]) continue;
+                    CHECK_L(resolved[rci][k]->getTag() == saved_refs[rci][k].first,
+                            jp_label);
+                    CHECK_L(resolved[rci][k]->getName() == saved_refs[rci][k].second,
+                            jp_label);
+                    // 指针必须指向 ChainInfo::intermediate_resonance_map 内稳定元素
+                    // （不是临时/会移动对象）。
+                    const auto& part = c_info.intermediate_combs[jp][k];
+                    const auto map_key = std::make_pair(
+                        part.name, std::vector<int>{part.spin, part.parity});
+                    auto mit = c_info.intermediate_resonance_map.find(map_key);
+                    bool in_map = false;
+                    if (mit != c_info.intermediate_resonance_map.end())
+                        for (const auto& r : mit->second)
+                            if (&r == resolved[rci][k]) { in_map = true; break; }
+                    CHECK_L(in_map, jp_label);
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1) host-only SL 组合与 ModelHost 共享 helper
 // ---------------------------------------------------------------------------
@@ -354,6 +503,30 @@ static void test_sl_and_model_host_helpers()
     CHECK_INT(ctpwa::computeChainNSigma(chain_cfg, identical), 2);
     CHECK_INT(ci.nsigma_per_jp[0], 2);
     CHECK_INT(ident2.profile().n_sigma_total, 2);
+
+    // chainInfo 已展开字段（INV-01）：nodes / SL 表 / 共振组合 / 全同组均已保存
+    CHECK_INT(static_cast<int>(ci.nodes_per_jp.size()), 1);
+    CHECK_INT(static_cast<int>(ci.nodes_per_jp[0].size()), 2);
+    CHECK_STR(ci.nodes_per_jp[0][0].mother, "Jpsi");
+    CHECK_STR(ci.nodes_per_jp[0][1].mother, "R");
+    CHECK_INT(static_cast<int>(ci.sl_combinations_per_jp.size()), 1);
+    CHECK_INT(static_cast<int>(ci.sl_combinations_per_jp[0].size()),
+              ci.slcombs_per_jp[0]);
+    CHECK_INT(static_cast<int>(ci.identical_groups.size()), 1);
+    CHECK_STRLIST(ci.identical_groups[0].first,
+                  (std::vector<std::string>{"pi01", "pi02"}));
+    CHECK_BOOL(ci.identical_groups[0].second, true);
+    CHECK_INT(static_cast<int>(ci.resonance_combos_per_jp.size()), 1);
+    CHECK_INT(static_cast<int>(ci.resonance_combos_per_jp[0].size()), 1);
+    CHECK_INT(static_cast<int>(ci.resonance_combos_per_jp[0][0].size()), 1);
+    CHECK_STR(ci.resonance_combos_per_jp[0][0][0].first, "R");
+    CHECK_STR(ci.resonance_combos_per_jp[0][0][0].second, "res1");
+    const auto resolved = ci.resolvedResonanceCombos(0);
+    CHECK_INT(static_cast<int>(resolved.size()), 1);
+    CHECK_INT(static_cast<int>(resolved[0].size()), 1);
+    CHECK_STR(resolved[0][0]->getTag(), "R");
+    CHECK_STR(resolved[0][0]->getName(), "res1");
+    checkChainInfoExpanded(ident2, "ident2");
 }
 
 // ---------------------------------------------------------------------------
@@ -844,7 +1017,7 @@ static void test_custom_and_example()
 }
 
 // ---------------------------------------------------------------------------
-// 4b) AmpProgram 纯 host 构建（验证 Info/AmpProgram 共用 ModelHost 推导）
+// 4b) AmpProgram 纯 host 构建（验证 AmpProgram 只消费 ChainInfo 已展开结果）
 // ---------------------------------------------------------------------------
 static void checkAmpProgramModel(const DecayInfo& info, int mode,
                                  const std::string& label)
@@ -866,7 +1039,8 @@ static void checkAmpProgramModel(const DecayInfo& info, int mode,
     CHECK_L(prog->finalStateOrder() == info.dataOrder(), label);
     CHECK_STRLIST_L(prog->parameterPlan().paramNames(), plan.paramNames(), label);
 
-    // 预期 chain×JP 程序顺序与 nodes/nSL/全同组
+    // 预期 chain×JP 程序顺序与 nodes/nSL/全同组/共振组合
+    // （INV-01：AmpProgram 直接消费 ChainInfo 已展开结果，不重新展开）
     std::size_t cp_i = 0;
     for (std::size_t ci = 0; ci < info.chainInfos().size(); ++ci) {
         const auto& c_info = info.chainInfos()[ci];
@@ -881,20 +1055,81 @@ static void checkAmpProgramModel(const DecayInfo& info, int mode,
             const int want_nsl = jp < c_info.slcombs_per_jp.size()
                 ? c_info.slcombs_per_jp[jp] : -1;
             CHECK_INT_L(cp.n_slcombs, want_nsl, label);
+            CHECK_INT_L(cp.n_slcombs,
+                        static_cast<int>(c_info.sl_combinations_per_jp[jp].size()),
+                        label);
+
+            // 1) AmpProgramChain::nodes 直接消费 ChainInfo::nodes_per_jp；
+            //    并用 ModelHost 独立重建结果交叉校验保存值。
+            const auto& saved_nodes = c_info.nodes_per_jp[jp];
+            CHECK_INT_L(cp.nodes.size(), saved_nodes.size(), label);
+            for (std::size_t ni = 0; ni < cp.nodes.size() &&
+                                      ni < saved_nodes.size(); ++ni) {
+                CHECK_L(cp.nodes[ni].mother == saved_nodes[ni].mother, label);
+                CHECK_L(cp.nodes[ni].daug1 == saved_nodes[ni].daug1, label);
+                CHECK_L(cp.nodes[ni].daug2 == saved_nodes[ni].daug2, label);
+                CHECK_L(pairsOf(cp.nodes[ni].amp.getSL()) ==
+                            pairsOf(saved_nodes[ni].amp.getSL()), label);
+            }
             const auto want_nodes = ctpwa::buildChainNodes(
                 info.particles(), chain_cfg, c_info.intermediate_combs[jp],
                 info.globalMaxL());
-            CHECK_INT_L(cp.nodes.size(), want_nodes.size(), label);
-            for (std::size_t ni = 0; ni < cp.nodes.size() &&
+            CHECK_INT_L(saved_nodes.size(), want_nodes.size(), label);
+            for (std::size_t ni = 0; ni < saved_nodes.size() &&
                                       ni < want_nodes.size(); ++ni) {
-                CHECK_L(cp.nodes[ni].mother == want_nodes[ni].mother, label);
-                CHECK_L(cp.nodes[ni].daug1 == want_nodes[ni].daug1, label);
-                CHECK_L(cp.nodes[ni].daug2 == want_nodes[ni].daug2, label);
-                CHECK_STRLIST(pairsOf(cp.nodes[ni].amp.getSL()),
-                              pairsOf(want_nodes[ni].amp.getSL()));
+                CHECK_L(saved_nodes[ni].mother == want_nodes[ni].mother, label);
+                CHECK_L(saved_nodes[ni].daug1 == want_nodes[ni].daug1, label);
+                CHECK_L(saved_nodes[ni].daug2 == want_nodes[ni].daug2, label);
+                CHECK_L(pairsOf(saved_nodes[ni].amp.getSL()) ==
+                            pairsOf(want_nodes[ni].amp.getSL()), label);
             }
             CHECK_INT_L(static_cast<int>(slCombinations(want_nodes).size()),
                         cp.n_slcombs, label);
+
+            // 2) SL 组合直接消费 ChainInfo::sl_combinations_per_jp（== 旧笛卡尔积）。
+            const auto& saved_sl = c_info.sl_combinations_per_jp[jp];
+            const auto want_sl = slCombinations(saved_nodes);
+            CHECK_INT_L(static_cast<int>(cp.sl_combinations.size()),
+                        cp.n_slcombs, label);
+            CHECK_INT_L(static_cast<int>(cp.sl_combinations.size()),
+                        static_cast<int>(saved_sl.size()), label);
+            CHECK_INT_L(static_cast<int>(cp.sl_combinations.size()),
+                        static_cast<int>(want_sl.size()), label);
+            for (std::size_t si = 0; si < cp.sl_combinations.size() &&
+                                      si < want_sl.size(); ++si) {
+                CHECK_L(pairsOfComb(cp.sl_combinations[si]) ==
+                            pairsOfComb(want_sl[si]), label);
+                if (si < saved_sl.size())
+                    CHECK_L(pairsOfComb(cp.sl_combinations[si]) ==
+                                pairsOfComb(saved_sl[si]), label);
+            }
+
+            // 3) 预计算置换拓扑：与旧 AmpCasDecay::buildPermTopologies 的
+            //    buildPermTopology 输出逐项一致；索引空间 = 链节点粒子 ∪
+            //    finalStateOrder 字母序（与 prepareModelIndices 相同）。
+            std::map<std::string, int> want_index;
+            {
+                std::set<std::string> all;
+                for (const auto& nd : saved_nodes) {
+                    all.insert(nd.mother);
+                    all.insert(nd.daug1);
+                    all.insert(nd.daug2);
+                }
+                for (const auto& nm : info.dataOrder()) all.insert(nm);
+                int idx = 0;
+                for (const auto& nm : all) want_index[nm] = idx++;
+            }
+            const ctpwa::PermTopology want_topo = ctpwa::buildPermTopology(
+                ctpwa::PermTopologyInputs{saved_nodes, want_index,
+                                          c_info.identical_groups, c_info.name});
+            CHECK_L(cp.perm_index_space == want_index, label);
+            CHECK_L(cp.perm_maps == want_topo.maps, label);
+            CHECK_L(cp.perm_signs == want_topo.signs, label);
+            CHECK_INT_L(static_cast<int>(cp.perm_signs.size()),
+                        c_info.nsigma_per_jp[jp], label);
+
+            // 4) identical_groups 直接消费 ChainInfo::identical_groups。
+            CHECK_L(cp.identical_groups == c_info.identical_groups, label);
             const auto want_ident =
                 ctpwa::collectIdenticalGroups(info.particles(), chain_cfg);
             CHECK_INT_L(cp.identical_groups.size(), want_ident.size(), label);
@@ -905,12 +1140,29 @@ static void checkAmpProgramModel(const DecayInfo& info, int mode,
                 CHECK_L(cp.identical_groups[gi].second == want_ident[gi].second,
                         label);
             }
-            for (int bi : cp.block_indices) {
+
+            // 5) 共振组合顺序/内容：block_indices 逐项对应
+            //    ChainInfo::resonance_combos_per_jp（tag/name 一致，顺序一致）。
+            const auto& saved_combos = c_info.resonance_combos_per_jp[jp];
+            CHECK_INT_L(cp.block_indices.size(), saved_combos.size(), label);
+            for (std::size_t rci = 0; rci < cp.block_indices.size() &&
+                                       rci < saved_combos.size(); ++rci) {
+                const int bi = cp.block_indices[rci];
                 CHECK_L(bi >= 0 &&
                             bi < static_cast<int>(prog->blocks().size()), label);
-                if (bi >= 0 && bi < static_cast<int>(prog->blocks().size()))
-                    CHECK_INT_L(prog->blocks()[bi].chain_program_index,
-                                static_cast<int>(cp_i), label);
+                if (bi < 0 || bi >= static_cast<int>(prog->blocks().size()))
+                    continue;
+                const auto& ab = prog->blocks()[bi];
+                CHECK_INT_L(ab.chain_program_index, static_cast<int>(cp_i), label);
+                CHECK_INT_L(static_cast<int>(ab.resonances.size()),
+                            static_cast<int>(saved_combos[rci].size()), label);
+                for (std::size_t ri = 0; ri < ab.resonances.size() &&
+                                         ri < saved_combos[rci].size(); ++ri) {
+                    CHECK_L(ab.resonances[ri].getTag() ==
+                                saved_combos[rci][ri].first, label);
+                    CHECK_L(ab.resonances[ri].getName() ==
+                                saved_combos[rci][ri].second, label);
+                }
             }
             ++cp_i;
         }
@@ -941,11 +1193,13 @@ static void checkAmpProgramModel(const DecayInfo& info, int mode,
 
 static void test_ampprogram_host_only_build()
 {
-    std::printf("[case] AmpProgram pure-host build (Info/AmpProgram shared ModelHost)\n");
+    std::printf("[case] AmpProgram pure-host build (consumes ChainInfo expanded model)\n");
     const std::vector<std::string> names = {
         "simple", "with_trans", "custom", "constraints_fix", "constraints_equal",
-        "ident2", "ident4", "deep_4pi0", "hess_mult", "ls_filter", "no_trans",
-        "trans_multi_step",
+        "ident2", "ident2_swap", "ident3", "ident3_swap", "ident4",
+        "ident4_swap", "ident4_phsp_swap",
+        "deep_4pi0", "hess_mult", "ls_filter", "no_trans",
+        "trans_multi", "trans_multi_step", "with_deep_trans",
     };
     for (const auto& name : names) {
         DecayInfo info(configPath(name));
@@ -962,12 +1216,63 @@ static void test_ampprogram_host_only_build()
 }
 
 // ---------------------------------------------------------------------------
+// 4c) ChainInfo 已展开字段的 fail-fast（查表解析/形状不一致显式报错）
+// ---------------------------------------------------------------------------
+static void test_chaininfo_expansion_fail_fast()
+{
+    std::printf("[case] ChainInfo expanded-field fail-fast checks\n");
+    DecayInfo info(configPath("ident2"));
+    const ChainInfo& ci = info.chainInfos()[0];
+    CHECK_INT(static_cast<int>(ci.resonance_combos_per_jp.size()), 1);
+    CHECK_INT(static_cast<int>(ci.intermediate_combs.size()), 1);
+
+    auto expectThrow = [](const std::function<void()>& fn, const char* what) {
+        ++g_checks;
+        bool threw = false;
+        std::string msg;
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        if (!threw)
+            failAt(__FILE__, __LINE__, "", what, "expected exception");
+        else if (msg.empty())
+            failAt(__FILE__, __LINE__, "", what, "empty error message");
+    };
+
+    // 1) jp_index 越界
+    expectThrow(
+        [&] { (void)ci.resolvedResonanceCombos(ci.intermediate_combs.size()); },
+        "resolvedResonanceCombos out-of-range jp");
+
+    // 2) 保存的 {tag,name} 无法在 intermediate_resonance_map 中解析
+    {
+        ChainInfo broken = ci;
+        broken.resonance_combos_per_jp[0][0][0].second = "no_such_resonance";
+        expectThrow([&] { (void)broken.resolvedResonanceCombos(0); },
+                    "resolvedResonanceCombos unresolvable ref");
+    }
+
+    // 3) combo 长度与 intermediate_combs 不一致
+    {
+        ChainInfo broken = ci;
+        broken.resonance_combos_per_jp[0][0].clear();
+        expectThrow([&] { (void)broken.resolvedResonanceCombos(0); },
+                    "resolvedResonanceCombos combo length mismatch");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5) 34 个 golden 配置的通用不变量
 // ---------------------------------------------------------------------------
 static void checkModelInvariants(const DecayInfo& info, const std::string& label)
 {
     CHECK_L(info.isValid(), label);
     CHECK_L(info.errors().empty(), label);
+    // INV-01：Info 保存的已展开结果（nodes/SL/共振组合/全同组/nSigma）与独立推导一致
+    checkChainInfoExpanded(info, label);
     const auto& p0 = info.parameterPlan(ctpwa::ParameterizationSpec::FREEPARAMS);
     const auto& p1 = info.parameterPlan(ctpwa::ParameterizationSpec::VSPACE);
     const auto& pr = info.profile();
@@ -1163,6 +1468,7 @@ int main(int argc, char** argv)
         test_trans_constraints_and_edge_models();
         test_custom_and_example();
         test_ampprogram_host_only_build();
+        test_chaininfo_expansion_fail_fast();
         test_golden_configs();
         test_invalid_configs();
     } catch (const std::exception& e) {

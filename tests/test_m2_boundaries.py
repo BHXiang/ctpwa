@@ -575,6 +575,14 @@ def test_fit_result_is_host_only():
         "norm_factor",
         "plots",
         "legends",
+        "parameters",
+        "interference_rec",
+        "interference_gen",
+        "have_rec",
+        "have_truth",
+        "error_matrices",
+        "integrals",
+        "interf_weights",
     ):
         assert re.search(rf"\b{field}\b", joined), f"FitResult missing host field {field}"
     for m in members:
@@ -582,6 +590,33 @@ def test_fit_result_is_host_only():
         assert not re.search(r"\bdevice\b|\bcuda\b|\btorch\b", m, re.I), (
             f"FitResult member carries device/torch type: {m}"
         )
+
+    # P2B.4: FitResult is the complete host carrier (params/matrices/errors/
+    # integrals/interf pairs) — all nested structs must stay host-container only.
+    nested = {
+        "FitParameters": ("values", "names", "n_vector", "n_theta"),
+        "FitInterferenceMatrix": ("n_partials", "diag", "off", "N", "W"),
+        "FitMatrixBlock": ("name", "n", "values"),
+        "FitIntegrals": ("N_rec", "W_rec", "N_gen", "W_gen", "n_partials", "present"),
+        "FitInterfWeights": ("partial_names", "pair_names", "weights"),
+    }
+    for sname, fields in nested.items():
+        assert re.search(rf"\bstruct\s+{sname}\b", code), (
+            f"FitResult.h missing nested host struct {sname}"
+        )
+        inner = _extract_body(code, rf"\bstruct\s+{sname}\b")
+        imembers = _data_members(_parse_items(inner, default_access="public"))
+        assert imembers, f"FitResult::{sname} has no data members"
+        ijoined = " ".join(imembers)
+        for field in fields:
+            assert re.search(rf"\b{field}\b", ijoined), (
+                f"FitResult::{sname} missing host field {field}"
+            )
+        for m in imembers:
+            assert "*" not in m, f"FitResult::{sname} member is a raw pointer: {m}"
+            assert not re.search(r"\bdevice\b|\bcuda\b|\btorch\b", m, re.I), (
+                f"FitResult::{sname} member carries device/torch type: {m}"
+            )
 
 
 def test_root_result_writer_consumes_only_host_fit_result():
@@ -647,6 +682,37 @@ def test_root_result_writer_consumes_only_host_fit_result():
     assert re.search(r"writeInterfWeights\s*\(\s*const\s+FitResult\s*&", method_text), (
         "RootResultWriter::writeInterfWeights must take FitResult const&"
     )
+    assert re.search(r"writeDerivedResults\s*\(\s*const\s+FitResult\s*&", method_text), (
+        "RootResultWriter::writeDerivedResults must take FitResult const&"
+    )
+    assert re.search(
+        r"writeInterfWeights\s*\(\s*const\s+FitResult\s*&\s*\w+\s*,\s*"
+        r"const\s+SavedWeightInputs\s*&",
+        method_text,
+    ), (
+        "writeInterfWeights must consume FitResult (interf_weights) + host "
+        "SavedWeightInputs only (no side-channel name/weight vectors)"
+    )
+    interf_sigs = [h for _, h, _, _ in methods if re.search(r"\bwriteInterfWeights\b", h)]
+    assert interf_sigs and "std::vector" not in interf_sigs[0], (
+        "writeInterfWeights must not accept side-channel std::vector arguments"
+    )
+
+    # Writer implementation must actually consume the new FitResult fields.
+    src_code = _code(src)
+    for token in (
+        "writeDerivedResults",
+        "result.have_rec",
+        "result.have_truth",
+        "result.interference_rec",
+        "result.interference_gen",
+        "result.error_matrices",
+        "result.integrals",
+        "result.interf_weights",
+    ):
+        assert token in src_code, (
+            f"RootResultWriter.cu does not consume FitResult carrier token {token!r}"
+        )
 
 
 def test_analysis_write_delegates_writing_to_output_layer():
@@ -671,6 +737,25 @@ def test_analysis_write_delegates_writing_to_output_layer():
             f"AnalysisWrite.cu directly uses ROOT class {token}; writing must be delegated to output/"
         )
     assert not re.search(r"\bnew\s+(?:TTree|TFile|TH1F|TH2F|TMatrixD)\b", code)
+
+    # P2B.4: derived results are carried by FitResult; AnalysisWrite must not
+    # bypass it with mi.P_diag / err_tensors calls into the writer.
+    for direct in ("writeInterferenceMatrix", "writeMatrix", "writeIntegrals"):
+        assert not re.search(rf"\b{direct}\s*\(", code), (
+            f"AnalysisWrite.cu still calls RootResultWriter::{direct} directly; "
+            "derived results must go through FitResult + writeDerivedResults"
+        )
+    assert re.search(r"writeDerivedResults\s*\(\s*fit_result\s*\)", code), (
+        "writeResult must delegate derived results via "
+        "root_writer.writeDerivedResults(fit_result)"
+    )
+    assert re.search(r"writeInterfWeights\s*\(\s*fit_result\s*,\s*sw\s*\)", code), (
+        "writeInterfResult must pass its FitResult (carrying interf_weights) to "
+        "RootResultWriter::writeInterfWeights(fit_result, sw)"
+    )
+    assert not re.search(
+        r"\b(?:root_writer|writer)\s*\.\s*\w+\s*\([^;]*\b(?:err_tensors|mi\.)", code, re.S
+    ), "AnalysisWrite.cu passes side-channel mi/err_tensors into RootResultWriter"
 
 
 def _norm_inc_all(incs: list[str]) -> list[str]:

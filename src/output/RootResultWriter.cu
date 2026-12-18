@@ -154,15 +154,13 @@ void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
 }  // namespace
 
 void RootResultWriter::writeInterfWeights(const FitResult& result,
-                                          const SavedWeightInputs& in,
-                                          const std::vector<std::string>& partial_names,
-                                          const std::vector<std::string>& pair_names,
-                                          const std::vector<double>& interf)
+                                          const SavedWeightInputs& in)
 {
     if (file_ == nullptr) return;
+    const auto& iw = result.interf_weights;
     const long n_ev = result.n_phsp;
     const int n_partials = result.n_partials;
-    const int npairs = (int)pair_names.size();
+    const int npairs = (int)iw.pair_names.size();
     const int n_mom = in.n_mom;
 
     file_->cd();
@@ -171,11 +169,11 @@ void RootResultWriter::writeInterfWeights(const FitResult& result,
     tree->Branch("totalweight", &total_weight);
     std::vector<double> partial_weights((size_t)std::max(1, n_partials), 0.0);
     for (int i = 0; i < n_partials; ++i)
-        tree->Branch(("weight_" + partial_names[(size_t)i]).c_str(),
+        tree->Branch(("weight_" + iw.partial_names[(size_t)i]).c_str(),
                      &partial_weights[(size_t)i]);
     std::vector<double> interf_vals((size_t)std::max(1, npairs), 0.0);
     for (int q = 0; q < npairs; ++q)
-        tree->Branch(pair_names[(size_t)q].c_str(), &interf_vals[(size_t)q]);
+        tree->Branch(iw.pair_names[(size_t)q].c_str(), &interf_vals[(size_t)q]);
 
     std::vector<double> mom_vals((size_t)std::max(1, n_mom) * 4, 0.0);
     for (int m = 0; m < n_mom; ++m) {
@@ -193,7 +191,7 @@ void RootResultWriter::writeInterfWeights(const FitResult& result,
                 result.partials[(size_t)j * (size_t)n_ev + (size_t)i] * result.norm_factor;
         for (int q = 0; q < npairs; ++q)
             interf_vals[(size_t)q] =
-                interf[(size_t)q * (size_t)n_ev + (size_t)i] * result.norm_factor;
+                iw.weights[(size_t)q * (size_t)n_ev + (size_t)i] * result.norm_factor;
         for (int m = 0; m < n_mom; ++m) {
             const LorentzVector& mv =
                 in.mom_host[(size_t)i * (size_t)n_mom + (size_t)m];
@@ -206,6 +204,49 @@ void RootResultWriter::writeInterfWeights(const FitResult& result,
     }
     tree->Write();
     delete tree;
+}
+
+void RootResultWriter::writeDerivedResults(const FitResult& result)
+{
+    if (file_ == nullptr) return;
+
+    // ---- 两张干涉矩阵（各自除以本样本的相干总额 W，元素是 O(1) 份额）----
+    //   interference_rec : P_ij / W_rec（重建侧，带效率 MC）
+    //   interference_gen : T_ij / W_gen（产生侧 truth / 无效率 MC）
+    // 旧 writeResult 的条件：rec 需 P_diag 非空且 W_rec>0；gen 需 have_truth 且 W_gen>0。
+    if (result.have_rec && result.interference_rec.W > 0.0 &&
+        result.interference_rec.n_partials > 0) {
+        writeInterferenceMatrix("interference_rec",
+                                result.interference_rec.diag,
+                                result.interference_rec.off,
+                                result.interference_rec.n_partials,
+                                result.interference_rec.W);
+    }
+    if (result.have_truth && result.interference_gen.W > 0.0 &&
+        result.interference_gen.n_partials > 0) {
+        writeInterferenceMatrix("interference_gen",
+                                result.interference_gen.diag,
+                                result.interference_gen.off,
+                                result.interference_gen.n_partials,
+                                result.interference_gen.W);
+    }
+
+    // ---- 参数误差矩阵（线性化传播；空 = 不写）----
+    for (const auto& block : result.error_matrices) {
+        if (block.n > 0)
+            writeMatrix(block.name, block.values, block.n);
+    }
+
+    // ---- integrals 树（N/W 与 npartials）----
+    if (result.integrals.present) {
+        IntegralsSummary s;
+        s.N_rec = result.integrals.N_rec;
+        s.W_rec = result.integrals.W_rec;
+        s.N_gen = result.integrals.N_gen;
+        s.W_gen = result.integrals.W_gen;
+        s.npartials = result.integrals.n_partials;
+        writeIntegrals(s);
+    }
 }
 
 void RootResultWriter::writePlotTitles(const std::string& dir_name,

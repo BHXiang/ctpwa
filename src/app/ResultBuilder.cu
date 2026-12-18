@@ -13,19 +13,61 @@
 #include <Backend.h>          // CTPWA_KERNEL / CTPWA_LAUNCH
 #include <BackendHelpers.h>   // ctpwa_dev
 #include <DeviceGuard.h>      // ctpwa::ensure_device
+#include <DevBuffer.h>        // 设备缓冲 RAII（异常路径不泄漏）
 #include <cuda_runtime.h>     // cudaMalloc / cudaMemcpy / cudaFree / cudaMemset
 #include <Figure.cuh>
 #include <MixedPrecision.h>
 #include <ComputeResults.cuh>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ctpwa {
+
+namespace {
+
+// 窄测试故障注入（仅测试设置；默认零行为）：CTPWA_TEST_FAIL_WRITE_RESULT=<stage>
+// 在结果构建期抛 std::runtime_error，用于验证设备缓冲 RAII 在异常路径不泄漏、
+// 可恢复且状态一致。stage：after_buffers / in_gpu_loop / before_release。
+void maybeFailResultTestStage(const char* stage)
+{
+    const char* v = std::getenv("CTPWA_TEST_FAIL_WRITE_RESULT");
+    if (v != nullptr && std::strcmp(v, stage) == 0) {
+        throw std::runtime_error(std::string("injected test failure: ") +
+                                 "CTPWA_TEST_FAIL_WRITE_RESULT=" + stage);
+    }
+}
+
+// convertToLorentzVectors() 返回 cudaMalloc 的裸指针；这里用 RAII 接管：
+// 异常路径自动释放，并保留“直方图写完后先释放大缓冲”的显式 reset() 时机。
+struct DeviceMomentaList {
+    std::vector<LorentzVector*> ptrs;
+    DeviceMomentaList() = default;
+    ~DeviceMomentaList() { reset(); }
+    DeviceMomentaList(const DeviceMomentaList&) = delete;
+    DeviceMomentaList& operator=(const DeviceMomentaList&) = delete;
+    void reset() noexcept
+    {
+        for (std::size_t i = 0; i < ptrs.size(); ++i) {
+            if (ptrs[i] != nullptr) {
+                ctpwa::ensure_device((int)i);
+                cudaFree(ptrs[i]);
+                ptrs[i] = nullptr;
+            }
+        }
+    }
+    std::size_t size() const { return ptrs.size(); }
+    LorentzVector* operator[](std::size_t i) const { return ptrs[i]; }
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // phsp_weights: 逐事例权重进入写出的逐事件结果
@@ -81,22 +123,25 @@ FitResult buildFitResult(const AnalysisContext& ctx,
 
         int npartials = ctx.amplitudes->nSLvectors.size();
         // 每个GPU在自己的设备上分配输出缓冲区
-        std::vector<double*> d_final_result_vec;
-        std::vector<double*> d_partial_result_vec;
-        for (int i = 0; i < ctx.amplitudes->d_all_amplitudes.size(); ++i) {
-            ctpwa::ensure_device(i);
-            double* d_final_result;
-            cudaMalloc(&d_final_result, ctx.event_layout->events[i][0] * sizeof(double));
-            d_final_result_vec.push_back(d_final_result);
-            double* d_partial_result;
-            cudaMalloc(&d_partial_result, ctx.event_layout->events[i][0] * npartials * sizeof(double));
+        // 用 DevBuffer 持有所有权：计算期任何异常都会在栈展开时释放，不再依赖
+        // 每个正常出口的手工 cudaFree；显式 reset 时机保持在直方图写完之后。
+        const std::size_t n_gpus = ctx.amplitudes->d_all_amplitudes.size();
+        std::vector<ctpwa::DevBuffer<double>> d_final_result_vec(n_gpus);
+        std::vector<ctpwa::DevBuffer<double>> d_partial_result_vec(n_gpus);
+        for (std::size_t i = 0; i < n_gpus; ++i) {
+            ctpwa::ensure_device((int)i);
+            const std::size_t ne = (std::size_t)ctx.event_layout->events[i][0];
+            d_final_result_vec[i].allocate((int)i, ne);
+            d_partial_result_vec[i].allocate((int)i, ne * (std::size_t)npartials);
             // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
             // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
-            cudaMemset(d_partial_result, 0,
-                ctx.event_layout->events[i][0] * npartials * sizeof(double));
-            d_partial_result_vec.push_back(d_partial_result);
+            cudaMemset(d_partial_result_vec[i].data(), 0,
+                ne * (std::size_t)npartials * sizeof(double));
         }
         ctpwa::ensure_device(target_dev);
+
+        // 窄测试故障注入：输出缓冲已分配（DevBuffer 必须在异常路径回收）。
+        maybeFailResultTestStage("after_buffers");
 
         // 分配nSLvectors_的设备内存
         // int* d_nSLvectors;
@@ -120,26 +165,31 @@ FitResult buildFitResult(const AnalysisContext& ctx,
         fit_result.resize(N_phsp, npartials);
         fit_result.legends = (*ctx.legends);
         int ev_cumulative = 0;  // 多GPU累加偏移
-        for (size_t gpu = 0; gpu < ctx.amplitudes->d_all_amplitudes.size(); ++gpu) {
+        for (size_t gpu = 0; gpu < n_gpus; ++gpu) {
             ctpwa::ensure_device(gpu);
-            int* d_nSLvectors;
-            cudaMalloc(&d_nSLvectors, ctx.amplitudes->nSLvectors.size() * sizeof(int));
-            cudaMemcpy(d_nSLvectors, ctx.amplitudes->nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
+            // 每 GPU 临时缓冲全部 DevBuffer RAII：异常路径自动释放，释放时机与
+            // 原循环末尾的 cudaFree 相同（本 GPU 迭代结束即析构）。
+            ctpwa::DevBuffer<int> d_nSLvectors(
+                (int)gpu, ctx.amplitudes->nSLvectors.size());
+            cudaMemcpy(d_nSLvectors.data(), ctx.amplitudes->nSLvectors.data(),
+                npartials * sizeof(int), cudaMemcpyHostToDevice);
             // 单个GPU integral
-            double* d_total_integral_gpu;
-            cudaMalloc(&d_total_integral_gpu, sizeof(double));
-            cudaMemset(d_total_integral_gpu, 0, sizeof(double));
+            ctpwa::DevBuffer<double> d_total_integral_gpu((int)gpu, 1);
+            cudaMemset(d_total_integral_gpu.data(), 0, sizeof(double));
             // 单个GPU event interference（本函数不用, 传 nullptr; writeInterfResult 使用）
             // 子集选择（waves 非空时）: mask + 子集积分缓冲
-            int* d_wave_mask_gpu = nullptr;
-            double* d_selected_integral_gpu = nullptr;
+            ctpwa::DevBuffer<int> d_wave_mask_gpu;
+            ctpwa::DevBuffer<double> d_selected_integral_gpu;
             if (has_waves) {
-                cudaMalloc(&d_wave_mask_gpu, npartials * sizeof(int));
-                cudaMemcpy(d_wave_mask_gpu, wave_mask_host.data(),
+                d_wave_mask_gpu.allocate((int)gpu, (size_t)npartials);
+                cudaMemcpy(d_wave_mask_gpu.data(), wave_mask_host.data(),
                     npartials * sizeof(int), cudaMemcpyHostToDevice);
-                cudaMalloc(&d_selected_integral_gpu, sizeof(double));
-                cudaMemset(d_selected_integral_gpu, 0, sizeof(double));
+                d_selected_integral_gpu.allocate((int)gpu, 1);
+                cudaMemset(d_selected_integral_gpu.data(), 0, sizeof(double));
             }
+
+            // 窄测试故障注入：本 GPU 临时缓冲已分配（异常路径由 RAII 回收）。
+            maybeFailResultTestStage("in_gpu_loop");
 
             /////////////////////////
             /////////////////////////
@@ -188,20 +238,20 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                         computeResults(d_amp_seg,
                             reinterpret_cast<const ctComplex*>(
                                 extended_vec_per_gpu[gpu].data_ptr()),
-                            d_ct, d_total_integral_gpu, d_cp,
+                            d_ct, d_total_integral_gpu.data(), d_cp,
                             nullptr, nullptr,
-                            d_wave_mask_gpu, d_selected_integral_gpu,
+                            d_wave_mask_gpu.data(), d_selected_integral_gpu.data(),
                             d_ct,
                             nullptr, 0,
-                            d_nSLvectors, npartials, nch, ctx.amplitudes->n_amplitudes,
+                            d_nSLvectors.data(), npartials, nch, ctx.amplitudes->n_amplitudes,
                             ctx.amplitudes->n_polar);
                         // 批结果拷回全尺寸缓冲偏移（total 段 = 赋值, partial
                         // 段 [p][ev] 主序）
-                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
+                        cudaMemcpy(d_final_result_vec[gpu].data() + c0, d_ct,
                                    (size_t)nch * sizeof(double),
                                    cudaMemcpyDeviceToDevice);
                         for (int p = 0; p < npartials; ++p)
-                            cudaMemcpy(d_partial_result_vec[gpu]
+                            cudaMemcpy(d_partial_result_vec[gpu].data()
                                            + (size_t)p * ne + c0,
                                        d_cp + (size_t)p * nch,
                                        (size_t)nch * sizeof(double),
@@ -251,18 +301,18 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                         }
                         computeResults(d_chunk_res,
                             reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[gpu].data_ptr()),
-                            d_ct, d_total_integral_gpu, d_cp,
+                            d_ct, d_total_integral_gpu.data(), d_cp,
                             nullptr, nullptr,
-                            d_wave_mask_gpu, d_selected_integral_gpu,
+                            d_wave_mask_gpu.data(), d_selected_integral_gpu.data(),
                             d_ct,
                             nullptr, 0,
-                            d_nSLvectors, npartials, nch, ctx.amplitudes->n_amplitudes, ctx.amplitudes->n_polar);
+                            d_nSLvectors.data(), npartials, nch, ctx.amplitudes->n_amplitudes, ctx.amplitudes->n_polar);
                         }
                         // 拷贝进全尺寸结果缓冲（chunk 结果 → 偏移 c0）
-                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
+                        cudaMemcpy(d_final_result_vec[gpu].data() + c0, d_ct,
                                    nch * sizeof(double), cudaMemcpyDeviceToDevice);
                         for (int p = 0; p < npartials; ++p)
-                            cudaMemcpy(d_partial_result_vec[gpu] + (size_t)p * ne + c0,
+                            cudaMemcpy(d_partial_result_vec[gpu].data() + (size_t)p * ne + c0,
                                        d_cp + (size_t)p * nch, nch * sizeof(double),
                                        cudaMemcpyDeviceToDevice);
                         d_chunk.clear();
@@ -278,31 +328,29 @@ FitResult buildFitResult(const AnalysisContext& ctx,
             if (gpu < (*ctx.phsp_weights).size() && (*ctx.phsp_weights)[gpu] != nullptr) {
                 const int ne_w = ctx.event_layout->events[gpu][0];
                 if (ne_w > 0)
-                    applyPhspWeightToResults(d_final_result_vec[gpu],
-                        d_partial_result_vec[gpu], (*ctx.phsp_weights)[gpu],
+                    applyPhspWeightToResults(d_final_result_vec[gpu].data(),
+                        d_partial_result_vec[gpu].data(), (*ctx.phsp_weights)[gpu],
                         ne_w, npartials);
             }
 
             // 将单个GPU的结果累加到全局结果
-            double* h_total_results_gpu = new double[ctx.event_layout->events[gpu][0]];
-            cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], ctx.event_layout->events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
+            const int ne_gpu = ctx.event_layout->events[gpu][0];
+            std::vector<double> h_total_results_gpu((size_t)ne_gpu);
+            cudaMemcpy(h_total_results_gpu.data(), d_final_result_vec[gpu].data(),
+                       (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
             // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
-            for (int e = 0; e < ctx.event_layout->events[gpu][0]; ++e)
-                h_phsp_integral += h_total_results_gpu[e];
+            for (int e = 0; e < ne_gpu; ++e)
+                h_phsp_integral += h_total_results_gpu[(size_t)e];
             fit_result.phsp_integral = h_phsp_integral;
-            std::copy(h_total_results_gpu, h_total_results_gpu + ctx.event_layout->events[gpu][0],
+            std::copy(h_total_results_gpu.begin(), h_total_results_gpu.end(),
                       fit_result.total.begin() + ev_cumulative);
             // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
             for (int p = 0; p < npartials; ++p)
                 cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
-                    d_partial_result_vec[gpu] + (size_t)p * ctx.event_layout->events[gpu][0],
-                    ctx.event_layout->events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            ev_cumulative += ctx.event_layout->events[gpu][0];
-            cudaFree(d_total_integral_gpu);
-            cudaFree(d_nSLvectors);
-            if (d_wave_mask_gpu) cudaFree(d_wave_mask_gpu);
-            if (d_selected_integral_gpu) cudaFree(d_selected_integral_gpu);
-            delete[] h_total_results_gpu;
+                    d_partial_result_vec[gpu].data() + (size_t)p * ne_gpu,
+                    (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
+            ev_cumulative += ne_gpu;
+            // 本 GPU 的临时 DevBuffer 在循环迭代末尾析构释放（与原手工 cudaFree 同时机）。
 
         }
 
@@ -364,7 +412,10 @@ FitResult buildFitResult(const AnalysisContext& ctx,
             particleToIndex[(*ctx.particles)[i].name] = i;
         }
 
-        std::vector<LorentzVector*> device_momenta_list = convertToLorentzVectors((*ctx.Vp4_all), particleToIndex);
+        // convertToLorentzVectors 返回裸设备指针；DeviceMomentaList 接管所有权，
+        // 异常路径自动释放，并在直方图写完后显式 reset（与原释放时机一致）。
+        DeviceMomentaList device_momenta_list;
+        device_momenta_list.ptrs = convertToLorentzVectors((*ctx.Vp4_all), particleToIndex);
         int n_particles = particleToIndex.size();
 
         // 计算并保存data直方图
@@ -529,7 +580,7 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                                 cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
                     }
                     CalculateObsHist(device_momenta_list[gpu], particleToIndex,
-                        obshists, d_final_result_vec[gpu], t1, t2,
+                        obshists, d_final_result_vec[gpu].data(), t1, t2,
                         ctx.event_layout->events[gpu][0], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
                         if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
@@ -572,7 +623,7 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                                 t1[0] = new TH1F(tn.c_str(), "",
                                     cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
                             double* partial_weight_ptr =
-                                d_partial_result_vec[gpu] + (size_t)p * ctx.event_layout->events[gpu][0];
+                                d_partial_result_vec[gpu].data() + (size_t)p * ctx.event_layout->events[gpu][0];
                             CalculateObsHist(device_momenta_list[gpu], particleToIndex,
                                 one, partial_weight_ptr, t1, t2,
                                 ctx.event_layout->events[gpu][0], n_particles, motherIdx);
@@ -595,24 +646,12 @@ FitResult buildFitResult(const AnalysisContext& ctx,
         //   d_final_result_vec   = N_phsp × 8 B
         //   device_momenta_list  = N_phsp × n_final × sizeof(LorentzVector)
         // 不先放掉，后面每张矩阵/每个误差方向都要再分配批 workspace → 多卡 OOM。
-        for (size_t i = 0; i < d_final_result_vec.size(); ++i)
-            if (d_final_result_vec[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(d_final_result_vec[i]);
-                d_final_result_vec[i] = nullptr;
-            }
-        for (size_t i = 0; i < d_partial_result_vec.size(); ++i)
-            if (d_partial_result_vec[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(d_partial_result_vec[i]);
-                d_partial_result_vec[i] = nullptr;
-            }
-        for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            if (device_momenta_list[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(device_momenta_list[i]);
-                device_momenta_list[i] = nullptr;
-            }
+        // 窄测试故障注入：此处仍在 buildFitResult 内、显式释放之前；若抛异常，
+        // 大缓冲由 DevBuffer / DeviceMomentaList 的析构统一回收。
+        maybeFailResultTestStage("before_release");
+        for (auto& b : d_final_result_vec) b.reset();
+        for (auto& b : d_partial_result_vec) b.reset();
+        device_momenta_list.reset();
         ctpwa::ensure_device(target_dev);
     return fit_result;
 }

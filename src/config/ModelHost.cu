@@ -1,8 +1,10 @@
 // src/config/ModelHost.cu — 静态模型 host 侧单份推导实现（纯 host）
 //
-// 逻辑逐字来自旧 Info.cu buildModelChains 与 AmpProgram.cu 的
+// 逻辑逐字来自旧 Info.cu buildModelChains 与旧 AmpProgram.cu 的
 // buildChainNodes/collectIdenticalGroups/computeChainNSigma；两份重复实现已合并，
 // 保证 SL 顺序/计数、Amp2BD 参数与全同粒子 nSigma 完全一致。
+// INV-01：生产路径只由 Info.cu 在构造期调用（结果存入 ChainInfo）；AmpProgram
+// 已改为消费 ChainInfo，不再调用本模块；buildChainNodes 仅测试/诊断对照使用。
 #include <ModelHost.h>
 #include <PermTopology.h>
 

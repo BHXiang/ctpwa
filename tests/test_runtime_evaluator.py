@@ -72,6 +72,7 @@ _PLAN_KEYS = {
     "intensityBytes",
     "workspaceBytesPerGpu",
     "workspaceBytes",
+    "workspaceLayoutsPerGpu",
     "floatAmps",
     "dFFloat",
     "precision",
@@ -225,6 +226,72 @@ def _expected_precision_resolution(requested: str) -> dict | None:
     if requested == "double":
         return None
     return {"precision": "float", "floatAmps": True, "dFFloat": True}
+
+
+def _align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def _expected_workspace_layout(*, n_events: int, n_theta: int, n_amps: int,
+                               n_polar: int, float_amps: bool,
+                               d_f_float: bool) -> dict:
+    """测试侧独立复算 workspace=theta+v_ext+upcast 三区口径（不引用生产实现）。
+
+    - theta 区：align256(n_theta * sizeof(double))；
+    - v_ext 区：align256(n_amps * sizeof(ctComplex))；原生 float .so 为 8B，其余 16B；
+    - upcast 区：仅 double .so 的 hybrid/auto（floatAmps && !dFFloat）需要，
+      align256(n_events * n_polar * n_amps * 16)；否则为 0；
+    - intensity 输出 double[n_events] 是独立预算，不计入 workspace。
+    """
+    theta_region = _align256(n_theta * 8)
+    v_ext_elem = 8 if (float_amps and d_f_float) else 16
+    v_ext_region = _align256(n_amps * v_ext_elem)
+    needs_upcast = float_amps and not d_f_float
+    upcast_region = _align256(n_events * n_polar * n_amps * 16) if needs_upcast else 0
+    v_ext_off = theta_region
+    upcast_off = v_ext_off + v_ext_region
+    return {
+        "thetaOff": 0,
+        "vExtOff": v_ext_off,
+        "upcastOff": upcast_off,
+        "total": upcast_off + upcast_region,
+    }
+
+
+def _assert_workspace_layout_consistent(p: dict, ctx: str) -> None:
+    """lastPlan 的 workspaceLayoutsPerGpu 与 workspaceBytes*/intensityBytes* 自洽。"""
+    layouts = p["workspaceLayoutsPerGpu"]
+    assert isinstance(layouts, list) and len(layouts) == p["nGpus"] == 1, (
+        f"{ctx}: workspaceLayoutsPerGpu 应为长度 nGpus=1 的 list，实际 {layouts!r}"
+    )
+    layout_keys = {"thetaOff", "vExtOff", "upcastOff", "total"}
+    for i, lay in enumerate(layouts):
+        assert isinstance(lay, dict) and set(lay) == layout_keys, (
+            f"{ctx}: workspaceLayoutsPerGpu[{i}] 键集合异常: {sorted(lay)}"
+        )
+        assert 0 <= lay["thetaOff"] <= lay["vExtOff"] <= lay["upcastOff"] <= lay["total"], (
+            f"{ctx}: workspace layout offsets 非单调/越界: {lay}"
+        )
+    assert sum(lay["total"] for lay in layouts) == p["workspaceBytes"], (
+        f"{ctx}: workspaceBytes={p['workspaceBytes']} != Σ layout.total="
+        f"{sum(lay['total'] for lay in layouts)}"
+    )
+    assert p["workspaceBytesPerGpu"] == [lay["total"] for lay in layouts], (
+        f"{ctx}: workspaceBytesPerGpu 与 layout.total 不一致"
+    )
+    # 旧口径保留：intensity 输出仍是独立的 double[n] 预算，不计入 workspace。
+    assert p["intensityBytes"] == p["nEvents"] * 8, (
+        f"{ctx}: intensityBytes={p['intensityBytes']} != 8*nEvents"
+    )
+    assert p["intensityBytesPerGpu"] == [p["nEvents"] * 8]
+    expected_wl = _expected_workspace_layout(
+        n_events=p["nEvents"], n_theta=p["nTheta"], n_amps=p["nAmplitudes"],
+        n_polar=p["nPolar"], float_amps=p["floatAmps"], d_f_float=p["dFFloat"],
+    )
+    assert layouts[0] == expected_wl, (
+        f"{ctx}: workspace layout {layouts[0]} != 期望 {expected_wl} "
+        "(theta+v_ext+upcast; intensity 独立)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +790,7 @@ def test_last_plan_reflects_actual_batch(runtime_env):
         assert p["intensityBytesPerGpu"] == [n * 8]
         assert p["workspaceBytes"] > 0, "非空 batch 的 workspace 预算应 > 0"
         assert p["workspaceBytesPerGpu"] == [p["workspaceBytes"]]
+        _assert_workspace_layout_consistent(p, f"lastPlan N={n}")
         assert p["floatAmps"] is res["floatAmps"]
         assert p["dFFloat"] is res["dFFloat"]
         assert p["precision"] == res["precision"]
@@ -734,13 +802,17 @@ def test_last_plan_reflects_actual_batch(runtime_env):
         )
         # lastPlan 是只读快照副本：改它不能污染 runtime 的下一轮读取。
         p["nEvents"] = -999
+        p["workspaceLayoutsPerGpu"][0]["total"] = -1
+        p["workspaceLayoutsPerGpu"].clear()
         assert ev.lastPlan["nEvents"] == n
+        assert ev.lastPlan["workspaceLayoutsPerGpu"][0]["total"] == ev.lastPlan["workspaceBytes"]
 
     # lastPlan 的 per-GPU 字节总量自洽。
     p = ev.lastPlan
     assert sum(p["ampBytesPerGpu"]) == p["ampTableBytes"]
     assert sum(p["intensityBytesPerGpu"]) == p["intensityBytes"]
     assert sum(p["workspaceBytesPerGpu"]) == p["workspaceBytes"]
+    assert sum(lay["total"] for lay in p["workspaceLayoutsPerGpu"]) == p["workspaceBytes"]
     assert len(p["eventsPerGpu"]) == p["nGpus"] == 1
     assert len(p["eventsOffsets"]) == p["nGpus"] == 1
     assert len(p["ampOffsets"]) == p["nGpus"] == 1
@@ -763,6 +835,7 @@ def test_runtime_batch_size_limit_and_empty_batch(runtime_env):
     assert p5["ampTableBytes"] == 5 * builder.nPolarizations * builder.nAmplitudes * amp_elem
     assert p5["intensityBytes"] == 5 * 8
     assert p5["workspaceBytes"] > 0
+    _assert_workspace_layout_consistent(p5, "batch_size=5 N=5")
 
     mom6 = _load_momenta(6)
     with pytest.raises(RuntimeError):
@@ -787,6 +860,10 @@ def test_runtime_batch_size_limit_and_empty_batch(runtime_env):
     assert isinstance(out_empty_list, torch.Tensor)
     assert out_empty_list.shape == (0,) and out_empty_list.dtype == torch.float64
     assert out_empty_list.device.type == "cpu"
+    p_empty = ev_unbounded.lastPlan
+    assert p_empty["nEvents"] == 0
+    assert p_empty["workspaceBytes"] > 0, "空 batch 仍有 theta/v_ext workspace 区"
+    _assert_workspace_layout_consistent(p_empty, "empty batch lastPlan")
 
 
 # ---------------------------------------------------------------------------

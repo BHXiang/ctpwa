@@ -8,7 +8,8 @@
 //     没有进程级 static 缓存、不共享可变 runtime；
 //   * AmplitudeRuntime 的 Impl 拥有本 consumer 的全部设备缓冲：A 表、batch workspace
 //     （theta / v_ext / float2 上转临时）与 intensity 输出；尺寸/偏移全部来自
-//     BatchExecutionPlan（不在此另算一套布局公式）；
+//     BatchExecutionPlan（workspace 的 offsets/total 来自 plan.workspace_layouts_per_gpu；
+//     intensity 是独立输出预算），不在此另算一套布局公式；
 //   * 每次 evaluateAmplitudes 都按当前 MomentaBatch 重新物化 SL 振幅与 A 表（不依赖
 //     analysis、数据文件或常驻状态）；theta 通过 AmpCalc::reComputeAmps 应用；
 //   * intensity 在 host 按 CouplingMap 重建扩展耦合向量 v_ext（复基/乘法链公式，与
@@ -44,15 +45,6 @@
 
 namespace {
 
-// 设备 workspace 内部布局的统一对齐粒度（与 BatchExecutionPlan 的 workspace 预算一致）。
-constexpr std::size_t kWorkspaceAlign = 256;
-
-inline std::size_t align_up(std::size_t n, std::size_t align = kWorkspaceAlign)
-{
-    if (n == 0) return 0;
-    return ((n + align - 1) / align) * align;
-}
-
 void check_cuda(cudaError_t err, const std::string& what)
 {
     if (err != cudaSuccess)
@@ -68,35 +60,6 @@ std::string join_errors(const std::vector<std::string>& errors, std::size_t max_
     }
     if (errors.size() > max_items) out += "; ...";
     return out;
-}
-
-// 每卡 workspace 内部布局：theta | v_ext | float2→double 上转临时。
-// 前三区与 BatchExecutionPlan::workspace_bytes_per_gpu 的预算（再后接 intensity/
-// offsets 区）完全同序、同对齐；runtime 只使用前三区，尾部多出的预算忽略。
-struct WorkspaceLayout {
-    std::size_t theta_off = 0;
-    std::size_t v_ext_off = 0;
-    std::size_t upcast_off = 0;
-    std::size_t total = 0;
-};
-
-WorkspaceLayout make_workspace_layout(int n_theta, int n_amps, int n_polar, int n_gpu_events,
-                                      bool need_upcast)
-{
-    WorkspaceLayout l;
-    std::size_t off = 0;
-    l.theta_off = off;
-    off += align_up(static_cast<std::size_t>(n_theta) * sizeof(double));
-    l.v_ext_off = off;
-    off += align_up(static_cast<std::size_t>(n_amps) * sizeof(ctComplex));
-    l.upcast_off = off;
-    if (need_upcast) {
-        off += align_up(static_cast<std::size_t>(n_gpu_events) *
-                        static_cast<std::size_t>(n_polar) *
-                        static_cast<std::size_t>(n_amps) * sizeof(ctComplex));
-    }
-    l.total = off;
-    return l;
 }
 
 }  // namespace
@@ -645,7 +608,8 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
         auto cas = std::make_shared<AmpCasDecay>(prog.particles());
         // 顺序要求（见 AmpCasDecay::prepareModelIndices 注释）：
         //   setNGpuTables → setChainName/setNPolarizations*/setPolarizationMap/
-        //   setIdenticalGroups → addDecay… → prepareModelIndices(finalStateOrder)
+        //   setIdenticalGroups → addDecay… → setSLCombinations/setPermTopology →
+        //   prepareModelIndices(finalStateOrder)
         cas->setNGpuTables(n_gpus);
         cas->setChainName(chain.chain_name);
         cas->setNPolarizations(prog.nPolarizations());
@@ -654,6 +618,11 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
         cas->setIdenticalGroups(chain.identical_groups);
         for (const DecayNodeHost& node : chain.nodes)
             cas->addDecay(node.amp, node.mother, node.daug1, node.daug2);
+        // INV-01：透传 AmpProgramChain 预计算的 SL 组合/置换拓扑；AmpCasDecay
+        // 直接消费，不再重做 SL 笛卡尔积或置换拓扑（未设置/不一致时内部回退）。
+        cas->setSLCombinations(chain.sl_combinations);
+        cas->setPermTopology(chain.perm_index_space, chain.perm_maps,
+                             chain.perm_signs, chain.identical_groups);
         cas->prepareModelIndices(final_order);
         cas_per_chain.push_back(std::move(cas));
     }
@@ -769,8 +738,9 @@ struct AmplitudeRuntime::Impl {
     std::unique_ptr<RuntimeContext> fit_ctx;    // fit resident/∂A/ampCalc（仅 fit runtime）
     std::map<int, std::unique_ptr<RuntimeContext>> scan_ctxs;  // k -> batch-scan 上下文
 
-    // 每卡 batch workspace 布局；其布局参数在构造期固定（n_theta/n_amps/n_polar
-    // 来自 program），仅 total 随每卡事件数（上转区长度）变化，在每次 plan 校验时刷新。
+    // 每卡 batch workspace 布局：直接来自 plan.workspace_layouts_per_gpu（唯一来源），
+    // 不在 runtime 重算区域公式；theta/v_ext 区与事件数无关，仅 upcast 区随每卡
+    // 事件数变化。need_upcast 是精度语义标志（A 存 float2 且需上转为 double）。
     bool need_upcast = false;
     std::vector<WorkspaceLayout> ws_layouts;
 
@@ -815,9 +785,8 @@ struct AmplitudeRuntime::Impl {
     // ---- 内部辅助 ----
     void validate_inputs(const MomentaBatch& momenta,
                          const std::vector<double>& params) const;
-    void validate_plan(const BatchExecutionPlan& plan, std::vector<WorkspaceLayout>* layouts) const;
-    void allocate_buffers(const BatchExecutionPlan& plan,
-                          const std::vector<WorkspaceLayout>& layouts);
+    void validate_plan(const BatchExecutionPlan& plan) const;
+    void allocate_buffers(const BatchExecutionPlan& plan);
     std::vector<Vp4Table> build_vp4(const MomentaBatch& momenta,
                                     const std::vector<int>& events_per_gpu) const;
     std::vector<ctComplex> build_coupling_vector(const std::vector<double>& params) const;
@@ -867,9 +836,9 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
     // 3) 初始 lastPlan = 零事件计划（带 spec/resolved；未调用 evaluate 前也可读）。
     base_plan =
         buildBatchExecutionPlan(batch_plan_spec, program->profile(), program->nPolarizations(), 0);
-    std::vector<WorkspaceLayout> tmp_layouts;
-    validate_plan(base_plan, &tmp_layouts);
+    validate_plan(base_plan);
     last_plan = base_plan;
+    ws_layouts = base_plan.workspace_layouts_per_gpu;
 }
 
 AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
@@ -936,9 +905,9 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
     //    spec()/resolvedSpec()；lastPlan 是 batch API 计划快照）。
     base_plan =
         buildBatchExecutionPlan(batch_plan_spec, program->profile(), program->nPolarizations(), 0);
-    std::vector<WorkspaceLayout> tmp_layouts;
-    validate_plan(base_plan, &tmp_layouts);
+    validate_plan(base_plan);
     last_plan = base_plan;
+    ws_layouts = base_plan.workspace_layouts_per_gpu;
 }
 
 AmplitudeRuntime::Impl::~Impl()
@@ -992,6 +961,7 @@ void AmplitudeRuntime::Impl::reset_batch_state() noexcept
     for (auto& b : intensity_outs) b.reset();
     amp_ptrs.clear();
     last_plan = base_plan;
+    ws_layouts = base_plan.workspace_layouts_per_gpu;
     batch_ready = false;
 }
 
@@ -1031,8 +1001,7 @@ void AmplitudeRuntime::Impl::validate_inputs(const MomentaBatch& momenta,
             std::to_string(program->nTheta()) + ")");
 }
 
-void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
-                                           std::vector<WorkspaceLayout>* layouts) const
+void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan) const
 {
     const int n_events = plan.n_events;
     // batch API 计划按 batch_plan_resolved 校验；普通 runtime 与 resolved 相同；
@@ -1078,12 +1047,13 @@ void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
     const std::size_t ng = static_cast<std::size_t>(n_gpus);
     if (plan.events_per_gpu.size() != ng || plan.events_offsets.size() != ng ||
         plan.amp_offsets.size() != ng || plan.amp_bytes_per_gpu.size() != ng ||
-        plan.intensity_bytes_per_gpu.size() != ng || plan.workspace_bytes_per_gpu.size() != ng)
+        plan.intensity_bytes_per_gpu.size() != ng ||
+        plan.workspace_layouts_per_gpu.size() != ng ||
+        plan.workspace_bytes_per_gpu.size() != ng)
         throw std::runtime_error(
             "AmplitudeRuntime: plan per-GPU vector sizes do not match n_gpus=" +
             std::to_string(n_gpus));
 
-    if (layouts) layouts->assign(ng, WorkspaceLayout{});
     long long sum_events = 0;
     std::size_t sum_amp_bytes = 0;
     std::size_t sum_intensity_bytes = 0;
@@ -1133,15 +1103,26 @@ void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
                 std::to_string(plan.intensity_bytes_per_gpu[gi]) + " < required " +
                 std::to_string(need_intensity_bytes));
 
-        WorkspaceLayout lay =
-            make_workspace_layout(n_theta, n_amps, n_polar, n_g, need_upcast);
-        if (n_g > 0 && plan.workspace_bytes_per_gpu[gi] < lay.total)
+        // workspace 布局只校验计划字段自洽（offset 单调且落在 total 内、total 与
+        // 预算一致），不重算区域尺寸/offset 公式：唯一计算在 ExecutionPlan.cu，
+        // runtime 直接消费 plan.workspace_layouts_per_gpu。
+        const WorkspaceLayout& layout = plan.workspace_layouts_per_gpu[gi];
+        if (layout.theta_off > layout.v_ext_off ||
+            layout.v_ext_off > layout.upcast_off ||
+            layout.upcast_off > layout.total)
+            throw std::runtime_error(
+                "AmplitudeRuntime: plan workspace_layouts_per_gpu[" + std::to_string(g) +
+                "] offsets are not monotonic within total (theta_off=" +
+                std::to_string(layout.theta_off) + ", v_ext_off=" +
+                std::to_string(layout.v_ext_off) + ", upcast_off=" +
+                std::to_string(layout.upcast_off) + ", total=" +
+                std::to_string(layout.total) + ")");
+        if (layout.total != plan.workspace_bytes_per_gpu[gi])
             throw std::runtime_error(
                 "AmplitudeRuntime: plan workspace_bytes_per_gpu[" + std::to_string(g) +
                 "]=" + std::to_string(plan.workspace_bytes_per_gpu[gi]) +
-                " < required " + std::to_string(lay.total) +
-                " (theta+v_ext+upcast); check BatchExecutionPlan workspace formula");
-        if (layouts) (*layouts)[gi] = lay;
+                " != workspace_layouts_per_gpu[" + std::to_string(g) + "].total=" +
+                std::to_string(layout.total));
 
         sum_amp_bytes += plan.amp_bytes_per_gpu[gi];
         sum_intensity_bytes += plan.intensity_bytes_per_gpu[gi];
@@ -1168,14 +1149,14 @@ void AmplitudeRuntime::Impl::validate_plan(const BatchExecutionPlan& plan,
             std::to_string(sum_workspace_bytes) + ")");
 }
 
-void AmplitudeRuntime::Impl::allocate_buffers(const BatchExecutionPlan& plan,
-                                              const std::vector<WorkspaceLayout>& layouts)
+void AmplitudeRuntime::Impl::allocate_buffers(const BatchExecutionPlan& plan)
 {
     const std::size_t ng = static_cast<std::size_t>(plan.n_gpus);
     if (amp_tables.size() != ng) amp_tables.resize(ng);
     if (workspaces.size() != ng) workspaces.resize(ng);
     if (intensity_outs.size() != ng) intensity_outs.resize(ng);
-    ws_layouts = layouts;
+    // 布局直接取自计划（validate_plan 已校验其自洽）；runtime 不另算区域公式。
+    ws_layouts = plan.workspace_layouts_per_gpu;
 
     for (int g = 0; g < plan.n_gpus; ++g) {
         const std::size_t gi = static_cast<std::size_t>(g);
@@ -1196,8 +1177,8 @@ void AmplitudeRuntime::Impl::allocate_buffers(const BatchExecutionPlan& plan,
             amp_tables[gi].reset();
         }
 
-        const std::size_t ws_bytes =
-            std::max(plan.workspace_bytes_per_gpu[gi], layouts[gi].total);
+        // 直接按计划给出的 workspace 预算分配（不再用 max 兜底/重算布局）。
+        const std::size_t ws_bytes = plan.workspace_bytes_per_gpu[gi];
         if (ws_bytes > 0) {
             if (!workspaces[gi] || workspaces[gi].device() != g ||
                 workspaces[gi].bytes() < ws_bytes) {
@@ -1299,13 +1280,13 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
 
     BatchExecutionPlan plan = buildBatchExecutionPlan(
         batch_plan_spec, program->profile(), program->nPolarizations(), n_events);
-    std::vector<WorkspaceLayout> layouts;
-    validate_plan(plan, &layouts);
+    validate_plan(plan);
 
     if (n_events == 0) {
         // 空 batch：不启动任何 kernel（0 事件下 computeSLAmps/getAmps 的边界不可靠）；
         // 仅提交零事件计划，intensity 返回空 vector。
         last_plan = std::move(plan);
+        ws_layouts = last_plan.workspace_layouts_per_gpu;
         amp_ptrs.clear();
         batch_ready = false;
         return;
@@ -1317,7 +1298,7 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
         // 保留 block/slot/模板/cas/JIT 计划；否则第二次 evaluate 的 reComputeAmps
         // 会复用陈旧运动学表或按旧 nEv 分配的缓冲（越界/数值错误）。
         batch_ctx->amp_calc.invalidateBatchCaches();
-        allocate_buffers(plan, layouts);
+        allocate_buffers(plan);
 
         amp_ptrs.assign(static_cast<std::size_t>(plan.n_gpus), nullptr);
         for (int g = 0; g < plan.n_gpus; ++g)
@@ -1396,7 +1377,7 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
             unsigned char* ws = workspaces[gi].data();
             if (!ws)
                 throw std::runtime_error("AmplitudeRuntime: workspace not allocated");
-            const WorkspaceLayout& lay = ws_layouts[gi];
+            const WorkspaceLayout& lay = plan.workspace_layouts_per_gpu[gi];
 
             // 2) v_ext → 设备。
             ctComplex* d_v = reinterpret_cast<ctComplex*>(ws + lay.v_ext_off);

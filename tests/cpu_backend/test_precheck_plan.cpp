@@ -12,6 +12,9 @@
 //      低估保留量）；
 //   6) trans / var_equal 配置（真实运行期 early=false）：全表累计不变；传入
 //      early=true 时 keep 规则仍为保守 superset。
+//   7) per-JP 共振组合数直接消费 ChainInfo::resonance_combos_per_jp[jp].size()
+//      （INV-01：不再用 intermediate_combs × intermediate_resonance_map 乘积重算）；
+//      新字段与 JP 组合数不一致或少一个组合时显式抛错。
 //
 // 仅需 CPU 后端可编译（host 源 + CPU shims；不读数据文件、不初始化 GPU）。
 // 注意：`FitAllocationAdapter.h` 传递 include `AnalysisState.h`（torch 头），因此编译
@@ -346,6 +349,28 @@ static void test_plan_mapping_fail_fast(const std::filesystem::path& configs,
         DecayInfo fix_info(p);
         PRECHECK_CHECK(fix_info.isValid());
         PRECHECK_CHECK(throws_runtime_error(fix_info.chainInfos(), plan));
+    }
+
+    // ChainInfo::resonance_combos_per_jp 与 intermediate_combs 不对齐 → 抛错
+    // （不再回退到 intermediate_combs × intermediate_resonance_map 乘积重算）。
+    {
+        auto bad_chains = chains;
+        PRECHECK_CHECK(!bad_chains.empty());
+        if (!bad_chains.empty()) {
+            bad_chains[0].resonance_combos_per_jp.clear();
+            PRECHECK_CHECK(throws_runtime_error(bad_chains, plan));
+        }
+    }
+    // 少一个已展开共振组合 → expected_blocks 与 plan.blocks 不一致 → 抛错；
+    // 证明 planCasKeep 的 per-JP block 数来自 resonance_combos_per_jp 而非重算。
+    {
+        auto bad_chains = chains;
+        if (!bad_chains.empty() &&
+            !bad_chains[0].resonance_combos_per_jp.empty() &&
+            !bad_chains[0].resonance_combos_per_jp[0].empty()) {
+            bad_chains[0].resonance_combos_per_jp[0].pop_back();
+            PRECHECK_CHECK(throws_runtime_error(bad_chains, plan));
+        }
     }
 }
 

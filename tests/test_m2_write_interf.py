@@ -28,6 +28,17 @@ Covers (ARCHITECTURE_REFACTOR_PLAN.md §5 Phase 2B / G2B; design §2, §3.5, §4
      the recorded theta/A/Gram.
   5. ``include/output`` / FitResult / Writer host-only static contracts and
      ``writeInterfResult`` deprecation markers live in ``test_m2_boundaries.py``.
+  6. Compute-stage exception safety (narrow test fault injection):
+     ``CTPWA_TEST_FAIL_WRITE_INTERF=<stage>`` and
+     ``CTPWA_TEST_FAIL_WRITE_RESULT=<stage>`` inject a ``std::runtime_error``
+     inside the write computation (after device buffers are allocated / during
+     streaming batch evaluation / before the writer opens).  The exception must
+     not leak device buffers (alloc ledger ``live_count`` returns to 0), must
+     leave theta/A/Gram consistent at the requested theta, must not leave a
+     partial ROOT file, and a retry after clearing the env must succeed with the
+     same ``saved_weight``/matrix caliber as the normal path.  A static scope
+     check also pins that the ``FitSnapshot`` inner block closes *before* the
+     ``RootResultWriter`` is constructed in both write paths.
 
 Runtime notes:
   * ``eff2`` reference points: coupling seed 2, theta1 = nominal, theta2 = 0.95 *
@@ -38,6 +49,7 @@ Runtime notes:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -695,3 +707,403 @@ def test_write_result_matrix_errors_and_no_hessian_state(tmp_path, eff2_write_re
     finally:
         ana.release()
         fresh.release()
+
+
+# ---------------------------------------------------------------------------
+# 5) Compute-stage exception safety + snapshot-scope/Writer ordering
+# ---------------------------------------------------------------------------
+REPO_DIR = Path(__file__).resolve().parent.parent
+ANALYSIS_WRITE_CU = REPO_DIR / "src" / "app" / "AnalysisWrite.cu"
+FAIL_WRITE_INTERF_ENV = "CTPWA_TEST_FAIL_WRITE_INTERF"
+FAIL_WRITE_RESULT_ENV = "CTPWA_TEST_FAIL_WRITE_RESULT"
+
+
+def _strip_cpp_for_scope(text: str) -> str:
+    """Strip C/C++ comments and mask string/char literal contents."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    state = "code"
+    while i < n:
+        c = text[i]
+        if state == "code":
+            if c == "/" and i + 1 < n and text[i + 1] == "/":
+                state = "line"
+                out.append(" ")
+                i += 2
+            elif c == "/" and i + 1 < n and text[i + 1] == "*":
+                state = "block"
+                out.append(" ")
+                i += 2
+            elif c == '"':
+                state = "str"
+                out.append('"')
+                i += 1
+            elif c == "'":
+                state = "chr"
+                out.append("'")
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        elif state == "line":
+            if c == "\n":
+                out.append("\n")
+                state = "code"
+            else:
+                out.append(" ")
+            i += 1
+        elif state == "block":
+            if c == "*" and i + 1 < n and text[i + 1] == "/":
+                out.append(" ")
+                i += 2
+                state = "code"
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+        elif state == "str":
+            if c == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+            elif c == '"':
+                out.append('"')
+                state = "code"
+                i += 1
+            else:
+                out.append(" " if c != "\n" else "\n")
+                i += 1
+        else:  # chr
+            if c == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+            elif c == "'":
+                out.append("'")
+                state = "code"
+                i += 1
+            else:
+                out.append(" " if c != "\n" else "\n")
+                i += 1
+    return "".join(out)
+
+
+def _function_body(source: str, sig_regex: str) -> str:
+    m = re.search(sig_regex, source)
+    assert m, f"function not found: {sig_regex}"
+    open_brace = source.index("{", m.end())
+    depth = 0
+    for i in range(open_brace, len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace + 1 : i]
+    raise AssertionError(f"unbalanced braces for {sig_regex}")
+
+
+def _brace_stack_at(body: str, pos: int) -> list[int]:
+    stack: list[int] = []
+    for i, c in enumerate(body):
+        if i == pos:
+            return stack
+        if c == "{":
+            stack.append(i)
+        elif c == "}":
+            if stack:
+                stack.pop()
+    return stack
+
+
+def _matching_close(body: str, open_pos: int) -> int:
+    depth = 0
+    for i in range(open_pos, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise AssertionError("unbalanced braces")
+
+
+def test_write_paths_close_snapshot_before_writer():
+    """FitSnapshot is an inner compute scope; Writer is constructed afterwards."""
+    raw = ANALYSIS_WRITE_CU.read_text(encoding="utf-8")
+    assert "CTPWA_TEST_FAIL_WRITE_INTERF" in raw
+    assert "CTPWA_TEST_FAIL_WRITE_RESULT" in raw
+    source = _strip_cpp_for_scope(raw)
+    for sig in (
+        r"void\s+analysis::writeInterfResult\s*\(",
+        r"void\s+analysis::writeResult\s*\(",
+    ):
+        body = _function_body(source, sig)
+        assert "ctpwa::FitSnapshot" in body, f"{sig}: missing FitSnapshot"
+        snap_pos = body.index("ctpwa::FitSnapshot")
+        stack = _brace_stack_at(body, snap_pos)
+        assert stack, f"{sig}: FitSnapshot must be inside an inner compute scope"
+        snap_close = _matching_close(body, stack[-1])
+        assert "ctpwa::RootResultWriter" in body, f"{sig}: missing RootResultWriter"
+        writer_pos = body.index("ctpwa::RootResultWriter")
+        assert snap_close < writer_pos, (
+            f"{sig}: FitSnapshot scope must close before RootResultWriter construction"
+        )
+        assert _brace_stack_at(body, writer_pos) == [], (
+            f"{sig}: RootResultWriter must be constructed at function top level, "
+            "outside the FitSnapshot scope"
+        )
+        tail = body[writer_pos:]
+        assert "snap." not in tail and "snap_events" not in tail, (
+            f"{sig}: snapshot/EventData view still used after Writer construction"
+        )
+
+
+def test_write_paths_use_raii_device_buffers():
+    """writeInterfResult / ResultBuilder own device memory via RAII (no raw alloc/free)."""
+    write_src = _strip_cpp_for_scope(ANALYSIS_WRITE_CU.read_text(encoding="utf-8"))
+    interf_body = _function_body(write_src, r"void\s+analysis::writeInterfResult\s*\(")
+    assert "DevBuffer<" in interf_body, "writeInterfResult should use DevBuffer RAII"
+    assert "cudaMalloc" not in interf_body and "cudaFree" not in interf_body, (
+        "writeInterfResult must not use raw cudaMalloc/cudaFree (use DevBuffer/"
+        "OutputWorkspace RAII)"
+    )
+    assert "new double[" not in interf_body, (
+        "writeInterfResult must own host buffers via std::vector RAII"
+    )
+
+    rb_path = REPO_DIR / "src" / "app" / "ResultBuilder.cu"
+    rb_src = _strip_cpp_for_scope(rb_path.read_text(encoding="utf-8"))
+    rb_body = _function_body(rb_src, r"FitResult\s+buildFitResult\s*\(")
+    assert "DevBuffer<" in rb_body and "DeviceMomentaList" in rb_body, (
+        "ResultBuilder should manage per-GPU buffers / momenta via RAII"
+    )
+    assert "cudaMalloc" not in rb_body and "cudaFree" not in rb_body, (
+        "buildFitResult must not use raw cudaMalloc/cudaFree (RAII owners only)"
+    )
+    assert "new double[" not in rb_body and "delete[]" not in rb_body, (
+        "buildFitResult must own host temp buffers via std::vector RAII"
+    )
+
+
+def _read_saved_weight(path) -> dict:
+    uproot = pytest.importorskip("uproot")
+    with uproot.open(str(path)) as f:
+        tree = f["saved_weight"]
+        branches = list(tree.keys())
+        out = {
+            "branches": branches,
+            "totalweight": np.asarray(tree["totalweight"].array(), dtype=np.float64),
+            "weights": {
+                b: np.asarray(tree[b].array(), dtype=np.float64)
+                for b in branches
+                if b.startswith("weight_")
+            },
+        }
+        for b in branches:
+            if b.startswith("interf_"):
+                out[b] = np.asarray(tree[b].array(), dtype=np.float64)
+    return out
+
+
+def _assert_state_consistent(ana, p, cpl1, A_ref, ff_ref, nll_ref, label):
+    _assert_tensor_close(ana.getPhspTensor(), A_ref, f"resident A {label}")
+    _assert_ff_close(ana.getFitFractions(cpl1), ff_ref, f"FF {label}")
+    _assert_nll_close(float(ana.getNLL(p)), nll_ref, f"NLL {label}")
+
+
+def test_write_interf_result_compute_failure_is_exception_safe(
+    tmp_path, monkeypatch, eff2_write_refs
+):
+    """Injected compute-stage failures must not leak, must keep state consistent
+    at params theta, and must be recoverable with the same output caliber."""
+    uproot = pytest.importorskip("uproot")
+    refs = eff2_write_refs
+    p2 = refs["p2"]
+    cpl1 = refs["cpl1"]
+
+    monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+    ana = _fresh_eff2()
+    try:
+        # State at theta2; warm every lazily-created cache/workspace first so the
+        # ledger measures only the failing call's own allocations.
+        ana.getNLL(p2)
+        ana.getHessian(p2)
+        A2 = ana.getPhspTensor().detach().cpu().to(torch.complex128).clone()
+        ff2 = ana.getFitFractions(cpl1).detach().cpu().double().clone()
+        nll2 = float(ana.getNLL(p2))
+
+        warm = tmp_path / "wi_warm.root"
+        ana.writeInterfResult(p2, str(warm), [[0, 1]])
+        wr_path = tmp_path / "wr_ref.root"
+        ana.writeResult(p2, str(wr_path), 1, [], refs["H2_dev"])
+        wr = _read_saved_weight(wr_path)
+
+        for stage in ("after_buffers", "before_writer"):
+            ctpwa.analysis._alloc_ledger(True)   # reset + enable
+            monkeypatch.setenv(FAIL_WRITE_INTERF_ENV, stage)
+            bad = tmp_path / f"wi_fail_{stage}.root"
+            with pytest.raises(RuntimeError, match=FAIL_WRITE_INTERF_ENV):
+                ana.writeInterfResult(p2, str(bad), [[0, 1]])
+            live = ctpwa.analysis._alloc_ledger()["live_count"]
+            assert live == 0, (
+                f"writeInterfResult failure at {stage!r} leaked device allocations "
+                f"(live_count={live})"
+            )
+            assert not bad.exists(), (
+                f"writeInterfResult failure at {stage!r} left a partial ROOT file"
+            )
+            _assert_state_consistent(
+                ana, p2, cpl1, A2, ff2, nll2, f"after writeInterfResult {stage} failure"
+            )
+
+        # Clear injection and retry the same call: succeeds with same caliber.
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV)
+        ctpwa.analysis._alloc_ledger(True)
+        good = tmp_path / "wi_recovered.root"
+        ana.writeInterfResult(p2, str(good), [[0, 1]])
+        live = ctpwa.analysis._alloc_ledger()["live_count"]
+        assert live == 0, f"successful writeInterfResult leaked device allocations (live={live})"
+        _assert_state_consistent(ana, p2, cpl1, A2, ff2, nll2, "after writeInterfResult recovery")
+
+        wi = _read_saved_weight(good)
+        assert wi["totalweight"].shape == wr["totalweight"].shape == (10000,)
+        np.testing.assert_allclose(
+            wi["totalweight"], wr["totalweight"], rtol=1e-10, atol=1e-12
+        )
+        assert "interf_0_1" in wi, f"missing interf_0_1 branch: {wi['branches']}"
+        interf = wi["interf_0_1"]
+        assert np.isfinite(interf).all()
+        assert len(wi["weights"]) == len(wr["weights"]) == 2
+        for arr in wi["weights"].values():
+            assert any(
+                np.allclose(arr, ref, rtol=1e-10, atol=1e-12)
+                for ref in wr["weights"].values()
+            ), "recovered writeInterfResult weight branch does not match writeResult"
+        np.testing.assert_allclose(
+            wi["totalweight"], sum(wi["weights"].values()) + interf,
+            rtol=1e-8, atol=1e-10,
+        )
+
+        # Reading the recovered file must not have altered the state.
+        _assert_state_consistent(ana, p2, cpl1, A2, ff2, nll2, "after reading recovered file")
+    finally:
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+        monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+        ana.release()
+        ctpwa.analysis._alloc_ledger(True)   # leave ledger enabled and zeroed
+
+
+def test_write_interf_result_streaming_failure_is_exception_safe(
+    tmp_path, monkeypatch, dev
+):
+    """Streaming (phsp_freed) path: injected failures in per-GPU allocation,
+    chunk evaluation and pre-writer stages are leak-free and recoverable."""
+    uproot = pytest.importorskip("uproot")
+    monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+    ana = ctpwa.analysis(str(CONFIGS_DIR / f"{FREE_PHSP_CONFIG}.yml"), 0)
+    try:
+        p = _params(ana, dev, seed=11)   # free_phsp has no free theta
+        nll0 = float(ana.getNLL(p))
+        data_before = ana.getDataTensor().detach().cpu().clone()
+        bkg_before = ana.getBkgTensor().detach().cpu().clone()
+        with pytest.raises(RuntimeError):
+            ana.getPhspTensor()
+
+        warm = tmp_path / "wi_stream_warm.root"
+        ana.writeInterfResult(p, str(warm), [[0, 1]])
+        warm_sw = _read_saved_weight(warm)
+
+        def _check_state(label):
+            _assert_nll_close(float(ana.getNLL(p)), nll0, f"NLL {label}")
+            _assert_tensor_close(ana.getDataTensor(), data_before, f"data A {label}")
+            _assert_tensor_close(ana.getBkgTensor(), bkg_before, f"bkg A {label}")
+            with pytest.raises(RuntimeError):
+                ana.getPhspTensor()
+
+        for stage in ("after_buffers", "in_stream_chunk", "before_writer"):
+            ctpwa.analysis._alloc_ledger(True)
+            monkeypatch.setenv(FAIL_WRITE_INTERF_ENV, stage)
+            bad = tmp_path / f"wi_stream_fail_{stage}.root"
+            with pytest.raises(RuntimeError, match=FAIL_WRITE_INTERF_ENV):
+                ana.writeInterfResult(p, str(bad), [[0, 1]])
+            live = ctpwa.analysis._alloc_ledger()["live_count"]
+            assert live == 0, (
+                f"streaming writeInterfResult failure at {stage!r} leaked device "
+                f"allocations (live_count={live})"
+            )
+            assert not bad.exists(), f"failed streaming write left partial file ({stage})"
+            _check_state(f"after streaming writeInterfResult {stage} failure")
+
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV)
+        ctpwa.analysis._alloc_ledger(True)
+        good = tmp_path / "wi_stream_recovered.root"
+        ana.writeInterfResult(p, str(good), [[0, 1]])
+        live = ctpwa.analysis._alloc_ledger()["live_count"]
+        assert live == 0, f"successful streaming writeInterfResult leaked (live={live})"
+        _check_state("after streaming writeInterfResult recovery")
+
+        rec = _read_saved_weight(good)
+        assert rec["totalweight"].shape == warm_sw["totalweight"].shape == (10000,)
+        np.testing.assert_allclose(
+            rec["totalweight"], warm_sw["totalweight"], rtol=1e-12, atol=1e-14
+        )
+        assert "interf_0_1" in rec
+        np.testing.assert_allclose(
+            rec["interf_0_1"], warm_sw["interf_0_1"], rtol=1e-12, atol=1e-14
+        )
+    finally:
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+        ana.release()
+        ctpwa.analysis._alloc_ledger(True)
+
+
+def test_write_result_compute_failure_is_exception_safe(
+    tmp_path, monkeypatch, eff2_write_refs
+):
+    """ResultBuilder RAII: injected failures (after buffers / in GPU loop /
+    before release / before writer) leak nothing and leave state consistent."""
+    uproot = pytest.importorskip("uproot")
+    refs = eff2_write_refs
+    p2 = refs["p2"]
+    cpl1 = refs["cpl1"]
+
+    monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+    ana = _fresh_eff2()
+    try:
+        ana.getNLL(p2)
+        ana.getHessian(p2)
+        A2 = ana.getPhspTensor().detach().cpu().to(torch.complex128).clone()
+        ff2 = ana.getFitFractions(cpl1).detach().cpu().double().clone()
+        nll2 = float(ana.getNLL(p2))
+
+        warm = tmp_path / "wr_warm.root"
+        ana.writeResult(p2, str(warm), 0, [], refs["H2_dev"])
+
+        for stage in ("after_buffers", "in_gpu_loop", "before_release", "before_writer"):
+            ctpwa.analysis._alloc_ledger(True)
+            monkeypatch.setenv(FAIL_WRITE_RESULT_ENV, stage)
+            bad = tmp_path / f"wr_fail_{stage}.root"
+            with pytest.raises(RuntimeError, match=FAIL_WRITE_RESULT_ENV):
+                ana.writeResult(p2, str(bad), 0, [], refs["H2_dev"])
+            live = ctpwa.analysis._alloc_ledger()["live_count"]
+            assert live == 0, (
+                f"writeResult failure at {stage!r} leaked device allocations "
+                f"(live_count={live})"
+            )
+            assert not bad.exists(), f"writeResult failure at {stage!r} left a partial file"
+            _assert_state_consistent(
+                ana, p2, cpl1, A2, ff2, nll2, f"after writeResult {stage} failure"
+            )
+
+        monkeypatch.delenv(FAIL_WRITE_RESULT_ENV)
+        ctpwa.analysis._alloc_ledger(True)
+        good = tmp_path / "wr_recovered.root"
+        ana.writeResult(p2, str(good), 0, [], refs["H2_dev"])
+        live = ctpwa.analysis._alloc_ledger()["live_count"]
+        assert live == 0, f"successful writeResult leaked device allocations (live={live})"
+        keys = _root_keys(good)
+        assert {"legends", "interference_rec", "interference_gen", "integrals"} <= keys
+        _assert_state_consistent(ana, p2, cpl1, A2, ff2, nll2, "after writeResult recovery")
+    finally:
+        monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+        ana.release()
+        ctpwa.analysis._alloc_ledger(True)

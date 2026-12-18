@@ -165,6 +165,17 @@ pybind11::dict plan_info_dict(const ctpwa::BatchExecutionPlan& p)
     d["intensityBytes"] = p.intensity_bytes;
     d["workspaceBytesPerGpu"] = p.workspace_bytes_per_gpu;
     d["workspaceBytes"] = p.workspace_bytes;
+    // workspace 唯一布局来源（theta | v_ext | upcast 三区；intensity 是独立输出预算）。
+    pybind11::list workspace_layouts;
+    for (const auto& layout : p.workspace_layouts_per_gpu) {
+        pybind11::dict item;
+        item["thetaOff"] = layout.theta_off;
+        item["vExtOff"] = layout.v_ext_off;
+        item["upcastOff"] = layout.upcast_off;
+        item["total"] = layout.total;
+        workspace_layouts.append(item);
+    }
+    d["workspaceLayoutsPerGpu"] = workspace_layouts;
     d["floatAmps"] = p.resolved.float_amps;
     d["dFFloat"] = p.resolved.d_f_float;
     d["precision"] = p.resolved.precision;
@@ -540,7 +551,8 @@ static void bind_ctpwa(pybind11::module_& m)
                      e.intensity(to_momenta_batch(momenta), to_param_vector(params)));
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
-             "intensity(momenta, params) -> CPU float64 [N]：独立 runtime 的窄接口；\n"
+             "intensity(momenta, params) -> CPU float64 [N]：稳定公共窄接口；\n"
+             "独立 owning runtime 的求值入口。\n"
              "momenta=[N,n_final,4] CPU float64（顺序=finalStateOrder），"
              "params=[2*nVector+nTheta] CPU float64。")
         .def("nVector", &ctpwa::AmpEvaluator::nVector)
@@ -558,7 +570,11 @@ static void bind_ctpwa(pybind11::module_& m)
             return program_summary_dict(e.program());
         });
 
-    pybind11::class_<ctpwa::AmplitudeRuntime>(m, "AmplitudeRuntime")
+    pybind11::class_<ctpwa::AmplitudeRuntime>(
+        m, "AmplitudeRuntime",
+        "**内部/不稳定测试 API（非稳定公共接口）**：供 M2/G2A 隔离与内部拟合接口测试\n"
+        "使用；稳定公共窄接口是 AmpEvaluator.intensity。该类型及字段可能随 M2 2C\n"
+        "及后续演进调整，外部代码不应依赖。")
         .def("intensity",
              [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
                 pybind11::object params) {
@@ -566,7 +582,8 @@ static void bind_ctpwa(pybind11::module_& m)
                      r.intensity(to_momenta_batch(momenta), to_param_vector(params)));
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
-             "内部/测试用：返回 CPU float64 [N]（公共窄接口请用 AmpEvaluator）。")
+             "**内部/不稳定测试 API（非稳定公共接口）**：返回 CPU float64 [N]；\n"
+             "稳定公共窄接口请用 AmpEvaluator.intensity。可能随 M2 2C/后续调整。")
         .def("evaluateAmplitudes",
              [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
                 pybind11::object params) {
@@ -574,7 +591,9 @@ static void bind_ctpwa(pybind11::module_& m)
                                       to_param_vector(params));
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
-             "内部拟合接口：计算并将 A 表保留在本 runtime workspace（不返回指针）。")
+             "**内部/不稳定测试 API（非稳定公共接口）**：内部拟合接口，计算并将 A 表\n"
+             "保留在本 runtime workspace（不返回指针）；稳定公共窄接口是\n"
+             "AmpEvaluator.intensity。可能随 M2 2C/后续调整。")
         .def("amplitudeDerivatives",
              [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
                 pybind11::object params) {
@@ -582,7 +601,9 @@ static void bind_ctpwa(pybind11::module_& m)
                                                to_param_vector(params));
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
-             "内部拟合接口：触发 ∂A/∂θ 并返回各 block 的布局描述（数值留在 workspace）。")
+             "**内部/不稳定测试 API（非稳定公共接口）**：内部拟合接口，触发 ∂A/∂θ\n"
+             "并返回各 block 的布局描述（数值留在 workspace）；稳定公共窄接口是\n"
+             "AmpEvaluator.intensity。可能随 M2 2C/后续调整。")
         .def("nVector", &ctpwa::AmplitudeRuntime::nVector)
         .def("nTheta", &ctpwa::AmplitudeRuntime::nTheta)
         .def_property_readonly("spec", [](const ctpwa::AmplitudeRuntime& r) {
@@ -624,7 +645,9 @@ static void bind_ctpwa(pybind11::module_& m)
                  return rb.makeRuntime(parse_runtime_spec_arg(spec_obj));
              },
              pybind11::arg("spec") = pybind11::none(),
-             "创建独立 AmplitudeRuntime（每次调用新实例；不共享可变状态）。")
+             "**内部/不稳定测试 API（非稳定公共接口）**：创建独立 AmplitudeRuntime\n"
+             "（每次调用新实例、不共享可变状态）；稳定公共窄接口是\n"
+             "AmpEvaluator.intensity；可能随 M2 2C/后续调整。新代码请用 makeEvaluator。")
         .def_property_readonly("profile", [](const ctpwa::RuntimeBuilder& rb) {
             return rb.program().profile();
         })

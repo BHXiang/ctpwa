@@ -119,6 +119,88 @@ void AmpCasDecay::setIdenticalGroups(const std::vector<std::pair<std::vector<std
     identical_groups_ = groups;
 }
 
+void AmpCasDecay::checkPrecomputedSLCombinations() const
+{
+    if (!has_precomputed_sl_combinations_) return;
+    const std::size_t n_nodes = desc_.nodes().size();
+    for (std::size_t i = 0; i < precomputed_sl_combinations_.size(); ++i) {
+        if (precomputed_sl_combinations_[i].size() != n_nodes) {
+            throw std::runtime_error(
+                "AmpCasDecay: precomputed SL combinations[" + std::to_string(i) +
+                "] has " + std::to_string(precomputed_sl_combinations_[i].size()) +
+                " steps != decay chain node count " + std::to_string(n_nodes));
+        }
+    }
+}
+
+void AmpCasDecay::setSLCombinations(std::vector<std::vector<SL>> combos)
+{
+    precomputed_sl_combinations_ = std::move(combos);
+    has_precomputed_sl_combinations_ = true;
+    // addDecay 已完成时立即校验；若在 addDecay 之前设置，则由 getSLCombinations()
+    // 在节点注册后再次校验（形状不一致显式报错，不静默使用错位表）。
+    if (!desc_.empty()) checkPrecomputedSLCombinations();
+}
+
+void AmpCasDecay::setPermTopology(
+    std::map<std::string, int> index_space,
+    std::vector<std::map<std::string, int>> maps,
+    std::vector<double> signs,
+    std::vector<std::pair<std::vector<std::string>, bool>> identical_groups)
+{
+    if (signs.empty() || signs[0] != 1.0) {
+        throw std::runtime_error(
+            "AmpCasDecay::setPermTopology: signs must be non-empty with signs[0] == +1");
+    }
+    if (signs.size() != maps.size() + 1) {
+        throw std::runtime_error(
+            "AmpCasDecay::setPermTopology: signs.size() (" +
+            std::to_string(signs.size()) + ") != maps.size()+1 (" +
+            std::to_string(maps.size() + 1) + ")");
+    }
+    // 索引空间契约：name→idx 按字母序连续 0..N-1（与 prepareModelIndices 的
+    // std::set 遍历顺序一致）；否则运行期索引可能错位。
+    int expected_idx = 0;
+    for (const auto& kv : index_space) {
+        if (kv.second != expected_idx) {
+            throw std::runtime_error(
+                "AmpCasDecay::setPermTopology: index_space for '" + kv.first +
+                "' is " + std::to_string(kv.second) + ", expected " +
+                std::to_string(expected_idx) + " (alphabetical contiguous 0..N-1)");
+        }
+        ++expected_idx;
+    }
+    for (std::size_t m = 0; m < maps.size(); ++m) {
+        if (maps[m].size() != index_space.size()) {
+            throw std::runtime_error(
+                "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                "] has " + std::to_string(maps[m].size()) +
+                " entries != index_space size " +
+                std::to_string(index_space.size()));
+        }
+        for (const auto& kv : maps[m]) {
+            auto it = index_space.find(kv.first);
+            if (it == index_space.end()) {
+                throw std::runtime_error(
+                    "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                    "] key '" + kv.first + "' not in index_space");
+            }
+            if (kv.second < 0 ||
+                kv.second >= static_cast<int>(index_space.size())) {
+                throw std::runtime_error(
+                    "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                    "] index for '" + kv.first + "' out of range: " +
+                    std::to_string(kv.second));
+            }
+        }
+    }
+    precomputed_perm_index_space_ = std::move(index_space);
+    precomputed_perm_maps_ = std::move(maps);
+    precomputed_perm_signs_ = std::move(signs);
+    precomputed_perm_identical_groups_ = std::move(identical_groups);
+    has_precomputed_perm_topology_ = true;
+}
+
 // M2/2A：运行期 block 模板注册发生在 computeSLAmps 之前，此时还没有 SL 表。
 // setNGpuTables 让 nGpuTables() 提前给出每卡表数量（AmpCalc::addBlock 用它决定
 // 每卡持久缓冲）；computeSLAmps 仍按 finalMomenta.size() 建表并校验一致。
@@ -130,8 +212,9 @@ void AmpCasDecay::setNGpuTables(int n)
 }
 
 // M2/2A：无 momenta 时建立与 computeSLAmps 完全一致的粒子索引空间（字母序 union：
-// 全部衰变节点粒子 ∪ final_state_order）并生成置换拓扑。AmpCalc::addBlock 需要
-// getParticleIndex/getDaughterMassDep 立即可用，且它写入的 DeviceResonance.
+// 全部衰变节点粒子 ∪ final_state_order）并准备置换拓扑（优先消费 AmpProgram
+// 预计算；未预计算/索引空间不一致时回退 buildPermTopologies()）。AmpCalc::addBlock
+// 需要 getParticleIndex/getDaughterMassDep 立即可用，且它写入的 DeviceResonance.
 // particle_idx 必须与之后 computeSLAmps 重建的索引空间一致——computeSLAmps 在
 // model_indices_prepared_ 时校验本次 finalMomenta 的粒子集合，不一致显式抛错。
 void AmpCasDecay::prepareModelIndices(const std::vector<std::string>& final_state_order)
@@ -150,7 +233,8 @@ void AmpCasDecay::prepareModelIndices(const std::vector<std::string>& final_stat
     particleToIndex_.clear();
     int index = 0;
     for (const auto& name : allParticles) particleToIndex_[name] = index++;
-    buildPermTopologies();
+    // INV-01：预计算拓扑可用则直接消费（不重算）；否则保持旧 host 推导 fallback。
+    if (!applyPrecomputedPermTopology()) buildPermTopologies();
     model_indices_prepared_ = true;
 }
 
@@ -164,6 +248,23 @@ void AmpCasDecay::prepareModelIndices(const std::vector<std::string>& final_stat
 //   - 费米子带 sgn(σ)（换位乘积奇偶性），玻色子恒 +1；
 //   - 多组 = 各组 coset 的笛卡尔积（槽位不相交，直接叠加）。
 // ============================================================================
+bool AmpCasDecay::applyPrecomputedPermTopology()
+{
+    if (!has_precomputed_perm_topology_) return false;
+    // 只有索引空间与全同组都与预计算时完全一致才可复用；否则返回 false 回退
+    // 旧推导，保证不因索引错位或组变化而改变物理语义。
+    if (precomputed_perm_index_space_ != particleToIndex_) return false;
+    if (precomputed_perm_identical_groups_ != identical_groups_) return false;
+    // 已应用且内容一致时无需重复拷贝（computeSLAmps 每次都会走这里）。
+    if (h_perm_maps_ != precomputed_perm_maps_ ||
+        h_signs_ != precomputed_perm_signs_) {
+        h_perm_maps_ = precomputed_perm_maps_;
+        h_signs_ = precomputed_perm_signs_;
+    }
+    return true;
+}
+
+// 旧 host 推导 fallback（未设置预计算置换拓扑，或运行期索引空间/全同组不匹配时）。
 void AmpCasDecay::buildPermTopologies()
 {
     // P3：置换拓扑是**衰变描述**的性质，算法已移到 ctpwa::buildPermTopology
@@ -256,7 +357,12 @@ bool AmpCasDecay::getDaughterMassDep(int mother_idx, int target_idx,
 
 std::vector<std::vector<SL>> AmpCasDecay::getSLCombinations() const
 {
-    // 与 Info.cu 共享同一 host-only 笛卡尔积实现（顺序/计数逐项一致）。
+    // INV-01：预计算优先（校验每个 combo 步数 == 节点数）；未设置时回退旧
+    // host-only 笛卡尔积（与 Info.cu 共享同一实现，顺序/计数逐项一致）。
+    if (has_precomputed_sl_combinations_) {
+        checkPrecomputedSLCombinations();
+        return precomputed_sl_combinations_;
+    }
     return ::slCombinations(desc_.nodes());
 }
 
@@ -515,11 +621,15 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
             const auto& p = it1->second[8000];
         }
     }
-    // 全同粒子置换拓扑（在权威 index 空间内生成）
-    buildPermTopologies();
+    // 全同粒子置换拓扑（在权威 index 空间内）：预计算可用则直接消费（INV-01），
+    // 否则回退旧 buildPermTopologies。
+    if (!applyPrecomputedPermTopology()) buildPermTopologies();
     int nSigma = static_cast<int>(h_signs_.size());
     // 本批开始：释放上一批遗留的每-σ 四动量缓冲（见 releaseMomentaBuffers 注释）
     releaseMomentaBuffers();
+    // SL 组合：预计算优先（不重做笛卡尔积），否则 fallback 计算一次；不再逐 GPU 重复。
+    const auto slCombinations = getSLCombinations();
+    desc_.setNSLCombs(slCombinations.size());
     // 所有四动量都入设备端
     d_momenta_ = convertToDeviceMomenta(finalMomenta, particleToIndex_, desc_.nodes());
     // 每 σ 拓扑的重建四动量（σ=0 复用 d_momenta_；σ≥1 用交换映射重建——
@@ -536,9 +646,6 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
 
         // 计算事件数和极化态数
         nEvents_.push_back(finalMomenta[i].begin()->second.size());
-
-        const auto slCombinations = getSLCombinations();
-        desc_.setNSLCombs(slCombinations.size());
 
         // 准备使用索引的衰变节点
         std::vector<DecayNode> host_decayNodes = getHostDecayNodes();

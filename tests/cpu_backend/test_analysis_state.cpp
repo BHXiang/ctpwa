@@ -8,7 +8,9 @@
 //     版本/epoch 规则、输入校验失败不改状态、ops 异常失效与恢复、NLL-like 不重建
 //     Gram、nθ==0 路径、phsp_freed 不可重建 Gram、invalidateAll/release；
 //   * FitSnapshot：版本/epoch 检查、不可拷贝/移动、accessor 失效、弱令牌（state
-//     销毁后报错而非 UAF）、EventData release 检查、两 state 实例隔离。
+//     销毁后报错而非 UAF）、EventData 生命周期令牌（EventData 先析构 / release /
+//     move 后 events() 抛 logic_error 而非 UAF）、EventData release 检查、两 state
+//     实例隔离与多 snapshot 隔离。
 //
 /* 构建/运行（可复现命令；不修改 build_and_run.sh）：
    ROOT=$PWD
@@ -56,6 +58,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -115,6 +118,27 @@ bool throws_runtime_error(Fn&& fn)
         return false;
     }
     return false;
+}
+
+// 捕获纯 std::logic_error（不含 invalid_argument）的 what()；未抛/类型不符返回空串。
+template <class Fn>
+std::string logic_error_what(Fn&& fn)
+{
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        return {};
+    } catch (const std::logic_error& e) {
+        return e.what();
+    } catch (...) {
+        return {};
+    }
+    return {};
+}
+
+bool text_contains(const std::string& text, const char* needle)
+{
+    return text.find(needle) != std::string::npos;
 }
 
 struct Versions {
@@ -1575,6 +1599,195 @@ void test_state_instance_isolation()
     EXPECT(&sa2.amplitudes() == &a.amplitudes());
 }
 
+// ===========================================================================
+// 4) FitSnapshot EventData 生命周期令牌：析构 / release / move / 隔离
+// ===========================================================================
+void test_snapshot_event_data_destroyed_while_state_alive()
+{
+    section("FitSnapshot events(): EventData destroyed while state alive -> throw, no UAF");
+    FakeOps fake;
+    ctpwa::AnalysisState state;
+    adopt_ready(state, fake, false, make_theta({0.25, 0.5}));
+
+    auto data = std::make_unique<ctpwa::EventData>(make_minimal_event_data());
+    const ctpwa::EventData* raw = data.get();
+    auto snap = state.snapshot(*data);
+    EXPECT(snap.valid());
+    EXPECT(&snap.events() == raw);            // 正常访问：绑定对象身份不变
+    EXPECT(snap.events().nGpus() == 1);
+    EXPECT(snap.thetaHost() == (std::vector<double>{0.25, 0.5}));
+
+    data.reset();   // EventData 先析构；AnalysisState 仍存活
+    // valid() 保持既有语义：只反映 state token/epoch（noexcept，不解引用 EventData）
+    EXPECT(snap.valid());
+    // events() 必须抛 logic_error 且消息明确指出 EventData 已析构（不是 UAF）
+    EXPECT(throws_logic_error([&] { (void)snap.events(); }));
+    const std::string destroyed_msg = logic_error_what([&] { (void)snap.events(); });
+    EXPECT(text_contains(destroyed_msg, "EventData has been destroyed"));
+    // 其余访问器不依赖 EventData：仍按 state 版本可读，不因事件销毁而失效
+    EXPECT(snap.thetaHost() == (std::vector<double>{0.25, 0.5}));
+    EXPECT(&snap.amplitudes() == &state.amplitudes());
+    EXPECT(&snap.gram() == &state.gram());
+    EXPECT(snap.epoch() == 1);
+
+    // state epoch 推进（EventData 仍存活）：events() 仍按 stale 报错（不回归）
+    ctpwa::EventData live = make_minimal_event_data();
+    auto stale_snap = state.snapshot(live);
+    EXPECT(&stale_snap.events() == &live);
+    const bool recomputed = state.ensureAmplitudes(make_theta({0.9, 0.8}));
+    EXPECT(recomputed);
+    EXPECT(!stale_snap.valid());
+    const std::string stale_msg = logic_error_what([&] { (void)stale_snap.events(); });
+    EXPECT(text_contains(stale_msg, "stale snapshot"));
+    auto fresh_snap = state.snapshot(live);
+    EXPECT(&fresh_snap.events() == &live);
+    EXPECT(fresh_snap.thetaHost() == (std::vector<double>{0.9, 0.8}));
+
+    // state 与 EventData 均销毁：requireEpoch 先报 state destroyed（不触碰悬空 events_）
+    auto state2 = std::make_unique<ctpwa::AnalysisState>();
+    FakeOps fake2;
+    adopt_ready(*state2, fake2, false, make_theta({0.4, 0.6}));
+    auto data2 = std::make_unique<ctpwa::EventData>(make_minimal_event_data());
+    auto snap2 = state2->snapshot(*data2);
+    EXPECT(snap2.valid());
+    data2.reset();
+    state2.reset();
+    EXPECT(!snap2.valid());
+    const std::string both_msg = logic_error_what([&] { (void)snap2.events(); });
+    EXPECT(text_contains(both_msg, "AnalysisState has been destroyed"));
+}
+
+void test_snapshot_event_data_move_token()
+{
+    section("FitSnapshot event token across EventData move (construct/assign)");
+    FakeOps fake;
+    ctpwa::AnalysisState state;
+    adopt_ready(state, fake, false, make_theta({0.25, 0.5}));
+
+    // --- move 构造：绑定 moved-from 对象的旧 snapshot 立即失效（不 UAF）---
+    std::optional<ctpwa::EventData> src;
+    src.emplace(make_minimal_event_data());
+    auto snap_src = state.snapshot(*src);
+    EXPECT(&snap_src.events() == &*src);
+    ctpwa::EventData moved = std::move(*src);
+    EXPECT(moved.released() == false);
+    EXPECT(src->released());   // moved-from
+    EXPECT(throws_logic_error([&] { (void)snap_src.events(); }));
+    const std::string moved_msg = logic_error_what([&] { (void)snap_src.events(); });
+    EXPECT(text_contains(moved_msg, "moved from"));
+    // 目标对象持有效令牌：新 snapshot 正常（move 后 token 仍有效）
+    auto snap_moved = state.snapshot(moved);
+    EXPECT(&snap_moved.events() == &moved);
+    EXPECT(snap_moved.events().nGpus() == 1);
+    EXPECT(snap_moved.valid());
+
+    // 销毁 moved-from 源对象后，旧 snapshot 仍安全报错（不因源对象析构而 UAF）
+    src.reset();
+    EXPECT(throws_logic_error([&] { (void)snap_src.events(); }));
+
+    // --- 连续 move 构造，再 release ---
+    ctpwa::EventData moved2 = std::move(moved);
+    EXPECT(throws_logic_error([&] { (void)snap_moved.events(); }));
+    auto snap_moved2 = state.snapshot(moved2);
+    EXPECT(&snap_moved2.events() == &moved2);
+    EXPECT(snap_moved2.events().nGpus() == 1);
+    moved2.release();
+    EXPECT(throws_logic_error([&] { (void)snap_moved2.events(); }));
+    const std::string rel_msg = logic_error_what([&] { (void)snap_moved2.events(); });
+    EXPECT(text_contains(rel_msg, "EventData has been released"));
+
+    // --- move 赋值：目标旧数据与 donor 的旧 snapshot 均失效；不得误读新数据 ---
+    std::optional<ctpwa::EventData> target;
+    target.emplace(make_minimal_event_data());
+    auto snap_target = state.snapshot(*target);
+    ctpwa::EventData donor = make_minimal_event_data();
+    auto snap_donor = state.snapshot(donor);
+    EXPECT(&snap_target.events() == &*target);
+    EXPECT(&snap_donor.events() == &donor);
+    *target = std::move(donor);
+    EXPECT(throws_logic_error([&] { (void)snap_target.events(); }));
+    const std::string target_msg = logic_error_what([&] { (void)snap_target.events(); });
+    EXPECT(text_contains(target_msg, "EventData has been destroyed"));
+    EXPECT(throws_logic_error([&] { (void)snap_donor.events(); }));
+    const std::string donor_msg = logic_error_what([&] { (void)snap_donor.events(); });
+    EXPECT(text_contains(donor_msg, "moved from"));
+    // 目标对象已绑定新数据：新 snapshot 正常；旧 snapshot 再访问仍报错（不误读新数据）
+    auto snap_target2 = state.snapshot(*target);
+    EXPECT(&snap_target2.events() == &*target);
+    EXPECT(snap_target2.events().nGpus() == 1);
+    EXPECT(throws_logic_error([&] { (void)snap_target.events(); }));
+
+    // 目标对象析构 → 新 snapshot 报 destroyed；donor 旧 snapshot 仍安全报错
+    target.reset();
+    EXPECT(throws_logic_error([&] { (void)snap_target2.events(); }));
+    const std::string target2_msg = logic_error_what([&] { (void)snap_target2.events(); });
+    EXPECT(text_contains(target2_msg, "EventData has been destroyed"));
+    EXPECT(throws_logic_error([&] { (void)snap_donor.events(); }));
+}
+
+void test_snapshot_event_isolation_and_multi_snapshot()
+{
+    section("FitSnapshot event token: multi-snapshot & instance isolation");
+    FakeOps fa, fb;
+    ctpwa::AnalysisState a, b;
+    adopt_ready(a, fa, false, make_theta({0.1, 0.2}));
+    adopt_ready(b, fb, false, make_theta({0.3, 0.4}));
+
+    auto data_a = std::make_unique<ctpwa::EventData>(make_minimal_event_data());
+    ctpwa::EventData data_b = make_minimal_event_data();
+    auto sa1 = a.snapshot(*data_a);
+    auto sa2 = a.snapshot(*data_a);
+    auto sb = b.snapshot(data_b);
+    EXPECT(&sa1.events() == data_a.get());
+    EXPECT(&sa2.events() == data_a.get());
+    EXPECT(&sb.events() == &data_b);
+
+    // 只销毁 A 的 EventData：A 的两个 snapshot 报 destroyed；B 的 snapshot 不受影响
+    data_a.reset();
+    EXPECT(sa1.valid() && sa2.valid() && sb.valid());   // valid() 仅 state token/epoch
+    EXPECT(throws_logic_error([&] { (void)sa1.events(); }));
+    EXPECT(throws_logic_error([&] { (void)sa2.events(); }));
+    EXPECT(&sb.events() == &data_b);
+    EXPECT(sb.events().nGpus() == 1);
+    EXPECT(sb.thetaHost() == (std::vector<double>{0.3, 0.4}));
+
+    // 只 release B 的 EventData：B 的 snapshot 报 released；A 的旧 snapshot 仍报 destroyed
+    data_b.release();
+    EXPECT(throws_logic_error([&] { (void)sb.events(); }));
+    const std::string b_msg = logic_error_what([&] { (void)sb.events(); });
+    EXPECT(text_contains(b_msg, "EventData has been released"));
+    EXPECT(throws_logic_error([&] { (void)sa1.events(); }));
+    EXPECT(throws_invalid_argument([&] { (void)b.snapshot(data_b); }));
+    EXPECT(sb.thetaHost() == (std::vector<double>{0.3, 0.4}));
+
+    // 同一 state 上绑定不同 EventData 的多个 snapshot 互不影响
+    ctpwa::EventData d1 = make_minimal_event_data();
+    ctpwa::EventData d2 = make_minimal_event_data();
+    ctpwa::EventData d3;   // 默认构造（空但未 release）：令牌有效
+    auto s1 = a.snapshot(d1);
+    auto s2 = a.snapshot(d2);
+    auto s3 = a.snapshot(d3);
+    EXPECT(&s1.events() == &d1);
+    EXPECT(&s2.events() == &d2);
+    EXPECT(&s3.events() == &d3);
+    EXPECT(s3.events().nGpus() == 0);
+    d1.release();
+    EXPECT(throws_logic_error([&] { (void)s1.events(); }));
+    EXPECT(&s2.events() == &d2);
+    EXPECT(&s3.events() == &d3);
+    auto s2b = a.snapshot(d2);   // 同一对象多 snapshot
+    EXPECT(&s2b.events() == &d2);
+    d2.release();
+    EXPECT(throws_logic_error([&] { (void)s2.events(); }));
+    EXPECT(throws_logic_error([&] { (void)s2b.events(); }));
+    // d3 显式 release 后 snapshot 报 released；重复 release 幂等
+    d3.release();
+    d3.release();
+    EXPECT(throws_logic_error([&] { (void)s3.events(); }));
+    const std::string d3_msg = logic_error_what([&] { (void)s3.events(); });
+    EXPECT(text_contains(d3_msg, "EventData has been released"));
+}
+
 }  // namespace
 
 int main()
@@ -1597,6 +1810,9 @@ int main()
     test_snapshot_weak_token_after_state_destroyed();
     test_snapshot_event_data_release();
     test_state_instance_isolation();
+    test_snapshot_event_data_destroyed_while_state_alive();
+    test_snapshot_event_data_move_token();
+    test_snapshot_event_isolation_and_multi_snapshot();
 
     if (g_fail) {
         std::printf("[test_analysis_state] %d/%d checks FAILED\n", g_fail, g_checks);

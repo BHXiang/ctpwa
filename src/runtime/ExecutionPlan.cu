@@ -1,12 +1,13 @@
 // src/runtime/ExecutionPlan.cu — 运行期策略解析与 batch 执行计划（M2 / Phase 2A）
 //
-// 本文件是 Phase 2A 运行期尺寸/偏移/字节预算的**唯一来源**：
+// 本文件是 Phase 2A 运行期尺寸/偏移/字节预算/workspace 布局的**唯一来源**：
 //   * resolveRuntimeSpec：把 RuntimeSpec 映射到当前 .so 实际可执行的档位；
 //     不可执行组合显式抛 std::runtime_error（不静默 fallback）；
 //   * buildBatchExecutionPlan：由 Profile（静态模型计数）+ n_polar + n_events
-//     派生 events_per_gpu / offsets / A 表字节 / 强度输出字节 / workspace 预算。
-//     AmplitudeRuntime 的 A 表与强度输出分配直接使用这里给出的字节数，不在别处
-//     另算尺寸公式。
+//     派生 events_per_gpu / offsets / A 表字节 / 强度输出字节 / workspace 布局
+//     （workspace_layouts_per_gpu 的 offsets 与 total）。AmplitudeRuntime 的 A 表、
+//     强度输出与 workspace 分配/偏移直接使用这里给出的字段，不在别处另算尺寸或
+//     布局公式。
 //
 // 口径说明（与 M2/2A 交接及 analysis 旧路径对齐）：
 //   * 偏移表与旧 `getIntensity` / `EventLayout` 一致：
@@ -15,21 +16,24 @@
 //   * amp_elem_bytes = resolved.float_amps ? sizeof(float2) : sizeof(ctComplex)：
 //       CPU 构建恒 double → 16B；CUDA double .so + hybrid → float2(8B)；
 //       CUDA double .so + double → ctComplex(16B)；CUDA float .so → 8B。
-//   * 强度输出恒为 double[n_g]（公共接口返回 CPU float64 [N]）。
-//   * workspace 按每区 256B 对齐（GPU 上作统一 arena 使用时也满足对齐），口径：
+//   * 强度输出恒为 double[n_g]（公共接口返回 CPU float64 [N]），作为独立输出预算
+//     记在 intensity_bytes_per_gpu / intensity_bytes；runtime 单独分配 intensity
+//     输出缓冲（intensity_outs），不计入 workspace。
+//   * workspace = theta + v_ext + upcast 三区，每区 256B 对齐，由
+//     workspace_layouts_per_gpu[g] = {theta_off, v_ext_off, upcast_off, total}
+//     唯一给出布局（不再包含未使用的 intensity/offsets 尾部区域）：
 //       [0] theta 参数缓冲        align256(n_theta * sizeof(double))
 //       [1] 耦合向量 v_ext        align256(n_amplitudes * sizeof(ctComplex))
 //       [2] A float->double 上转   align256((float_amps && !ctIsFloatComplex)
 //                                          ? n_g * n_polar * n_amplitudes * sizeof(ctComplex)
 //                                          : 0)
-//       [3] intensity 输出         align256(n_g * sizeof(double))
-//       [4] batch offset 上传      align256(4 * sizeof(int))
-//           （events_offsets{0,n_g} 与 amp_offsets{0,n_g*n_polar*n_amplitudes}）
 //     其中 [2] 只在 double .so 的 hybrid/auto（A 存 float2、计算用 double）时需要；
-//     原生 float .so 不需要上转。runtime 可在 [0..2] 的范围内复用前三区，多出的
-//     [3][4] 尾部区域是给强度输出与偏移上传预留的预算。
+//     原生 float .so 不需要上转。offsets 依次为 theta_off=0、v_ext_off=theta 区末、
+//     upcast_off=v_ext 区末、total=upcast 区末；workspace_bytes_per_gpu[g] ==
+//     total，workspace_bytes == Σ total。
 //   * N=0（空 batch）合法：保留 n_gpus/n_amplitudes/n_polar/n_theta 与偏移结构，
-//     A/强度字节为 0；workspace 仍含 theta/v_ext/offset 区域（>0）。
+//     A/强度字节为 0；workspace 仍含 theta/v_ext 区（>0，若 n_theta/n_amps>0），
+//     upcast 区长度为 0（offset 单调不越界）。
 //   * `batch_size > 0` 表示调用方声明的固定 batch 上限：计划仍按实际 N 构建并校验
 //     N <= batch_size；Phase 2A 不在内部把超限 batch 分块，超限显式抛错。
 
@@ -305,6 +309,8 @@ BatchExecutionPlan buildBatchExecutionPlan(const RuntimeSpec& spec,
     plan.amp_offsets.resize(static_cast<std::size_t>(n_gpus));
     plan.amp_bytes_per_gpu.assign(static_cast<std::size_t>(n_gpus), 0);
     plan.intensity_bytes_per_gpu.assign(static_cast<std::size_t>(n_gpus), 0);
+    plan.workspace_layouts_per_gpu.assign(static_cast<std::size_t>(n_gpus),
+                                          WorkspaceLayout{});
     plan.workspace_bytes_per_gpu.assign(static_cast<std::size_t>(n_gpus), 0);
 
     // 每卡事件数：Phase 2A 只有 1 张卡（全部事件落在 GPU 0）；按余数分配写法
@@ -314,6 +320,13 @@ BatchExecutionPlan buildBatchExecutionPlan(const RuntimeSpec& spec,
 
     const bool needs_amp_upcast =
         plan.resolved.float_amps && !ctIsFloatComplex;  // double .so 的 hybrid/auto
+
+    // workspace 仅含 theta + v_ext + upcast 三区（各 256B 对齐）；theta/v_ext 与
+    // 每卡事件数无关，这里先算好。intensity 输出是独立预算，不进入 workspace。
+    const std::size_t theta_region = align256(
+        static_cast<std::size_t>(plan.n_theta) * sizeof(double));
+    const std::size_t vector_region = align256(
+        static_cast<std::size_t>(plan.n_amplitudes) * sizeof(ctComplex));
 
     for (int g = 0; g < n_gpus; ++g) {
         const int n_g = base_events + (g < remainder ? 1 : 0);
@@ -340,26 +353,24 @@ BatchExecutionPlan buildBatchExecutionPlan(const RuntimeSpec& spec,
         plan.intensity_bytes_per_gpu[static_cast<std::size_t>(g)] =
             static_cast<std::size_t>(n_g) * sizeof(double);
 
-        // workspace 预算（每区 256B 对齐，口径见文件头注释）。
-        const std::size_t theta_region = align256(
-            static_cast<std::size_t>(plan.n_theta) * sizeof(double));
-        const std::size_t vector_region = align256(
-            static_cast<std::size_t>(plan.n_amplitudes) * sizeof(ctComplex));
+        // workspace 布局（每区 256B 对齐，口径见文件头注释）：offsets 与 total 是
+        // AmplitudeRuntime 分配/消费 workspace 的唯一依据。
         const std::size_t upcast_region = needs_amp_upcast
             ? align256(static_cast<std::size_t>(n_g) *
                        static_cast<std::size_t>(plan.n_polar) *
                        static_cast<std::size_t>(plan.n_amplitudes) *
                        sizeof(ctComplex))
             : 0u;
-        const std::size_t intensity_region = align256(
-            static_cast<std::size_t>(n_g) * sizeof(double));
-        const std::size_t offsets_region = align256(4u * sizeof(int));
-        const std::size_t ws_bytes = theta_region + vector_region + upcast_region +
-                                     intensity_region + offsets_region;
-        plan.workspace_bytes_per_gpu[static_cast<std::size_t>(g)] = ws_bytes;
+        WorkspaceLayout layout;
+        layout.theta_off = 0;
+        layout.v_ext_off = layout.theta_off + theta_region;
+        layout.upcast_off = layout.v_ext_off + vector_region;
+        layout.total = layout.upcast_off + upcast_region;
+        plan.workspace_layouts_per_gpu[static_cast<std::size_t>(g)] = layout;
+        plan.workspace_bytes_per_gpu[static_cast<std::size_t>(g)] = layout.total;
         plan.amp_table_bytes += plan.amp_bytes_per_gpu[static_cast<std::size_t>(g)];
         plan.intensity_bytes += plan.intensity_bytes_per_gpu[static_cast<std::size_t>(g)];
-        plan.workspace_bytes += ws_bytes;
+        plan.workspace_bytes += layout.total;
     }
 
     return plan;

@@ -176,10 +176,12 @@ public:
     // 的 JP 顺序，与 buildMemoryLayout 的遍历顺序一致）。
     //
     // 映射依据：ParameterPlan::blocks 按 chain→JP→共振组合顺序排列，BlockBinding
-    // 给出 chain_index / block_index_in_chain / site / n_slcombs。这里用 chains_info
-    // 的每 JP 共振组合数（Π |intermediate_resonance_map[(name,{J,P})]|）切分
-    // plan.blocks，并逐块校验 chain/chain 内序号/site/n_slcombs；任何不一致显式
-    // 抛 std::runtime_error（绝不在映射失败时静默低估保留量）。
+    // 给出 chain_index / block_index_in_chain / site / n_slcombs。这里直接消费
+    // ChainInfo 构造期已展开的每 JP 共振组合数
+    // （ChainInfo::resonance_combos_per_jp[jp].size()；INV-01：不再用
+    // intermediate_combs × intermediate_resonance_map 乘积重算）切分 plan.blocks，
+    // 并逐块校验 chain/chain 内序号/site/n_slcombs；任何不一致显式抛
+    // std::runtime_error（绝不在映射失败时静默低估保留量）。
     //
     // keep 规则（保守 superset，绝不低估）：
     //   * block 内任一 ResonanceBinding.free_params 非空——free / fix_var / free_var
@@ -204,25 +206,18 @@ public:
                     "ChainInfo " + chain_info.name +
                     " 的 SL 计数与 JP 组合数不一致");
             }
-            jp_block_counts[ci].reserve(chain_info.intermediate_combs.size());
-            for (std::size_t jp = 0; jp < chain_info.intermediate_combs.size(); ++jp) {
-                int n_combos = 1;
-                for (const auto& particle : chain_info.intermediate_combs[jp]) {
-                    const auto key = std::make_pair(
-                        particle.name,
-                        std::vector<int>{particle.spin, particle.parity});
-                    const auto it =
-                        chain_info.intermediate_resonance_map.find(key);
-                    const int n_res =
-                        (it == chain_info.intermediate_resonance_map.end())
-                            ? 0
-                            : static_cast<int>(it->second.size());
-                    if (n_res == 0) {
-                        n_combos = 0;
-                        break;
-                    }
-                    n_combos *= n_res;
-                }
+            if (chain_info.resonance_combos_per_jp.size() !=
+                chain_info.intermediate_combs.size()) {
+                throw std::runtime_error(
+                    "ChainInfo " + chain_info.name +
+                    " 的共振组合计数与 JP 组合数不一致");
+            }
+            jp_block_counts[ci].reserve(chain_info.resonance_combos_per_jp.size());
+            for (std::size_t jp = 0;
+                 jp < chain_info.resonance_combos_per_jp.size(); ++jp) {
+                // Info 构造期已展开的共振组合数（空组合列表 → 0 block）。
+                const int n_combos = static_cast<int>(
+                    chain_info.resonance_combos_per_jp[jp].size());
                 jp_block_counts[ci].push_back(n_combos);
                 expected_blocks += static_cast<std::size_t>(n_combos);
             }

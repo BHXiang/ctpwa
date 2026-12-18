@@ -17,6 +17,19 @@
 //     与 DevBuffer::disarm / analysis::release 的退出期约定一致；
 //   * 正常路径下 release()/析构在各自权重所在设备上释放（遵守设备纪律）。
 //
+// 生命周期令牌与 FitSnapshot 悬空防护：
+//   * 本对象拥有生命周期令牌（`EventDataEpoch`，shared_ptr 放在 Impl）；FitSnapshot
+//     在构造时记录该令牌的 weak_ptr 与 generation，并在 events() 解引用前校验
+//     （见 FitSnapshot.h）。因此即使 EventData 先析构而 AnalysisState 仍存活，
+//     `snapshot.events()` 也会抛 std::logic_error 而不是悬空访问（不再仅靠
+//     “EventData 比 snapshot 长寿”的调用约定规避）；
+//   * 正常析构（或 move 赋值覆盖旧 Impl）→ 令牌 shared_ptr 销毁 → weak_ptr 过期；
+//   * `release()` 与 move 构造/赋值 → 推进令牌 generation，使旧 FitSnapshot 失效；
+//     move 后目标对象持有效令牌（新 snapshot 正常），moved-from 对象的旧 snapshot
+//     立即失效；
+//   * 令牌只供 FitSnapshot 使用，不进入公共 API（不绑定 Python）；不改变只读/
+//     所有权/release 语义。
+//
 // resident offsets 约定（与 Initialize.cu 原规则逐项一致）：
 //   * 非流式：`events_offsets[g] = {0, N_phsp, N_phsp+N_data, ...}`（全样本累积），
 //     `amp_offsets[g] = {0, N_phsp·PA, (N_phsp+N_data)·PA, ...}`，PA=n_polar·n_amplitudes；
@@ -32,12 +45,26 @@
 #include <EventCounts.h>   // EventCounts
 #include <EventLayout.h>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace ctpwa {
+
+// EventData 生命周期令牌（与 AnalysisState 的 StateEpoch/weak token 同模式）。
+// EventData::Impl 拥有 shared_ptr<EventDataEpoch>；FitSnapshot 只持
+// weak_ptr<const EventDataEpoch> 并记录 generation，不延长 EventData 生命周期：
+//   * 正常析构 / move 赋值销毁旧 Impl：shared_ptr 销毁 → weak_ptr 过期（"destroyed"）；
+//   * release()：generation++ 且 state=released（旧 snapshot 报 released）；
+//   * move 构造/赋值：令牌随 Impl 转移并 generation++、state=moved_from，使绑定到
+//     moved-from 对象的旧 snapshot 立即失效（不 deref 源对象）；目标对象持有效令牌。
+struct EventDataEpoch {
+    enum class State : unsigned char { alive = 0, released = 1, moved_from = 2 };
+    uint64_t generation = 0;
+    State state = State::alive;
+};
 
 // 构造期确定的只读几何/存储特性（设计 §3.2）。
 // 2C 会把精度相关项（float_amps 等）迁入 RuntimeSpec/ExecutionPlan；2B 先随
@@ -96,13 +123,20 @@ public:
     double bkgIntegral() const;
 
     // 生命周期：由 analysis::release() 调用；幂等；遵守“上下文已销毁则只 disarm”。
-    // 成功后所有只读访问器返回空/0，released() 为 true。
+    // 成功后所有只读访问器返回空/0，released() 为 true；同时推进生命周期令牌
+    // generation，使已绑定的 FitSnapshot::events() 立即失效（报 released）。
     void release();
     bool released() const;
 
 private:
     friend class EventDataBuilder;
+    friend class FitSnapshot;
     struct Impl;
+
+    // 生命周期令牌视图（仅 FitSnapshot 使用；不进入公共 API）：返回 Impl 所持令牌
+    // 的弱引用；对象已 move 走/已释放后令牌按 EventDataEpoch 规则过期或推进。
+    std::weak_ptr<const EventDataEpoch> lifecycleToken() const noexcept;
+
     std::unique_ptr<Impl> impl_;
 };
 

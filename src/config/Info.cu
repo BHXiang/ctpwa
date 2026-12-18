@@ -198,6 +198,7 @@ void buildModelChains(PlanData& plan,
             ctpwa::collectIdenticalGroups(plan.particles, chain);
         const int nsigma_for_chain =
             ctpwa::computeChainNSigma(chain, identical_groups);
+        info.identical_groups = identical_groups;
 
         // --- Process each intermediate J^P combination ---
         std::map<std::string, std::vector<int>> chain_step_map;
@@ -232,6 +233,8 @@ void buildModelChains(PlanData& plan,
 
             // 与旧 AmpCasDecay::getSLCombinations() 逐项相同的纯 host 笛卡尔积
             auto slcombs = ::slCombinations(nodes);
+            // 保存已展开节点/SL 表（INV-01：AmpProgram 直接消费，不再重建）。
+            info.nodes_per_jp.push_back(std::move(nodes));
             // 一张 cas/JP 的 SL 表会被下面所有 resonance_combinations 共享。
             // 保存未按共振态重复展开的计数，供 Analysis 的逐卡显存预检使用。
             info.slcombs_per_jp.push_back(static_cast<int>(slcombs.size()));
@@ -386,6 +389,10 @@ void buildModelChains(PlanData& plan,
                 }
                 plan.resonance_names.push_back(res_name);
             }
+
+            // 保存本 JP 的已展开结果（move；之前仅只读使用）。
+            info.sl_combinations_per_jp.push_back(std::move(slcombs));
+            info.resonance_combos_per_jp.push_back(std::move(res_combos));
         }
         plan.chains_info.push_back(info);
     }
@@ -475,33 +482,16 @@ void buildBlocksAndTheta(const PlanData& plan,
     int global_site = 0;
     for (int chain_idx = 0; chain_idx < static_cast<int>(plan.chains_info.size()); ++chain_idx) {
         const ChainInfo& ci_info = plan.chains_info[chain_idx];
-        const auto& intermediate_resonance_map = ci_info.intermediate_resonance_map;
         const auto& intermediate_combs = ci_info.intermediate_combs;
 
         for (int jp_idx = 0; jp_idx < static_cast<int>(intermediate_combs.size()); ++jp_idx) {
-            const auto& comb = intermediate_combs[jp_idx];
             const int nsl = (jp_idx < static_cast<int>(ci_info.slcombs_per_jp.size()))
                 ? ci_info.slcombs_per_jp[jp_idx] : 0;
 
-            // 该 JP 组合下的共振组合（与 calculateAmplitudes 同顺序）
-            std::vector<std::vector<const Resonance*>> res_combos = {{}};
-            for (const auto& particle : comb) {
-                auto key = std::make_pair(particle.name,
-                                          std::vector<int>{particle.spin, particle.parity});
-                std::vector<const Resonance*> rlist;
-                auto mit = intermediate_resonance_map.find(key);
-                if (mit != intermediate_resonance_map.end())
-                    for (const auto& r : mit->second) rlist.push_back(&r);
-                std::vector<std::vector<const Resonance*>> next;
-                next.reserve(res_combos.size() * rlist.size());
-                for (const auto& rc : res_combos)
-                    for (const auto* r : rlist) {
-                        auto nc = rc;
-                        nc.push_back(r);
-                        next.push_back(std::move(nc));
-                    }
-                res_combos = std::move(next);
-            }
+            // 直接消费 ChainInfo 已在构造期展开的共振组合（按 tag/name 查表解析，
+            // 与旧 calculateAmplitudes 笛卡尔积同顺序；INV-01 不重新展开）。
+            const auto res_combos =
+                ci_info.resolvedResonanceCombos(static_cast<std::size_t>(jp_idx));
 
             for (const auto& res_combo : res_combos) {
                 const int ci = chain_comb_index[ci_info.name]++;
@@ -669,6 +659,70 @@ void validateModelData(PlanData& plan)
     if (plan.amplitude_names.empty())
         addErrorOnce(plan, "model has no amplitudes (check JP/SL reachability, "
                            "intermediates and Resonances definitions)");
+
+    // INV-01：Info 是唯一展开点；保存的已展开结果必须与 JP 组合/计数/链结构
+    // 逐项对齐（字段错位即模型内部错误，显式 fail-fast）。
+    const auto& decay_chains = plan.config_parser.getDecayChains();
+    for (std::size_t ci = 0; ci < plan.chains_info.size(); ++ci) {
+        const ChainInfo& ch = plan.chains_info[ci];
+        const std::size_t n_jp = ch.intermediate_combs.size();
+        if (ch.slcombs_per_jp.size() != n_jp ||
+            ch.nsigma_per_jp.size() != n_jp ||
+            ch.nodes_per_jp.size() != n_jp ||
+            ch.sl_combinations_per_jp.size() != n_jp ||
+            ch.resonance_combos_per_jp.size() != n_jp) {
+            addErrorOnce(plan, "internal model error: chain '" + ch.name +
+                "' expanded JP arrays are not aligned with intermediate_combs (JP=" +
+                std::to_string(n_jp) + ", nodes=" +
+                std::to_string(ch.nodes_per_jp.size()) + ", sl_tables=" +
+                std::to_string(ch.sl_combinations_per_jp.size()) + ", res_combos=" +
+                std::to_string(ch.resonance_combos_per_jp.size()) + ", slcombs=" +
+                std::to_string(ch.slcombs_per_jp.size()) + ", nsigma=" +
+                std::to_string(ch.nsigma_per_jp.size()) + ")");
+            continue;
+        }
+        const std::size_t n_steps = ci < decay_chains.size()
+            ? decay_chains[ci].decay_steps.size() : 0;
+        for (std::size_t jp = 0; jp < n_jp; ++jp) {
+            const std::string ctx = "internal model error: chain '" + ch.name +
+                "' JP[" + std::to_string(jp) + "]: ";
+            if (ch.sl_combinations_per_jp[jp].size() !=
+                static_cast<std::size_t>(ch.slcombs_per_jp[jp])) {
+                addErrorOnce(plan, ctx + "slcombs_per_jp=" +
+                    std::to_string(ch.slcombs_per_jp[jp]) +
+                    " != sl_combinations_per_jp size " +
+                    std::to_string(ch.sl_combinations_per_jp[jp].size()));
+            }
+            if (ch.nodes_per_jp[jp].size() != n_steps) {
+                addErrorOnce(plan, ctx + "nodes_per_jp has " +
+                    std::to_string(ch.nodes_per_jp[jp].size()) +
+                    " steps != decay_steps " + std::to_string(n_steps));
+            }
+            for (const auto& slcombo : ch.sl_combinations_per_jp[jp]) {
+                if (slcombo.size() != n_steps) {
+                    addErrorOnce(plan, ctx +
+                        "sl_combinations_per_jp entry step count " +
+                        std::to_string(slcombo.size()) + " != decay_steps " +
+                        std::to_string(n_steps));
+                    break;
+                }
+            }
+            if (ch.nsigma_per_jp[jp] != ch.nsigma_per_jp[0]) {
+                addErrorOnce(plan, ctx + "nsigma_per_jp=" +
+                    std::to_string(ch.nsigma_per_jp[jp]) + " != chain nSigma " +
+                    std::to_string(ch.nsigma_per_jp[0]));
+            }
+            for (const auto& rcombo : ch.resonance_combos_per_jp[jp]) {
+                if (rcombo.size() != ch.intermediate_combs[jp].size()) {
+                    addErrorOnce(plan, ctx + "resonance combo has " +
+                        std::to_string(rcombo.size()) +
+                        " entries != intermediate count " +
+                        std::to_string(ch.intermediate_combs[jp].size()));
+                    break;
+                }
+            }
+        }
+    }
 }
 
 void buildParameterPlans(PlanData& plan)
@@ -751,6 +805,74 @@ void initPlanData(PlanData& plan, const ConfigParser& parser)
 }
 
 }  // namespace
+
+// ChainInfo::resolvedResonanceCombos — 把 Info 构造期保存的共振组合（{tag,name}）
+// 查表解析为 const Resonance*。不做笛卡尔积展开；只按 intermediate_combs 的位置
+// 在对应 JP 槽的共振列表里查找（与旧 calculateAmplitudes/AmpProgram 顺序一致）。
+std::vector<std::vector<const Resonance*>> ChainInfo::resolvedResonanceCombos(
+    std::size_t jp_index) const
+{
+    const std::string ctx = "ChainInfo '" + name + "' JP[" +
+                            std::to_string(jp_index) + "]";
+    if (jp_index >= intermediate_combs.size() ||
+        jp_index >= resonance_combos_per_jp.size()) {
+        throw std::runtime_error(
+            ctx + ": resolvedResonanceCombos: jp_index out of range "
+                  "(intermediate_combs=" + std::to_string(intermediate_combs.size()) +
+                  ", resonance_combos_per_jp=" +
+                  std::to_string(resonance_combos_per_jp.size()) + ")");
+    }
+
+    // 每个 JP 槽内 {tag, name} → const Resonance* 的查表索引（只建一次）。
+    using SlotKey = std::pair<std::string, std::vector<int>>;
+    std::map<SlotKey, std::map<ResonanceRef, const Resonance*>> slot_lookup;
+    for (const auto& kv : intermediate_resonance_map) {
+        auto& by_ref = slot_lookup[kv.first];
+        for (const auto& r : kv.second)
+            by_ref.emplace(ResonanceRef{r.getTag(), r.getName()}, &r);
+    }
+
+    const std::vector<Particle>& comb = intermediate_combs[jp_index];
+    const std::vector<ResonanceCombo>& saved = resonance_combos_per_jp[jp_index];
+    std::vector<std::vector<const Resonance*>> out;
+    out.reserve(saved.size());
+
+    for (std::size_t ci = 0; ci < saved.size(); ++ci) {
+        const ResonanceCombo& ref_combo = saved[ci];
+        if (ref_combo.size() != comb.size()) {
+            throw std::runtime_error(
+                ctx + " combo[" + std::to_string(ci) +
+                "]: resonance_combos_per_jp entry has " +
+                std::to_string(ref_combo.size()) +
+                " resonances but intermediate_combs has " +
+                std::to_string(comb.size()) + " intermediates");
+        }
+        std::vector<const Resonance*> resolved;
+        resolved.reserve(ref_combo.size());
+        for (std::size_t k = 0; k < ref_combo.size(); ++k) {
+            const Particle& p = comb[k];
+            const Resonance* found = nullptr;
+            const SlotKey key = {p.name, {p.spin, p.parity}};
+            auto sit = slot_lookup.find(key);
+            if (sit != slot_lookup.end()) {
+                auto rit = sit->second.find(ref_combo[k]);
+                if (rit != sit->second.end()) found = rit->second;
+            }
+            if (!found) {
+                throw std::runtime_error(
+                    ctx + " combo[" + std::to_string(ci) + "] pos[" +
+                    std::to_string(k) + "]: saved resonance {" +
+                    ref_combo[k].first + "," + ref_combo[k].second +
+                    "} not found in intermediate_resonance_map for intermediate '" +
+                    p.name + "' [J(2J+1)=" + std::to_string(p.spin) +
+                    ", P=" + std::to_string(p.parity) + "]");
+            }
+            resolved.push_back(found);
+        }
+        out.push_back(std::move(resolved));
+    }
+    return out;
+}
 
 struct DecayInfo::Plan {
     PlanData data;

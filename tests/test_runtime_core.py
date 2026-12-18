@@ -3,13 +3,16 @@
 与 m2-verify 的验收文件（test_runtime_evaluator / test_runtime_isolation /
 test_runtime_boundaries）互补，聚焦 Runtime.cu 自身容易写错的语义：
 
-1. 未调用任何求值前 `lastPlan` 已返回带 spec/resolved 的零事件计划（lead 口径）；
+1. 未调用任何求值前 `lastPlan` 已返回带 spec/resolved 的零事件计划（lead 口径），
+   且 workspace 布局（theta|v_ext|upcast）来自计划并自洽；
 2. `amplitudeDerivatives` 的 free_global_indices 在 var_equal（constraints_equal）下
    必须 = 自身槽位（升序） + ghost 的 owner 槽（d_dF 局部下标映射）；
 3. 空 batch 不触发求值、`amplitudeDerivatives` 仍返回布局、参数校验仍生效；
 4. 同一 runtime 跨 batch 尺寸 / 不同 momenta（var_equal 模型）与 fresh evaluator
    逐值一致（验证 BatchExecutionPlan 复用 + invalidateBatchCaches 路径）；
-5. `batch_size` 上限对空 batch 不误伤、超限报错后状态可恢复。
+5. `batch_size` 上限对空 batch 不误伤、超限报错后状态可恢复；
+6. n_theta=0 时 workspace 仅由 v_ext（+混合精度 upcast）组成，空 batch 仍 >0，
+   intensity 输出预算独立于 workspace。
 
 不读 analysis、不构造 analysis；momenta 由测试直接读 tests/data/test_phsp.dat。
 
@@ -77,6 +80,56 @@ def _assert_close(got, ref, ctx: str):
     torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12 * scale, msg=ctx)
 
 
+def _align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def _expected_workspace_layout(p: dict) -> dict:
+    """独立复算 workspace=theta+v_ext+upcast 三区口径（不引用生产实现）。
+
+    - theta 区：align256(n_theta * 8)；
+    - v_ext 区：align256(n_amps * sizeof(ctComplex))；原生 float .so 为 8B，其余 16B；
+    - upcast 区：仅 double .so 的 hybrid/auto（floatAmps && !dFFloat）需要；
+    - intensity 输出 double[n] 是独立预算，不计入 workspace。
+    """
+    theta_region = _align256(p["nTheta"] * 8)
+    v_ext_elem = 8 if (p["floatAmps"] and p["dFFloat"]) else 16
+    v_ext_region = _align256(p["nAmplitudes"] * v_ext_elem)
+    needs_upcast = p["floatAmps"] and not p["dFFloat"]
+    upcast_region = (
+        _align256(p["nEvents"] * p["nPolar"] * p["nAmplitudes"] * 16)
+        if needs_upcast else 0
+    )
+    v_ext_off = theta_region
+    upcast_off = v_ext_off + v_ext_region
+    return {
+        "thetaOff": 0,
+        "vExtOff": v_ext_off,
+        "upcastOff": upcast_off,
+        "total": upcast_off + upcast_region,
+    }
+
+
+def _assert_workspace_layout(p: dict, ctx: str) -> None:
+    """校验 lastPlan 的 workspaceLayoutsPerGpu 与 workspaceBytes*/intensityBytes* 自洽。"""
+    layouts = p["workspaceLayoutsPerGpu"]
+    assert isinstance(layouts, list) and len(layouts) == p["nGpus"] == 1, (
+        f"{ctx}: workspaceLayoutsPerGpu 应为长度 nGpus=1 的 list，实际 {layouts!r}"
+    )
+    lay = layouts[0]
+    assert isinstance(lay, dict) and set(lay) == {"thetaOff", "vExtOff", "upcastOff", "total"}, (
+        f"{ctx}: workspaceLayoutsPerGpu[0] 键集合异常: {sorted(lay)}"
+    )
+    assert 0 <= lay["thetaOff"] <= lay["vExtOff"] <= lay["upcastOff"] <= lay["total"]
+    expected = _expected_workspace_layout(p)
+    assert lay == expected, (
+        f"{ctx}: workspace layout {lay} != 期望 {expected} (theta+v_ext+upcast; intensity 独立)"
+    )
+    assert p["workspaceBytes"] == lay["total"] == p["workspaceBytesPerGpu"][0]
+    assert p["intensityBytes"] == p["nEvents"] * 8
+    assert p["intensityBytesPerGpu"] == [p["nEvents"] * 8]
+
+
 # ---------------------------------------------------------------------------
 # 1) 未求值前 lastPlan 为零事件计划
 # ---------------------------------------------------------------------------
@@ -101,6 +154,10 @@ def test_last_plan_before_any_evaluation_is_zero_event_plan():
     assert lp["intensityBytes"] == 0
     assert lp["intensityBytesPerGpu"] == [0]
     assert lp["workspaceBytes"] > 0
+    _assert_workspace_layout(lp, "zero-event plan")
+    # 空 batch 无 upcast 区：workspace 仅 theta+v_ext（不含旧 intensity/offsets 尾部区）。
+    lay0 = lp["workspaceLayoutsPerGpu"][0]
+    assert lay0["upcastOff"] == lay0["total"] == lp["workspaceBytes"]
     assert lp["resolved"] == ev.resolvedSpec
     assert lp["spec"].backend == ev.spec.backend
     assert lp["spec"].precision == ev.spec.precision
@@ -170,6 +227,8 @@ def test_empty_batch_semantics_and_validation():
     assert out_empty.shape == (0,) and out_empty.dtype == torch.float64
     assert ev.lastPlan["nEvents"] == 0
     assert ev.lastPlan["eventsPerGpu"] == [0]
+    assert ev.lastPlan["workspaceBytes"] > 0
+    _assert_workspace_layout(ev.lastPlan, "empty batch")
 
     # 空嵌套 list（绑定得到 n_final=0）同样接受。
     out_empty_list = ev.intensity([], params)
@@ -245,3 +304,42 @@ def test_batch_size_cap_with_empty_batch_and_recovery():
     out4_again = ev.intensity(_momenta(4), params)
     _assert_close(out4_again, out4, "recover after batch_size violation")
     assert ev.lastPlan["nEvents"] == 4
+
+
+# ---------------------------------------------------------------------------
+# 6) n_theta=0：workspace 仅 v_ext 区（+混合精度 upcast）；空 batch 仍 >0
+# ---------------------------------------------------------------------------
+
+def test_zero_theta_workspace_is_vector_region_only():
+    info = _info("free_phsp.yml")
+    plan = info.parameterPlan(0)
+    assert plan.nTheta() == 0, "free_phsp 预期无自由 theta（n_theta=0）"
+    builder = ctpwa.RuntimeBuilder(info, plan)
+    assert builder.nTheta == 0 and builder.nAmplitudes == 2
+    ev = builder.makeEvaluator(_spec())
+    params = _params(plan, seed=31)
+
+    # 零事件计划：theta 区长度 0 → thetaOff == vExtOff == 0；v_ext 区仍 >0。
+    lp = ev.lastPlan
+    assert lp["nEvents"] == 0 and lp["nTheta"] == 0
+    _assert_workspace_layout(lp, "zero-theta zero-event plan")
+    lay0 = lp["workspaceLayoutsPerGpu"][0]
+    assert lay0["thetaOff"] == lay0["vExtOff"] == 0
+    assert lay0["upcastOff"] == lay0["total"] > 0
+    assert lp["workspaceBytes"] == lay0["total"]
+
+    # 空 batch：不触发 kernel；workspace 仍由 v_ext 区 >0；intensity 预算为 0。
+    out0 = ev.intensity([], params)
+    assert out0.shape == (0,)
+    assert ev.lastPlan["nEvents"] == 0
+    assert ev.lastPlan["workspaceBytes"] > 0
+    assert ev.lastPlan["intensityBytes"] == 0
+    _assert_workspace_layout(ev.lastPlan, "zero-theta empty batch")
+
+    # 非空 batch：intensity 有限；布局/预算按计划刷新，intensity 仍是独立输出预算。
+    out5 = ev.intensity(_momenta(5), params)
+    assert out5.shape == (5,) and torch.isfinite(out5).all() and (out5 >= -1e-12).all()
+    p5 = ev.lastPlan
+    assert p5["nEvents"] == 5 and p5["nTheta"] == 0
+    _assert_workspace_layout(p5, "zero-theta N=5")
+    assert p5["intensityBytes"] == 5 * 8

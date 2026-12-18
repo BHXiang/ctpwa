@@ -10,6 +10,9 @@
 - 声明了不存在数据文件的 config 仍能构建程序（无数据依赖）；
 - 负例：无效 DecayInfo、缺少 Data.order（AmpProgram 必要元数据）、外来 plan
   （模型/计划不一致）显式失败；最终态顺序正确来自 Data.order。
+- INV-01 回归：AmpProgram.cu 不再调用 ModelHost/笛卡尔积重建模型，只消费
+  ChainInfo 的已展开结果（nodes/SL 组合/共振组合/全同组/nSigma）；并在
+  build 期一次性预计算 SL 组合/置换拓扑透传给运行期 AmpCasDecay。
 
 运行（需已构建 ctpwa 扩展；CPU 构建即可）：
 
@@ -18,6 +21,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -302,3 +306,41 @@ Resonances:
     assert info.isValid(), f"无 Data 段的模型仍应是有效 DecayInfo: {info.errors()}"
     with pytest.raises(RuntimeError, match="Data.order"):
         ctpwa.RuntimeBuilder(info)
+
+
+def test_ampprogram_consumes_chaininfo_without_reexpansion():
+    """INV-01：AmpProgram 只消费 Info 构造期已展开的 ChainInfo 结果，不重建模型。"""
+    src = (TESTS_DIR.parent / "src" / "runtime" / "AmpProgram.cu").read_text(
+        encoding="utf-8"
+    )
+    code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    code = re.sub(r"//[^\n]*", "", code)
+    for forbidden in (
+        "buildChainNodes",
+        "buildResonanceCombinations",
+        "countSLCombinations",
+        "collectIdenticalGroups",
+        "computeChainNSigma",
+        "slCombinations(",
+        "intermediate_resonance_map",
+        "#include <ModelHost.h>",
+    ):
+        assert forbidden not in code, (
+            f"AmpProgram.cu 出现模型重展开符号 {forbidden!r}（违反 INV-01）"
+        )
+    for consumed in (
+        "nodes_per_jp",
+        "sl_combinations_per_jp",
+        "resonance_combos_per_jp",
+        "identical_groups",
+        "nsigma_per_jp",
+        "resolvedResonanceCombos",
+        # build 期一次性预计算（SL 组合 + 置换拓扑），运行期不重算
+        "sl_combinations",
+        "precomputeChainPermTopology",
+        "buildPermTopology",
+        "perm_index_space",
+        "perm_maps",
+        "perm_signs",
+    ):
+        assert consumed in code, f"AmpProgram.cu 未消费 ChainInfo.{consumed}"

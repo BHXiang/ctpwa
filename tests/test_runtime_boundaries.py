@@ -17,7 +17,10 @@
 - ResultBuilder / PhspGramBuild 不得反向依赖 runtime 或 Analysis.h；
 - runtime 公共头不暴露设备/workspace 句柄；AmpEvaluator 为 unique_ptr<Impl> owning；
   不出现 shared_ptr<AmplitudeRuntime>；
-- runtime 源码实际消费 BatchExecutionPlan 的字节/偏移字段。
+- runtime 源码实际消费 BatchExecutionPlan 的字节/偏移/workspace 布局字段，且不存在
+  第二套 workspace 布局公式或 `std::max` 兜底（G2A P2A.1/INV-05）；
+- AmplitudeRuntime/makeRuntime 在 Python docstring 中定位为内部/不稳定测试 API，
+  稳定公共窄接口是 AmpEvaluator.intensity。
 
 行为测试（不构造 analysis、不读 data）：RuntimeBuilder 非单例、两次构造/两组 runtime
 结果一致；同一 DecayInfo 被多 runtime 共享且保持不可变；Python 只暴露公共窄接口，
@@ -269,7 +272,7 @@ def test_runtime_sources_do_not_depend_on_analysis_or_data_io():
 
 
 def test_runtime_sources_consume_batch_execution_plan():
-    """P2A.1/P2A.5：runtime 的 batch 尺寸/字节数来自 BatchExecutionPlan，不另算一套。"""
+    """P2A.1/P2A.5/INV-05：runtime 的 batch 尺寸/字节/布局来自 BatchExecutionPlan，不另算一套。"""
     sources = _runtime_sources()
     assert sources, "缺少 src/runtime/*.cu 实现"
     all_code = "\n".join(_code(REPO / rel) for rel in sources)
@@ -290,12 +293,97 @@ def test_runtime_sources_consume_batch_execution_plan():
     assert re.search(r"\b(intensity_bytes|intensity_bytes_per_gpu)\b", runtime_impl_code), (
         "runtime 未使用 plan 的强度输出字节字段"
     )
-    assert re.search(r"\b(workspace_bytes|workspace_bytes_per_gpu)\b", runtime_impl_code), (
+    assert re.search(r"\bworkspace_bytes_per_gpu\b", runtime_impl_code), (
         "runtime 未使用 plan 的 workspace 预算字段"
+    )
+    assert re.search(r"\bworkspace_bytes\b", runtime_impl_code), (
+        "runtime 未使用 plan 的 workspace 总预算字段"
+    )
+    assert re.search(r"\bworkspace_layouts_per_gpu\b", runtime_impl_code), (
+        "runtime 未使用 plan 的 workspace 布局字段"
     )
     assert re.search(r"\b(events_offsets|amp_offsets)\b", runtime_impl_code), (
         "runtime 未使用 plan 的 batch 偏移字段"
     )
+
+
+def test_workspace_layout_has_single_plan_source_no_runtime_formula():
+    """G2A P2A.1/INV-05：workspace 布局只在 ExecutionPlan 计算；runtime 只消费、无第二公式/兜底。"""
+    plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
+    plan_cu = _code(SRC / "runtime" / "ExecutionPlan.cu")
+    runtime_cu = _code(SRC / "runtime" / "Runtime.cu")
+
+    # 计划层公共类型：host WorkspaceLayout + per-GPU layouts（无设备句柄）。
+    assert re.search(r"\bstruct\s+WorkspaceLayout\b", plan_h), (
+        "ExecutionPlan.h 缺少 host WorkspaceLayout"
+    )
+    m_wl = re.search(r"struct\s+WorkspaceLayout\s*\{(.*?)\};", plan_h, flags=re.S)
+    assert m_wl, "ExecutionPlan.h 中找不到 WorkspaceLayout 定义"
+    for field in ("theta_off", "v_ext_off", "upcast_off", "total"):
+        assert re.search(rf"\b{field}\b\s*=", m_wl.group(1)), (
+            f"WorkspaceLayout 缺少字段 {field}"
+        )
+    assert re.search(
+        r"\bstd::vector\s*<\s*WorkspaceLayout\s*>\s+workspace_layouts_per_gpu\b", plan_h
+    ), "BatchExecutionPlan 缺少 workspace_layouts_per_gpu"
+
+    # 布局/预算只在 ExecutionPlan.cu 计算：workspace = theta + v_ext + upcast；
+    # 不再为未使用的 intensity/offsets 尾部区域预留预算（intensity 是独立输出预算）。
+    for region in ("theta_region", "vector_region", "upcast_region"):
+        assert region in plan_cu, f"ExecutionPlan.cu 缺少 workspace 区域 {region}"
+    for removed in ("intensity_region", "offsets_region"):
+        assert removed not in plan_cu, (
+            f"ExecutionPlan.cu 仍为未使用的 {removed} 预留 workspace（应删除）"
+        )
+    for off in ("theta_off", "v_ext_off", "upcast_off"):
+        assert re.search(rf"layout\.{off}\s*=", plan_cu), (
+            f"ExecutionPlan.cu 未填 workspace offset {off}"
+        )
+    assert re.search(r"layout\.total\s*=\s*layout\.upcast_off\s*\+\s*upcast_region", plan_cu), (
+        "ExecutionPlan.cu 的 workspace total 应仅为 theta+v_ext+upcast 三区之和"
+    )
+    assert re.search(r"workspace_layouts_per_gpu\[[^\]]+\]\s*=\s*layout\b", plan_cu), (
+        "ExecutionPlan.cu 未把布局填入 plan.workspace_layouts_per_gpu"
+    )
+    assert re.search(r"workspace_bytes_per_gpu\[[^\]]+\]\s*=\s*layout\.total\b", plan_cu), (
+        "ExecutionPlan.cu 未令 workspace_bytes_per_gpu == layout.total"
+    )
+    assert re.search(r"workspace_bytes\s*\+=\s*layout\.total\b", plan_cu), (
+        "ExecutionPlan.cu 未令 workspace_bytes == Σ layout.total"
+    )
+
+    # Runtime 不再有第二套布局公式 / 对齐 helper / max 兜底。
+    for forbidden in (
+        "make_workspace_layout", "kWorkspaceAlign", "align_up",
+        "struct WorkspaceLayout", "theta_region", "vector_region", "upcast_region",
+        "intensity_region", "offsets_region",
+    ):
+        assert forbidden not in runtime_cu, (
+            f"Runtime.cu 仍出现第二套 workspace 布局痕迹: {forbidden}"
+        )
+    assert not re.search(r"std::max\s*\([^;]*workspace_bytes", runtime_cu), (
+        "Runtime.cu 仍用 std::max 兜底 workspace 分配（应直接消费 plan.workspace_bytes*）"
+    )
+
+    # validate_plan 只校验计划字段自洽，不重算布局；allocate_buffers 直接消费计划字节/布局。
+    assert "workspace_layouts_per_gpu" in runtime_cu
+    assert re.search(r"workspace_layouts_per_gpu\.size\(\)\s*!=\s*ng", runtime_cu), (
+        "validate_plan 未校验 per-GPU workspace 布局数量"
+    )
+    assert re.search(r"layout\.total\s*!=\s*plan\.workspace_bytes_per_gpu", runtime_cu), (
+        "validate_plan 未校验 layout.total == plan.workspace_bytes_per_gpu"
+    )
+    assert re.search(r"ws_layouts\s*=\s*plan\.workspace_layouts_per_gpu\b", runtime_cu), (
+        "allocate_buffers 未从 plan.workspace_layouts_per_gpu 存储 ws_layouts"
+    )
+    assert re.search(r"ws_bytes\s*=\s*plan\.workspace_bytes_per_gpu\[gi\]", runtime_cu), (
+        "allocate_buffers 未直接按 plan.workspace_bytes_per_gpu 分配 workspace"
+    )
+    # 实际消费计划给出的 offsets（theta / v_ext / upcast）。
+    for off in ("theta_off", "v_ext_off", "upcast_off"):
+        assert re.search(rf"\.{off}\b", runtime_cu), (
+            f"Runtime.cu 未消费 plan 的 workspace offset {off}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -375,9 +463,11 @@ def test_runtime_headers_do_not_expose_device_or_workspace_handles():
     )
 
     # ExecutionPlan：只描述策略与字节/偏移预算，不持有设备/workspace 指针。
-    # 注意：ResolvedRuntimeSpec::is_cuda 与 BatchExecutionPlan::workspace_bytes* 是
-    # 合法的策略/账本字段，不是设备句柄；只禁止 API 调用/设备类型/裸指针。
+    # 注意：ResolvedRuntimeSpec::is_cuda 与 BatchExecutionPlan::workspace_* /
+    # workspace_layouts_per_gpu 是合法的策略/账本/布局元数据字段，不是设备句柄；
+    # 只禁止 API 调用/设备类型/裸指针。
     for field in ("amp_table_bytes", "intensity_bytes", "workspace_bytes",
+                  "workspace_bytes_per_gpu", "workspace_layouts_per_gpu",
                   "events_offsets", "amp_offsets", "events_per_gpu"):
         assert field in plan_h, f"BatchExecutionPlan 缺少字段 {field}"
     for bad_pat in handle_patterns + (r"\bAmpCalc\b",):
@@ -391,7 +481,7 @@ def test_runtime_headers_do_not_expose_device_or_workspace_handles():
     ))
     assert declared <= {
         "RuntimeBackend", "RuntimePrecision", "RuntimeSpec",
-        "ResolvedRuntimeSpec", "BatchExecutionPlan",
+        "ResolvedRuntimeSpec", "WorkspaceLayout", "BatchExecutionPlan",
     }, f"ExecutionPlan.h 出现计划层之外的公共类型: {sorted(declared)}"
     assert not re.search(r"\)\s*(?:const\s*)?\{", plan_h), (
         "ExecutionPlan.h 应只声明接口，不应包含函数实现"
@@ -487,6 +577,36 @@ def test_python_runtime_api_surface_is_narrow():
     assert "intensity" in ev_public
     assert "evaluateAmplitudes" not in ev_public
     assert "amplitudeDerivatives" not in ev_public
+
+
+def test_internal_runtime_api_is_marked_unstable_in_python_docs():
+    """AmplitudeRuntime/makeRuntime 是内部/不稳定测试 API；稳定公共窄接口是 AmpEvaluator.intensity。"""
+    rt_doc = ctpwa.AmplitudeRuntime.__doc__ or ""
+    assert "内部" in rt_doc and "不稳定" in rt_doc, (
+        "AmplitudeRuntime 类 docstring 未标注“内部/不稳定测试 API”"
+    )
+    assert "AmpEvaluator.intensity" in rt_doc, (
+        "AmplitudeRuntime docstring 未指向稳定公共窄接口 AmpEvaluator.intensity"
+    )
+    for name in ("intensity", "evaluateAmplitudes", "amplitudeDerivatives"):
+        doc = getattr(ctpwa.AmplitudeRuntime, name).__doc__ or ""
+        assert "内部" in doc and "不稳定" in doc, (
+            f"AmplitudeRuntime.{name} docstring 未标注内部/不稳定测试 API"
+        )
+        assert "AmpEvaluator.intensity" in doc, (
+            f"AmplitudeRuntime.{name} docstring 未指向 AmpEvaluator.intensity"
+        )
+    mk_doc = ctpwa.RuntimeBuilder.makeRuntime.__doc__ or ""
+    assert "内部" in mk_doc and "不稳定" in mk_doc, (
+        "RuntimeBuilder.makeRuntime docstring 未标注内部/不稳定测试 API"
+    )
+    assert "AmpEvaluator.intensity" in mk_doc, (
+        "RuntimeBuilder.makeRuntime docstring 未指向 AmpEvaluator.intensity"
+    )
+    ev_doc = ctpwa.AmpEvaluator.intensity.__doc__ or ""
+    assert "稳定公共窄接口" in ev_doc, (
+        "AmpEvaluator.intensity docstring 未标明稳定公共窄接口"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -661,3 +781,89 @@ def test_decay_info_shared_by_multiple_runtimes_is_immutable():
             for s in info.parameterPlan(0).theta.slots] == snap["theta0"]
     assert [(s.name, s.blockIndex, s.initValue, s.lower, s.upper)
             for s in info.parameterPlan(1).theta.slots] == snap["theta1"]
+
+
+# ---------------------------------------------------------------------------
+# 7) INV-01：运行期消费预计算 SL 组合/置换拓扑（AmpProgram -> AmpCasDecay）
+# ---------------------------------------------------------------------------
+def test_runtime_consumes_precomputed_sl_and_perm_topology():
+    """AmpCasDecay 不再在 computeSLAmps/prepareModelIndices 重算 SL/置换拓扑。
+
+    * AmpProgramChain 保存 sl_combinations + 预计算置换拓扑（build 期一次）；
+    * RuntimeContext 在 prepareModelIndices 前透传给 AmpCasDecay；
+    * AmpCasDecay::getSLCombinations 优先预计算（校验步数），未设置时回退旧
+      host-only slCombinations；置换拓扑同理优先消费预计算，索引空间/全同组
+      不一致时回退 buildPermTopology（fallback 保留）。
+    """
+    prog_h = _code(INCLUDE / "runtime" / "AmpProgram.h")
+    for field in ("sl_combinations", "perm_index_space", "perm_maps", "perm_signs"):
+        assert field in prog_h, f"AmpProgramChain 缺少预计算字段 {field!r}"
+
+    amp = _code(SRC / "runtime" / "AmpProgram.cu")
+    for needle in (
+        "sl_combinations_per_jp",
+        "precomputeChainPermTopology",
+        "buildPermTopology",
+        "chain_prog.sl_combinations",
+        "chain_prog.perm_index_space",
+        "chain_prog.perm_maps",
+        "chain_prog.perm_signs",
+    ):
+        assert needle in amp, f"AmpProgram.cu 未透传预计算数据 {needle!r}"
+
+    rt = _code(SRC / "runtime" / "Runtime.cu")
+    assert "cas->setSLCombinations(chain.sl_combinations)" in rt, (
+        "RuntimeContext 未把 AmpProgramChain::sl_combinations 透传给 AmpCasDecay"
+    )
+    assert "cas->setPermTopology(chain.perm_index_space, chain.perm_maps" in rt, (
+        "RuntimeContext 未把预计算置换拓扑透传给 AmpCasDecay"
+    )
+    assert rt.index("cas->setSLCombinations(chain.sl_combinations)") < \
+        rt.index("cas->prepareModelIndices(final_order)"), (
+            "setSLCombinations 必须在 prepareModelIndices 之前调用"
+        )
+    assert rt.index("cas->setPermTopology(chain.perm_index_space") < \
+        rt.index("cas->prepareModelIndices(final_order)"), (
+            "setPermTopology 必须在 prepareModelIndices 之前调用"
+        )
+
+    ampgen_h = _code(INCLUDE / "amplitude" / "AmpGen.cuh")
+    for sym in (
+        "setSLCombinations(",
+        "setPermTopology(",
+        "applyPrecomputedPermTopology(",
+        "precomputed_sl_combinations_",
+        "precomputed_perm_index_space_",
+    ):
+        assert sym in ampgen_h, f"AmpGen.cuh 缺少预计算接口/成员 {sym!r}"
+
+    ampgen = _code(SRC / "amplitude" / "AmpGen.cu")
+    for sym in (
+        "AmpCasDecay::setSLCombinations",
+        "AmpCasDecay::setPermTopology",
+        "AmpCasDecay::applyPrecomputedPermTopology",
+        "AmpCasDecay::buildPermTopologies",
+        "::slCombinations(desc_.nodes())",  # 未预计算 fallback 保留
+    ):
+        assert sym in ampgen, f"AmpGen.cu 缺少 {sym!r}"
+
+    m = re.search(
+        r"void\s+AmpCasDecay::computeSLAmps\s*\(.*?\n\{(.*?)\n\}\n",
+        ampgen,
+        flags=re.S,
+    )
+    assert m, "未找到 AmpCasDecay::computeSLAmps 定义"
+    body = m.group(1)
+    assert "getSLCombinations()" in body, "computeSLAmps 未消费（预计算优先的）SL 组合"
+    assert "slCombinations(desc_.nodes())" not in body, (
+        "computeSLAmps 仍在直接做 SL 笛卡尔积"
+    )
+    assert "buildPermTopology(" not in body, (
+        "computeSLAmps 仍直接调用 buildPermTopology 重算置换拓扑"
+    )
+    assert "applyPrecomputedPermTopology()" in body, (
+        "computeSLAmps 缺少预计算置换拓扑消费"
+    )
+    assert ampgen.count("if (!applyPrecomputedPermTopology()) buildPermTopologies();") >= 2, (
+        "prepareModelIndices/computeSLAmps 应优先消费预计算、仅在不可用时回退"
+    )

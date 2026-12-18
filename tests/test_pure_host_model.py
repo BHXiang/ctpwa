@@ -5,16 +5,22 @@
     `Resonance` / `PermTopology` 可在**无 torch/CUDA** 下编译链接；
   * `Info.cu` 不再 include `AmpGen.cuh`、不再构造 `AmpCasDecay`（其析构会
     cudaFree），SL 组合改用 host-only `Amp2BD` + `slCombinations`；
-  * `Info.cu` 与 `AmpProgram.cu` 共用 `ModelHost` 的单份 Amp2BD/SL/全同组/nSigma
-    推导，不再各写一份；
+  * 模型只展开一次（INV-01）：`Info.cu` 构造期调用 `ModelHost` 的单份
+    Amp2BD/SL/全同组/nSigma 推导，并把结果（`ChainInfo::nodes_per_jp` /
+    `sl_combinations_per_jp` / `resonance_combos_per_jp` / `identical_groups` /
+    `nsigma_per_jp`）保存到不可变 `ChainInfo`；`AmpProgram` 只消费这些结果，
+    不再调用 `ModelHost` 重建节点/SL/全同组/nSigma/共振组合（静态+行为回归）；
   * `ParameterPlan.cuh` 不再拉 `Parameters.cuh`（torch/CUDA），耦合矩阵结构拆到
     纯标准库 `CouplingMatrix.h`/`.cu`；
   * `Resonance.cuh` 去掉未使用的 `ComplexType.h`/thrust；
-  * `AmpCasDecay::getSLCombinations` 委托 host-only `slCombinations`；
+  * `AmpCasDecay::getSLCombinations` 优先返回 AmpProgram 透传的预计算 SL 组合
+    （INV-01），未设置时回退 host-only `slCombinations`；置换拓扑同理优先消费
+    预计算 maps/signs，未设置/索引空间不一致时回退 `buildPermTopology`；
   * 纯 host 单测 `tests/cpu_backend/test_model_host_only.cpp` 真实不链接
     torch/CUDA/Backend（只允许 yaml-cpp 与 include/cpu_shims 的 thrust 头垫片）；
     AmpProgram（纯 host 蓝图）也在同一 target 中构建并校验 chain×JP nodes/
-    nSL/全同组/block 绑定与 Info/ParameterPlan 逐项一致。
+    nSL/全同组/共振组合顺序/block 绑定与 ChainInfo 已展开结果及
+    ParameterPlan 逐项一致。
 
 本文件含两类测试：
   1. 静态依赖/文本审计（不导入 ctpwa、不依赖已构建 .so）；
@@ -235,6 +241,12 @@ def test_info_cu_is_pure_host_and_uses_host_sl_derivation():
         "collectIdenticalGroups",
         "computeChainNSigma",
         "slCombinations(nodes)",
+        # INV-01：Info 构造期唯一一次展开，结果写入 ChainInfo
+        "nodes_per_jp",
+        "sl_combinations_per_jp",
+        "resonance_combos_per_jp",
+        "identical_groups",
+        "resolvedResonanceCombos",
     ):
         assert needed in body, f"src/config/Info.cu 缺少 host-only 推导入口 {needed!r}"
     incs = _includes(REPO / "src/config/Info.cu")
@@ -256,6 +268,16 @@ def test_info_cuh_drops_parameters_include():
         assert bad not in body, f"include/config/Info.cuh 不应含 {bad!r}"
     incs = _includes(REPO / "include/config/Info.cuh")
     assert not any(i.endswith("Parameters.cuh") for i in incs), incs
+    # INV-01：ChainInfo 保存 Info 构造期已展开的不可变 host 结果（纯 host 类型）。
+    assert any(i.endswith("DecayDesc.h") for i in incs), incs
+    for field in (
+        "nodes_per_jp",
+        "sl_combinations_per_jp",
+        "resonance_combos_per_jp",
+        "identical_groups",
+        "resolvedResonanceCombos",
+    ):
+        assert field in body, f"ChainInfo 缺少已展开结果字段/解析入口 {field!r}"
     # CouplingMatrixResult 仍对 Info.cuh 可见（直接 include 或经 ParameterPlan.cuh）
     assert "CouplingMatrix" in body or any(
         i.endswith("ParameterPlan.cuh") for i in incs
@@ -359,14 +381,22 @@ def test_decay_desc_sl_combinations_host_and_ampcas_delegates():
     assert m, "未找到 AmpCasDecay::getSLCombinations 定义"
     fn_body = m.group(1)
     assert "slCombinations(desc_.nodes())" in fn_body, (
-        "AmpCasDecay::getSLCombinations 应委托 free slCombinations(desc_.nodes())"
+        "AmpCasDecay::getSLCombinations 应保留 free slCombinations(desc_.nodes()) fallback"
     )
     assert "for (" not in fn_body and "temp" not in fn_body, (
         "AmpCasDecay::getSLCombinations 仍保留旧笛卡尔积实现"
     )
+    # INV-01：预计算分支（AmpProgramChain::sl_combinations 透传）优先于 fallback。
+    for needle in (
+        "has_precomputed_sl_combinations_",
+        "precomputed_sl_combinations_",
+        "checkPrecomputedSLCombinations()",
+    ):
+        assert needle in fn_body, f"AmpCasDecay::getSLCombinations 缺少预计算分支 {needle!r}"
 
 
-def test_model_host_helper_is_shared_by_info_and_ampprogram():
+def test_model_host_single_derivation_and_ampprogram_reads_chaininfo():
+    """INV-01：Info 是唯一展开点；AmpProgram 只消费 ChainInfo，不再重建/重展开。"""
     mh_h = _body("include/config/ModelHost.h")
     for sym in (
         "struct ChainStepModel",
@@ -393,15 +423,114 @@ def test_model_host_helper_is_shared_by_info_and_ampprogram():
 
     info = _body("src/config/Info.cu")
     amp = _body("src/runtime/AmpProgram.cu")
+    # Info.cu：生产展开的唯一调用方（ModelHost helper + slCombinations），并保存结果。
     assert "ctpwa::buildChainSteps" in info
-    assert "ctpwa::buildChainNodes" in amp
-    assert "#include <ModelHost.h>" in amp
-    for dup in (
-        "std::vector<DecayNodeHost> buildChainNodes(",
-        "int computeChainNSigma(",
-        "std::vector<std::pair<std::vector<std::string>, bool>> collectIdenticalGroups(",
+    assert "ctpwa::collectIdenticalGroups" in info
+    assert "ctpwa::computeChainNSigma" in info
+    assert "slCombinations(nodes)" in info
+    for saved in (
+        "nodes_per_jp",
+        "sl_combinations_per_jp",
+        "resonance_combos_per_jp",
+        "identical_groups",
+        "resolvedResonanceCombos",
     ):
-        assert dup not in amp, f"AmpProgram.cu 仍有重复 helper 定义: {dup}"
+        assert saved in info, f"Info.cu 未保存/提供 ChainInfo 展开结果 {saved!r}"
+
+    # AmpProgram.cu：不再 include ModelHost，也不调用任何重建/重展开 helper。
+    amp_raw = (REPO / "src/runtime/AmpProgram.cu").read_text(encoding="utf-8")
+    assert "#include <ModelHost.h>" not in amp_raw, (
+        "AmpProgram.cu 不应再依赖 ModelHost（模型只由 Info 展开）"
+    )
+    for forbidden in (
+        "ctpwa::buildChainNodes",
+        "buildChainNodes(",
+        "buildResonanceCombinations",
+        "countSLCombinations",
+        "collectIdenticalGroups",
+        "computeChainNSigma",
+        "slCombinations(",
+        "intermediate_resonance_map",
+    ):
+        assert forbidden not in amp, (
+            f"AmpProgram.cu 出现模型重展开符号 {forbidden!r}（违反 INV-01）"
+        )
+    # 直接消费 ChainInfo 保存的字段，并通过查表解析共振组合。
+    for consumed in (
+        "nodes_per_jp",
+        "sl_combinations_per_jp",
+        "resonance_combos_per_jp",
+        "identical_groups",
+        "slcombs_per_jp",
+        "nsigma_per_jp",
+        "resolvedResonanceCombos",
+        # 运行期预计算透传：SL 组合 + 置换拓扑（build 期一次性算，运行期不重算）
+        "sl_combinations",
+        "precomputeChainPermTopology",
+        "buildPermTopology",
+        "perm_index_space",
+        "perm_maps",
+        "perm_signs",
+    ):
+        assert consumed in amp, f"AmpProgram.cu 未消费 ChainInfo 字段 {consumed!r}"
+
+
+def test_runtime_consumes_precomputed_sl_and_perm_topology():
+    """INV-01：AmpProgram -> AmpCasDecay 透传预计算 SL/置换拓扑；运行期不再重算。"""
+    prog_h = _body("include/runtime/AmpProgram.h")
+    for field in (
+        "sl_combinations",
+        "perm_index_space",
+        "perm_maps",
+        "perm_signs",
+    ):
+        assert field in prog_h, f"AmpProgramChain 缺少预计算字段 {field!r}"
+
+    amp = _body("src/runtime/AmpProgram.cu")
+    assert "chain_prog.sl_combinations = ci_info.sl_combinations_per_jp" in amp
+    assert "chain_prog.perm_index_space = chain_perm.index_space" in amp
+    assert "chain_prog.perm_maps = chain_perm.maps" in amp
+    assert "chain_prog.perm_signs = chain_perm.signs" in amp
+
+    runtime = _body("src/runtime/Runtime.cu")
+    assert "cas->setSLCombinations(chain.sl_combinations)" in runtime
+    assert "cas->setPermTopology(chain.perm_index_space, chain.perm_maps" in runtime
+    assert "chain.perm_signs, chain.identical_groups" in runtime
+    # 必须在 prepareModelIndices 前设置，使 prepare 阶段即可消费预计算拓扑。
+    assert runtime.index("cas->setSLCombinations(chain.sl_combinations)") < \
+        runtime.index("cas->prepareModelIndices(final_order)")
+    assert runtime.index("cas->setPermTopology(chain.perm_index_space") < \
+        runtime.index("cas->prepareModelIndices(final_order)")
+
+    ampgen_h = _body("include/amplitude/AmpGen.cuh")
+    for sym in ("setSLCombinations(", "setPermTopology(", "applyPrecomputedPermTopology("):
+        assert sym in ampgen_h, f"AmpGen.cuh 缺少 {sym}"
+
+    ampgen = _body("src/amplitude/AmpGen.cu")
+    for sym in (
+        "AmpCasDecay::setSLCombinations",
+        "AmpCasDecay::setPermTopology",
+        "AmpCasDecay::applyPrecomputedPermTopology",
+        "AmpCasDecay::buildPermTopologies",
+    ):
+        assert sym in ampgen, f"AmpGen.cu 缺少 {sym}"
+    # computeSLAmps / prepareModelIndices：先消费预计算，未设置/不一致才回退。
+    assert ampgen.count("if (!applyPrecomputedPermTopology()) buildPermTopologies();") >= 2
+    # computeSLAmps 内不直接做 SL 笛卡尔积（getSLCombinations 有预计算分支/fallback）。
+    m = re.search(
+        r"void\s+AmpCasDecay::computeSLAmps\s*\(.*?\n\{(.*?)\n\}\n",
+        ampgen,
+        flags=re.S,
+    )
+    assert m, "未找到 AmpCasDecay::computeSLAmps 定义"
+    compute_body = m.group(1)
+    assert "getSLCombinations()" in compute_body
+    assert "slCombinations(desc_.nodes())" not in compute_body
+    assert "buildPermTopology(" not in compute_body
+    assert "applyPrecomputedPermTopology()" in compute_body
+    # 旧推导 helper 仍保留为 fallback（独立调用方不 set 预计算时行为不变）。
+    assert "ctpwa::buildPermTopology(" in ampgen
+    assert "::slCombinations(desc_.nodes())" in ampgen
 
 
 def test_setup_py_adds_new_host_sources_only():

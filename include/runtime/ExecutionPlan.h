@@ -5,10 +5,16 @@
 //   * resolveRuntimeSpec 把用户请求映射到当前 .so 实际可执行的档位；不可执行时
 //     显式抛 std::runtime_error，不静默 fallback；
 //   * BatchExecutionPlan 由 Profile（静态模型计数）+ n_polar + n_events 派生，
-//     runtime 的振幅表 / 强度输出 / workspace 分配只使用该计划里的字节数/偏移，
-//     不在别处另算尺寸公式；
+//     runtime 的振幅表 / 强度输出 / workspace 分配只使用该计划里的字节数/偏移
+//     （workspace 区域布局由 plan.workspace_layouts_per_gpu 唯一给出），
+//     不在别处另算尺寸/布局公式；
 //   * Phase 2A 仅支持单设备（device=0, n_gpus=1）batch 模式；多卡/Fit/Resident
 //     计划由 Phase 2C 扩展。
+//
+// 接口定位：本文件的计划层类型（RuntimeSpec / ResolvedRuntimeSpec /
+// BatchExecutionPlan / WorkspaceLayout）是 runtime 内部计划元数据，供
+// AmplitudeRuntime 分配与测试观测；可能随 M2 Phase 2C 及后续演进调整。稳定的
+// 公共窄接口是 AmpEvaluator.intensity。
 #pragma once
 
 #include <ParameterPlan.cuh>
@@ -71,7 +77,26 @@ struct ResolvedRuntimeSpec {
 // 对齐编译后端/精度并校验 Phase 2A 支持范围；不支持时抛 std::runtime_error。
 ResolvedRuntimeSpec resolveRuntimeSpec(const RuntimeSpec& spec);
 
+// 每卡 batch workspace 的内部布局（纯 host 元数据，不含设备句柄/指针）。
+// buildBatchExecutionPlan 计算并填入 BatchExecutionPlan::workspace_layouts_per_gpu，
+// 是 AmplitudeRuntime 分配/消费 workspace 的唯一布局来源：
+//   * theta_off  → θ 参数缓冲（double[n_theta]，256B 对齐）
+//   * v_ext_off  → 扩展耦合向量 v_ext（ctComplex[n_amplitudes]，256B 对齐）
+//   * upcast_off → hybrid/auto 档 A 表 float2→double 上转临时（256B 对齐；
+//                 原生 float .so 或 n_g=0 时该区长度为 0，offset 仍单调不越界）
+//   * total      → 三区总字节数（= BatchExecutionPlan::workspace_bytes_per_gpu[g]）
+// 说明：workspace 仅含 theta / v_ext / upcast 三区；强度输出 double[n_g] 是独立
+// 输出预算（intensity_bytes_per_gpu），由 runtime 单独分配，不计入 workspace。
+struct WorkspaceLayout {
+    std::size_t theta_off = 0;
+    std::size_t v_ext_off = 0;
+    std::size_t upcast_off = 0;
+    std::size_t total = 0;
+};
+
 // 一次 batch 求值的执行计划：所有字节数/偏移由这里派生，runtime 实际分配使用它。
+// 本结构是内部计划层（非稳定公共接口；稳定公共窄接口是 AmpEvaluator.intensity），
+// 字段可能随 M2 Phase 2C 及后续演进调整。
 struct BatchExecutionPlan {
     RuntimeSpec spec;
     ResolvedRuntimeSpec resolved;
@@ -91,11 +116,15 @@ struct BatchExecutionPlan {
     // 每卡 A 表字节数；Σ = amp_table_bytes。
     std::vector<std::size_t> amp_bytes_per_gpu;
     std::size_t amp_table_bytes = 0;
-    // 每卡强度输出字节数（double[n_g]）与总字节数。
+    // 每卡强度输出字节数（double[n_g]）与总字节数；独立于 workspace 的输出预算
+    // （runtime 单独分配 intensity 输出缓冲，不计入 workspace_bytes*）。
     std::vector<std::size_t> intensity_bytes_per_gpu;
     std::size_t intensity_bytes = 0;
-    // 每卡 workspace 预算（coupling 向量、float->double 上转临时等）；
-    // 具体布局由 runtime 内部使用，不暴露 workspace 句柄给公共 API。
+    // 每卡 workspace 布局（theta | v_ext | upcast 三区，256B 对齐）；唯一布局来源。
+    // workspace_bytes_per_gpu[g] == workspace_layouts_per_gpu[g].total；
+    // workspace_bytes == Σ total。runtime 直接消费该布局的 offsets 与字节预算，
+    // 不再另算区域公式；workspace 句柄/指针不暴露给公共 API。
+    std::vector<WorkspaceLayout> workspace_layouts_per_gpu;
     std::vector<std::size_t> workspace_bytes_per_gpu;
     std::size_t workspace_bytes = 0;
 };

@@ -107,6 +107,38 @@ def test_write_result_does_not_leak(ana, dev, tmp_path):
                   warmup=1, reps=3)
 
 
+def test_write_interf_result_does_not_leak(ana, dev, tmp_path):
+    """writeInterfResult resident path (raw device buffers -> DevBuffer RAII)."""
+    a = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
+    try:
+        params = make_params(a, dev)
+        out = tmp_path / "leak_interf.root"
+        _check_growth(
+            "writeInterfResult (resident)",
+            lambda: a.writeInterfResult(params, str(out), [[0, 1]]),
+            warmup=1,
+            reps=3,
+        )
+    finally:
+        a.release()
+
+
+def test_write_interf_result_streaming_does_not_leak(ana, dev, tmp_path):
+    """writeInterfResult streaming (phsp_freed) path: per-chunk buffers + workspace."""
+    a = ctpwa.analysis(str(CONFIGS_DIR / "free_phsp.yml"))
+    try:
+        params = make_params(a, dev)
+        out = tmp_path / "leak_interf_stream.root"
+        _check_growth(
+            "writeInterfResult (streaming)",
+            lambda: a.writeInterfResult(params, str(out), [[0, 1]]),
+            warmup=1,
+            reps=3,
+        )
+    finally:
+        a.release()
+
+
 def test_release_frees_analysis_owned_workspaces():
     """analysis::release() 必须把 NLL/Hessian 按 analysis 持有的缓冲全部释放。
 
