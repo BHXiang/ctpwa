@@ -217,7 +217,7 @@ def test_detect_has_devices():
     """至少检测到 1 个可用 GPU。"""
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     assert dm.numDevices() >= 1, "应有至少 1 个 CUDA GPU"
     assert dm.hasDevices()
@@ -231,7 +231,7 @@ def test_device_info_fields():
     """
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     is_cpu = ctpwa.backend() == "cpu"
     for i in range(dm.numDevices()):
@@ -252,7 +252,7 @@ def test_estimate_positive():
     """内存估算应为正数，且事件数越多需求越大。"""
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     gpu, other = dm.estimateMemory(1000, 4, 3, 1, 3, True)
     assert gpu > 0 and other > 0, "内存估算应为正"
@@ -264,7 +264,7 @@ def test_estimate_uses_runtime_amplitude_bytes():
     """auto/hybrid 的 A 是 float2(8B)，预检不能按 double 的 16B 高估。"""
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     dm.setAmplitudeBytes(16)
     gpu16, _ = dm.estimateMemory(1000, 4, 3, 1, 3, True)
@@ -282,7 +282,7 @@ def test_complex_precision():
     """
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     precision = dm.compiledPrecision()
     assert precision in ("float", "double"), f"未知精度: {precision}"
     expected_size = 8 if precision == "float" else 16
@@ -295,7 +295,7 @@ def test_capacity_small_fits():
     """小数据应通过容量预检。"""
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     # (overall, device, buffer, required, available)
     status, dev, buf, need, avail = dm.checkCapacity([1000], 4, 3, 1, 3, True)
@@ -306,7 +306,7 @@ def test_capacity_large_fails():
     """超大数据应 FAIL（任一 GPU 无法承载）。"""
     import ctpwa
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     # 10 亿事件 × 28 振幅，远超任何消费级显存
     status, dev, buf, need, avail = dm.checkCapacity([1000000000], 28, 3, 2, 3, True)

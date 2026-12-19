@@ -4,7 +4,7 @@
 ``import ctpwa`` 时探测可用后端（GPU 优先），选中后只暴露精简的公共 API：
 
   * ``ctpwa.decayinfo``     静态模型（配置解析/参数计划/模型视图）
-  * ``ctpwa.devicemanager`` 设备探测/精度与显存查询
+  * ``ctpwa.dev``            设备探测/精度与显存查询（设备管理器）
   * ``ctpwa.analysis``      分析组合根（数据/NLL/Hessian/输出）
   * ``ctpwa.toymc``         独立 ToyMC（不构造 analysis、不读数据文件）
   * ``ctpwa.backend()`` / ``ctpwa.build_info()`` 后端与构建信息
@@ -161,7 +161,7 @@ _impl, _FALLBACK_REASON = _select()
 # 历史教训（0.3.15→0.3.16）是“漏转发”；现在反过来了：公共门面刻意保持精简，
 # 其余实现/测试/调试接口统一在 `_internal` 命名空间提供（见下）。
 decayinfo = _impl.decayinfo
-devicemanager = _impl.devicemanager
+dev = _impl.dev
 analysis = _impl.analysis
 toymc = _impl.toymc
 backend = _impl.backend
@@ -169,7 +169,7 @@ build_info = _impl.build_info
 
 #: 顶层公共名字；`dir(ctpwa)` 中非下划线的名字应与此一致（`__version__` 是包元数据）。
 __all__ = [
-    "decayinfo", "devicemanager", "analysis", "toymc",
+    "decayinfo", "dev", "analysis", "toymc",
     "backend", "build_info",
 ]
 
@@ -179,7 +179,7 @@ import types as _types
 _internal = _types.ModuleType(
     f"{__name__}._internal",
     "ctpwa 内部/测试/调试接口（非公共 API，可能随重构调整）。"
-    "公共 API 只有 decayinfo / devicemanager / analysis / toymc + backend/build_info。",
+    "公共 API 只有 decayinfo / dev / analysis / toymc + backend/build_info。",
 )
 for _name in dir(_impl):
     if not _name.startswith("_"):
@@ -187,7 +187,8 @@ for _name in dir(_impl):
 # 内部/旧测试代码仍可用 CamelCase 名称别名（与公共小写类指向同一 pybind 类型）。
 for _old_name, _new_name in (
     ("DecayInfo", "decayinfo"),
-    ("DeviceManager", "devicemanager"),
+    ("DeviceManager", "dev"),
+    ("devicemanager", "dev"),
     ("ToyMC", "toymc"),
 ):
     setattr(_internal, _old_name, getattr(_impl, _new_name))

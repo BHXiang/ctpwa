@@ -212,7 +212,7 @@ def benchmark_single(name: str, repeats: int, hessian_repeats: int):
 
     backend = ctpwa.backend()
     dev = torch.device("cuda:0") if backend == "cuda" else torch.device("cpu")
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     n_devices = int(dm.numDevices())
     cuda_active = bool(backend == "cuda" and torch.cuda.is_available())
@@ -451,7 +451,7 @@ def main(argv=None) -> int:
             results[name] = {"config": f"tests/configs/{name}.yml", "error": str(exc)[:1500]}
         print(f"[bench] [{i}/{len(configs)}] {name}: {time.perf_counter() - t0:.2f}s", file=sys.stderr)
 
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     env = {
         "platform": platform.platform(),

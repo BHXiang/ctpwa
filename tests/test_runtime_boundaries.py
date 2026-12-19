@@ -881,7 +881,7 @@ def test_runtime_headers_and_sources_have_no_singleton_or_global_registry():
 
 def test_python_runtime_api_surface_is_narrow():
     # 公共顶层只保留 4 个小写类（+ backend/build_info）；运行期内部类型统一在 _internal。
-    for name in ("decayinfo", "devicemanager", "analysis", "toymc"):
+    for name in ("decayinfo", "dev", "analysis", "toymc"):
         assert hasattr(ctpwa, name), f"ctpwa 缺少公共类型 {name}"
     for old in ("RuntimeSpec", "RuntimeBuilder", "AmpEvaluator",
                 "AmplitudeRuntime", "AmplitudeDerivativeBlock",
@@ -1269,7 +1269,7 @@ def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
 
 
 def test_device_manager_free_memory_known_and_capacity_b3():
-    dm = ctpwa.devicemanager()
+    dm = ctpwa.dev()
     dm.detect()
     assert dm.numDevices() >= 1
     for i in range(dm.numDevices()):

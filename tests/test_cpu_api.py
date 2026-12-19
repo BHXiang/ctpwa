@@ -19,7 +19,7 @@ CPU = torch.device("cpu")
 # ---------------------------------------------------------------- 公开 API
 PUBLIC_API = {
     "decayinfo": "class",
-    "devicemanager": "class",
+    "dev": "class",
     "analysis": "class",
     "toymc": "class",
     "backend": "function",
@@ -28,7 +28,7 @@ PUBLIC_API = {
 
 #: 这些历史/内部名字**不得**再出现在顶层公共命名空间；统一在 `ctpwa._internal`。
 INTERNAL_NOT_PUBLIC = (
-    "DecayInfo", "DeviceManager", "ToyMC",
+    "DecayInfo", "DeviceManager", "devicemanager", "ToyMC",
     "RuntimeBuilder", "RuntimeSpec", "AmpEvaluator", "AmplitudeRuntime",
     "ParameterizationSpec", "ParameterPlan", "CouplingMap",
     "PhaseSpaceGenerator", "PhaseSpaceSource", "GenbodPhaseSpaceSource",
@@ -43,7 +43,7 @@ def test_public_facade_is_minimal_and_internal_namespace_forwards_backend():
 
     历史教训（0.3.15→0.3.16）是“漏转发”；现在公共门面刻意保持精简：
       * `__all__` 精确等于 6 个公共名字；
-      * 4 个公共类均为小写（decayinfo/devicemanager/analysis/toymc）；
+      * 4 个公共类均为小写（decayinfo/dev/analysis/toymc）；
       * 旧 CamelCase/调试类型不再出现在顶层；
       * 后端模块的全部非下划线符号仍通过 `ctpwa._internal` 可访问（测试/高级用途）。
     """
@@ -75,13 +75,14 @@ def test_public_facade_is_minimal_and_internal_namespace_forwards_backend():
     assert not missing, f"_internal 未转发后端符号: {missing}"
     # 内部命名空间保留旧 CamelCase 别名，方便旧测试/调试代码指向同一 pybind 类型。
     assert ctpwa._internal.DecayInfo is ctpwa.decayinfo
-    assert ctpwa._internal.DeviceManager is ctpwa.devicemanager
+    assert ctpwa._internal.DeviceManager is ctpwa.dev
+    assert ctpwa._internal.devicemanager is ctpwa.dev
     assert ctpwa._internal.ToyMC is ctpwa.toymc
 
 
 def test_documented_api_present():
     """README/示例中的公共名字必须可直接访问；内部 API 通过 `_internal`。"""
-    for name in ("analysis", "decayinfo", "devicemanager", "toymc",
+    for name in ("analysis", "decayinfo", "dev", "toymc",
                  "backend", "build_info"):
         assert hasattr(ctpwa, name), f"ctpwa.{name} 缺失"
     for name in ("PhaseSpaceGenerator", "RuntimeBuilder", "Objective",

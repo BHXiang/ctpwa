@@ -863,7 +863,7 @@ static void bind_ctpwa(pybind11::module_& m)
             return program_summary_dict(rb.program());
         });
 
-    pybind11::class_<DeviceManager>(m, "devicemanager")
+    pybind11::class_<DeviceManager>(m, "dev")
         .def(pybind11::init<>())
         .def("detect", &DeviceManager::detect)
         .def("numDevices", &DeviceManager::numDevices)

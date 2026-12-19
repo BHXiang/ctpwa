@@ -745,7 +745,7 @@ def _so_complex_dtype() -> Optional[torch.dtype]:
     if _SO_COMPLEX_DTYPE is not None:
         return _SO_COMPLEX_DTYPE
     try:
-        prec = ctpwa.devicemanager().compiledPrecision()
+        prec = ctpwa.dev().compiledPrecision()
         if prec == "double":
             _SO_COMPLEX_DTYPE = torch.complex128
         elif prec == "float":
