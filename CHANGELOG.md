@@ -4,6 +4,106 @@
 
 ### Changed
 
+- **M2 Phase 3/4（G3/G4；2026-12-19；独立 ToyMC / `PhaseSpaceSource` 与 `Objective` / `LikelihoodTerm`；代码/测试提交 `739340e`（30 files，+6669/-213）；文档归档见 `doc/architecture-m2-phase3-4-notes.md`）**：
+  **实现完成，最终证据已归档：CPU 全量 883/0/63/1（`CPU_FULL_RC=0`）、C++ host RC=0、CUDA
+  构建 RC=0、GPU 13 批等效 858/10/1（实际执行 881/10/1）、GPU golden 4 配置 CHECK OK、GPU
+  fingerprint 7/7 一致 0 坏点、CPU A/B PASS（42.4 s）、Phase 4 兼容 49/7、扩展 185/1/1、
+  NLL/Hessian 逐位、grad 最大差 6.4e-12；G3/G4 正式签收待维护者**（不写成“已签收”或“Phase 3/4
+  全部完成”；Phase 3/4 不改物理模型、NLL/Hessian、ROOT 输出命名与参数向量布局；G0/G1/G2A/G2B/
+  G2C 既有结论与签收边界不变）：
+  - **Phase 3（G3）独立 ToyMC 与批次相空间来源**：新增 `include/io/PhaseSpaceSource.h`（`PhaseSpaceBatch`：
+    `momenta`/`base_weights`/`final_state_order`/`frame`/`trials` + `validate()`；`PhaseSpaceSource`；
+    `GenbodPhaseSpaceSource`，flat 与 `weighted_proposal` 两种 proposal，stateful `mt19937_64`，
+    同 seed 与 legacy `PhaseSpaceGenerator.generate/generateWeighted` 逐位一致，flat 高末态
+    可行性保护显式报错）；`include/io/TGenPhaseSpaceSource.h`（ROOT `TGenPhaseSpace`：`Generate()`
+    权重保留到 `base_weights`、`GetWtMax()`、≤18 末态、`gRandom` RAII 交换/恢复+调用方 seed
+    校验、`seed=0` 固定非零映射）；`src/io/PhaseSpace.cu` 增加 `masses()` 与
+    `generateFlatWithRng`/`generateWeightedWithRng`，`write` 委托 `EventWriter`。
+  - **`RejectionSampler` 统一权重语义**：`w_eff = base_weight × intensity`（weighted 输出
+    `w_eff`；unweighted 接受概率 ∝ `w_eff/Imax`）；新增 `generate_next` 批次来源、`base_weights`/
+    `n_source_trials`/`n_source_batches`；Imax 自适应抬高+精确重判保留；接受/拒绝 RNG 连续；
+    legacy `generate_flat` 路径逐位保留（`test_rejection_sampler` 1–5 组）。C++ 单测新增 6–9 组
+    （1-D 玩具 `b(x)=1+x`、`f(x)=1+2x`；目标均值 12/19，忽略 base weight 为 7/12）。
+  - **独立 `ToyMC`**：`include/io/ToyMC.h`/`src/io/ToyMC.cu` 新增 PImpl/move-only `ToyMC`，持有
+    自己的 `AmpEvaluator`（独占 runtime），从 `DecayInfo + ParameterPlan` 构建；不构造 `analysis`、
+    不读 data/phsp/bkg、不建 Gram；`intensity`/`generate`/`write`；source `final_state_order`
+    与 evaluator 不一致/参数长度不匹配构造/求值期显式报错；stats 兼容旧键并新增 generator/frame/
+    base_weight/source trials 等元信息；`generate(seed=k)` 重置 source+接受拒绝 RNG，`seed=None`
+    连续推进；`analysis.generateMC` 保留签名/stats 键/事件语义，内部改走同一
+    `GenbodPhaseSpaceSource + RejectionSampler` 编排（`ctpwa::generateMC(ToyMCContext)`），与独立
+    ToyMC 同 plan/seed/batch/source 下事件一致（CPU 逐事件；GPU 同事件率 >0.99）；候选 seed 派生
+    改为 source 连续推进（旧签名/stats 键/事件语义/可复现保留，不保证与旧实现逐事件逐位相同）。
+  - **`EventWriter` 与 ToyMC 写出/入口**：`include/io/EventWriter.h`/`src/io/EventWriter.cu`
+    （`writeEventFile`，DAT 17 位有效数字 / ROOT `mc` 树 + 可选 `weight/D`，从
+    `PhaseSpaceGenerator::write` 原样抽取）；`ToyMC.write`/模块级 `ctpwa.writeMC`/
+    `analysis.writeMC` 输出一致，只依赖末态顺序；`src/io/ToyMCBindings.cu`/`bind_toymc` 暴露
+    `PhaseSpaceBatch`/`PhaseSpaceSource`/`GenbodPhaseSpaceSource`/`TGenPhaseSpaceSource`/`ToyMC`/
+    `writeMC`；`main.cu` 在既有类型之后调用 `bind_toymc(m)`；`PhaseSpaceSource` 未绑 trampoline
+    （Python 暂不支持自定义 source 子类）；第一版 source/sampler/ToyMC 非线程安全。
+  - **Phase 4（G4）Objective / LikelihoodTerm**：新增 `include/fit/Objective.h`/`src/fit/Objective.cu`
+    （`ObjectiveEvalContext`、`LikelihoodTerm`、`ModelObjectiveBackend`、`NLLTerm`、
+    `QuadraticPenaltyTerm`、`GaussianConstraintTerm`、`ObjectiveEvaluation`、`Objective`）；参数布局
+    `[model params (2*nVector+nTheta) | nuisance params]`；完整 `paramNames`（`Re/Im` 展开+θ+
+    nuisance）；term 增删/替换/`clearTerms`/自动去重；`value` 可微；`gradient`/`hessian` 解析/
+    后端；无 term 显式报错；`include_nll`；`Objective` 不 include/引用模型/求值层，不暴露振幅
+    导数（`∂A/∂θ` 仍在 `AmplitudeRuntime` 内部 API；`AmpEvaluator` 公共窄接口不变）。
+  - **Analysis 后端与拟合器集成**：新增 `include/app/AnalysisObjective.h`/`src/app/AnalysisObjective.cu`
+    （`AnalysisModelBackend` 直接调 `getNLL`/autograd/`getHessian`；不重建 runtime/model；不缓存
+    全局 Objective；`Analysis.h` 未改；`analysis_get_objective` 绑定为 `analysis.getObjective`，
+    另有 `ctpwa.Objective(analysis, nuisance_names=[], include_nll=True)`）；新增
+    `src/app/ObjectiveBindings.cu`（`bind_objective`，含 nvcc/pybind11 factory 兼容 `__init__`；
+    `gradient`/`hessian`/`valueAndGrad`/`evaluate` 释放 GIL）；`example/fit.py` 的
+    `UnifiedPWAOptimizer(..., objective=None)` 默认 `analysis.getObjective()`、支持注入、旧对象
+    退回 `_LegacyAnalysisObjective`，目标 value/gradient/Hessian 全部经 `self.objective`
+    （`reparam`/`lbfgs`/`projected`/polish/`--ff-only`；AST 静态守护）；`amp_lambda` 等拟合层项
+    保留；带 nuisance 的 Objective 在构造期显式 `ValueError`（nuisance/profile 拟合留 F1）。
+  - **测试**：新增 `tests/test_phase3_toymc.py`（19 tests）、`tests/test_phase4_objective.py`
+    （12）、`tests/test_phase4_fit_driver.py`（11）；扩展 `tests/cpu_backend/test_rejection_sampler.cpp`
+    （6–9 组）；`scripts/run_tests_gpu.sh` 新增第 13 批 **Phase 3/4 ToyMC/Objective**。
+  - **验证（最终）**：最终 CPU 构建 15:19 `_cpu.so`（`build/p34_cpu_build5.log` RC=0，
+    `build_time=2026-12-19T07:18:32Z`，构建时工作树=`739340e` 内容；15:07 `p34_cpu_build4.log`
+    为中间构建）；CUDA 构建 15:17 `_cuda.so` **RC=0**（`build/p34_cuda_build1.log`，27,603,120 B，
+    `build_time=2026-12-19T07:13:27Z`）；Phase 3 专项 **19 passed / 88.72 s**
+    （`build/p34_phase3_test2.log`，编辑前构建归档）、Phase 4 专项 **23 passed / 8.62 s**
+    （`build/p34_phase4_test2.log`；修复测试后 CPU 23/8.42 s、GPU 重跑 23/34.35 s）；**C++ host
+    `bash tests/cpu_backend/build_and_run.sh` RC=0**（`build/p34_cpp_host.log`：`test_rejection_sampler`
+    扩展 legacy 5 组 + `base_weights`/Imax/trials 4 组通过、`test_fit_execution_plan` all passed、
+    `test_fit_workspace_bytes` 142 checks、`test_model_host_only` 11975/0、`test_phsp_chunk` 26、
+    `test_result_writer`/`test_event_counts`/`test_output_window`/`test_decay_desc`/
+    `test_perm_topology`/`test_backend`/`test_dev_buffer` 全过；C++ Objective 专项未入库，Objective
+    走 Python 测试）；**最终 CPU 全量（最终测试文件）`build/p34_cpu_full_final2.log` → 883
+    passed / 0 failed / 63 skipped / 1 xfailed（709.90 s / 11:49；`CPU_FULL_RC=0`；较 Phase 2C
+    v2.2 841/0/63/0 为 +42 passed = Phase 3 19 + Phase 4 23，skip/xfail 不变）**；首次干净全量
+    `build/p34_cpu_full_final.log`（781.52 s / 13:01，含修复前 Phase 4 测试）亦 883/0/63/1；
+    15:07 并发环境 3 个 `test_cpu_numerics` F 日志已废弃；**GPU 13 批（CUDA build 15:17，RTX 5060）**：
+    `p34_gpu_part1.log` M1 基线/状态 92/1skip、Phase2C 33、M2 运行期 135、M2 状态/写结果 58；
+    `p34_gpu_part2.log` Phase 4 重跑 23、数值核心 48+1xfail、精度档 12+2skip、份额/矩阵/写出
+    45+3skip、模型/约束 38、插值/嵌套 5、phsp/干涉 22；`p34_gpu_part3.log` 端到端/其它
+    99+4skip、M1 模型/计划 229；`p34_phase3_gpu.log` Phase 3 **19 passed / 269.39 s**；
+    **等效 858 passed / 10 skipped / 1 xfailed，实际执行累计 881/10/1**；**新批“Phase 3/4
+    ToyMC/Objective”整批单会话重跑 42 passed / 285.56 s（4:45），rc=0**
+    （`build/p34_gpu_p34_batch.log`）；同文件第二段 `test_p2c_allocation_audit.py` GPU
+    **5 skipped**（CPU-only 审计，rc=0；若计入则 858/15/1，与 v2.2 12 批 816/15/1 口径可比）；
+    GPU 兼容小批 37 passed/4 skipped
+    （`p34_phase3_gpu_compat.log`）与 17 passed（`p34_phase3_gpu_mc_compat2.log`）；**GPU golden
+    4 配置 CHECK OK**（`p34_gpu_evidence2.log`）、**GPU fingerprint 7/7 一致 0 坏点**
+    （nll ≤6.821e-13、grad ≤3.638e-12、hess ≤8.768e-10；`p34_gpu_fp2.json`）、**CPU A/B PASS
+    （expected differences only，42.4 s；`p34_ab.log`；fresh `build/ab_m1_artifacts/`；tracked
+    `tests/baselines/ab_m1/` 已恢复旧基线）**；**Phase 4 兼容 49 passed / 7 skipped（92.32 s）、
+    扩展 185 passed / 1 skipped / 1 xfailed（155.54 s）**；**NLL 逐位相同、Hessian 逐位相同、
+    grad 最大差 6.4e-12**（另一次 7.96e-13）；C++ `Objective.gradient` vs Python AD 最大差
+    1.73e-11；ROOT `writeResult` 键/干涉矩阵/`integrals` 前后一致。Phase 4 GPU 首跑 2 failed 为
+    测试侧问题（`idx_t` 设备 + FD 步长/GPU 容差；`test_phase4_objective.py` 15:32 修复，非
+    Objective 解析梯度错误）。
+  - **最终状态**：全部最终证据已归档；无待确认项。文档提交紧随代码 `739340e`（文档归档见
+    `doc/architecture-m2-phase3-4-notes.md`）。
+  - **残余边界**：Python 自定义 `PhaseSpaceSource`/`LikelihoodTerm`/`ModelObjectiveBackend` 子类
+    不支持（无 trampoline）；TGen 全局 `gRandom` 单线程、≤18 末态；GENBOD flat 高末态显式报错；
+    nuisance/profile 拟合留 F1；`fit.py` 非目标接口仍用 `analysis`；`Objective` 对 analysis 非
+    owning；`analysis.generateMC` 仍要求 params 在后端设备（独立 ToyMC 接受 CPU/后端设备 params）；
+    真实多卡/大样本/原生 float `.so`/CUDA alloc ledger/`test_memory_monitor`/GPU benchmark/
+    GPU A/B 沿用 Phase 2C 未跑项。**G3/G4 状态：实现已完成，最终证据已归档；正式签收待维护者**；
+    本条目不代签。
 - **Phase 2C 复审加固 v2.2：turn-12 两项阻断修复（2026-12-19 晚；session-69ecb397 turn 12；代码/测试提交 `c807d73`）**：
   **复审 2 阻断点已实现并附独立 AllocLedger 审计（待重审/签收）；正式签收待维护者/剩余硬件门禁**（不写成
   “已签收”；不改写 M2 初版 Phase 2A/2B 结论；v2.1 归档见下方条目）：

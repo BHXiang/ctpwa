@@ -5,7 +5,8 @@
 > G2A/G2B 评审阻断项`）；文档/门禁脚本提交紧随其后（最终 HEAD 为文档提交）。
 > 日期：2026-12-17（2026-12-18 追加 M2 hotfix 与最新独立评审核验，见 §4/§3.6；
 > 2026-12-19 追加 §5 Phase 2C 交接归档；2026-12-19 追加 §5.1 Phase 2C 复审加固（v2.1）
-> 交接索引；2026-12-19 晚追加 §5.2 Phase 2C turn-12 阻断修复（v2.2）交接索引）
+> 交接索引；2026-12-19 晚追加 §5.2 Phase 2C turn-12 阻断修复（v2.2）交接索引；
+> 2026-12-19 追加 §5.3 Phase 3/4（G3/G4）交接索引）
 > 依据：`ARCHITECTURE_REFACTOR_PLAN.md` §5 Phase 2A/2B、§3.3.4/§3.3.5、§7；
 > M1 交接：[doc/architecture-m1-notes.md](architecture-m1-notes.md) §5/§7；
 > G2A/G2B 设计侦察：[doc/architecture-m2-phase2b-design.md](architecture-m2-phase2b-design.md)。
@@ -48,6 +49,25 @@
 > 源码/测试提交 `c807d73`。**正式签收仍待维护者/剩余硬件门禁**（不写“已签收”；G2A/G2B
 > 既有结论不变）。
 > 详见 §5.2、2C notes §10 与 [hardening 附录 §8–§13](architecture-m2-phase2c-hardening.md)。
+> 2026-12-19：**Phase 3（独立 ToyMC / PhaseSpaceSource / TGenPhaseSpace，G3）与 Phase 4
+> （Objective / LikelihoodTerm，G4）已实现并完成最终证据归档**（代码/测试提交 **`739340e`**，
+> 30 files，+6669/-213；文档提交紧随代码 `739340e`，由 lead 统一归档）；Phase 3 专项 **19 passed / 88.72 s**、
+> Phase 4 专项 **23 passed / 8.62 s**（`build/p34_phase3_test2.log`/`p34_phase4_test2.log`；
+> Phase 3 为 15:09 编辑前构建归档；修复测试后 CPU 23/8.42 s、GPU 重跑 23/34.35 s）；
+> **C++ host `build_and_run.sh` RC=0**（`p34_cpp_host.log`）；**CUDA 构建 RC=0**
+> （`p34_cuda_build1.log`；`_cuda.so` 15:17）；最终 CPU 构建 15:19（`p34_cpu_build5.log`；
+> `_cpu.so` `build_time=2026-12-19T07:18:32Z`）；**最终 CPU 全量（最终测试文件）
+> `p34_cpu_full_final2.log` → 883 passed / 0 failed / 63 skipped / 1 xfailed（709.90 s /
+> 11:49；`CPU_FULL_RC=0`；较 v2.2 +42 passed）**；首次干净全量 `p34_cpu_full_final.log`
+> （781.52 s，含修复前 Phase 4 测试）亦 883/0/63/1；**GPU 13 批等效 858 passed / 10 skipped /
+> 1 xfailed**（实际执行累计
+> 881/10/1；Phase 3 新批 19 passed/269.39 s）；**GPU golden 4 配置 CHECK OK、fingerprint
+> 7/7 一致 0 坏点、CPU A/B PASS（42.4 s）**；Phase 4 兼容 49/7、扩展 185/1/1；NLL/Hessian
+> 逐位、grad 最大差 6.4e-12；**新批整批重跑 42 passed / 285.56 s（rc=0）**
+> （`p34_gpu_p34_batch.log`；`test_p2c_allocation_audit.py` GPU 5 skipped）。**全部最终证据
+> 已归档**（见 Phase 3/4 notes §4）。**G3/G4 正式签收待维护者**
+> （不写“已签收”；G0/G1/G2A/G2B/G2C 既有结论与签收边界不变；Phase 3/4 不改模型/NLL/Hessian/
+> ROOT 输出命名）。详见 §5.3 与 [doc/architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md)。
 > M2 合并时
 > 的历史验证记录保留在 §1.3/§2.4/§3.1–§3.5；当前权威状态、hotfix 清单与 2C 交接见 §4/§5。
 
@@ -929,3 +949,74 @@ GPU 构建上同一批注入用例验证异常恢复/状态一致/不崩溃（�
   维护者/剩余硬件门禁”**；不写成已签收；G0/G1/G2A/G2B 签收边界不变；G2A/G2B 既有结论
   不改写；Phase 2
   整体仍不宣称全部完成。
+
+### 5.3 Phase 3/4（G3/G4）交接索引（2026-12-19）
+
+> 本节只做 M2 文档索引与状态更新，不改写 §1–§4 的 Phase 2A/2B 结论与历史验证记录；Phase 3/4
+> 的完整实现/合同/测试/证据/残余见
+> [doc/architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md)。Phase 3/4 不改
+> 物理模型、NLL/Hessian、ROOT 输出命名与参数向量布局；Phase 2C 的 19 regions/账本/GPU 证据
+> 以 2C notes 为准。
+
+- **实现范围（P3.1–P3.6）**：
+  - `PhaseSpaceSource`/`PhaseSpaceBatch`（`momenta`/`base_weights`/`final_state_order`/
+    `frame`/`trials`；`validate()` 显式失败；第一版非线程安全）；
+  - `GenbodPhaseSpaceSource`（flat / `weighted_proposal`；stateful `mt19937_64`；同一 seed 与
+    legacy `PhaseSpaceGenerator.generate/generateWeighted` 逐位一致；flat 可行性显式报错）；
+  - `TGenPhaseSpaceSource`（ROOT `TGenPhaseSpace`；`Generate()` 权重保留到 `base_weights`；
+    `GetWtMax()`；≤18 末态；`gRandom` RAII 交换/恢复+调用方 seed 校验；`seed=0` 映射固定非零）；
+  - `RejectionSampler` 扩展：`generate_next` 批次来源、统一 `w_eff = base_weight × intensity`
+    （weighted 输出 `w_eff`；unweighted 接受概率 ∝ `w_eff/Imax`；Imax 抬高+精确重判保留）、
+    `base_weights`/`trials` 追踪、接受 RNG 连续；legacy `generate_flat` 逐位保留；
+  - 独立 `ToyMC`（PImpl/move-only，owning `AmpEvaluator` 独占 runtime；不构造 analysis、不读
+    data/phsp/bkg、不建 Gram；`intensity`/`generate`/`write`；source order 校验；FREEPARAMS/
+    VSPACE 参数化一致；RNG/seed 语义）；
+  - `analysis.generateMC` 兼容包装走同一 `GenbodPhaseSpaceSource + RejectionSampler` 编排并与
+    独立 ToyMC 同 plan/seed/batch/source 事件一致（CPU 逐事件；GPU 同事件率 >0.99）；旧
+    stats 键/事件语义保留；`EventWriter` 抽取；`ToyMC.write`/模块级 `writeMC`/`analysis.writeMC`
+    输出一致；`bind_toymc` 绑定。
+- **实现范围（P4.1–P4.5）**：
+  - `Objective`/`LikelihoodTerm`/`ModelObjectiveBackend`/`NLLTerm`/`QuadraticPenaltyTerm`/
+    `GaussianConstraintTerm`/`ObjectiveEvaluation`；参数布局 `[model (2*nVector+nTheta) |
+    nuisance]`；`paramNames` 完整（`Re/Im` 展开+θ+nuisance）；term 增删/替换；`value` 可微；
+    `gradient`/`hessian` 解析/后端；无 term 显式报错；`include_nll`；
+  - `AnalysisModelBackend`（直接 `getNLL`/autograd/`getHessian`；不重建 runtime/model；
+    不缓存全局 Objective；`Analysis.h` 未改；`analysis_get_objective` 绑定为
+    `analysis.getObjective`；`ctpwa.Objective(ana, ...)`）；
+  - `example/fit.py`：`UnifiedPWAOptimizer(objective=None)`，默认 `getObjective()`/可注入/
+    `_LegacyAnalysisObjective` 回退；目标 value/grad/Hessian 全经 `self.objective`（AST 静态
+    守护）；`reparam`/`lbfgs`/`projected` 三路径；`amp_lambda` 等拟合层项保留；带 nuisance
+    Objective 构造期报错（留 F1）；
+  - 分层：`∂A/∂θ` 归 `AmplitudeRuntime` 内部 API；`AmpEvaluator` 公共窄接口不变；`Objective`
+    不暴露/不引用振幅导数；`getNLL`/`getHessian`/参数名/ROOT 输出不变。
+- **门禁（最终证据已归档）**：Phase 3 专项 **19 passed / 88.72 s**（`build/p34_phase3_test2.log`，
+  15:09 编辑前构建归档）；Phase 4 专项 **23 passed / 8.62 s**（`build/p34_phase4_test2.log` =
+  objective 12 + fit_driver 11；修复测试后 CPU 23/8.42 s、GPU 重跑 23/34.35 s）；最终 CPU
+  构建 15:19（`p34_cpu_build5.log`，`_cpu.so` `build_time=2026-12-19T07:18:32Z`）、CUDA 构建
+  15:17 **RC=0**（`p34_cuda_build1.log`）；**C++ host `build_and_run.sh` RC=0**
+  （`build/p34_cpp_host.log`：`test_rejection_sampler` 扩展 6–9 组通过、`test_fit_execution_plan`
+  all passed、`test_fit_workspace_bytes` 142 checks、`test_model_host_only` 11975/0、
+  `test_phsp_chunk` 26 等）；**最终 CPU 全量（最终测试文件）`p34_cpu_full_final2.log` → 883
+  passed / 0 failed / 63 skipped / 1 xfailed（709.90 s / 11:49；`CPU_FULL_RC=0`；较 Phase 2C
+  v2.2 +42 passed，skip/xfail 不变）**；首次干净全量 `p34_cpu_full_final.log`（781.52 s，含
+  修复前 Phase 4 测试）亦 883/0/63/1；**GPU 13 批等效 858 passed / 10 skipped / 1 xfailed**
+  （实际执行累计 881/10/1；
+  `p34_gpu_part1/2/3.log`、`p34_phase3_gpu.log`；GPU 兼容小批 37 passed/4 skipped 与 17
+  passed）；**GPU golden 4 配置 CHECK OK**、**GPU fingerprint 7/7 一致 0 坏点**（nll
+  ≤6.821e-13、grad ≤3.638e-12、hess ≤8.768e-10）、**CPU A/B PASS（42.4 s）**；**Phase 4
+  兼容 49 passed/7 skipped、扩展 185 passed/1 skipped/1 xfailed**；**NLL 逐位相同、Hessian
+  逐位相同、grad 最大差 6.4e-12**；**新批整批重跑 42 passed / 285.56 s（rc=0）**
+  （`p34_gpu_p34_batch.log`；`test_p2c_allocation_audit.py` GPU 5 skipped）；最终测试文件全量
+  `p34_cpu_full_final2.log` 883/0/63/1。**全部最终证据已归档**（Phase 3/4 notes §4）。
+- **未跑/残余**：Python 自定义 `PhaseSpaceSource`/`LikelihoodTerm`/`ModelObjectiveBackend`
+  子类不支持（无 trampoline）；TGen 全局 `gRandom` 单线程、≤18 末态；GENBOD flat 高末态不可行
+  （显式报错）；nuisance/profile 拟合留 F1；`fit.py` 非目标接口仍用 analysis、Objective 对
+  analysis 非 owning；`analysis.generateMC` 候选 seed 派生改为 source 连续推进（旧签名/stats
+  键/事件语义/可复现保留，不保证与旧实现逐事件逐位相同）；真实多卡/大样本/原生 float `.so`/
+  CUDA alloc ledger/`test_memory_monitor`/GPU benchmark/GPU A/B 沿用 Phase 2C 未跑项。
+- **签收边界**：**G3/G4 实现与最终证据（CPU 专项/C++ host RC=0/CUDA 构建 RC=0/最终 CPU 全量
+  883/0/63/1（709.90 s，RC=0）/GPU 13 批 858/10/1 等效（新批整批重跑 42 passed/285.56 s）/
+  golden/fingerprint/A-B/兼容扩展/逐位数值）已归档，正式签收待维护者**；
+  不写成“G3/G4 已签收”或
+  “Phase 3/4 全部完成”；G0/G1/G2A/G2B/G2C
+  签收边界与既有结论不变。

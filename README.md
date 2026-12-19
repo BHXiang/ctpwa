@@ -239,6 +239,10 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 | `PhaseSpaceGenerator(config)` | 生成平坦多体相空间 |
 | `getIntensity(momenta, params)` | 计算任意四动量样本的逐事件强度 |
 | `generateMC(...)` / `writeMC(...)` | 生成并保存振幅加权 MC 样本 |
+| `ToyMC(...)` | 独立 ToyMC：不构造 `analysis`、不读数据文件；持有自己的 `AmpEvaluator`，可注入相空间来源 |
+| `GenbodPhaseSpaceSource` / `TGenPhaseSpaceSource` | 批次相空间来源：内建 GENBOD（flat 或 `weighted_proposal`）与 ROOT `TGenPhaseSpace`（≤18 末态，保留 proposal 权重） |
+| `analysis.getObjective(...)` / `Objective` | 统一拟合目标：`value`/`gradient`/`hessian`；默认含 NLL，可追加合成约束项 |
+| `QuadraticPenaltyTerm` / `GaussianConstraintTerm` | Objective 合成项（解析 value/gradient/Hessian） |
 
 ## 大样本与精度
 
@@ -274,6 +278,57 @@ ana.writeMC(weighted["events"], "mc_weighted.root", weighted["weights"])
 ```
 
 相空间样本必须足以分辨模型中最窄的共振态，否则归一化统计涨落会影响拟合和 Hessian。
+
+## 独立 ToyMC 与统一拟合目标（Phase 3/4）
+
+### 独立 ToyMC 与 `PhaseSpaceSource`
+
+ToyMC 可以完全脱离 `analysis` 与数据文件运行（`DecayInfo` + `ParameterPlan` + 可选 source）：
+
+```python
+info = ctpwa.DecayInfo("config.yml")          # 只展开静态模型，不读数据文件
+params_cpu = params.detach().cpu()            # [2*nVector + nTheta]，与所持 plan 一致
+
+# 默认：FREEPARAMS + 内建 GENBOD flat 候选
+toy = ctpwa.ToyMC(info)
+res = toy.generate(10_000, params_cpu, seed=42, mode="unweighted", batch=10_000)
+toy.write(res["events"], "mc.root")           # 或 .dat；只依赖末态顺序
+
+# 外部来源：ROOT TGenPhaseSpace（保留 Generate() 的 proposal 权重到 base_weights；
+# ≤18 末态；gRandom 由适配器接管并恢复）
+tgen = ctpwa.TGenPhaseSpaceSource(info, seed=42)
+toy = ctpwa.ToyMC(info, source=tgen)
+res = toy.generate(10_000, params_cpu, seed=42, mode="weighted", batch=10_000)
+```
+
+统一权重语义：`w_eff = base_weight × intensity`。`mode="weighted"` 输出 `weights = w_eff`；
+`mode="unweighted"` 接受概率 ∝ `w_eff / Imax`。`GenbodPhaseSpaceSource(...,
+weighted_proposal=True)` 把 GENBOD 权重作为 `base_weights`。第一版 `PhaseSpaceSource`/
+`ToyMC` 非线程安全；Python 侧只支持内建来源（自定义来源需 C++ 继承）。旧
+`analysis.generateMC/writeMC` 仍可用，内部走同一编排。
+
+### `Objective` / `LikelihoodTerm`
+
+`analysis.getObjective()` 返回统一目标（默认只含 NLL 项），`value` 保持可微，`gradient`/
+`hessian` 给出目标参数导数；兼容 API `getNLL`/`getHessian` 不变：
+
+```python
+obj = ana.getObjective()                      # 默认含 NLL
+val = obj.value(params)                       # 标量，可 backward
+grad = obj.gradient(params)                   # [nParams]
+H = obj.hessian(params)                       # [nParams, nParams]
+
+# 追加合成约束项（indices 为 Objective 全局下标；注意 params 需在分析设备上）
+obj.addGaussianConstraint([0, 2], mean=[0.5, 1.6], sigma=[2.0, 0.5], name="prior")
+
+# nuisance 只扩展 Objective 参数布局（不进入 DecayInfo / ParameterPlan / getParamNames）
+obj_nuis = ana.getObjective(nuisance_names=["nuis_a"])
+```
+
+`example/fit.py` 的 `UnifiedPWAOptimizer(objective=...)` 可注入自定义 Objective，目标
+value/gradient/Hessian 全部经该接口；当前拟合器要求 `nNuisanceParams == 0`（nuisance/profile
+拟合留待后续 feature track）。完整合同、证据与残余边界见
+[doc/architecture-m2-phase3-4-notes.md](doc/architecture-m2-phase3-4-notes.md)。
 
 ## 开发与测试
 
