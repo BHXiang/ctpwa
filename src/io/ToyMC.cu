@@ -199,25 +199,16 @@ pybind11::dict runToyMCGenerate(PhaseSpaceSource& source,
     TORCH_CHECK(mode == "unweighted" || mode == "weighted",
         "ToyMC.generate: mode must be 'unweighted' or 'weighted' (got '",
         mode, "')");
-    TORCH_CHECK(!expected_order.empty(),
-        "ToyMC.generate: expected final-state order is empty");
+
+    // Phase 3 元数据校验（与 ToyMC 构造共用 helper）：期望 order/frame、nFinal、
+    // 仅支持 mother_rest、weightMax 正有限。source 自身元数据不符立即显式报错；
+    // 每批 batch 的 order/frame 还会由 RejectionSamplerCtx.expected_* 再校验。
     const auto src_order = source.finalStateOrder();
-    if (src_order != expected_order) {
-        std::string got, exp;
-        for (const auto& s : src_order) got += (got.empty() ? "" : ",") + s;
-        for (const auto& s : expected_order) exp += (exp.empty() ? "" : ",") + s;
-        throw std::runtime_error(
-            "ToyMC: phase-space source final_state_order [" + got +
-            "] does not match evaluator finalStateOrder [" + exp + "]");
-    }
+    const int64_t src_n_final = source.nFinal();
     const auto src_frame = source.frame();
-    if (src_frame.name.empty())
-        throw std::runtime_error(
-            "ToyMC: phase-space source frame.name must be explicit/non-empty");
     const double wmax = source.weightMax();
-    if (!(wmax > 0.0) || !std::isfinite(wmax))
-        throw std::runtime_error(
-            "ToyMC: phase-space source weightMax() must be positive finite");
+    validatePhaseSpaceSourceMetadata(src_order, src_n_final, src_frame, wmax,
+        expected_order, kMotherRestFrameName, "ToyMC.generate");
 
     uint64_t accept_seed = 0;
     if (seed.has_value()) {
@@ -237,6 +228,8 @@ pybind11::dict runToyMCGenerate(PhaseSpaceSource& source,
     sctx.max_weight = max_weight;
     sctx.max_trials = max_trials.value_or(-1);
     sctx.generate_next = [&source](int64_t want) { return source.next(want); };
+    sctx.expected_final_state_order = expected_order;
+    sctx.expected_frame = std::string(kMotherRestFrameName);
     sctx.intensity = intensity;
 
     const RejectionSamplerResult r = runRejectionSampler(sctx, n);
@@ -316,6 +309,7 @@ struct ToyMC::Impl {
     int n_theta = 0;
     std::vector<std::string> final_state_order;
     std::vector<std::string> param_names;
+    std::string frame_name = kMotherRestFrameName;
     RuntimeSpec spec;
     uint64_t seed = 0;
     uint64_t next_accept_seed = 0;
@@ -359,29 +353,15 @@ void ToyMC::initialize(const DecayInfo& info, const ParameterPlan& plan,
     if (!source)
         source = std::make_shared<GenbodPhaseSpaceSource>(info, "", seed, false);
 
-    // 显式校验源与 evaluator 的末态顺序一致（P3.1/P3.2 合同）。
+    // 显式校验源元数据与 evaluator 一致（P3.1/P3.2 合同；与 runToyMCGenerate 共用
+    // helper）：order/nFinal/weightMax/仅 mother_rest 参考系。
     const auto src_order = source->finalStateOrder();
-    if (src_order != impl_->final_state_order) {
-        std::string got, exp;
-        for (const auto& s : src_order) got += (got.empty() ? "" : ",") + s;
-        for (const auto& s : impl_->final_state_order)
-            exp += (exp.empty() ? "" : ",") + s;
-        throw std::runtime_error(
-            "ToyMC: phase-space source final_state_order [" + got +
-            "] does not match evaluator finalStateOrder [" + exp + "]");
-    }
-    if (source->nFinal() !=
-        static_cast<int64_t>(impl_->final_state_order.size()))
-        throw std::runtime_error(
-            "ToyMC: phase-space source nFinal() mismatch with evaluator "
-            "finalStateOrder");
-    if (source->frame().name.empty())
-        throw std::runtime_error(
-            "ToyMC: phase-space source frame.name must be explicit/non-empty");
+    const int64_t src_n_final = source->nFinal();
+    const auto src_frame = source->frame();
     const double wmax = source->weightMax();
-    if (!(wmax > 0.0) || !std::isfinite(wmax))
-        throw std::runtime_error(
-            "ToyMC: phase-space source weightMax() must be positive finite");
+    validatePhaseSpaceSourceMetadata(src_order, src_n_final, src_frame, wmax,
+        impl_->final_state_order, kMotherRestFrameName, "ToyMC");
+    impl_->frame_name = kMotherRestFrameName;
 
     impl_->source = std::move(source);
     impl_->evaluator = std::make_unique<AmpEvaluator>(std::move(evaluator));
@@ -581,7 +561,7 @@ const std::vector<std::string>& ToyMC::finalStateOrder() const
 
 std::string ToyMC::sourceName() const { return impl_->source->name(); }
 
-std::string ToyMC::frame() const { return impl_->source->frame().name; }
+std::string ToyMC::frame() const { return impl_->frame_name; }
 
 std::string ToyMC::parameterization() const
 {

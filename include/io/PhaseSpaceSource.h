@@ -45,6 +45,116 @@ struct ReferenceFrame {
     bool operator!=(const ReferenceFrame& other) const { return !(*this == other); }
 };
 
+// 当前实现唯一支持的参考系（母粒子静止系）；显式常量供 helper / ToyMC / sampler 共用。
+inline constexpr const char* kMotherRestFrameName = "mother_rest";
+
+// 诊断用末态顺序文本（"[Kp,Km,eta]"）。
+inline std::string formatFinalStateOrder(const FinalStateOrder& order)
+{
+    std::string s = "[";
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        if (i != 0) s += ",";
+        s += order[i];
+    }
+    s += "]";
+    return s;
+}
+
+// 校验显式参考系元数据（纯 host inline；ToyMC/sampler/C++ 单测共用）：
+//   * expected_frame 必须显式且为 "mother_rest"（当前只支持母粒子静止系）；
+//   * source/batch frame 必须显式、为 mother_rest 且等于 expected_frame；
+//   * 其它参考系（如 "lab"）显式拒绝，错误消息说明仅支持 mother_rest。
+inline void validatePhaseSpaceReferenceFrame(const ReferenceFrame& frame,
+                                            const std::string& expected_frame,
+                                            const char* where)
+{
+    const std::string w = where ? std::string(where) : std::string("PhaseSpaceSource");
+    if (expected_frame.empty())
+        throw std::runtime_error(
+            w + ": expected frame must be explicit; only '" +
+            kMotherRestFrameName + "' is currently supported");
+    if (expected_frame != kMotherRestFrameName)
+        throw std::runtime_error(
+            w + ": expected frame '" + expected_frame +
+            "' is not supported; only '" + kMotherRestFrameName +
+            "' is currently supported");
+    if (frame.name.empty())
+        throw std::runtime_error(
+            w + ": frame.name must be explicit (expected '" + expected_frame +
+            "'; only '" + kMotherRestFrameName + "' is currently supported)");
+    if (frame.name != expected_frame)
+        throw std::runtime_error(
+            w + ": frame '" + frame.name + "' != expected '" + expected_frame +
+            "'; only '" + kMotherRestFrameName + "' is currently supported");
+}
+
+// 校验 PhaseSpaceSource 元数据（纯 host inline；ToyMC 构造与 runToyMCGenerate 共用）：
+//   * expected_order 必须显式非空、无空名/重名；
+//   * source_n_final 必须等于 expected_order.size()；
+//   * source_order 必须逐项等于 expected_order（顺序即末态列序）；
+//   * 参考系校验见 validatePhaseSpaceReferenceFrame（仅支持 mother_rest）；
+//   * source_weight_max 必须为正有限值。
+// 任一项不满足显式抛 std::runtime_error（含 where 与期望/实际信息）。
+inline void validatePhaseSpaceSourceMetadata(
+    const FinalStateOrder& source_order,
+    int64_t source_n_final,
+    const ReferenceFrame& source_frame,
+    double source_weight_max,
+    const FinalStateOrder& expected_order,
+    const std::string& expected_frame,
+    const char* where)
+{
+    const std::string w = where ? std::string(where) : std::string("PhaseSpaceSource");
+    if (expected_order.empty())
+        throw std::runtime_error(
+            w + ": expected final_state_order must be explicit/non-empty");
+    for (std::size_t i = 0; i < expected_order.size(); ++i) {
+        if (expected_order[i].empty())
+            throw std::runtime_error(
+                w + ": expected final_state_order contains an empty name");
+        for (std::size_t j = 0; j < i; ++j)
+            if (expected_order[j] == expected_order[i])
+                throw std::runtime_error(
+                    w + ": expected final_state_order contains duplicate name '" +
+                    expected_order[i] + "'");
+    }
+    if (source_n_final < 0)
+        throw std::runtime_error(
+            w + ": source nFinal() must be >= 0 (got " +
+            std::to_string(source_n_final) + ")");
+    const int64_t expected_n_final =
+        static_cast<int64_t>(expected_order.size());
+    if (source_n_final != expected_n_final)
+        throw std::runtime_error(
+            w + ": source nFinal() (" + std::to_string(source_n_final) +
+            ") != expected final_state_order size (" +
+            std::to_string(expected_n_final) + ")");
+    if (source_order != expected_order)
+        throw std::runtime_error(
+            w + ": source final_state_order " +
+            formatFinalStateOrder(source_order) + " != expected " +
+            formatFinalStateOrder(expected_order));
+    validatePhaseSpaceReferenceFrame(source_frame, expected_frame, where);
+    if (!std::isfinite(source_weight_max) || !(source_weight_max > 0.0))
+        throw std::runtime_error(
+            w + ": source weightMax() must be positive finite (got " +
+            std::to_string(source_weight_max) + ")");
+}
+
+// 便捷重载：source_n_final 取 source_order.size()（无法单独检查 source nFinal()）。
+inline void validatePhaseSpaceSourceMetadata(
+    const FinalStateOrder& source_order,
+    const ReferenceFrame& source_frame,
+    double source_weight_max,
+    const FinalStateOrder& expected_order,
+    const std::string& expected_frame,
+    const char* where)
+{
+    validatePhaseSpaceSourceMetadata(source_order,
+        static_cast<int64_t>(source_order.size()), source_frame,
+        source_weight_max, expected_order, expected_frame, where);
+}
+
 // 一次 source.next(n) 的结果。momenta 列序必须等于 final_state_order。
 struct PhaseSpaceBatch {
     MomentaBatch momenta;               // [N, n_final, 4]，CPU float64（E, px, py, pz）

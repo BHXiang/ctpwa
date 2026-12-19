@@ -64,6 +64,32 @@ RejectionSamplerResult runRejectionSampler(const RejectionSamplerCtx& ctx, int64
     if (!use_next && !ctx.generate_flat)
         throw std::invalid_argument("runRejectionSampler: 回调未设置");
 
+    // Phase 3：expected 元数据只用于 generate_next 批次；提前校验期望参考系/顺序，
+    // 避免坏期望在消耗 source RNG 之后才报错。
+    if (ctx.expected_frame.has_value()) {
+        validatePhaseSpaceReferenceFrame(
+            ReferenceFrame{ *ctx.expected_frame }, *ctx.expected_frame,
+            "runRejectionSampler: expected metadata");
+    }
+    if (ctx.expected_final_state_order.has_value()) {
+        const auto& eo = *ctx.expected_final_state_order;
+        if (eo.empty())
+            throw std::runtime_error(
+                "runRejectionSampler: expected_final_state_order must be "
+                "explicit/non-empty");
+        for (std::size_t i = 0; i < eo.size(); ++i) {
+            if (eo[i].empty())
+                throw std::runtime_error(
+                    "runRejectionSampler: expected_final_state_order contains "
+                    "an empty name");
+            for (std::size_t j = 0; j < i; ++j)
+                if (eo[j] == eo[i])
+                    throw std::runtime_error(
+                        "runRejectionSampler: expected_final_state_order "
+                        "contains duplicate name '" + eo[i] + "'");
+        }
+    }
+
     const bool weighted = ctx.weighted;
     auto opts = torch::TensorOptions().dtype(torch::kFloat64);
 
@@ -113,24 +139,46 @@ RejectionSamplerResult runRejectionSampler(const RejectionSamplerCtx& ctx, int64
         if (use_next) {
             const PhaseSpaceBatch b = ctx.generate_next(want);
             b.validate();
+            const int64_t batch_no = source_batches + 1;
+            const std::string batch_where =
+                "runRejectionSampler: batch #" + std::to_string(batch_no);
+            // 参考系：当前实现只支持 mother_rest（expected_frame 未设置时也拒绝
+            // 非 mother_rest 批次；设置时必须与期望一致）。
+            validatePhaseSpaceReferenceFrame(b.frame,
+                ctx.expected_frame.value_or(std::string(kMotherRestFrameName)),
+                batch_where.c_str());
+            // 每批期望末态顺序（ToyMC 总会设置；未设置时仍做批次间一致性检查）。
+            if (ctx.expected_final_state_order.has_value() &&
+                b.final_state_order != *ctx.expected_final_state_order) {
+                throw std::runtime_error(
+                    batch_where + ": PhaseSpaceBatch final_state_order " +
+                    formatFinalStateOrder(b.final_state_order) +
+                    " != expected " +
+                    formatFinalStateOrder(*ctx.expected_final_state_order));
+            }
             if (first_order.empty()) {
                 first_order = b.final_state_order;
                 first_frame = b.frame.name;
             } else {
-                TORCH_CHECK(b.final_state_order == first_order,
-                    "runRejectionSampler: source 各批 final_state_order 不一致");
-                TORCH_CHECK(b.frame.name == first_frame,
-                    "runRejectionSampler: source 各批 frame 不一致 ('",
-                    b.frame.name, "' vs '", first_frame, "')");
+                if (b.final_state_order != first_order)
+                    throw std::runtime_error(
+                        batch_where +
+                        ": source 各批 final_state_order 不一致 (got " +
+                        formatFinalStateOrder(b.final_state_order) + " vs " +
+                        formatFinalStateOrder(first_order) + ")");
+                if (b.frame.name != first_frame)
+                    throw std::runtime_error(
+                        batch_where + ": source 各批 frame 不一致 ('" +
+                        b.frame.name + "' vs '" + first_frame + "')");
             }
             got = b.momenta.n_events;
             if (got <= 0)
                 throw std::runtime_error(
-                    "runRejectionSampler: source 返回空批次（请求 " +
+                    batch_where + ": source 返回空批次（请求 " +
                     std::to_string(want) + " 个候选）");
             if (got > want)
                 throw std::runtime_error(
-                    "runRejectionSampler: source 返回候选数 " +
+                    batch_where + ": source 返回候选数 " +
                     std::to_string(got) + " 超过请求 " +
                     std::to_string(want));
             ev = momentaToTensor(b.momenta);
@@ -140,7 +188,7 @@ RejectionSamplerResult runRejectionSampler(const RejectionSamplerCtx& ctx, int64
                     base_mode = true;
                 } else if (!base_mode) {
                     throw std::runtime_error(
-                        "runRejectionSampler: source 在批次间混用平权/带权 "
+                        batch_where + ": source 在批次间混用平权/带权 "
                         "base_weights");
                 }
                 bw_t = vectorToTensor(b.base_weights);
@@ -150,7 +198,7 @@ RejectionSamplerResult runRejectionSampler(const RejectionSamplerCtx& ctx, int64
                     base_mode = false;
                 } else if (base_mode) {
                     throw std::runtime_error(
-                        "runRejectionSampler: source 在批次间混用平权/带权 "
+                        batch_where + ": source 在批次间混用平权/带权 "
                         "base_weights");
                 }
             }

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ctpwa {
@@ -46,6 +47,17 @@ struct RejectionSamplerCtx {
     std::optional<double> max_weight;   // 已知 Imax；空 = 自动估计（含抬高重判）
     uint64_t seed = 0;           // 候选(legacy)/接受拒绝 RNG 种子
     bool weighted = false;
+
+    // ---- Phase 3：generate_next 批次的期望元数据（可选；ToyMC 总会设置） ----
+    // 设置时：每个 batch 在 PhaseSpaceBatch::validate() 之后、强度求值之前校验：
+    //   * batch.final_state_order 必须逐项等于 expected_final_state_order；
+    //   * batch.frame.name 必须等于 expected_frame，且当前仅支持 "mother_rest"。
+    // 无论是否设置 expected_frame，generate_next 路径都拒绝非 mother_rest 的批次
+    // （当前实现只支持母粒子静止系）；错误消息含批次号与期望/实际值。
+    // 批次间一致性检查（order/frame 变化）仍然保留。
+    // legacy generate_flat 路径没有批次元数据，忽略这两个字段。
+    std::optional<FinalStateOrder> expected_final_state_order;
+    std::optional<std::string> expected_frame;
 };
 
 struct RejectionSamplerResult {

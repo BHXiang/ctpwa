@@ -24,8 +24,11 @@ public:
     int nModelParams() const override;
     int nVector() const override;
     int nTheta() const override;
-    // 完整目标参数布局名（长度 == nModelParams）：analysis.getParamNames() 若按
-    // 「复耦合名 + θ 名」返回（nVector+nTheta），则展开为 Re(name), Im(name) + θ 名；
+    // 完整目标参数布局名（长度 == nModelParams）：目标参数布局为
+    // [全部 Re | 全部 Im | θ] = [Re_0..Re_{n-1}, Im_0..Im_{n-1}, θ...]，
+    // 不是逐耦合交错的 [Re0, Im0, Re1, Im1, ...]。
+    // analysis.getParamNames() 若按「复耦合名 + θ 名」返回（nVector+nTheta），
+    // 则展开为 Re(raw[0..n-1]) + Im(raw[0..n-1]) + raw[nVector..]；
     // 若已是 nModelParams 则直接返回；其它长度显式报错。
     std::vector<std::string> paramNames() const override;
     torch::Device device() const override;
@@ -51,6 +54,9 @@ private:
 //   * nuisance_names 只扩展 Objective 的参数布局（model params + nuisance params），
 //     不修改静态模型 / 参数计划 / getParamNames；
 //   * 每次调用返回新的 Objective，共享同一 analysis。
+//   * 生命周期：AnalysisModelBackend 只持有非 owning 的 analysis*；Python 绑定的
+//     Objective 构造与 analysis.getObjective 使用 pybind11::keep_alive 让 Objective
+//     持有 analysis 存活；C++ 调用方必须自行保证 analysis 生命周期覆盖 Objective。
 std::shared_ptr<ctpwa::Objective> analysis_get_objective(
     analysis& a,
     std::vector<std::string> nuisance_names = {},

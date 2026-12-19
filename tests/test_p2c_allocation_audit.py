@@ -473,3 +473,51 @@ def test_large_aux_tail_scan_real_peak_and_no_leak(monkeypatch, tmp_path):
 
     snap_rel = _ledger()
     assert snap_rel["live_count"] == 0 and snap_rel["live_bytes"] == 0
+
+
+# ---------------------------------------------------------------------------
+# f) RuntimeContext 构造中途异常：构造作用域 guard 必须释放 AmpCalc 持久缓冲
+# ---------------------------------------------------------------------------
+def test_runtime_context_construction_failure_releases_ampcalc(monkeypatch):
+    """构造中途抛异常时 C++ 不会调用 RuntimeContext 析构函数；guard 必须显式
+    release amp_calc 的持久设备缓冲，不能把已 addBlock 的 metadata/aux 泄漏。
+
+    `CTPWA_TEST_FAIL_RUNTIME_CTX` 是只用于故障注入的测试钩子（在 block 注册与
+    var_equal 应用之后、最终校验之前抛异常）；正常路径不设置该变量。
+    """
+    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple.yml"))
+
+    monkeypatch.setenv("CTPWA_TEST_FAIL_RUNTIME_CTX", "after_blocks")
+    _ledger(True)
+    try:
+        with pytest.raises(RuntimeError, match="injected construction failure"):
+            ctpwa.RuntimeBuilder(info).makeEvaluator()
+        failed = _ledger()
+        assert failed["peak_live_bytes"] > 0, (
+            "故障注入应发生在已分配设备缓冲之后（否则未覆盖构造异常释放路径）"
+        )
+        assert failed["live_count"] == 0 and failed["live_bytes"] == 0, (
+            "RuntimeContext 构造异常后仍有存活分配: "
+            f"live_count={failed['live_count']} live_bytes={failed['live_bytes']}"
+        )
+    finally:
+        monkeypatch.delenv("CTPWA_TEST_FAIL_RUNTIME_CTX", raising=False)
+
+    # 正常构造路径不受 guard/hook 影响：可创建 evaluator、求值，并正常释放。
+    _ledger(True)
+    try:
+        ev = ctpwa.RuntimeBuilder(info).makeEvaluator()
+        p = torch.zeros(ev.nVector() * 2 + ev.nTheta(), dtype=torch.float64)
+        p[0] = 1.0
+        mom = torch.zeros((2, 3, 4), dtype=torch.float64)
+        mom[:, :, 0] = 1.0  # 构造任意（非物理）四动量仅验证调用/释放路径
+        with torch.no_grad():
+            _ = ev.intensity(mom, p)
+        del ev
+        ok = _ledger()
+        assert ok["live_count"] == 0 and ok["live_bytes"] == 0, (
+            "正常 evaluator 释放后仍有存活分配: "
+            f"live_count={ok['live_count']} live_bytes={ok['live_bytes']}"
+        )
+    finally:
+        _ledger(False)

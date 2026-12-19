@@ -544,7 +544,17 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
     assert "setSlBatchBytes(policy.sl_batch_bytes)" in runtime_cu, (
         "RuntimeContext 未调用 AmpCasDecay::setSlBatchBytes(policy.sl_batch_bytes)"
     )
-    assert "getenv" not in runtime_cu, "Runtime.cu 不应再 getenv（策略应在计划/构造期冻结）"
+    # 唯一允许的例外：仅测试用故障注入钩子 CTPWA_TEST_FAIL_RUNTIME_CTX（验证
+    # RuntimeContext 构造中途异常时 release guard 回收 AmpCalc 持久缓冲）。它不参与
+    # 策略/布局/容量决策；其余任何 getenv 仍禁止（策略应在计划/构造期冻结）。
+    runtime_cu_no_test_hook = runtime_cu.replace(
+        'std::getenv("CTPWA_TEST_FAIL_RUNTIME_CTX")', ""
+    )
+    assert "getenv" not in runtime_cu_no_test_hook, (
+        "Runtime.cu 不应再 getenv（除仅测试故障注入钩子 CTPWA_TEST_FAIL_RUNTIME_CTX；"
+        "策略应在计划/构造期冻结）"
+    )
+    assert 'std::getenv("CTPWA_TEST_FAIL_RUNTIME_CTX")' in runtime_cu
     assert "scan_ctxs" not in runtime_cu and "scan_context(int" not in runtime_cu, (
         "Runtime.cu 仍按 k 缓存多个 scan context；应改为唯一 scan_ctx"
     )

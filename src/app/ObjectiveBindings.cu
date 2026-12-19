@@ -243,6 +243,12 @@ void bind_objective(pybind11::module_& m)
              pybind11::arg("analysis"),
              pybind11::arg("nuisance_names") = std::vector<std::string>{},
              pybind11::arg("include_nll") = true,
+             // AnalysisModelBackend 对 analysis 是非 owning 指针；Python 侧让新建
+             // Objective(self=1) 持有 analysis 参数(2) 的引用，避免 Objective 比
+             // analysis 活得久时出现悬空指针（new-style ctor 的索引约定：1=self,
+             // 2=第一个用户参数 analysis）。analysis.getObjective 侧由 main.cu
+             // 的 .def(..., keep_alive<0, 1>()) 对称保证。
+             pybind11::keep_alive<1, 2>(),
              "Objective(analysis, nuisance_names=[], include_nll=True): "
              "统一拟合目标；默认含 NLL 项，nuisance_names 只扩展 Objective 参数布局"
              "（不进入 DecayInfo/ParameterPlan）。")

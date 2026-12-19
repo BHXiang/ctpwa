@@ -15,7 +15,10 @@
     AmpEvaluator 的公共窄接口。
 """
 
+import gc
 import json
+import sys
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -64,11 +67,12 @@ def _plan_snapshot(ana):
 
 
 def _full_model_names(ana):
-    """Objective 完整模型参数布局名：Re/Im 展开复耦合名 + θ 名。
+    """Objective 完整模型参数布局名：[全部 Re | 全部 Im | θ]。
 
     ana.getParamNames() 的公共约定是「每自由复耦合 1 名 + 每自由 θ 1 名」
-    （长度 nVector+nTheta）；Objective 参数布局是 [Re, Im, θ]（长度
-    2*nVector+nTheta），所以 AnalysisModelBackend 展开成 Re(name)/Im(name)。
+    （长度 nVector+nTheta）；Objective 参数布局是 [Re_0..Re_{n-1},
+    Im_0..Im_{n-1}, θ...]（长度 2*nVector+nTheta），所以 AnalysisModelBackend
+    按顺序展开为全部 Re(raw[i])、全部 Im(raw[i])、theta 名（不是逐耦合交错）。
     """
     raw = list(ana.getParamNames())
     nv = ana.getNVector()
@@ -80,11 +84,9 @@ def _full_model_names(ana):
         f"unexpected getParamNames size {len(raw)} (nVector={nv}, nTheta={nt}, "
         f"nParams={n})"
     )
-    out = []
-    for i in range(nv):
-        out.append(f"Re({raw[i]})")
-        out.append(f"Im({raw[i]})")
-    out.extend(raw[nv:])
+    out = [f"Re({raw[i]})" for i in range(nv)]
+    out += [f"Im({raw[i]})" for i in range(nv)]
+    out += raw[nv:]
     assert len(out) == n
     return out
 
@@ -139,9 +141,16 @@ def test_objective_baseline_matches_analysis(make_analysis, dev, config_key):
     assert obj.nTheta == n_theta
     assert list(obj.paramNames) == expected_names
     assert len(obj.paramNames) == obj.nParams
-    assert obj.paramNames[0].startswith("Re(")
-    if n_vector >= 1:
-        assert obj.paramNames[1].startswith("Im(")
+    raw_names = list(ana.getParamNames())
+    # 顺序必须是 [全部 Re(raw[0..n-1]) | 全部 Im(raw[0..n-1]) | θ]；eff2(nVector=2)
+    # 专门区分全 Re→全 Im 与错误的逐耦合交错 [Re0, Im0, Re1, Im1, ...]。
+    assert list(obj.paramNames[:n_vector]) == [
+        f"Re({raw_names[i]})" for i in range(n_vector)
+    ]
+    assert list(obj.paramNames[n_vector : 2 * n_vector]) == [
+        f"Im({raw_names[i]})" for i in range(n_vector)
+    ]
+    assert list(obj.paramNames[2 * n_vector :]) == raw_names[n_vector:]
     assert list(obj.nuisanceNames) == []
     assert bool(obj.hasNll) is True
     assert list(obj.termNames) == ["nll"]
@@ -253,6 +262,168 @@ def test_objective_module_constructor_and_vspace(dev):
     obj_nll_nuis = ctpwa.Objective(ana, nuisance_names=["nuis"], include_nll=True)
     assert obj_nll_nuis.hasNll is True and list(obj_nll_nuis.termNames) == ["nll"]
     assert obj_nll_nuis.paramNames[-1] == "nuis"
+
+
+# ---------------------------------------------------------------------------
+# 1b) 多耦合 paramNames 顺序（[全部 Re | 全部 Im | θ]）与坐标映射
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("config_key", ["with_trans", "eff2", "constraints_free"])
+def test_objective_param_names_multi_coupling_order_and_coordinates(
+    make_analysis, dev, config_key
+):
+    """多耦合（nVector>=2）时 paramNames 必须是 [全部 Re | 全部 Im | θ]，
+    并通过独立 name→坐标映射与合成项梯度/Hessian 验证名字与参数下标对应。
+    """
+    ctpwa = __import__("ctpwa")
+    ana = make_analysis(config_key)
+    raw = list(ana.getParamNames())
+    nv = ana.getNVector()
+    nt = ana.getNFreeTheta()
+    n = ana.getNParams()
+    assert nv >= 2, f"{config_key}: 本回归要求 nVector>=2，实际 {nv}"
+    assert len(raw) == nv + nt
+    assert n == 2 * nv + nt
+
+    # 独立于 _full_model_names 的显式顺序断言：先全部 Re，再全部 Im，最后 θ。
+    expected = (
+        [f"Re({raw[i]})" for i in range(nv)]
+        + [f"Im({raw[i]})" for i in range(nv)]
+        + raw[nv:]
+    )
+    assert len(expected) == n
+
+    obj = ana.getObjective(include_nll=False)
+    assert list(obj.paramNames) == expected
+    assert list(obj.paramNames[:nv]) == [f"Re({raw[i]})" for i in range(nv)]
+    assert list(obj.paramNames[nv : 2 * nv]) == [f"Im({raw[i]})" for i in range(nv)]
+    assert list(obj.paramNames[2 * nv :]) == raw[nv:]
+    assert list(ana.getParamNames()) == raw  # 公共 API 顺序/内容不变
+    assert list(ana.getObjective().paramNames) == expected  # 默认 NLL Objective 同布局
+
+    # 独立 name→全局下标映射：Re(raw_i)->i, Im(raw_i)->nv+i, theta raw_j->nv+j。
+    name_to_idx = {}
+    for i in range(nv):
+        name_to_idx[f"Re({raw[i]})"] = i
+        name_to_idx[f"Im({raw[i]})"] = nv + i
+    for j in range(nv, nv + nt):
+        name_to_idx[raw[j]] = nv + j
+    assert set(name_to_idx) == set(expected)
+    for k in range(n):
+        assert name_to_idx[obj.paramNames[k]] == k, (
+            f"{config_key}: paramNames[{k}]={obj.paramNames[k]} 与坐标映射不符"
+        )
+
+    # 用合成项在全局下标 1 / nv+1 / 2*nv 上验证「名字 ↔ 值/梯度/Hessian 坐标」。
+    i_re, i_im, i_th = 1, nv + 1, 2 * nv
+    assert obj.paramNames[i_re] == f"Re({raw[1]})"
+    assert obj.paramNames[i_im] == f"Im({raw[1]})"
+    assert obj.paramNames[i_th] == raw[nv]
+    obj.addTerm(ctpwa.GaussianConstraintTerm([i_re], 0.25, 2.0), "g_re")
+    obj.addTerm(ctpwa.QuadraticPenaltyTerm([i_im], -0.5, 3.0), "q_im")
+    obj.addTerm(ctpwa.QuadraticPenaltyTerm([i_th], 0.75, 5.0), "q_th")
+
+    p = torch.zeros(n, dtype=torch.float64, device=dev)
+    for k in range(n):
+        p[k] = 0.1 * (k + 1)
+    p[i_re] = 0.8
+    p[i_im] = 0.2
+    p[i_th] = 1.5
+
+    expected_v = (
+        0.5 * ((0.8 - 0.25) / 2.0) ** 2
+        + 0.5 * 3.0 * (0.2 + 0.5) ** 2
+        + 0.5 * 5.0 * (1.5 - 0.75) ** 2
+    )
+    expected_g = torch.zeros(n, dtype=torch.float64, device=dev)
+    expected_g[i_re] = (0.8 - 0.25) / 4.0
+    expected_g[i_im] = 3.0 * (0.2 + 0.5)
+    expected_g[i_th] = 5.0 * (1.5 - 0.75)
+    expected_H = torch.zeros((n, n), dtype=torch.float64, device=dev)
+    expected_H[i_re, i_re] = 1.0 / 4.0
+    expected_H[i_im, i_im] = 3.0
+    expected_H[i_th, i_th] = 5.0
+
+    _assert_close(obj.value(p), expected_v, f"{config_key} synthetic value")
+    _assert_close(obj.gradient(p), expected_g, f"{config_key} synthetic gradient")
+    _assert_close(obj.hessian(p), expected_H, f"{config_key} synthetic hessian")
+    nz = torch.nonzero(expected_g != 0).flatten().tolist()
+    assert nz == [i_re, i_im, i_th]
+    assert [obj.paramNames[k] for k in nz] == [
+        f"Re({raw[1]})",
+        f"Im({raw[1]})",
+        raw[nv],
+    ]
+
+    # nuisance 追加在完整模型布局之后，不扰动 [Re|Im|θ]。
+    obj_nuis = ana.getObjective(nuisance_names=["nuis"], include_nll=False)
+    assert list(obj_nuis.paramNames) == expected + ["nuis"]
+    assert len(obj_nuis.paramNames) == obj_nuis.nParams == n + 1
+    assert obj_nuis.paramNames[2 * nv] == raw[nv]
+    assert obj_nuis.paramNames[-1] == "nuis"
+
+
+def test_objective_keep_alive_analysis_lifetime(dev):
+    """Python Objective 必须持有 analysis 生命周期（keep_alive），避免悬空 backend。
+
+    同时覆盖两条 Python 入口：
+      * analysis.getObjective()  → main.cu 绑定 keep_alive<0, 1>()（Objective 持有 self/analysis）
+      * ctpwa.Objective(analysis) → ObjectiveBindings.cu 手工 __init__ 的 keep_alive<1, 2>()
+    并验证全部 Objective 释放后 analysis 可正常回收（无 keep_alive 环泄漏）。
+    """
+    ctpwa = __import__("ctpwa")
+    ana = ctpwa.analysis(str(CONFIGS_DIR / "simple.yml"))
+    p = make_params(ana, dev)
+    nll_ref, grad_ref = _ad_grad(ana, p)
+
+    rc0 = sys.getrefcount(ana)
+    obj_get = ana.getObjective()
+    rc1 = sys.getrefcount(ana)
+    obj_ctor = ctpwa.Objective(ana)
+    rc2 = sys.getrefcount(ana)
+    # 先断言 keep_alive 已生效，再 del ana；若未生效则在此清晰失败而非悬空求值。
+    assert rc1 >= rc0 + 1, (
+        "analysis.getObjective 必须通过 keep_alive<0,1> 让 Objective 持有 analysis: "
+        f"refcount {rc0} -> {rc1}"
+    )
+    assert rc2 >= rc0 + 2, (
+        "ctpwa.Objective(ana) 必须通过 keep_alive<1,2> 持有 analysis: "
+        f"refcount {rc0} -> {rc2}"
+    )
+
+    ref = weakref.ref(ana)
+    del ana
+    gc.collect()
+    assert ref() is not None, "Objective 仍存活时 analysis 不应被回收"
+
+    # del ana 后两个 Objective 仍可安全 value/gradient（backend 未悬空）。
+    _assert_close(
+        obj_get.value(p), nll_ref, "getObjective value after del ana",
+        atol=_tol(1e-10, 1e-6),
+    )
+    _assert_close(
+        obj_get.gradient(p), grad_ref, "getObjective gradient after del ana"
+    )
+    _assert_close(
+        obj_ctor.value(p), nll_ref, "Objective(ana) value after del ana",
+        atol=_tol(1e-10, 1e-6),
+    )
+    _assert_close(
+        obj_ctor.gradient(p), grad_ref, "Objective(ana) gradient after del ana"
+    )
+
+    # 释放一个 Objective：analysis 仍由另一个持有；全部释放后可回收。
+    del obj_get
+    gc.collect()
+    assert ref() is not None, "仍有 Objective 存活时 analysis 不应被回收"
+    _assert_close(
+        obj_ctor.value(p), nll_ref, "Objective(ana) value after del obj_get",
+        atol=_tol(1e-10, 1e-6),
+    )
+
+    del obj_ctor
+    gc.collect()
+    gc.collect()
+    assert ref() is None, "所有 Objective 释放后 analysis 应可回收"
 
 
 # ---------------------------------------------------------------------------

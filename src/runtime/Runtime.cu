@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <map>
@@ -539,6 +540,48 @@ struct RuntimeContext {
     RuntimeContext& operator=(RuntimeContext&&) = delete;
 };
 
+namespace {
+
+// 释放 AmpCalc 的持久设备缓冲（仅在 CUDA/CPU 后端上下文仍有效时；进程退出期
+// 上下文已销毁则交驱动回收）。正常析构与构造中途异常路径共用同一实现。
+void release_amp_calc_if_context_ok(AmpCalc& amp_calc) noexcept
+{
+    bool context_ok = false;
+    int saved_dev = 0;
+    if (cudaGetDevice(&saved_dev) == cudaSuccess) {
+        if (cudaFree(nullptr) == cudaSuccess) {
+            context_ok = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (context_ok) {
+        amp_calc.release();
+        if (saved_dev >= 0) ctpwa::ensure_device(saved_dev);
+    }
+}
+
+// RuntimeContext 构造异常保护：构造函数体内抛异常时 C++ 不会调用 RuntimeContext
+// 析构函数，但 AmpCalc 析构函数按设计不释放设备内存（见 AmpGen.cu ~AmpCalc）；
+// 因此在构造作用域用 guard 在异常路径显式 release，成功构造后 disarm。
+struct RuntimeContextConstructionGuard {
+    AmpCalc* amp_calc = nullptr;
+    bool armed = true;
+
+    explicit RuntimeContextConstructionGuard(AmpCalc& a) : amp_calc(&a) {}
+    ~RuntimeContextConstructionGuard()
+    {
+        if (armed && amp_calc != nullptr) release_amp_calc_if_context_ok(*amp_calc);
+    }
+    RuntimeContextConstructionGuard(const RuntimeContextConstructionGuard&) = delete;
+    RuntimeContextConstructionGuard& operator=(const RuntimeContextConstructionGuard&) = delete;
+    void disarm() noexcept { armed = false; }
+};
+
+}  // namespace
+
 RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec& resolved,
                                int n_gpus_in, int theta_dev_in,
                                const ExecutionPolicy& policy_in)
@@ -549,6 +592,7 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
       d_f_float(resolved.d_f_float),
       policy(policy_in)
 {
+    RuntimeContextConstructionGuard construction_guard(amp_calc);
     if (n_gpus < 1)
         throw std::runtime_error("RuntimeContext: n_gpus must be >= 1 (got " +
                                  std::to_string(n_gpus) + ")");
@@ -612,8 +656,20 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
     // 3) var_equal 必须在全部 addBlock 之后应用（与旧 analysis 路径同序）。
     amp_calc.applyVarEqual(prog.varEqualGroups());
 
+    // 仅测试用故障注入：在 block metadata/aux 已分配后、最终校验前触发构造异常，
+    // 验证构造作用域 guard 能释放 AmpCalc 持久缓冲（不改变正常路径行为）。
+    // 设置环境变量为任意非空且非 "0" 的值即可启用。
+    if (const char* inject = std::getenv("CTPWA_TEST_FAIL_RUNTIME_CTX");
+        inject != nullptr && inject[0] != '\0' && std::strcmp(inject, "0") != 0) {
+        throw std::runtime_error(
+            "RuntimeContext: injected construction failure "
+            "(CTPWA_TEST_FAIL_RUNTIME_CTX)");
+    }
+
     // 4) 构造后校验：实际 AmpCalc slots 与 ParameterPlan theta 槽逐项一致。
     validate_context_theta_slots(prog, amp_calc);
+
+    construction_guard.disarm();
 }
 
 RuntimeContext::~RuntimeContext()
@@ -621,21 +677,7 @@ RuntimeContext::~RuntimeContext()
     // 上下文析构（含异常路径）：正常上下文下显式释放 AmpCalc 的持久设备缓冲；
     // 进程退出期 CUDA 上下文可能已销毁，探测失败时不 free（交驱动回收）。
     // cas_per_chain / amp_calc 成员随后析构：AmpCasDecay 自带上下文探针。
-    bool context_ok = false;
-    int saved_dev = 0;
-    if (cudaGetDevice(&saved_dev) == cudaSuccess) {
-        if (cudaFree(nullptr) == cudaSuccess) {
-            context_ok = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-    } else {
-        (void)cudaGetLastError();
-    }
-    if (context_ok) {
-        amp_calc.release();
-        if (saved_dev >= 0) ctpwa::ensure_device(saved_dev);
-    }
+    release_amp_calc_if_context_ok(amp_calc);
 }
 
 // 取 MomentaBatch 的一段连续事件（fit runtime batch API 分块用；data 为

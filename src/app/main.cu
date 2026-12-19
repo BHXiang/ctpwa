@@ -984,6 +984,9 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("getObjective", &analysis_get_objective,
              pybind11::arg("nuisance_names") = std::vector<std::string>{},
              pybind11::arg("include_nll") = true,
+             // Objective 后端持有非 owning analysis*；keep_alive 让返回的 Objective
+             // 持住 analysis（self 为参数 1），避免 Objective 比 analysis 活得久时悬空。
+             pybind11::keep_alive<0, 1>(),
              "getObjective(nuisance_names=[], include_nll=True): 返回统一拟合目标 "
              "Objective（value/gradient/hessian）；默认含 NLL 项；nuisance_names "
              "只扩展 Objective 参数布局，不修改静态模型/参数计划。")

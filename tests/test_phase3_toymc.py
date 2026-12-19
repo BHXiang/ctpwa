@@ -221,6 +221,36 @@ def test_phase3_io_does_not_depend_on_analysis_or_data_reader():
         assert not hits, f"{rel} 含禁止的 analysis/数据读取符号: {hits}"
 
 
+def test_phase3_metadata_validation_wiring_static():
+    """复审加固（task-44）：ToyMC/sampler 必须走共享元数据校验 helper，并逐批校验
+    期望 order/frame；当前仅支持 mother_rest 参考系。"""
+    phase_h = (REPO / "include/io/PhaseSpaceSource.h").read_text(encoding="utf-8")
+    assert "validatePhaseSpaceSourceMetadata" in phase_h
+    assert "validatePhaseSpaceReferenceFrame" in phase_h
+    assert "kMotherRestFrameName" in phase_h and "mother_rest" in phase_h
+    # helper 明确拒绝非 mother_rest frame 且提示仅支持 mother_rest
+    assert "only '" in phase_h and "currently supported" in phase_h
+
+    rs_h = (REPO / "include/io/RejectionSampler.h").read_text(encoding="utf-8")
+    assert "expected_final_state_order" in rs_h and "expected_frame" in rs_h
+
+    toy_cu = (REPO / "src/io/ToyMC.cu").read_text(encoding="utf-8")
+    code_toy = re.sub(r"//.*", "", toy_cu)
+    assert code_toy.count("validatePhaseSpaceSourceMetadata") >= 2, (
+        "ToyMC 构造与 runToyMCGenerate 应共用 validatePhaseSpaceSourceMetadata"
+    )
+    assert "expected_final_state_order" in code_toy
+    assert "expected_frame" in code_toy
+    assert "kMotherRestFrameName" in code_toy
+
+    rs_cu = (REPO / "src/io/RejectionSampler.cu").read_text(encoding="utf-8")
+    code_rs = re.sub(r"//.*", "", rs_cu)
+    for token in ("expected_final_state_order", "expected_frame",
+                  "validatePhaseSpaceReferenceFrame", "batch_where",
+                  "formatFinalStateOrder"):
+        assert token in code_rs, f"RejectionSampler.cu 缺少逐批元数据校验 token: {token}"
+
+
 # ---------------------------------------------------------------------------
 # 2) 无 data/无 analysis：独立 ToyMC 初始化、生成、强度、写出
 # ---------------------------------------------------------------------------
@@ -398,8 +428,12 @@ def test_tgen_source_weights_repro_and_grandom_restore():
 
     tsrc.setSeed(123)
     b4 = tsrc.next(2000)
-    assert torch.equal(b.momenta, b.momenta)
-    assert torch.equal(b.base_weights, b.base_weights)
+    assert torch.equal(b4.momenta, b.momenta), (
+        "TGenPhaseSpaceSource.setSeed(123) 后应重放同一批事件"
+    )
+    assert torch.equal(b4.base_weights, b.base_weights), (
+        "TGenPhaseSpaceSource.setSeed(123) 后应重放同一批 base_weights"
+    )
     assert tsrc.gRandomRestoreCount == 3
     assert tsrc.lastGRandomRestored is True
 

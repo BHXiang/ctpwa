@@ -65,9 +65,12 @@ std::vector<std::string> AnalysisModelBackend::paramNames() const
     TORCH_CHECK(ana_ != nullptr, "AnalysisModelBackend: analysis pointer is null");
     // ana.getParamNames() 的公共约定是「每个自由复耦合 1 个名字 + 每个自由 θ 1 个
     // 名字」，长度为 nVector+nTheta；而 Objective 目标参数布局是
-    // [Re_0..Re_{n-1}, Im_0..Im_{n-1}, θ...]，长度为 2*nVector+nTheta。
-    // 这里展开为完整布局名（不改变 analysis.getParamNames() 的公共行为）：
-    //   Re(<name_i>), Im(<name_i>)  (i < nVector)  +  theta names
+    // [全部 Re | 全部 Im | θ] = [Re_0..Re_{n-1}, Im_0..Im_{n-1}, θ...]，
+    // 长度为 2*nVector+nTheta（不是逐耦合交错的 [Re0, Im0, Re1, Im1, ...]）。
+    // 这里按真实布局展开完整名字（不改变 analysis.getParamNames() 的公共行为）：
+    //   Re(raw[0]), ..., Re(raw[nVector-1]),
+    //   Im(raw[0]), ..., Im(raw[nVector-1]),
+    //   raw[nVector], ..., raw[nVector+nTheta-1]
     // 若后端已经返回完整布局（长度 == nModelParams），则直接使用。
     const std::vector<std::string> raw = ana_->getParamNames();
     const int n_vector = ana_->getNVector();
@@ -85,6 +88,8 @@ std::vector<std::string> AnalysisModelBackend::paramNames() const
     full.reserve(static_cast<std::size_t>(n_model));
     for (int i = 0; i < n_vector; ++i) {
         full.push_back("Re(" + raw[static_cast<std::size_t>(i)] + ")");
+    }
+    for (int i = 0; i < n_vector; ++i) {
         full.push_back("Im(" + raw[static_cast<std::size_t>(i)] + ")");
     }
     for (int i = n_vector; i < n_vector + n_theta; ++i) {

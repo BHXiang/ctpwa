@@ -11,8 +11,12 @@
 
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -20,6 +24,19 @@ static void check(bool ok, const char* what)
 {
     if (!ok) { std::printf("  ❌ %s\n", what); ++failures; }
     else     { std::printf("  ✅ %s\n", what); }
+}
+
+static bool throws_with(const std::function<void()>& fn, const char* needle)
+{
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        const std::string msg = e.what();
+        if (needle != nullptr && msg.find(needle) != std::string::npos) return true;
+        std::printf("     [info] thrown message: %s\n", msg.c_str());
+        return false;
+    }
+    return false;
 }
 
 namespace {
@@ -298,6 +315,193 @@ int main()
                         mean, (long long)r.events.size(0));
             check(std::fabs(mean - kTargetMean) < 0.03,
                   "Imax 抬高重判后接受样本仍无偏（≈12/19）");
+        }
+    }
+
+    // 10) 共享元数据校验 helper（PhaseSpaceSource.h 纯 host inline）
+    {
+        using ctpwa::FinalStateOrder;
+        using ctpwa::ReferenceFrame;
+        using ctpwa::formatFinalStateOrder;
+        using ctpwa::validatePhaseSpaceReferenceFrame;
+        using ctpwa::validatePhaseSpaceSourceMetadata;
+        const FinalStateOrder order = { "Kp", "Km", "eta" };
+        const FinalStateOrder wrong = { "Km", "Kp", "eta" };
+        const ReferenceFrame mother;
+        const ReferenceFrame lab{ "lab" };
+
+        bool ok = true;
+        try {
+            validatePhaseSpaceSourceMetadata(order, 3, mother, 0.639, order,
+                "mother_rest", "helper-test");
+            // 6 参数便捷重载（n_final 取 source_order.size()）
+            validatePhaseSpaceSourceMetadata(order, mother, 0.639, order,
+                "mother_rest", "helper-test");
+        } catch (const std::exception& e) {
+            ok = false;
+            std::printf("     [info] valid metadata threw: %s\n", e.what());
+        }
+        check(ok, "metadata helper 接受合法 mother_rest/order/weightMax");
+        check(formatFinalStateOrder(order) == "[Kp,Km,eta]",
+              "formatFinalStateOrder 输出 [Kp,Km,eta]");
+
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 3, lab, 0.639, order,
+                      "mother_rest", "helper-test");
+              }, "mother_rest"),
+              "helper 拒绝非 mother_rest 的 source frame");
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 3, mother, 0.639, order,
+                      "lab", "helper-test");
+              }, "mother_rest"),
+              "helper 拒绝非 mother_rest 的 expected frame");
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 3, ReferenceFrame{ "" },
+                      0.639, order, "mother_rest", "helper-test");
+              }, "mother_rest"),
+              "helper 拒绝空 source frame");
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(wrong, 3, mother, 0.639, order,
+                      "mother_rest", "helper-test");
+              }, "final_state_order"),
+              "helper 拒绝 order 与期望不匹配");
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 2, mother, 0.639, order,
+                      "mother_rest", "helper-test");
+              }, "nFinal"),
+              "helper 拒绝 nFinal 与 expected order 尺寸不一致");
+        for (double bad : { 0.0, -1.0,
+                            std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN() }) {
+            check(throws_with([&] {
+                      validatePhaseSpaceSourceMetadata(order, 3, mother, bad,
+                          order, "mother_rest", "helper-test");
+                  }, "weightMax"),
+                  "helper 拒绝非正/非有限 weightMax");
+        }
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 3, mother, 0.639,
+                      FinalStateOrder{}, "mother_rest", "helper-test");
+              }, "expected final_state_order"),
+              "helper 拒绝空 expected order");
+        check(throws_with([&] {
+                  validatePhaseSpaceSourceMetadata(order, 3, mother, 0.639,
+                      FinalStateOrder{ "a", "a" }, "mother_rest", "helper-test");
+              }, "duplicate"),
+              "helper 拒绝重复 expected order 名");
+        check(throws_with([&] {
+                  validatePhaseSpaceReferenceFrame(lab, "mother_rest",
+                      "helper-test");
+              }, "mother_rest"),
+              "helper 单独校验非 mother_rest frame 被拒绝");
+    }
+
+    // 11) generate_next：每批 order/frame 必须匹配期望（仅 mother_rest），且保留
+    //     批次间一致性检查。fake source 用于模拟不合规的 C++ 自定义 source。
+    {
+        auto ones_intensity = [](const torch::Tensor& ev) {
+            return torch::ones({ ev.size(0) },
+                torch::TensorOptions().dtype(torch::kFloat64));
+        };
+        auto run_fake = [&](const std::function<ctpwa::PhaseSpaceBatch(int64_t, int64_t)>& make_b,
+                            bool set_expected, const char* what,
+                            const char* needle) {
+            ctpwa::RejectionSamplerCtx ctx;
+            ctx.batch = 2;
+            ctx.weighted = true;   // weighted 模式保证会请求第二批（n=8 > batch=2）
+            ctx.seed = 17;
+            ctx.intensity = ones_intensity;
+            ctx.expected_final_state_order = ctpwa::FinalStateOrder{ "x" };
+            ctx.expected_frame = ctpwa::kMotherRestFrameName;
+            if (!set_expected) {
+                ctx.expected_final_state_order.reset();
+                ctx.expected_frame.reset();
+            }
+            int64_t call = 0;
+            ctx.generate_next = [make_b, &call](int64_t n) {
+                return make_b(n, call++);
+            };
+            check(throws_with([&] {
+                      (void)ctpwa::runRejectionSampler(ctx, 8);
+                  }, needle), what);
+        };
+
+        const auto flat_batch = [](int64_t n) {
+            return make_batch(std::vector<double>(static_cast<std::size_t>(n), 0.5),
+                nullptr);
+        };
+
+        run_fake([&](int64_t n, int64_t) {
+            auto b = flat_batch(n);
+            b.frame.name = "lab";
+            return b;
+        }, true, "fake source 非 mother_rest frame 被拒绝（expected 已设置）",
+            "mother_rest");
+        run_fake([&](int64_t n, int64_t) {
+            auto b = flat_batch(n);
+            b.frame.name = "lab";
+            return b;
+        }, false, "fake source 非 mother_rest frame 被拒绝（expected 未设置）",
+            "mother_rest");
+        run_fake([&](int64_t n, int64_t) {
+            auto b = flat_batch(n);
+            b.final_state_order = { "y" };
+            return b;
+        }, true, "fake source order 与期望不符被拒绝（含 batch 信息）",
+            "final_state_order");
+        run_fake([&](int64_t n, int64_t call) {
+            auto b = flat_batch(n);
+            if (call == 1) b.final_state_order = { "y" };
+            return b;
+        }, true, "fake source 批次间 order 不一致被拒绝（batch #2）", "batch #2");
+        run_fake([&](int64_t n, int64_t call) {
+            auto b = flat_batch(n);
+            if (call == 1) b.frame.name = "lab";
+            return b;
+        }, true, "fake source 批次间 frame 不一致被拒绝（batch #2）", "batch #2");
+        run_fake([&](int64_t n, int64_t call) {
+            auto b = flat_batch(n);
+            if (call == 1) b.final_state_order = { "y" };
+            return b;
+        }, false, "expected 未设置时仍保留批次间 order 一致性检查", "batch #2");
+        run_fake([&](int64_t n, int64_t call) {
+            auto b = flat_batch(n);
+            if (call == 1) b.frame.name = "lab";
+            return b;
+        }, false, "expected 未设置时仍拒绝批次间非法 frame", "batch #2");
+
+        // expected_frame 非法（非 mother_rest）：即使 batch frame 相同也显式拒绝
+        {
+            ctpwa::RejectionSamplerCtx ctx;
+            ctx.batch = 2;
+            ctx.weighted = true;
+            ctx.seed = 19;
+            ctx.intensity = ones_intensity;
+            ctx.expected_final_state_order = ctpwa::FinalStateOrder{ "x" };
+            ctx.expected_frame = "lab";
+            ctx.generate_next = [&](int64_t n) {
+                auto b = flat_batch(n);
+                b.frame.name = "lab";
+                return b;
+            };
+            check(throws_with([&] {
+                      (void)ctpwa::runRejectionSampler(ctx, 8);
+                  }, "mother_rest"),
+                  "expected_frame 非 mother_rest 在进批次前显式报错");
+        }
+        // expected_final_state_order 为空：显式报错
+        {
+            ctpwa::RejectionSamplerCtx ctx;
+            ctx.batch = 2;
+            ctx.weighted = true;
+            ctx.seed = 23;
+            ctx.intensity = ones_intensity;
+            ctx.expected_final_state_order = ctpwa::FinalStateOrder{};
+            ctx.generate_next = [&](int64_t n) { return flat_batch(n); };
+            check(throws_with([&] {
+                      (void)ctpwa::runRejectionSampler(ctx, 8);
+                  }, "expected_final_state_order"),
+                  "expected_final_state_order 为空显式报错");
         }
     }
 
