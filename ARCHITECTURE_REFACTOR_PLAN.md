@@ -3,11 +3,11 @@
 > 状态：Draft v0.3（按 2026-12-17 第二轮架构评审修订；面向后续实现与 DSH 多智能体协作）
 > 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复；2026-12-18 晚更新 M2 hotfix 与最新
 > 独立评审核验状态；2026-12-19 更新 Phase 2C 实现与 CPU/纯 host/单卡 GPU/A-B/benchmark
-> 门禁记录，正式签收待维护者）
+> 门禁记录；2026-12-19追加 Phase 2C 复审加固（v2.1）实现/证据状态，正式签收待维护者）
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
 > **实施状态（代码/测试）**：M1（Phase 0 + Phase 1）与 M2（Phase 2A + Phase 2B）已实施于
 > 分支 `refactor/model-runtime-m1`（M1 收口提交 `364aaaf`/`50b00aa`；M2 hotfix 代码/测试提交
-> `42a9921`，文档/门禁脚本提交紧随其后）；**Phase 2C（G2C）已实现于同一分支（代码/测试提交 `ae56cd1`，文档/benchmark 提交紧随其后；状态见下段）**。M1 复核确认的底座修复（纯 host 模型层、
+> `42a9921`，文档/门禁脚本提交紧随其后）；**Phase 2C（G2C）已实现于同一分支（初版代码/测试提交 `ae56cd1`；v2.1 复审加固源码/测试提交 `6526b85`；文档由 lead 做 docs commit；状态见下段）**。M1 复核确认的底座修复（纯 host 模型层、
 > `setFitMode`/显存预检/K1_1410 小修、clean-parent A/B 与证据归档）已并入本轮，见
 > [doc/architecture-m1-ab.md](doc/architecture-m1-ab.md) 与
 > [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) §7。
@@ -26,7 +26,7 @@
 > 通过/归档；正式签收待维护者）**：Phase 2C
 > （P2C.1–P2C.5）代码/测试已落盘于分支（提交 `ae56cd1`，文档/benchmark 提交紧随其后）——`RuntimeSpec`
 > v2（Batch/FitResident/ToyMC、streaming、event_layout、`batchMode` 兼容）、`FitExecutionPlan`
-> / `GpuMemoryPlan` / `RegionBudget`（15 regions）、`MemoryLedger`、`ExecutionPlanApply`、
+> / `GpuMemoryPlan` / `RegionBudget`（初版 15 regions；v2.1 复审加固扩展为 18 regions）、`MemoryLedger`、`ExecutionPlanApply`、
 > analysis 迁移（删除 `FitAllocationAdapter`/`MemoryLayout` 及旧测试）、B3（`free_memory_known`
 > / `query_device_memory` / 无 total 回退）、Backend `peer_copy`/`peer_reduce_sum` 与
 > AmpCalc/AmpCasDecay/NLL/Hessian/Output 实际内存报告。**CPU/纯 host 门禁已通过**：CPU 最终
@@ -45,6 +45,42 @@
 > CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；另有 GPU 覆盖边界（`test_cpu_*`
 > CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖，不宣称 GPU 全仓无遗漏）。
 > **正式签收由维护者确认（本计划不代签）**。
+>
+> **Phase 2C 复审加固（v2.1）状态（2026-12-19；session-69ecb397 复审意见）**：
+> 复审指出的 G2B helper 内部 RAII 残余与 G2C 3.1–3.4 阻断项已实现并附证据——
+> `ExecutionPolicy` 构造期一次冻结（JIT/NO_KIN/NO_STATIC/NO_PROP6/KEEP_SLAMP/SL_BATCH_MB/
+> AD/NO_LIFT/LIFT_GRAD/NO_BWR_SPEC/HESS/UH chunk；keep_slamp 仅 env-only、var_equal-only
+> early 保持旧行为）；**18 regions**（新增 `output_full`/`gram_workspace`/
+> `hessian_transient`，并补齐 `scan_workspace`/`scan_runtime_cache` 实际峰值入账；仍仅
+> `resident_a` 为 exact）；写出全量缓冲（`WriteMemoryPlan`）、Gram（去 free-memory 收窄 +
+> `DevBuffer` RAII + peak 报告）、Hessian chunk 计划化与瞬态峰值报告（`computeUnifiedHessian`
+> 裸 cudaMalloc 保留但 chunk/峰值已入计划与报告；极端 P 由 `P²*8` 封口）；Runtime 唯一
+> scan context + 6 个 `fitScan*` 报告；多卡 reduce scratch 入计划
+> （AmpCalc `n_theta*8`、NLL `3*na*cpx` reduce + primary 专属项、Gram/Hessian peer）；
+> `SKIP_MEM_CHECK` 仅放行已知容量不足（`capacity_known`/`skip_allowed`/
+> `capacity_skip_allowed`；查询失败/未知不可跳过）；6 类专项测试。
+> **验证（v2.1）**：build6（`_cpu.so` `b769b71-dirty / 2026-12-19T03:04:09Z`）与 build5 CPU
+> 全量均为 **830 passed / 0 failed / 63 skipped / 0 errors**（build6 最终
+> `p2c_cpu_full_final.log`，`CPU_FULL_RC=0`；build5 `p2c_cpu_full_after_hardening.log`）；
+> build6 定向 **27 passed / 60.93 s**
+> （`p2c_final_run3.log`）；C++ 纯 host `p2c_cpp_host_final.log` rc=0
+> （`test_fit_execution_plan` all passed、`test_fit_workspace_bytes` 109 checks、
+> `test_phsp_chunk` 26 checks、`test_model_host_only` 11975/0 含 34 golden）；
+> CPU A/B **PASS（expected differences only）**（`p2c_ab_final.log`，parent `b901672` vs
+> head `b769b71-dirty`，82.6 s；fresh 产物 `build/ab_m1_artifacts/`；`tests/baselines/ab_m1/`
+> tracked 旧基线未改）；CUDA build6 **RC=0**（`p2c_cuda_build6.log`，`_cuda.so`
+> `b769b71-dirty / 2026-12-19T03:04:53Z`，11:15）。**GPU 12 批合计 810 passed / 10 skipped /
+> 1 xfailed**（初版 794/10/1；批次 1–8 见 `p2c_gpu_full_final.log`；`run_tests_gpu.sh` 单次
+> 30min 上限在 Phase 2C 批开始后 SIGTERM，剩余 4 批单独重跑：Phase 2C `p2c_gpu_phase2c.log`
+> **27 passed / 172.24 s**、M1 基线/状态 92+1skip、M2 运行期 135、M2 状态/写结果 58，见
+> `p2c_gpu_remaining_final.log`）；**GPU golden** 4 配置 CHECK OK、**GPU fingerprint** 7/7
+> 一致 0 坏点（nll ≤4.547e-13、grad ≤2.728e-12、hess ≤2.037e-10）；**GPU hybrid 实际峰值**
+> 4 配置 actual≤planned（`p2c_gpu_peak_evidence2.log`/`p2c_gpu_peak_evidence.log`，见 2C notes
+> §9.4.5）；**本轮未重跑 GPU benchmark**（旧 baseline 保持旧 captured 值，不写成已更新）；
+> **GPU A/B 未单独跑**（A/B 为 CPU clean-parent）。**G2C 状态：复审意见已实现并附证据，
+> 正式签收待维护者/剩余硬件门禁**；不写成“已签收”或“Phase 2 全部完成”。详见
+> [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §9 与
+> [doc/architecture-m2-phase2c-hardening.md](doc/architecture-m2-phase2c-hardening.md)。
 > **G1 状态**：**阻断项已关闭、验收条件已具备**（M1 底座修复/hotfix 前历史）——纯 host
 > 模型层/测试、clean-parent 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
 > 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
@@ -304,7 +340,7 @@ public:
 | `AmplitudeRuntime` | 每个消费者独立持有一份：设备资源、batch/workspace、振幅/导数求值；拟合富接口内部使用 | 多消费者共享、解析配置、构建 Gram、定义 NLL |
 | `AmpEvaluator` | 公共、move-only、owning facade；PImpl 用 `unique_ptr<Impl>` 独占一个 `AmplitudeRuntime`；对外只暴露 `intensity(momenta, params)` | non-owning view；通过 `shared_ptr` 共享 runtime；第二套模型；暴露 workspace |
 | `ExecutionBackend` | device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH` 原语、grid/batch/placement 策略 | 物理解释、参数语义；不要求把所有物理 kernel 搬入 |
-| `RuntimeSpec` + `ExecutionPlan` / `MemoryLedger` / `ExecutionPlanApply`（Phase 2C；`MemoryLayout` 已删除） | 按 Fit/ToyMC 场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；Phase 2A 定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`、Fit/Resident 计划（15 regions）、完整账本与实际分配；app 层只经 `ExecutionPlanApply` 消费计划 | 全局唯一布局、物理模型展开、参数化模式选择、第二套尺寸公式 |
+| `RuntimeSpec` + `ExecutionPlan` / `MemoryLedger` / `ExecutionPlanApply`（Phase 2C；`MemoryLayout` 已删除） | 按 Fit/ToyMC 场景描述 backend/device/precision、resident/batch、batch/streaming、EventLayout；Phase 2A 定义最小 `RuntimeSpec`/`BatchExecutionPlan`，Phase 2C 扩展完整 `RuntimeSpec`、Fit/Resident 计划（v2.1 为 18 regions；初版 15）、完整账本与实际分配；app 层只经 `ExecutionPlanApply` 消费计划 | 全局唯一布局、物理模型展开、参数化模式选择、第二套尺寸公式 |
 | `EventData` | 不可变四动量（data/phsp/bkg）、样本权重、样本侧积分常量 | 当前 θ/A/Gram 等可变拟合缓存 |
 | `Analysis` | 组合根；加载事件、持有本对象的 `AmplitudeRuntime`、`AnalysisState`、装配 `Objective` 和输出 | 重复模型展开、直接管理低层设备细节 |
 | `AnalysisState` / FitCache | 当前 params/θ、常驻 A、Gram、版本号；`ensureAmplitudes`/`ensureGram` | 权重、配置解析、物理模型定义 |
@@ -418,8 +454,8 @@ Fit 和 ToyMC 各自创建自己的 `ExecutionPlan`：
 Phase 2B 在 Fit/Resident 计划接管前，只允许一个显式、临时的 Fit 分配适配器；它不得新增
 尺寸公式，并在 Phase 2C 被 `ExecutionPlan` 取代后删除。
 
-> **Phase 2C 已实现（2026-12-19）**：完整 `RuntimeSpec` v2、Fit/Resident `ExecutionPlan`
-> （`FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget` 15 regions）、`MemoryLedger`、
+> **Phase 2C 已实现（初版 2026-12-19；v2.1 复审加固见下，扩展为 18 regions）**：完整 `RuntimeSpec` v2、Fit/Resident `ExecutionPlan`
+> （`FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`；初版 15 regions，v2.1 18 regions）、`MemoryLedger`、
 > `ExecutionPlanApply`、分块/放置与 B3 已落地；Phase 2B 的 `FitAllocationAdapter` 与
 > 第二套布局 `MemoryLayout` 已删除；CPU/纯 host 与单卡 GPU 门禁通过，A-B PASS、benchmark
 > 已重跑（GPU 单卡）；真实多卡/大样本等未跑（见 §5 与 2C notes §3.4–§3.5）。
@@ -762,7 +798,7 @@ runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”
   `RuntimeBuilder`/`ExecutionPlan` 从 `DecayInfo::Profile + ParameterPlan + RuntimeSpec`
   计算 A、SL、Gram、Hessian workspace、分块和放置；实际分配只使用该计划；
   `cudaMemGetInfo` 失败显式报错，不能再回退到“未知=总显存”；移除 Phase 2B 的临时
-  Fit 分配适配器，不允许两套布局并存。**（已实现：`FitExecutionPlan`/15 regions/
+  Fit 分配适配器，不允许两套布局并存。**（已实现：`FitExecutionPlan`/18 regions（v2.1；初版 15）/
   `MemoryLedger`/`ExecutionPlanApply`、B3；旧适配器与 `MemoryLayout` 已删除；见 2C notes
   §2.2–§2.5）**
 - P2C.3 Backend 统一 device guard、alloc/copy/query、peer transfer/reduce、`CTPWA_LAUNCH`
@@ -779,8 +815,8 @@ Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 b
 构建 `ExecutionPlan` 和实际分配；分配字节与计划一致；设备查询失败显式失败；Phase 2B 的
 临时 Fit 分配适配器已删除，无“唯一全局布局”；不承诺 CPU/GPU 同时执行。
 
-> **Phase 2C 状态（2026-12-19；实现 + CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已
-> 通过/归档；正式签收待维护者）**：
+> **Phase 2C 初版状态（`ae56cd1`，2026-12-19；实现 + CPU/纯 host + 单卡 GPU 门禁 + A-B +
+> benchmark 已通过/归档；正式签收待维护者；v2.1 复审加固更新见下段）**：
 > P2C.1–P2C.5 已实现于分支（代码/测试提交 `ae56cd1`）：`RuntimeSpec` v2；
 > `FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`（15 regions）与 `MemoryLedger`；
 > `ExecutionPlanApply` 与 analysis 全链路迁移（初始化顺序、写出/扫描 chunk、账本刷新）；
@@ -804,6 +840,35 @@ Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 b
 > CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；GPU 覆盖边界（`test_cpu_*`
 > CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖）。**正式签收由维护者确认**；
 > G0/G1/G2A/G2B 签收边界不变，Phase 2 不应说成全部完成。
+>
+> **Phase 2C v2.1 复审加固状态（2026-12-19；session-69ecb397 复审意见）**：
+> 复审意见已实现并附证据（G2B helper 内部 RAII；G2C 3.1 写出/Gram/Hessian 全量缓冲与
+> chunk 计划化、3.2 单 scan context + `scan_workspace`/`scan_runtime_cache` 入账、
+> 3.3 `ExecutionPolicy` 冻结、3.4 多卡 reduce scratch 入计划 + `SKIP_MEM_CHECK` 仅放行
+> 已知容量不足；6 类专项测试）。**18 regions**（新增 `hessian_transient`/`output_full`/
+> `gram_workspace`；仅 `resident_a` exact）；`keep_slamp` 仅 env-only、`var_equal`-only
+> early 保持旧行为、trans 关闭逐 JP 早释放（`Initialize` 末尾仍释放固定链）；Hessian
+> 极端 P 由 `P²*8` 封口（`computeUnifiedHessian` 裸 cudaMalloc 保留但 chunk/峰值已入计划/
+> 报告）；`JITCustom` 静态自门控保留。**门禁（v2.1）**：build5 与 build6 CPU 全量均为
+> **830 passed / 0 failed / 63 skipped / 0 errors**（build5 `p2c_cpu_full_after_hardening.log`；
+> build6 最终 `p2c_cpu_full_final.log`，`CPU_FULL_RC=0`）；build6 定向
+> **27 passed / 60.93 s**（`p2c_final_run3.log`）；C++ `p2c_cpp_host_final.log` rc=0
+> （`test_fit_execution_plan` all passed、`test_fit_workspace_bytes` 109 checks、
+> `test_phsp_chunk` 26 checks、`test_model_host_only` 11975/0 含 34 golden）；
+> CPU A/B **PASS（expected differences only）**（`p2c_ab_final.log`；parent `b901672` vs head
+> `b769b71-dirty`，82.6 s；fresh 产物 `build/ab_m1_artifacts/`；tracked 基线未改）；
+> CUDA build6 **RC=0**（`p2c_cuda_build6.log`，`_cuda.so` `b769b71-dirty /
+> 2026-12-19T03:04:53Z`，11:15）；**GPU 12 批合计 810 passed / 10 skipped / 1 xfailed**
+> （初版 794/10/1；批次 1–8 `p2c_gpu_full_final.log`，单次 30min 上限在 Phase 2C 批开始后
+> SIGTERM，剩余 4 批单独重跑：Phase 2C `p2c_gpu_phase2c.log` **27 passed / 172.24 s**、
+> M1 基线/状态 92+1skip、M2 运行期 135、M2 状态/写结果 58，见 `p2c_gpu_remaining_final.log`）；
+> **GPU golden** 4 配置 CHECK OK、**GPU fingerprint** 7/7 一致 0 坏点；**GPU hybrid 实际峰值**
+> 4 配置 actual≤planned（2C notes §9.4.5）；**本轮未重跑 GPU benchmark**（旧 baseline 保持旧
+> captured 值）、**GPU A/B 未单独跑**。
+> **G2C 状态：复审意见已实现并附证据，正式签收
+> 待维护者/剩余硬件门禁**；不写成“G2C 已签收”或“Phase 2 全部完成”。详见
+> [2C notes §9](doc/architecture-m2-phase2c-notes.md) 与
+> [review hardening 附录](doc/architecture-m2-phase2c-hardening.md)。
 
 ### Phase 3 — 独立 ToyMC + TGenPhaseSpace（Gate G3）
 
@@ -875,7 +940,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | W3 | Phase 1 / G1 | helper 反向依赖清理 | W0 | `src/app/ResultBuilder.cu`、`src/fit/PhspGramBuild.cu`、support header |
 | W4 | Phase 2A / G2A | `AmpProgram`、`AmplitudeRuntime`、owning `AmpEvaluator`、最小 `RuntimeSpec`/`BatchExecutionPlan`、AmpGen 边界拆分 | G1 | `src/amplitude/AmpGen.cu`、runtime builder、bindings |
 | W5 | Phase 2B / G2B | `analysis` 接入 runtime；`EventData`/`AnalysisState`/`FitSnapshot` | G2A | `src/app/AnalysisMethods.cu`、`AnalysisWrite.cu`、fit/统计文件 |
-| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语（**已实现；CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 通过/归档；真实多卡/大样本未跑；正式签收待维护者**） | G2B | `src/device/`、`include/device/`、分配点、`include/runtime/`、`src/runtime/`、`include/app/ExecutionPlanApply.h` |
+| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语（**初版 + v2.1 复审加固均已实现（v2.1 代码/测试 `6526b85`）；CPU/纯 host + 单卡 GPU 12 批 810/10/1 + GPU golden/fingerprint + hybrid actual≤planned + CPU A/B 通过；本轮 GPU benchmark 未重跑；真实多卡/大样本未跑；正式签收待维护者**） | G2B | `src/device/`、`include/device/`、分配点、`include/runtime/`、`src/runtime/`、`include/app/ExecutionPlanApply.h` |
 | W7 | Phase 3 / G3 | 独立 ToyMC、`PhaseSpaceSource`、TGenPhaseSpace 适配器 | G2A + G2C | `src/io/ToyMC.cu`、`PhaseSpace.cuh`、`RejectionSampler.*`、bindings |
 | W8 | Phase 4 / G4 | `Objective`/`LikelihoodTerm` 抽取 | G2B + G2C | `include/fit/NLLFunction.h`、fit/统计相关文件 |
 | W9 | 后续 | F1–F5 ADR/feature track | 各自 gate | 按 feature 拆分 |
@@ -1059,13 +1124,26 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
    **2C 结论（2026-12-19）**：未启动；2C 已把设备查询/peer 原语集中到 Backend，但未新增
    或验证任何新加速后端；F5 仍按 §3.4.1 另立 ADR/spike。
 
-> **Phase 2C 结论/仍未决项（2026-12-19）**：上述第 3 项已按 2C 现状更新（仅内部诊断新增）；
-> 第 4 项保持不做；第 6/7 项未处理。**门禁证据已补齐**：CPU/纯 host、单卡 GPU 门禁
-> （794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、M1-M2 A/B（CPU）PASS，详见
-> [2C notes](doc/architecture-m2-phase2c-notes.md) §3.4；**仍未跑**：真实多卡/集群/大样本
-> （G0）、原生 float `.so`、CUDA alloc ledger、`test_memory_monitor`。CPU 最终全量
-> **813 passed / 0 failed / 63 skipped / 0 errors** + 既有 1 xfailed（`p2c_cpu_full6.log`）
-> 已确认归档。**G2C 正式签收待维护者确认，本计划不代签。**
+> **Phase 2C 结论/仍未决项（2026-12-19；2026-12-19 v2.1 复审加固后更新）**：上述第 3 项已按
+> 2C 现状更新（仅内部诊断新增）；第 4 项保持不做；第 6/7 项未处理。**初版门禁证据已归档**：
+> CPU/纯 host、单卡 GPU 门禁（794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、
+> M1-M2 A/B（CPU）PASS，详见 [2C notes](doc/architecture-m2-phase2c-notes.md) §3.4；
+> **v2.1 复审加固（session-69ecb397 意见）已实现并附证据**：G2B helper 内部 RAII；
+> 3.1 写出/Gram/Hessian 计划化与 chunk 唯一来源；3.2 单 scan context + 峰值入账；
+> 3.3 `ExecutionPolicy` 冻结；3.4 多卡 reduce scratch 入计划 + `SKIP_MEM_CHECK` 仅放行已知
+> 容量不足；18 regions（新增 `output_full`/`gram_workspace`/`hessian_transient`）；6 类
+> 专项测试。**v2.1 门禁**：build5 与 build6 CPU 全量均为 **830 passed / 0 failed / 63 skipped /
+> 0 errors**（build5 `p2c_cpu_full_after_hardening.log`；build6 最终 `p2c_cpu_full_final.log`，
+> `CPU_FULL_RC=0`）；build6 定向 **27 passed / 60.93 s**
+> （`p2c_final_run3.log`）；C++ `p2c_cpp_host_final.log` rc=0；CPU A/B **PASS**
+> （`p2c_ab_final.log`；parent `b901672` vs head `b769b71-dirty`）；CUDA build6 **RC=0**；
+> **GPU 12 批 810 passed / 10 skipped / 1 xfailed**（初版 794/10/1；`p2c_gpu_full_final.log` +
+> 单独重跑 `p2c_gpu_phase2c.log` 27 passed/172.24 s 与 `p2c_gpu_remaining_final.log` 92+135+58）；
+> GPU golden 4 配置 CHECK OK、GPU fingerprint 7/7 一致 0 坏点；GPU hybrid 4 配置
+> actual≤planned；**本轮未重跑 GPU benchmark、GPU A/B 未单独跑**。
+> **仍未跑**：真实多卡/集群/大样本（G0）、原生 float `.so`、CUDA alloc
+> ledger、`test_memory_monitor`。**G2C 状态：复审意见已实现并附证据，正式签收待维护者/
+> 剩余硬件门禁，本计划不代签。**
 
 ---
 
@@ -1111,12 +1189,22 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### M3 — G2C + G3（Phase 2C + Phase 3）
 
-> **进度（2026-12-19）**：Phase 2C（G2C）已实现；CPU/纯 host 门禁、单卡 GPU 门禁
-> （794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、M1-M2 A/B（CPU）PASS 均已
-> 归档；**PENDING（仅未跑项）**：真实多卡/集群、大样本基线（G0）、原生 float `.so`、
-> CUDA alloc ledger、`test_memory_monitor`；CPU 最终全量 813（`p2c_cpu_full6.log`）已确认；
-> **正式签收待维护者确认**。Phase 3（独立 ToyMC + TGenPhaseSpace）尚未开始（`RuntimeSpec` 已预留
-> `ToyMC` 模式与独立 Batch 计划，`AmpEvaluator` 仍为 Phase 3 的公共窄接口基础）。
+> **进度（2026-12-19；晚更新 v2.1 复审加固）**：Phase 2C（G2C）初版已实现；CPU/纯 host 门禁、
+> 单卡 GPU 门禁（794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、M1-M2 A/B（CPU）
+> PASS 均已归档。**v2.1 复审加固**（G2B helper RAII、3.1–3.4、18 regions、ExecutionPolicy
+> 冻结、scan/Gram/Hessian/写出峰值入账、SKIP 语义、6 类专项测试）已实现并附证据；build5
+> CPU 全量 **830/0/63/0**、build6 定向 27 passed/60.93 s、C++ 纯 host rc=0、CPU A/B PASS；
+> build6 CPU 全量最终 **830/0/63/0**（`p2c_cpu_full_final.log`）；CUDA build6 RC=0；**GPU 12 批
+> 810 passed / 10 skipped / 1 xfailed**（初版 794/10/1；批次 1–8 `p2c_gpu_full_final.log`，
+> 剩余 4 批单独重跑：Phase 2C 27 passed/172.24 s、M1 基线/状态 92+1skip、M2 运行期 135、
+> M2 状态/写结果 58，见 `p2c_gpu_phase2c.log`/`p2c_gpu_remaining_final.log`）；GPU golden 4
+> 配置 CHECK OK、fingerprint 7/7 一致 0 坏点；GPU hybrid 4 配置 actual≤planned；本轮未重跑
+> GPU benchmark、GPU A/B 未单独跑。
+> **PENDING（仅未跑项）**：真实多卡/集群、
+> 大样本基线（G0）、原生 float `.so`、CUDA alloc ledger、
+> `test_memory_monitor`；**正式签收待维护者确认**。Phase 3（独立 ToyMC + TGenPhaseSpace）
+> 尚未开始（`RuntimeSpec` 已预留 `ToyMC` 模式与独立 Batch 计划，`AmpEvaluator` 仍为 Phase 3
+> 的公共窄接口基础）。
 
 1. 在最小 `RuntimeSpec`/Batch 计划上扩展 Fit/Resident `ExecutionPlan` 与完整 `RuntimeSpec`；每场景独立计划；
 2. 实际分配使用计划并完成完整内存账本；设备查询失败显式报错；
@@ -1128,10 +1216,12 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - Fit/ToyMC 计划分开；**（2C 已实现并测试：`buildBatchExecutionPlan` 拒绝 FitResident，
   `buildFitExecutionPlan` 仅接受 FitResident；ToyMC 模式计划独立构建）**
 - 内存账本/失败路径/设备放置有测试；Phase 2B 临时 Fit 分配适配器已删除；**（2C 已完成
-  CPU/纯 host + 单卡 GPU 证据：`test_p2c_execution_plan.py` 15 tests（GPU 15 passed）、
+  CPU/纯 host + 单卡 GPU 证据：初版 `test_p2c_execution_plan.py` 15 tests（GPU 15 passed）、
   `test_fit_execution_plan.cpp`、`test_fit_workspace_bytes.cpp`、`test_backend.cpp`；
-  `scan_workspace`/`scan_runtime_cache` 未记录实际、JIT 未入账、真实多卡/大样本未跑——
-  见 2C notes §2.8/§6）**
+  v2.1 复审加固后为 `test_p2c_execution_plan.py` 16 tests + `test_p2c_hardening.py` 11 tests，
+  18 regions 全记录、`scan_workspace`/`scan_runtime_cache` 峰值入账、`ExecutionPolicy` 冻结、
+  `SKIP_MEM_CHECK` 仅放行已知容量不足；JIT 仍未入账（默认关闭，构造前 `CTPWA_JIT=1`
+  fail-fast）、真实多卡/大样本未跑——见 2C notes §9）**
 - ToyMC 不构造 analysis、不读 data/phsp/bkg；（**Phase 3 未开始**）
 - fit 与 ToyMC 使用同一 `ParameterizationSpec/ParameterPlan` 的参数向量有测试；（**Phase 3**）
 - 相空间权重/顺序/参考系/RNG 语义明确；（**Phase 3**）
@@ -1218,7 +1308,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - [ ] 是否保留旧 API 的适配层，而不是一次性切断外部脚本？
 - [ ] xfail/skip 是否遵守 §7.4，并已绑定 issue 与修复退出条件？
 
-### Phase 2C / G2C 完成检查单（2026-12-19 归档；GPU/A-B/benchmark 已补）
+### Phase 2C / G2C 完成检查单（初版 2026-12-19 归档；v2.1 复审加固检查单见下）
 
 > 状态说明：以下 `[x]` 表示**实现 / 门禁 / 证据已确认**；`[ ]` 表示**未运行 / 未验证 /
 > 待维护者签收**。
@@ -1226,7 +1316,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 - [x] `RuntimeSpec` v2（`Batch`/`FitResident`/`ToyMC`、`streaming`、`event_layout`、
       `batchMode` 兼容；去掉 `batch_mode`）与精度/设备/模式 fail-fast；
-- [x] `FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`（15 regions）在 `ExecutionPlan.cu`
+- [x] `FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`（初版 15 regions；v2.1 扩展为 18）在 `ExecutionPlan.cu`
       唯一派生；Batch/ToyMC 计划独立构建；Fit 计划放置/分块/公式自洽校验；
 - [x] `MemoryLedger`（exact `resident_a`；budget 对账；未记录 budget 明确跳过）与
       `ExecutionPlanApply` 消费计划；`Initialize` 顺序锁定；
@@ -1253,7 +1343,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       `scripts/run_tests_gpu.sh` 含 Phase 2C 批；`p2c_gpu_*.log`）；
 - [x] **GPU golden/fingerprint**：golden 4 配置 CHECK OK；fingerprint 7/7 一致（nll ≤2.274e-13、
       grad ≤6.366e-12、hess ≤6.403e-10，0 坏点）；
-- [x] **Phase 2C GPU benchmark**：`tests/baselines/benchmark_baseline_gpu_sm120.json` 已重跑写回
+- [x] **Phase 2C GPU benchmark（初版 v2.0 时点；v2.1 本轮未重跑，见下方 v2.1 清单）**：`tests/baselines/benchmark_baseline_gpu_sm120.json` 已重跑写回
       （captured `2026-12-18T19:16:18Z`；simple/with_trans/eff2/ident4 17.38/34.20/25.01/19.66 s；
       单卡小样本，非 G0/多卡）；
 - [x] **M1-M2 A/B（CPU）**：overall PASS；fingerprint 7/7、静态 17 配置 expected=57/
@@ -1265,3 +1355,73 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       不宣称 GPU 全仓无遗漏；
 - [ ] **正式签收**：G2C（及 G0/G1/G2A/G2B）由维护者确认；本计划不代签；G0 缺口（大样本/
       真实多卡）补齐前不写成“G2C 已签收”或“Phase 2 全部完成”。
+
+#### v2.1 复审加固检查单（2026-12-19；session-69ecb397 意见）
+
+> 状态说明：`[x]` = 实现/证据已确认；`[ ]` = 未完成/未运行/待维护者。详见
+> [2C notes §9](doc/architecture-m2-phase2c-notes.md) 与
+> [review hardening 附录](doc/architecture-m2-phase2c-hardening.md)。本节不改变上方初版
+> 检查单的历史记录，也不改变“正式签收待维护者”的边界。
+
+- [x] **G2B helper 内部 RAII**：`DeviceMomentaList` 分配即登记；`convertToLorentzVectors`
+      按计划字节校验并返回 RAII；`test_write_result_helper_exception_frees_partial_momenta`
+      （`CTPWA_TEST_FAIL_MOMENTA_HELPER=after_alloc`，`_alloc_ledger` live=0）通过；
+      `test_device_leak.py` 9 passed；
+- [x] **G2C 3.1 计划化**：`WriteMemoryPlan` + `output_full`（ResultBuilder/writeInterfResult
+      全量缓冲+momenta 按计划字节分配、交叉校验、峰值入账）；`gram_workspace`（Gram 去
+      free-memory 收窄 + `DevBuffer` RAII + peak 报告；`test_phsp_chunk` 26 checks）；
+      `hessian_transient`（Hessian chunk 由冻结 policy/ctx 驱动、不再按空闲显存定 chunk；
+      vv/segment/unified/remote/peer/weights 峰值入账；`test_fit_workspace_bytes` 109 checks）；
+      cache2 扫 61 个可用 configs（a≤60,P≤25；`custom_p17` 按 16-param cap 预期拒绝）0 超限；
+- [x] **G2C 3.2 scan 可靠上界**：唯一 `scan_ctx` + 6 个 `fitScan*` 报告；`scan_workspace`/
+      `scan_runtime_cache` 入账（18 项 init 后全记录，未用路径 0）；`BatchIntegrals`
+      workspace `DevBuffer` RAII + `workspace_peak_bytes`；TRUTH=777/1333 尾批实测入账、
+      重复调用峰值不变；free_phsp 流式 init `batch_a`/`scan_runtime_cache` >0；
+- [x] **G2C 3.3 env 冻结**：`ExecutionPolicy` 构造期一次冻结（JIT/NO_KIN/NO_STATIC/
+      NO_PROP6/KEEP_SLAMP/SL_BATCH_MB/AD/NO_LIFT/LIFT_GRAD/NO_BWR_SPEC/HESS/UH）；
+      `RuntimeContext` 在 `addBlock` 前 apply、cas 后 `setSlBatchBytes`；构造后设 8 env
+      plan 不变、NLL/Hessian 不变、ledger verify 通过；构造前 `CTPWA_JIT=1` fail-fast；
+      `keep_slamp` env-only；trans 关闭逐 JP 早释放、`var_equal`-only early 保持旧行为；
+- [x] **G2C 3.4 多卡 scratch + SKIP**：`runtime_cache`/`nll_workspace`/`scan_*` 含多卡 reduce
+      scratch（AmpCalc `n_theta*8`；NLL `3*na*cpx` reduce + primary 专属项；Gram/Hessian
+      peer）；`capacity_known`/`skip_allowed`/`capacity_skip_allowed`；`Initialize` 仅
+      已知容量不足可跳过，query failure/未知显式抛错；C++ `test_fit_execution_plan` [4]/[8]
+      与 `test_fit_workspace_bytes` 通过；
+- [x] **6 类专项测试**：`test_p2c_hardening.py` 11、`test_p2c_execution_plan.py` 16、
+      `test_m2_write_interf.py` 14、`test_m2_boundaries.py` 19、`test_device_leak.py` 9；
+      build6 定向 27 passed/60.93 s（`p2c_final_run3.log`）；
+- [x] **CPU/C++ 门禁（v2.1）**：build5 与 build6 全量均为 **830 passed / 0 failed / 63 skipped /
+      0 errors**（build5 `p2c_cpu_full_after_hardening.log`；build6 最终
+      `p2c_cpu_full_final.log`，`CPU_FULL_RC=0`）；C++ `p2c_cpp_host_final.log` rc=0
+      （`test_fit_execution_plan` all passed、`test_fit_workspace_bytes` 109 checks、
+      `test_phsp_chunk` 26 checks、`test_model_host_only` 11975/0 含 34 golden）；
+- [x] **CPU A/B（v2.1）**：`p2c_ab_final.log` overall PASS（parent `b901672` vs head
+      `b769b71-dirty`，82.6 s；7/7 fingerprint ok、0 坏点、static/ROOT 仅预期差异；fresh
+      产物 `build/ab_m1_artifacts/`）；注意 `tests/baselines/ab_m1/` 当前仍为 M1 时点
+      tracked 基线、未同步，是否同步由 lead 后续处理；
+- [x] **build6 CPU 全量终跑**：**830 passed / 0 failed / 63 skipped / 0 errors**
+      （`p2c_cpu_full_final.log`，`CPU_FULL_RC=0`；`test_p2c_execution_plan.py` 16/33 s、
+      `test_p2c_hardening.py` 11/25 s 等）；
+- [x] **CUDA 构建（build6）**：RC=0（`p2c_cuda_build6.log`，`_cuda.so` `b769b71-dirty /
+      2026-12-19T03:04:53Z`，11:15）；
+- [x] **GPU 12 批（单卡 RTX 5060 8GB）**：**810 passed / 10 skipped / 1 xfailed**（初版 794/10/1）；
+      批次 1–8 见 `p2c_gpu_full_final.log`（48+1xfail、12+2skip、45+3skip、38、5、22、
+      99+4skip、229）；`run_tests_gpu.sh` 单次 30min 上限在 Phase 2C 批开始后 SIGTERM，剩余
+      4 批单独重跑：Phase 2C **27 passed / 172.24 s**（`p2c_gpu_phase2c.log`）、M1 基线/状态
+      92+1skip、M2 运行期 135、M2 状态/写结果 58（`p2c_gpu_remaining_final.log`）；
+- [x] **GPU golden / fingerprint（v2.1）**：golden 4 配置 CHECK OK
+      （`p2c_gpu_golden_final.log`）；fingerprint 7/7 一致、0 坏点（nll ≤4.547e-13、
+      grad ≤2.728e-12、hess ≤2.037e-10；`p2c_gpu_fingerprint_cmp_final.log`、
+      `p2c_gpu_fp_final.json`）；
+- [x] **GPU hybrid actual≤planned**：4 配置 hybrid（floatAmps=True）全部 verify 通过、0 超限
+      （`p2c_gpu_peak_evidence2.log`/`p2c_gpu_peak_evidence.log`，详见 2C notes §9.4.5）；
+- [ ] **GPU benchmark / GPU A/B（v2.1）**：本轮未重跑 GPU benchmark（旧
+      `tests/baselines/benchmark_baseline_gpu_sm120.json` 保持旧 captured 值，不写成已更新）；
+      GPU A/B 未单独跑（A/B 为 CPU clean-parent）；另 `tests/baselines/ab_m1/` tracked 基线
+      未同步；
+- [ ] **覆盖边界/残余**：真实多卡硬件（`test_memory_monitor` 需 ~40GB 显存）、原生 float
+      `.so`、CUDA alloc ledger 未跑；`computeUnifiedHessian` 内部裸 cudaMalloc 保留（chunk/
+      峰值已入计划/报告）；`JITCustom` 静态自门控保留；CPU OMP `getFitFractions` ~1e-12 漂移
+      （既有 atomicAdd）；不宣称 GPU 全仓无遗漏；
+- [ ] **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；本计划不代签；不写成“G2C 已签收”
+      或“Phase 2 全部完成”。

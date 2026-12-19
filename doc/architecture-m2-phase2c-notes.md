@@ -1,7 +1,7 @@
 # Phase 2C 实施记录：Fit/Resident ExecutionPlan、完整内存账本与 Backend 原语（G2C）
 
-> 分支：`refactor/model-runtime-m1`；Phase 2C 代码/测试提交 `ae56cd1`（父提交 `06402a7`），
-> 本文档与 benchmark 归档随后的 docs 提交落盘。
+> 分支：`refactor/model-runtime-m1`；Phase 2C 初版代码/测试提交 `ae56cd1`（父提交 `06402a7`），
+> v2.1 复审加固源码/测试提交 **`6526b85`**；本文档随后的 docs 提交落盘。
 > 日期：2026-12-19
 > 依据：`ARCHITECTURE_REFACTOR_PLAN.md` §1.3/§3.3.4/§3.3.7/§4/§5 Phase 2C/§7；
 > M2 交接：[doc/architecture-m2-notes.md](architecture-m2-notes.md) §1.5/§2.5/§4.4；
@@ -9,7 +9,47 @@
 > [doc/architecture-m1-ab.md](architecture-m1-ab.md)、
 > [doc/architecture-m1-baseline.md](architecture-m1-baseline.md)。
 >
-> **当前状态（2026-12-19；GPU/A-B/benchmark 数字已补入）**：
+> **当前状态（2026-12-19，v2.1 复审加固后；下文“初版状态”保留 `ae56cd1` 时点记录）**：
+> - **复审意见（session-69ecb397）已实现并附证据**：G2B helper 内部 RAII；G2C 3.1 写出/Gram/
+>   Hessian 全量缓冲与 chunk 全部入计划；3.2 单 scan context + `scan_workspace`/
+>   `scan_runtime_cache` 峰值入账；3.3 `ExecutionPolicy` 构造期一次冻结；3.4 多卡 reduce
+>   scratch 入计划 + `SKIP_MEM_CHECK` 仅放行已知容量不足；6 类专项测试。region 从初版 15 个
+>   扩展为 **18 个**（新增 `hessian_transient`/`output_full`/`gram_workspace`，并补齐
+>   `scan_workspace`/`scan_runtime_cache` 实际报告）。
+> - **CPU/纯 host/C++ 门禁（v2.1）**：build6（`_cpu.so` `b769b71-dirty /
+>   2026-12-19T03:04:09Z`，11:04）与 build5 CPU 全量均为 **830 passed / 0 failed /
+>   63 skipped / 0 errors**（build6 最终：`build/p2c_cpu_full_final.log`，`CPU_FULL_RC=0`；
+>   build5：`build/p2c_cpu_full_after_hardening.log`；含 16 `test_p2c_execution_plan` +
+>   11 `test_p2c_hardening` + 19 `test_m2_boundaries` + 9 `test_device_leak` +
+>   14 `test_m2_write_interf` 等）；build6（11:02 `+P²*8` 与 `AnalysisWrite` 设备切换小修后
+>   重建）定向 **27 passed / 60.93 s**（`build/p2c_final_run3.log`）；C++ `build/p2c_cpp_host_final.log` **rc=0**
+>   （`test_fit_execution_plan` all passed、`test_fit_workspace_bytes` 109 checks、
+>   `test_phsp_chunk` 26 checks、`test_model_host_only` 11975/0 含 34 golden configs、
+>   `test_backend` ALL PASSED）；CPU A/B **PASS**（`build/p2c_ab_final.log`）。
+> - **GPU 门禁（v2.1，单卡 RTX 5060 8GB；CUDA build6 RC=0，`_cuda.so` `b769b71-dirty /
+>   2026-12-19T03:04:53Z`，11:15 重建）**：12 批合计 **810 passed / 10 skipped / 1 xfailed**
+>   （初版 Phase 2C 为 794/10/1）。批次 1–8 见 `build/p2c_gpu_full_final.log`（数值核心
+>   48 passed+1 xfailed、精度档 12 passed+2 skipped、份额/矩阵/写出 45 passed+3 skipped、
+>   模型/约束 38 passed、插值/嵌套 5 passed、phsp/干涉 22 passed、端到端/其它 99 passed+4
+>   skipped、M1 模型/计划 229 passed）；**`run_tests_gpu.sh` 单次 30 分钟上限在 Phase 2C 批
+>   开始后 SIGTERM**，剩余 4 批单独重跑：Phase 2C `build/p2c_gpu_phase2c.log` **27 passed /
+>   172.24 s**（plan 16 + hardening 11）、M1 基线/状态 92 passed+1 skipped、M2 运行期
+>   135 passed、M2 状态/写结果 58 passed（`build/p2c_gpu_remaining_final.log`）。
+>   **GPU golden**：4 配置 CHECK OK（simple/custom/constraints_fix/hess_mult；
+>   `build/p2c_gpu_golden_final.log`）；**GPU fingerprint**：7/7 一致、0 坏点（nll
+>   ≤4.547e-13、grad ≤2.728e-12、hess ≤2.037e-10；`build/p2c_gpu_fingerprint_cmp_final.log`、
+>   `build/p2c_gpu_fp_final.json`）；**GPU hybrid 实际峰值**（floatAmps=True，4 配置
+>   actual≤planned，`build/p2c_gpu_peak_evidence2.log`/`p2c_gpu_peak_evidence.log`，见 §9.4.5）。
+>   **本轮未重跑 GPU benchmark**（原 `tests/baselines/benchmark_baseline_gpu_sm120.json` 保持
+>   旧 captured 值，不写成已更新）；**GPU A/B 未单独跑**（A/B 为 CPU clean-parent）；
+>   真实多卡硬件、`test_memory_monitor`、原生 float `.so`、CUDA alloc ledger 仍未跑。
+> - **正式签收**：复审意见已实现并附证据，**正式签收待维护者/剩余硬件门禁**；本文件不代签，
+>   不写“G2C 已签收”。M2 既有 G2A/G2B 结论不变（G2B helper 复核项已补）；Phase 2 整体仍
+>   不宣称全部完成。
+> - 详细关闭矩阵/18-region 表/ExecutionPolicy/实际 vs 计划证据/残余边界见 **§9** 与
+>   [doc/architecture-m2-phase2c-hardening.md](architecture-m2-phase2c-hardening.md)。
+>
+> **初版状态（`ae56cd1`，2026-12-19 早些时候；15 regions、`scan_*` 未记录等已由 v2.1 取代）**：
 > - **实现：已完成**（P2C.1–P2C.5 代码/测试已落盘；见 §2、§7）。
 > - **CPU / 纯 host 门禁：通过**（CPU 最终全量 **813 passed / 0 failed / 63 skipped /
 >   0 errors** + 既有 1 xfailed（`test_nll_finite_with_deep_trans`，不计入 passed）；
@@ -37,7 +77,8 @@ Phase 2C 在 Phase 2A 最小 `RuntimeSpec`/`BatchExecutionPlan` 之上：
 1. 扩展 `RuntimeSpec` 为 v2（`Batch` / `FitResident` / `ToyMC`、`streaming`、可选
    `RuntimeEventLayout`；去掉 `batch_mode` 字段并保留 `batchMode` 兼容属性）；
 2. 扩展计划层为 Fit/Resident 完整计划：`FitExecutionPlan` / `GpuMemoryPlan` /
-   `RegionBudget`（15 个 region）、分块策略、放置与 `buildFitExecutionPlan`；
+   `RegionBudget`（初版 15 个 region；v2.1 复审加固扩展为 18 个，见 §9.3）、分块策略、
+   放置与 `buildFitExecutionPlan`；
 3. 新增 `MemoryLedger`（exact/budget 对账）与 `ExecutionPlanApply`（app 层唯一计划消费者）；
 4. `analysis` 全链路迁移到计划：`Initialize` 重排为
    `EventData → RuntimeEventLayout → buildFitExecutionPlan → checkCapacity(plan) →
@@ -82,14 +123,16 @@ Phase 2C 在 Phase 2A 最小 `RuntimeSpec`/`BatchExecutionPlan` 之上：
 
 - **真实多卡 GPU、集群、大样本性能基线未运行**（G0 仍缺）；多卡仅有纯 host fake 2/3 卡
   放置/拆分测试（`test_fit_execution_plan` [4]）。
-- **`scan_workspace` / `scan_runtime_cache` 未记录实际值**：这两块是
-  `BatchIntegrals`/`MatrixErrors` 内部瞬态 `cudaMalloc` 缓冲，当前没有实际字节报告接口；
-  `MemoryLedger` 明确保留为未记录 budget，计划预算仍在 `FitExecutionPlan` 中约束（§2.3/§2.8）。
+- **（初版时点；v2.1 已改，见 §9）`scan_workspace` / `scan_runtime_cache` 未记录实际值**：
+  初版时这两块是 `BatchIntegrals`/`MatrixErrors` 内部瞬态 `cudaMalloc` 缓冲，没有实际字节
+  报告接口；`MemoryLedger` 保留为未记录 budget。v2.1 已增加单 scan context 与峰值报告，
+  18 个 region 均在 init 后记录（未用路径记 0，见 §9.2/§9.3）。
 - **`getIntensity`/`generateMC` 的独立 batch 上下文不计入 fit ledger**：它们走 fit runtime
   内部的 1-GPU batch 上下文，不属于 `FitExecutionPlan` 管理的 fit/resident 分配；也不承诺
   多 GPU 分摊（沿用 M2 已知限制，见 M2 notes §2.5 item 2）。
 - **AmpCalc JIT 未入账**：默认 JIT 关闭；`buildFitExecutionPlan` 在 `CTPWA_JIT=1` 时显式抛错
-  （需先扩展预算公式）；因此**不能声称 JIT 已纳入账本**。
+  （需先扩展预算公式）；因此**不能声称 JIT 已纳入账本**。v2.1 进一步把 JIT/缓存/分块开关
+  冻结进 `ExecutionPolicy`，构造后修改 env 不再绕过（残余见 §9.6）。
 - **原生 float `.so` 未构建/未验证**（仍属未跑项）；CUDA double `.so` 的 hybrid/float/double
   精度档与 cuda-only 测试已由单卡 GPU 门禁覆盖（§3.4）。
 - **`intensity()` 仍无条件 `reComputeAmps` 生成 dF**（功能正确、非 G2C 阻断；性能债仍在）。
@@ -135,7 +178,7 @@ A 表/强度输出独立预算、`WorkspaceLayout{theta_off,v_ext_off,upcast_off
 另起一套全局布局**；Batch/ToyMC 与 FitResident 计划可分别构建（`buildFitExecutionPlan`
 只接受 `FitResident`，`buildBatchExecutionPlan` 只接受 Batch/ToyMC）。
 
-### 2.2 Fit/Resident 计划：`FitExecutionPlan` / `GpuMemoryPlan` / `RegionBudget`（P2C.2）
+### 2.2 Fit/Resident 计划：`FitExecutionPlan` / `GpuMemoryPlan` / `RegionBudget`（P2C.2；初版 15 regions，v2.1 见 §9.3）
 
 `buildFitExecutionPlan(spec, program, layout)`（`ExecutionPlan.cu`）是 Fit/Resident 全部尺寸、
 分块、放置与 region 预算的**唯一计算点**；`Runtime`、`DeviceManager`、`analysis`、
@@ -201,7 +244,7 @@ chunk 分批，每批 A/workspace 不超过本计划预算（budget 按 `batch_s
 - `RuntimeEventLayout` 为纯 host 计划输入（`events/events_offsets/amp_offsets/n_gpus`），
   刻意不使用独立 `EventLayout` 类型 token（runtime 边界测试守护）。
 
-### 2.3 MemoryLedger 对账协议（P2C.2/P2C.4，INV-05）
+### 2.3 MemoryLedger 对账协议（P2C.2/P2C.4，INV-05；v2.1 18 项全记录见 §9.3）
 
 `include/runtime/MemoryLedger.h`（纯 host、可默认构造/拷贝/赋值，无 torch/CUDA/设备调用）：
 
@@ -376,7 +419,7 @@ include/调用；`tests/cpu_backend/{test_precheck_plan.cpp,test_memory_layout.c
 **已知口径限制**：计划中某些预算为保守上界（模型 AST aux、scan runtime cache、NLL
 workspace 等），实际报告 ≤ 计划由测试校验；JIT 未入账；scan_* 无实际报告（§2.8）。
 
-### 2.8 明确未纳入账本/未实现项
+### 2.8 明确未纳入账本/未实现项（初版时点；v2.1 已补齐 scan_* 与 18 regions，见 §9）
 
 1. **`scan_workspace` / `scan_runtime_cache`**：`BatchIntegrals`/`MatrixErrors` 内部瞬态
    `cudaMalloc`，无实际字节报告 API；`MemoryLedger` 保留为未记录 budget（`verify` 跳过未记录
@@ -593,6 +636,7 @@ generated_at_utc=`2026-12-18T19:17:24Z`；parent `b901672`（build_time
 > CPU/纯 host 门禁、单卡 GPU 门禁（794/10/1）、GPU golden/fingerprint、GPU benchmark、M1-M2
 > A/B 证据齐备；**真实多卡/集群/大样本（G0）、原生 float `.so`、CUDA alloc ledger、
 > `test_memory_monitor` 未跑**；**正式签收待维护者确认**，本文件不代签。
+> （v2.1 复审加固后的关闭矩阵、18 regions 与实测证据见 §9；本表保留初版时点结论。）
 
 | G2C 条件 | 状态 | 证据/说明 |
 |---|---|---|
@@ -603,7 +647,7 @@ generated_at_utc=`2026-12-18T19:17:24Z`；parent `b901672`（build_time
 | Phase 2B 临时 Fit 分配适配器已删除，无“唯一全局布局” | **实现完成 / CPU + 单卡 GPU 门禁通过** | `include/app/FitAllocationAdapter.h`、`include/device/MemoryLayout.h` 及旧 C++/Python 测试已删除；全仓 include/代码 token 静态检查（`test_p2c_execution_plan.py`、`test_m2_boundaries.py`、`test_runtime_boundaries.py`）；`analysis` 不再持有 `memory_layout_`；`DeviceManager` 不再 include `MemoryLayout.h`；`Runtime` 仍不承载唯一全局布局（每个 analysis 一份 plan） |
 | 不承诺 CPU/GPU 同时执行 | **保持（未改变）** | 仍为 host 存储 + 分块送 GPU；单进程单后端 `.so`；未引入双后端加载/调度；CPU/GPU 同时执行仍属独立 ADR（PLAN §9 item 4） |
 | 完整 `RuntimeSpec` 与后端/精度/模式校验 | **实现完成 / CPU + 单卡 GPU 门禁通过；原生 float `.so` 未跑** | `RuntimeSpec` v2 解析与失败路径（`test_fit_execution_plan` [1]）；Python 只读属性/非法字符串/类型测试（`test_runtime_evaluator.py`、`test_runtime_boundaries.py`）；CUDA double `.so` 的 hybrid/float/double 精度档与 cuda-only 用例由单卡 GPU 门禁覆盖（`p2c_gpu_numfloat.log` 等）；原生 float `.so` 未构建/未验证 |
-| `MemoryLedger`/失败路径/设备放置测试 | **CPU/纯 host + 单卡 GPU 完成；真实多卡待补** | CPU/GPU 单卡 1 卡、fake 2/3 卡放置；`evaluate_plan_capacity` 失败注入；`MemoryLedger` 超预算/未记录 exact/未知 region 抛错；真实多卡/集群未跑（G0） |
+| `MemoryLedger`/失败路径/设备放置测试 | **CPU/纯 host + 单卡 GPU 完成；真实多卡未跑（v2.1 见 §9）** | CPU/GPU 单卡 1 卡、fake 2/3 卡放置；`evaluate_plan_capacity` 失败注入；`MemoryLedger` 超预算/未记录 exact/未知 region 抛错；真实多卡/集群未跑（G0） |
 | G2C 门禁证据（GPU 门禁 / A-B / benchmark） | **单卡 GPU 通过；A-B PASS；benchmark 已重跑；真实多卡/大样本未跑** | 单卡 GPU 12 批 **794 passed / 10 skipped / 1 xfailed**（约 45.8 min，§3.4.1）；GPU golden 4 配置（§3.4.2）；GPU fingerprint 7/7 一致（§3.4.2）；benchmark 4 配置重跑写回（§3.4.3）；M1-M2 A/B（CPU）PASS（§3.4.4）；**未跑**：真实多卡/集群、大样本 G0、原生 float `.so`、CUDA alloc ledger、`test_memory_monitor`（§3.5） |
 
 ## 5. 合同细则与兼容性变更
@@ -690,7 +734,7 @@ generated_at_utc=`2026-12-18T19:17:24Z`；parent `b901672`（build_time
 | 高负载下数值容差抖动 | `JOBS=4` 时 `test_cpu_numerics` 曾 1 项 FD 抖动；单跑 15/15 通过 | 保持 `JOBS=3` 门禁；后续评估容差/负载隔离 |
 | 正式签收边界 | G0/G1/G2A/G2B/G2C 均未由维护者正式签收；G0 仍缺大样本/真实多卡；Phase 2 未全部完成 | 维护者确认；本文件与 PLAN 不代签；G0 缺口补齐前不宣称 Phase 2 完成 |
 
-## 7. 工作树文件清单（提交前核对）
+## 7. 工作树文件清单（初版 `ae56cd1` 提交前核对；v2.1 工作树/提交清单见 §9.7）
 
 `git status --short`（不含 `ctpwa/_cuda.so.bak-before-abl` 等构建产物；新文档本文件为 ignored，
 需 lead force-add）：
@@ -737,3 +781,380 @@ generated_at_utc=`2026-12-18T19:17:24Z`；parent `b901672`（build_time
   已齐备，但**正式签收仍待维护者**；G0 仍缺大样本基线/真实多卡门禁，G0/G1/G2A/G2B 签收
   边界不变，**不应写成“G2C 已签收”或“Phase 2 全部完成”**。G0/G1 缺口与 M1/M2 历史状态
   见 `ARCHITECTURE_REFACTOR_PLAN.md` 顶部与 `doc/architecture-m2-notes.md` §3.6/§4.4/§5。
+
+---
+
+## 9. Phase 2C 复审加固（v2.1，2026-12-19；session-69ecb397 复审意见）
+
+> 背景：初版 Phase 2C（`ae56cd1`，§1–§8）通过 CPU/纯 host/单卡 GPU 门禁与 A-B/benchmark 后，
+> 独立复审（session-69ecb397）结论为：G2A 可签收；G2B 剩 helper 内部 RAII；G2C 暂不具备
+> 签收条件（3.1 计划外分配/第二套 chunk；3.2 `scan_runtime_cache` 不可靠/未记录；
+> 3.3 JIT/env 可绕过；3.4 多卡 scratch 未入计划 + `SKIP_MEM_CHECK` 可绕过查询失败；另建议
+> 6 类专项测试与关闭顺序）。
+>
+> 本轮按该意见完成实现与验证；**状态表述为“复审意见已实现并附证据，正式签收待维护者/
+> 剩余硬件门禁”**，不写成已签收。§1–§8 的初版实现/门禁结论保留为历史记录；凡与本 §9
+> 冲突处（15 regions、`scan_*` 未记录、`SKIP_MEM_CHECK` 语义、`keep_slamp` 等）以 §9 为准。
+
+### 9.1 复审意见逐条关闭矩阵
+
+| 复审项 | 复审意见摘要 | 本轮实现（文件/要点） | 测试 | 实测证据 | 残余边界 |
+|---|---|---|---|---|---|
+| G2B 残余 | `convertToLorentzVectors` helper 内部逐 GPU 裸分配，返回后才交给 RAII，构造途中异常泄漏 | `include/app/AppSupport.h`：`DeviceMomentaList` RAII；每次 `cudaMalloc` 成功后立即登记所有权（`out.ptrs[i] = d_momenta_i`），再做故障注入/拷贝，异常由局部析构释放；helper 返回 RAII 容器并接受计划字节 `planned_bytes_per_gpu` 做布局交叉校验；`ResultBuilder.cu` 持有并在直方图后 `reset` 释放 | `tests/test_device_leak.py::test_write_result_helper_exception_frees_partial_momenta`（`CTPWA_TEST_FAIL_MOMENTA_HELPER=after_alloc`，`_alloc_ledger` live=0）；`test_device_leak.py` 9 passed | 单测 1 passed（4.95 s，build6）；build5 CPU 全量 `test_device_leak.py` 9 passed | G2B 正式签收仍待维护者；CUDA 默认构建未开 `CTPWA_ALLOC_LEDGER`（ledger live=0 在 CPU 验证；GPU 仅验证异常恢复/不崩溃，不称 GPU ledger 已验证） |
+| G2C 3.1 | 并非所有实际分配和 chunk 都来自计划（写出全量缓冲、Gram 工作区/重建 free-memory 收窄、Hessian 按空闲显存定 chunk 与 `d_B/d_hessian_chunk`） | （a）写出：`include/output/WriteMemoryPlan.h`（纯 host 计划视图）+ `ResultBuilder.h/.cu` + `AnalysisWrite.cu`；`output_full` region 计划化全量结果/partial/四动量/干涉/上转 + misc；按计划字节分配并交叉校验布局，实测峰值写回 `output_full_peak_bytes_`；`writeResultWindowEvents` 改为 legacy 静态算术（不查显存）。（b）Gram：`ExecutionPlan.cu` 的 `gram_workspace` 公式；`PhspGram.cu`/`PhspGramBuild.cu` 删除 `query_device_memory`/`free/8` 收窄，chunk 只来自 `batch_events()`/`batch_cap`；工作缓冲改 `DevBuffer`/RAII；三入口报告每卡峰值；`include/fit/PhspChunk.h` 固化口径并单测。（c）Hessian：`ExecutionPolicy` 冻结 `hessian_segment/unified_chunk_events` 与 `hess_fast`；`FullHessianCtx`/`CouplingHessianCtx` 新字段；`ComputeHessian.cu` 删除 `free_mem/4` chunk 计算（`chunk_events==0` 回退 50000）；`HessianContrib.cu` chunk 由参数传入、权重/上转改 RAII 并回报峰值；`AmpGen::computeUnifiedHessian` 用冻结 `policy_.hessian_unified_chunk_events` 并逐窗口/块/remote/peer 回报峰值；`Full/CouplingHessian` 汇总 vv/peer/segment/unified/weights 瞬态峰值 | `tests/test_p2c_hardening.py`（`output_full_resident_under_forced_write_chunking`、`free_phsp_streaming_peaks_recorded`、`plan_new_fields_and_init_ledger_general`）；`tests/test_p2c_execution_plan.py`（WR/TRUTH/HESS/UH env override、free_phsp、eff2 NLL/Hessian/写结果）；`tests/test_m2_write_interf.py`（`output_full_peak_matches_plan_eff2_chunked`、`output_full_streaming_free_phsp_paths`、`write_full_output_buffers_planned_peak_and_legacy_window`）；`tests/cpu_backend/test_phsp_chunk.cpp` 26 checks；`tests/cpu_backend/test_fit_workspace_bytes.cpp` 109 checks；`test_fit_execution_plan` [3]/[4] | 见 §9.4：eff2 WR_BATCH=500 `output_full` 1,660,880/1,660,964；free_phsp 1,660,880/1,660,964；with_trans 1,981,024/1,981,180；simple 1,580,844/1,580,920；Gram simple 484,128/960,064、with_trans 2,881,152/5,762,304、eff2 960,128/1,920,256、free_phsp 1,920,256/1,920,256；Hessian eff2 3,440,592/3,445,008、with_trans 4,882,240/4,886,720、simple 2,000,168/2,004,392、free_phsp 248,416/260,672；cache2 扫全部可用 61 configs（a≤60,P≤25；`custom_p17` 按 16-param cap 预期拒绝）**0 超限** | `computeUnifiedHessian` 内部仍保留裸 `cudaMalloc/cudaFree`（chunk 与峰值已入计划/报告，未改成 RAII）；`gram_workspace` 为 resident/stream 包络（顺序子步骤按同时存活保守计）；Hessian 瞬态为分段上界报告口径（§9.6） |
+| G2C 3.2 | `scan_runtime_cache` 不是可靠上界：fit runtime 同时建 batch+fit 上下文、`scan_ctxs` 按 active-GPU 数永久缓存多份、计划只按一份估算、SL scratch 未计、`scan_*` 未记录 | `Runtime.cu`：fit runtime 的 batch-scan 只保留**唯一** `scan_ctx`（懒建、`cap=fit_n_gpus`；所有 k≤cap 尾批复用；不再按 active-GPU 数建多份）；新增 6 个 `fitScan*BytesPerGpu()` 报告（SL 主表/aux/scratch、AmpCalc cache、reduce scratch 子集、runtime cache 合计）；`ExecutionPlan.cu` 的 `scan_runtime_cache` 按该唯一上下文计算并给出 breakdown；`scan_workspace` 按 `BatchIntegrals` workspace + primary `theta_dev`；`BatchIntegrals.h/.cu` 加 `workspace_peak_bytes` 报告、`ws_*` 改 `DevBuffer` RAII（无裸 cudaMalloc/cudaFree）；`AnalysisMethods.cu` 在 `refreshMemoryLedger` 记录 `scan_workspace`/`scan_runtime_cache`，`computeFileBatchIntegralsAtTheta` 用 scope-exit 合并本地峰值 + `theta_dev` | `test_p2c_hardening.py::test_free_phsp_streaming_peaks_recorded`、`test_tail_batch_scan_peaks_recorded`（777/1333）、`test_plan_new_fields_and_init_ledger_general`；`test_p2c_execution_plan.py::test_plan_free_phsp_streaming_and_write`、`test_ledger_refreshes_after_nll_hessian_write`；`test_batch_integrals_workspace_raii_and_peak_report_static`；`test_m2_boundaries.py` 第 19 项；C++ `test_fit_execution_plan` [3]/[4]（scan breakdown、2/3 卡 reduce scratch）；`test_fit_workspace_bytes` [4] | eff2 TRUTH_BATCH=777：`scan_workspace` 111,920/118,136（差=777×8 保守 weights）、`scan_runtime_cache` 2,309,512/19,841,588、`batch_a` 74,592/960,000；1333：191,984/202,648、3,234,696/19,841,588、127,968/960,000；free_phsp 流式 init：`batch_a` 960,000/960,000、`scan_runtime_cache` 14,455,944/15,360,388；重复调用峰值不变、verify 通过 | 真实多卡硬件的 scan 实际峰值未跑（仅纯 host fake 2/3 卡公式与 CPU 单卡）；`scan_runtime_cache` 计划按 `batch_a` 上界（覆盖 stream chunk）取保守值，actual 通常明显小于 planned；CPU `getFitFractions` 重复调用有 ~1e-12 漂移（既有 OMP atomicAdd，§9.6） |
+| G2C 3.3 | JIT fail-fast 可在构造后绕过；其它影响预算的 env 在后续求值时懒读，计划漂移 | 新增 `include/runtime/ExecutionPolicy.h`（纯 host）；`buildFitExecutionPlan` 入口一次冻结 env 进 `fit.policy`（Hessian chunks 按已知样本总事件数封顶）；`RuntimeContext` 构造在 `addBlock` 前 `amp_calc.applyExecutionPolicy(policy)`、cas 构造后 `setSlBatchBytes(policy.sl_batch_bytes)`；`AmpGen.cu` 执行路径改成员（`jit_enabled_`/`prop6_enabled_`/`kin_enabled_`/`static_enabled_`/`keep_slamp_`/`ad_enabled_`/`lift_enabled_`/`lift_grad_enabled_`/`bwr_spec_enabled_`/`sl_batch_bytes_`/`policy_`）不再 getenv；Full/CouplingHessian 用 ctx 冻结 chunk/fast；`AmpCalc::computeUnifiedHessian`/`HessianContrib`/`ComputeHessian` 不再读 chunk env/查空闲显存；`AmpCalc`/`AmpCasDecay` 独立构造保留一次 env 快照默认（旧测试/独立路径），Runtime 用 plan 覆盖；`AmpProgram::early_static_sl_release_` 在程序构建时确定；`keep_slamp` 仅 env-only | `test_p2c_hardening.py::test_env_freeze_after_construction`（构造后设 JIT/NO_KIN/NO_STATIC/NO_PROP6/SL_BATCH_MB/UH_CHUNK/HESS_CHUNK/KEEP_SLAMP，plan 不变、NLL/Hessian 数值不变、ledger verify 通过）、`test_jit_enabled_before_construction_fails_fast`；`test_p2c_execution_plan.py::test_hessian_chunk_env_overrides_reflected_in_plan_policy_and_ledger`、`test_env_chunk_overrides_reflected_in_plan_and_write`；C++ `test_fit_execution_plan` [6]/[6b]/[7]；`test_fit_workspace_bytes` [6] | build6 复测 eff2（构造时 HESS=1234/UH=2345，随后把 8 个开关改为 JIT=1/NO_KIN=1/NO_STATIC=1/NO_PROP6=1/SL_BATCH_MB=1/UH_CHUNK=1/HESS_CHUNK=1/KEEP_SLAMP=1）：`plan1 == plan0` 为 True、Hessian `allclose` True、policy.jit=False、keepSlamp=False、chunk 仍 1234/2345、ledger verified；`CTPWA_JIT=1` 构造前 fail-fast 通过 | `JITCustom::jitEnabled()`/`jitCompileBlock` 静态自门控保留（直接调用 JITCustom 的非 AmpCalc 路径仍读 env；analysis/fit 路径由 policy 冻结且 JIT 未入账）；纯诊断 env（PROF/MEMPROBE/UH_PROBE/JIT_DEBUG/ABLATE/DUMP/PLAN_DUMP/HESS_CHECK 等）仍按需读取；`AmpCasDecay`/`AmpCalc` 独立构造各读一次 env 作默认（构造后修改不再生效） |
+| G2C 3.4 | 多卡归约 scratch 未完整入计划；`CTPWA_SKIP_MEM_CHECK` 可放行容量查询失败 | （a）`ExecutionPlan.cu`：`runtime_cache` 在 primary&&n_gpus>1&&n_theta>0 时 +`n_theta*8`（`d_grad_per_gpu_` reduce scratch）；`nll_workspace` 在 primary&&n_gpus>1 时计入 `3*na*cpx` reduce scratch（`d_P_part`/`d_grad_per_gpu`/`d_grad_bkg_per_gpu` 的 MultiGpuStorage reduce scratch），连同 primary 专属持久项与 `d_grad_res`，等布局下比非 primary 多 `5*na*cpx+16*na+16+n_theta*8`；`scan_runtime_cache` 同口径含 reduce scratch 并暴露 `scan_reduce_scratch_bytes` 子集；`gram_workspace` peer = resident `nAmp²*16` / stream `2*nAmp²*16`（仅 gram_device）；`hessian_transient` 含 vv peer、remote 输出缓冲、unified peer scratch。（b）`DeviceManager`：`CapacityResult` 新增 `capacity_known`/`skip_allowed` 与 `capacity_skip_allowed()`；`checkCapacity(plan)`/`evaluate_plan_capacity` 在查询失败/不可用/缺设备/无设备/`free==0` 时置 `capacity_known=false, skip_allowed=false`；`Initialize.cu` FAIL 分支仅当 `skip_requested && cap.capacity_known && cap.skip_allowed && capacity_skip_allowed(cap)` 才跳过；否则显式抛错，提示 SKIP 不能绕过 query failure/未知 | C++ `test_fit_execution_plan` [4]（2/3 卡公式、等布局 primary 差、Gram peer、Hessian peer/remote）、[8]（fake OK/WARN/known-insufficient/query-fail/`free==0`/unavailable/missing/no-devices/mixed 2 卡）；`test_fit_workspace_bytes` [4]/[5]；`test_p2c_hardening.py::test_skip_mem_check_only_allows_known_insufficient_capacity_static`、`test_skip_mem_check_env_does_not_mask_missing_device_static_and_behavior`；`test_m2_boundaries.py` 第 19 项；`test_p2c_execution_plan.py::test_b3_device_manager_plan_precheck_no_total_memory_fallback` | C++ `test_fit_execution_plan` all passed（含 2/3 卡与 skip fake）；`test_fit_workspace_bytes` 109 checks；静态断言 `capacity_known`/`skip_allowed`/`capacity_skip_allowed` 与 SKIP 不能绕过 query failure 通过 | 真实多卡硬件未跑（只验证计划公式与 fake 设备）；`SKIP_MEM_CHECK` 仅静态/正常路径覆盖，真实 OOM 跳过路径未在 GPU 上验证 |
+| 建议 6 专项测试 | ① `N_phsp > chunk`；② 流式 hybrid 多副本；③ 不同尾批共存；④ helper 构造途中异常；⑤ 构造后改 env；⑥ 多卡 scratch / skip fake query | 新增/更新测试见 §9.5；② 的 CPU double 与 GPU hybrid（4 配置 actual≤planned，§9.4.5）均已覆盖 | `tests/test_p2c_hardening.py`（11 tests）、`test_p2c_execution_plan.py`（16 tests）、`test_m2_write_interf.py`（14 tests，含 2 个 output_full 计划项）、`test_m2_boundaries.py`（19 tests）、`test_device_leak.py`（9 tests，含 helper 异常）；C++ 三件套 | 见 §9.4/§9.5 | 真实多卡硬件/多卡尾批实际未跑（仅 C++ fake 2/3 卡公式）；GPU 上真实 OOM 跳过路径未验证（仅 fake/静态/正常路径） |
+
+### 9.2 ExecutionPolicy 冻结清单与映射（v2.1）
+
+`include/runtime/ExecutionPolicy.h`（纯 host，只依赖标准库）定义
+`ExecutionPolicy{jit, prop6, kin, static_factors, keep_slamp, ad, lift, lift_grad,
+bwr_spec, hess_fast, sl_batch_bytes, hessian_segment_chunk_events,
+hessian_unified_chunk_events}`。
+
+**冻结时机与消费路径**：
+
+- `buildFitExecutionPlan` 在入口调用 `executionPolicyFromEnv(max_known_sample_events)`
+  **一次**，结果存入 `FitExecutionPlan::policy`（并镜像 `fit.hessian_*_chunk_events` 与
+  每卡 `GpuMemoryPlan::hessian_*_chunk_events`）；之后的计划公式与所有 consumer 只读该值。
+- `AmplitudeRuntime` 持有 plan 快照并传递 `policy` 给所有 `RuntimeContext`；`RuntimeContext`
+  构造时在 `addBlock` **之前**调用 `AmpCalc::applyExecutionPolicy(policy)`，在 cas 创建后调用
+  `AmpCasDecay::setSlBatchBytes(policy.sl_batch_bytes)`。`AmpCalc` / `AmpCasDecay` 独立构造
+  （旧测试/非 Runtime 路径）仍从 env 冻结一次默认值，Runtime 路径覆盖之。
+- `AmpProgram::early_static_sl_release_` 在程序构建时确定（`CTPWA_KEEP_SLAMP` 未设置且无
+  trans 约束）；计划/运行期再以 `early_sl_release =
+  program.earlyStaticSLReleaseEnabled() && !policy.keep_slamp` 组合，构造后改 env 不再改变它。
+- 纯诊断/调试 env（`CTPWA_PROF`、`CTPWA_MEMPROBE`、`CTPWA_UH_PROBE`、`CTPWA_JIT_DEBUG`、
+  `CTPWA_HESS_CHECK`、`CTPWA_ABLATE`、`CTPWA_DUMP_*`、`CTPWA_PLAN_DUMP`、`CTPWA_GRAD_DEBUG`、
+  `CTPWA_STATIC_DEBUG`、`CTPWA_FD_*`、`CTPWA_POL_MODE` 等）保留按需读取，不参与计划/预算。
+
+| 环境变量 | policy 字段 | 映射/默认（与旧行为一致） | 冻结后 consumer / 影响 |
+|---|---|---|---|
+| `CTPWA_JIT` / `CTPWA_NO_JIT` | `jit` | `CTPWA_JIT=1` 且 `CTPWA_NO_JIT!=1` → true；默认 false | `buildFitExecutionPlan` 在 `policy.jit=true` 时显式 fail-fast（JIT 未入账）；`AmpCalc::jit_enabled_`/`jit_hessian_enabled_`（`CTPWA_JIT_HESSIAN` 只在 `jit=true` 时生效）；`JITCustom::jitEnabled()` 静态自门控保留（§9.6） |
+| `CTPWA_NO_PROP6` | `prop6` | 变量存在 → false；默认 true | `AmpCalc::prop6_enabled_`；`runtime_cache` 中 prop6 每事件项；`AmpGen` 执行分支 |
+| `CTPWA_NO_KIN` | `kin` | 变量存在 → false；默认 true | `AmpCalc::kin_enabled_`；`runtime_cache` 中 kin 项 |
+| `CTPWA_NO_STATIC` | `static_factors` | 变量存在 → false；默认 true | `AmpCalc::static_enabled_`；`runtime_cache` 中 static 项 |
+| `CTPWA_KEEP_SLAMP` | `keep_slamp` | 变量存在 → true；默认 false；**仅 env-only**，trans/var_equal 不置它 | `AmpCalc::keep_slamp_`：`releaseStaticCasData()` 跳过静态 SL 释放；计划 `early_sl_release` 取 `program.earlyStaticSLReleaseEnabled() && !keep_slamp`；`sl_table_peak` 预算相应取全表 |
+| `CTPWA_AD` | `ad` | 变量存在且首字符 `'0'` → false；默认 true | `AmpCalc::ad_enabled_`（`addBlock` 的 AD 路径） |
+| `CTPWA_NO_LIFT` | `lift` | 变量存在且首字符 `'1'` → false；默认 true | `AmpCalc::lift_enabled_`（`addBlock` aux2 lift） |
+| `CTPWA_LIFT_GRAD` | `lift_grad` | 变量存在且首字符 `'1'` → true；默认 false | `AmpCalc::lift_grad_enabled_` |
+| `CTPWA_NO_BWR_SPEC` | `bwr_spec` | 变量存在 → false；默认 true | `AmpCalc::bwr_spec_enabled_`；`computeUnifiedHessian` 的 BWR special 路径 |
+| `CTPWA_HESS_FAST` | `hess_fast` | CPU 构建恒 true；GPU：未设置或 `atoi!=0` → true | `FullHessianCtx`/`CouplingHessianCtx::hessian_fast`；`hessian_segment_*` 公式按 fast/fallback 取 max |
+| `CTPWA_SL_BATCH_MB` | `sl_batch_bytes` | `>0` → `MB<<20`；默认 2 GiB | `AmpCasDecay::setSlBatchBytes`；`computeSLAmps` 批次；`sl_scratch_peak`/`scan_sl_scratch` 公式 |
+| `CTPWA_HESS_CHUNK` | `hessian_segment_chunk_events` | `>0` 覆盖；否则 `min(50000, max(1, max_known_sample_events))` | 计划 chunk 字段；`FullHessianCtx`/`CouplingHessianCtx`；`hessianSegmentContrib`/`computeDataHessianContrib*` chunk |
+| `CTPWA_UH_CHUNK` | `hessian_unified_chunk_events` | `>0` 覆盖；否则 `min(150000, max(1, max_known_sample_events))` | 计划 chunk 字段；`FullHessianCtx`/`CouplingHessianCtx`；`AmpCalc::computeUnifiedHessian` 事件窗口 |
+
+补充：
+
+- 上述执行开关在 `AmpGen.cu`/`ComputeHessian.cu`/`HessianContrib.cu`/`PhspGram*.cu` 执行路径中
+  不再 `getenv`（`AmpGen` 仅保留 `CTPWA_POL_MODE` 调试分派、`CTPWA_SL_BATCH_MB` 的独立构造
+  默认快照、`CTPWA_JIT_HESSIAN` 的构造期一次读取；其它为纯诊断）。
+- `CTPWA_WR_BATCH`/`CTPWA_TRUTH_BATCH` 不在 `ExecutionPolicy` 内，但同样在 `buildFitExecutionPlan`
+  入口读取一次并写入 `write_result_batch_events`/`batch_scan_events`；`phsp_gram_batch_events`/
+  `phsp_stream_batch_events` 由公式派生（不读 env）；`CTPWA_HESS_CHUNK`/`CTPWA_UH_CHUNK`
+  默认值按 `max_known_sample_events = max(Σphsp, Σdata, Σbkg)` 封顶（未知时为默认上限）；
+  显式 `>0` 覆盖优先。
+- **`keep_slamp`/`trans`/`var_equal` 规则（v2.1 对齐旧行为）**：
+  - `keep_slamp` 只来自 `CTPWA_KEEP_SLAMP`（env-only）；`trans`/`var_equal` 不置
+    `keep_slamp`，所以 trans 配置的 `policy.keepSlamp=false`、`earlySlRelease=false`。
+  - `AmpProgram::early_static_sl_release_` 只在有 `trans` 约束时置 false（`var_equal` 存在独立
+    字段、不进 `getConstraints()`），因此 **`var_equal`-only 配置的 early 保持旧行为**
+    （true）；`constraints_equal.yml` 在 C++ 计划测试中核验 `keep_slamp=false`、峰值不变。
+  - trans 的 `early=false` 只关闭“逐 JP 早释放”；`Initialize` 末尾仍调用
+    `releaseStaticCasData()`，按 `nFree>0`/conjugate 规则保留自由链、释放固定链；只有
+    `CTPWA_KEEP_SLAMP` 存在时才整体跳过释放。
+- **构造后 env 修改**：`test_env_freeze_after_construction` 覆盖 JIT/NO_KIN/NO_STATIC/
+  NO_PROP6/SL_BATCH_MB/UH_CHUNK/HESS_CHUNK/KEEP_SLAMP 八项，`plan` 完全不变、NLL/Hessian
+  数值不变、ledger verify 通过；`CTPWA_JIT=1` 构造前仍 fail-fast。`CTPWA_WR_BATCH`/
+  `CTPWA_TRUTH_BATCH` 也在构造期冻结（构造后改 env 不改变 plan；旧“调用时读 env”行为已变）。
+
+### 9.3 ExecutionPlan v2.1：18 regions、exact/budget 与 ledger 记录规则
+
+`FitExecutionPlan::per_gpu[g].regions` 固定 **18 项**、顺序固定（`GpuMemoryPlan` 注释与
+`FitExecutionPlan::validate()` 校验）；**仅 `resident_a` 为 exact，其余 17 项为 budget**。
+v2.1 新增 `hessian_transient`/`output_full`/`gram_workspace`，并把 `scan_workspace`/
+`scan_runtime_cache` 由“未记录”改为实际峰值入账。
+
+| # | region | exact | 公式/口径（`ExecutionPlan.cu` 唯一计算） | ledger recorded 规则（v2.1） |
+|---|---|---|---|---|
+| 1 | `resident_a` | **是** | `amp_offsets[g].back() * amp_elem_bytes`（float2=8B，double/CPU=16B） | 分配后记录；`verify` 要求已记录且 `actual == planned` |
+| 2 | `sl_table_peak` | 否 | `n_resident * n_polar * sl_peak_rows * 16B`；`sl_peak_rows` 由 chain×JP 的 `nSL*nSigma` 与 early/keep 规则决定（`early = program.earlyStaticSLReleaseEnabled() && !policy.keep_slamp`；early=false 或 keep_slamp 时全表） | runtime `fitSlTablePeakBytesPerGpu()`；init 后记录 |
+| 3 | `sl_table_aux` | 否 | cas 辅助缓冲上界（σ 动量数组 + decayNodes/slComb/polMap 等；cas 释放后仅保留 σ=0，预算取全量上界） | runtime `fitCasAuxPeakBytesPerGpu()`；init 后记录（实际略小于计划） |
+| 4 | `sl_scratch_peak` | 否 | `max_cas(min(nEv, SL 批上限) * scratch_per_sl * 16 + 3*nNodes*4)`；批上限来自 `policy.sl_batch_bytes` | runtime `fitSlScratchPeakBytesPerGpu()`；init 后记录 |
+| 5 | `runtime_cache` | 否 | `ampcalc_cache_for_gpu`（block metadata/AST aux、maps、AD desc、offset cache、params/grad per GPU；`n_theta>0` 时逐事件 dF+d_T+prop6+kin+static，开关按冻结 policy；primary&&n_gpus>1&&n_theta>0 另 +`n_theta*8` reduce scratch） | runtime `fitAmpCalcCacheBytesPerGpu()`；随 NLL/reCompute 更新峰值 |
+| 6 | `nll_workspace` | 否 | `nll_workspace_for_gpu`（NLL 持久+scratch；primary 专属项；`n_gpus>1` 另计 `3*na*cpx` MultiGpuStorage reduce scratch + `n_theta*8`；`n_theta>0` 非流式含 d_P_part/d_w/d_S 等） | `nll_ws_->totalBytesPerGpu()`；init 记 0（未建），NLL 后记录 |
+| 7 | `hessian_workspace` | 否 | `hessian_workspace_bytes(n_amp,n_theta)`（仅 primary；P=n_theta） | `hess_ws_->totalBytes()`；primary 记录，其余 0 |
+| 8 | `hessian_transient`（新） | 否 | `max(segment, unified)`：`segment = vv_total + upcast + max(fast,fallback) + weights + misc`，`vv_total=(primary?2:1)*((2*ext)^2*8)`，`misc=4096+2*ext*16+(2a+P)^2*8`；`unified(P>0) = max(db_call, phsp_call) + 4096+ext*40+(2a+P)^2*8+P²*8+peer_scratch`；`db_call` 含 db 权重 `(n_data+n_bkg)*8`；remote 含 `2*P²*8+(4aP+P+2a)*8+16`；`peer_scratch(primary&&n_gpus>1)=max(P²,2aP,2a,P,1)*8`；P=0 时 unified 为 0；`ext=a+P` | `FullHessianCtx`/`CouplingHessianCtx::hessian_transient_peak`（max 累计；含 vv/peer/segment/unified/remote/weights）；init 0，getHessian/computeCouplingHessian 后记录 |
+| 9 | `output_workspace` | 否 | `chunk=min(max(write_result_batch_events, phsp_stream_batch_events), n_phsp)`；amp upcast + total + partial + interf 最坏 pair | `out_ws_[g]->bytes()`；init 0，写出后记录 |
+| 10 | `output_full`（新） | 否 | 每卡 `full = max(result_final+result_partial+momenta, interf_total+interf_partial+pairs+upcast) + misc`；`result_final=n_phsp*8`；`result_partial=n_phsp*n_partials*8`；`momenta=(nPhsp+nData+nBkg)*n_config_particles*32`；`interf_*` 按 `n_phsp`/`n_partials`/`npairs_max=npart*(npart-1)/2`；`interf_upcast=(float_amps&&!native_float_so)?n_phsp*n_polar*n_amp*16:0`；`misc=npart*8+npairs*4+namp*32+80` | writeResult 由 ResultBuilder 上报（结果+partial+momenta+实际 misc），writeInterfResult resident 由 AnalysisWrite 上报（interf 大缓冲+实际 misc）并取 max；init 0；streaming writeInterfResult 不分配全量缓冲，不更新 |
+| 11 | `batch_a` | 否 | `max(ceil(batch_scan_events/n_gpus), min(phsp_stream_batch_events, n_phsp[g]), 1) * n_polar * n_amp * elem_bytes` | `batch_a_peak_bytes_`；init 0；每次 batch 求值取 max（含流式 Gram 初始化） |
+| 12 | `scan_workspace` | 否 | `batch_scan_events*(n_polar*cpx + n_polar*n_amp*cpx + (float_amps&&!native_float_so?n_polar*n_amp*16:0) + 8) + (primary?n_theta*8:0)`（`ws_weights` 为保守项） | `scan_workspace_peak_bytes_`：BatchIntegrals 每卡实际 ws + primary `theta_dev`，scope-exit 合并取 max；init 0；无 scan 路径记录 0 |
+| 13 | `scan_runtime_cache` | 否 | 唯一 batch-scan 上下文（n_gpus）上界：`ampcalc_cache_for_gpu(nEv=batch_a_events_gpu,n_gpus) + batch_a_events_gpu*n_polar*n_sl_full_rows*16 + cas_aux_for_gpu + sl_scratch_peak_for_gpu`；breakdown 字段：`scan_ampcalc_cache`/`scan_sl_peak`/`scan_sl_aux`/`scan_sl_scratch`；`scan_reduce_scratch` 是 ampcalc 的子集（primary&&n_gpus>1 时 `n_theta*8`） | `runtime_->fitScanRuntimeCacheBytesPerGpu()`；无 scan context 时记 0 向量；流式 init 经 `evaluateBatchStorage` 建唯一 context 后 >0；resident init 0 |
+| 14 | `gram` | 否 | `n_amp²*16`，仅 `gram_device` | state 实际字节；gram_device 记录 actual==planned，其余 0 |
+| 15 | `gram_double` | 否 | 流式 `n_amp²*16`，仅 `gram_device`；非流式 0 | state 实际字节；同上 |
+| 16 | `gram_workspace`（新） | 否 | `max(resident, stream)`：resident `min(phsp_gram_batch_events,n_phsp)*n_polar*n_amp*16 + n_amp²*16 + (n_amp==1?2*256*8:0) + (gram_device?n_amp²*16:0)`；stream `upcast + scaled + m_c + batch_d + m_d + peer`，`upcast=(float_amps&&!native_float_so)?chunk*n_polar*n_amp*16:0`，`chunk=min(phsp_stream_batch_events,n_phsp)`，`peer(gram_device)=2*n_amp²*16`；批 A 表归 `batch_a` | `PhspGram*` 输出参数（init 与 rebuild 取 max）；活动卡上报模式包络（resident→resident 项；streaming→stream 项）≤ planned；init 后即记录 |
+| 17 | `input_weights` | 否 | `Σ events[g][*] * 8B`（全样本保守上界） | EventData 实际权重数组字节（无权重指针则 0；按权重是否存在逐项累加）；init 后记录 |
+| 18 | `theta` | 否 | `n_theta*8B`，仅 primary | state θ 逻辑字节（primary 记录，其余 0） |
+
+**Ledger 对账协议（`MemoryLedger`，与初版一致但分析层记录全部 18 项）**：
+
+- `reset(plan)` 按 `(device, region)` 展开 18 行；重复 region 抛错。`record(region, device,
+  actual)` 未声明的 `(region,device)` 抛错；重复 record 以最后一次为准。
+- `verify()`：exact 区域必须已记录且 `actual == planned`；budget 区域若已记录要求
+  `actual <= planned`；未记录 budget 跳过（通用协议保留；analysis 路径已记录全部 18 项）；
+  未记录 exact 抛错；不满足时报 region/device/planned/actual。
+- `analysis` 在 `Initialize` 末尾、`getNLL`/`getHessian`/`reCalcAmp`/
+  `computeFileBatchIntegrals`（getFitFractions/efficiency 等）/`computeMatrixErrors`/
+  `writeResult`/`writeInterfResult`/`computeCouplingHessian` 后刷新并 `verify()`；
+  `_memory_ledger()` 返回前强制 `verify()`；`release()` 清空 plan/ledger 与峰值向量。
+- **init 后 18 项全部有记录**：未用路径记 0（`output_full`/`hessian_transient`/`scan_workspace`
+  在写出/Hessian/批扫描前为 0；resident 配置的 `scan_runtime_cache`/`batch_a` 为 0；
+  非 primary 的 `theta`/`hessian_workspace`、非 gram_device 的 `gram`/`gram_double` 为 0），
+  `0 <= budget` 恒成立；`resident_a` 必须 `actual == planned > 0`。
+- 语义：`gram`/`gram_double` 实际==计划，但仍是 budget 区域；**唯一 exact 仍为 `resident_a`**。
+- `_fit_plan()` 镜像新增字段与 policy/breakdown（内部/不稳定，不进入稳定公共 API）。
+
+### 9.4 实际 vs 计划证据（CPU double、单卡、build6 复测）
+
+> 口径：`actual/planned`（字节/字节）；`actual` 来自 `_memory_ledger()`（返回前强制 `verify()`），
+> `planned` 来自 `_fit_plan()`；除非注明，均为 build6（`_cpu.so` `b769b71-dirty /
+> 2026-12-19T03:04:09Z`，CPU double，1 GPU）在 `tests/configs/{simple,with_trans,eff2,free_phsp}.yml`
+> 上的实测。`cache2` 的 61-config Hessian 扫描在 11:02 `+P²*8` 小修前完成（见 9.4.4）。
+
+#### 9.4.1 init 后（18 项全部记录；未用路径 0）
+
+| region（actual/planned） | simple | with_trans | eff2 | free_phsp（streaming） |
+|---|---|---|---|---|
+| `resident_a`（exact） | 532,800 / 532,800 | 3,196,800 / 3,196,800 | 1,065,600 / 1,065,600 | 105,600 / 105,600 |
+| `sl_table_peak` | 532,800 / 532,800 | 1,598,400 / 1,598,400 | 532,800 / 532,800 | 52,800 / 52,800 |
+| `sl_table_aux` | 1,776,160 / 1,776,172 | 5,328,480 / 5,328,516 | 1,776,160 / 1,776,172 | 176,160 / 176,172 |
+| `sl_scratch_peak` | 12,609,624 / 12,609,624 | 12,609,624 / 12,609,624 | 12,609,624 / 12,609,624 | 1,249,624 / 1,249,624 |
+| `runtime_cache` | 507,880 / 3,447,112 | 3,132,816 / 13,221,504 | 1,015,760 / 6,894,192 | 1,015,760 / 1,920,192 |
+| `nll_workspace` | 0 / 1,540,992 | 0 / 1,541,648 | 0 / 1,541,136 | 0 / 48,256 |
+| `hessian_workspace` | 0 / 240 | 0 / 1,512 | 0 / 712 | 0 / 80 |
+| `hessian_transient` | 0 / 2,004,392 | 0 / 4,886,720 | 0 / 3,445,008 | 0 / 260,672 |
+| `output_workspace` | 0 / 160,000 | 0 / 1,760,000 | 0 / 320,000 | 0 / 320,000 |
+| `output_full` | 0 / 1,580,920 | 0 / 1,981,180 | 0 / 1,660,964 | 0 / 1,660,964 |
+| `batch_a` | 0 / 480,000 | 0 / 2,880,000 | 0 / 960,000 | **960,000 / 960,000** |
+| `scan_workspace` | 0 / 1,040,016 | 0 / 3,440,032 | 0 / 1,520,032 | 0 / 1,520,000 |
+| `scan_runtime_cache` | 0 / 16,640,908 | 0 / 30,082,844 | 0 / 19,841,588 | **14,455,944 / 15,360,388** |
+| `gram` | 16 / 16 | 576 / 576 | 64 / 64 | 64 / 64 |
+| `gram_double` | 0 / 0 | 0 / 0 | 0 / 0 | 64 / 64 |
+| `gram_workspace` | 484,128 / 960,064 | 2,881,152 / 5,762,304 | 960,128 / 1,920,256 | **1,920,256 / 1,920,256** |
+| `input_weights` | 0 / 88,800 | 0 / 88,800 | 0 / 88,800 | 0 / 88,800 |
+| `theta` | 16 / 16 | 32 / 32 | 32 / 32 | 0 / 0 |
+
+说明：resident 配置的 `gram_workspace` 实际为 resident 包络（计划取 `max(resident,stream)`，
+故 actual 约为 planned 一半）；free_phsp 流式实际等于 stream 包络（也是计划 max）；
+`free_phsp` 初始化即经 `evaluateBatchStorage` 构建流式 Gram，所以 `batch_a` 与
+`scan_runtime_cache` 在 init 后已 >0（resident 配置为 0）；`input_weights` 计划按全样本
+保守计，这些配置无权重数组，故 actual=0；`sl_table_aux` 计划略高于实际（保守对齐/上界）。
+
+#### 9.4.2 关键操作后的峰值（actual/planned）
+
+| 配置/操作 | nll_workspace | runtime_cache | hessian_workspace | hessian_transient | output_full | output_workspace |
+|---|---|---|---|---|---|---|
+| simple：NLL | 1,060,896 / 1,540,992 | 2,284,248 / 3,447,112 | — | — | — | — |
+| simple：Hessian | — | — | 216 / 240 | 2,000,168 / 2,004,392 | — | — |
+| simple：writeResult | — | — | — | — | 1,580,844 / 1,580,920 | 160,000 / 160,000 |
+| with_trans：NLL | 1,061,232 / 1,541,648 | 8,461,800 / 13,221,504 | — | — | — | — |
+| with_trans：Hessian | — | — | 1,368 / 1,512 | 4,882,240 / 4,886,720 | — | — |
+| with_trans：writeResult | — | — | — | — | 1,981,024 / 1,981,180 | 560,000 / 1,760,000 |
+| eff2：NLL | 1,060,976 / 1,541,136 | 4,568,464 / 6,894,192 | — | — | — | — |
+| eff2：Hessian | — | — | 664 / 712 | 3,440,592 / 3,445,008 | — | — |
+| free_phsp：NLL | 48,144 / 48,256 | 1,015,760 / 1,920,192 | — | — | — | — |
+| free_phsp：writeResult | — | — | 80 / 80 | 248,416 / 260,672 | 1,660,880 / 1,660,964 | 240,000 / 320,000 |
+| free_phsp：writeInterfResult | — | — | 80 / 80 | 248,416 / 260,672 | 1,660,880 / 1,660,964（高水位不变） | 320,000 / 320,000 |
+
+说明：free_phsp 的 `writeInterfResult` 走 streaming 分支，只分配 chunk 级 `OutputWorkspace`
+（total+partial+1 pair），不分配全量缓冲，故 `output_full` 保持 writeResult 的高水位；若只调用
+streaming `writeInterfResult`，`output_full` 保持 0（`test_output_full_streaming_free_phsp_paths`
+覆盖）。simple/with_trans/eff2 的 `writeResult` 均按计划全量分配（与 chunk 无关）。
+
+#### 9.4.3 计划化 chunk / 尾批 / env 冻结证据
+
+- **`N_phsp > chunk`（eff2 + `CTPWA_WR_BATCH=500`，N_phsp=10000）**：plan
+  `writeResultBatchEvents=500`；writeResult 后 `output_full` **1,660,880 / 1,660,964**、
+  `output_workspace` **12,000 / 320,000**（500 事件 chunk）；writeInterfResult resident
+  后 `output_full` 高水位仍 **1,660,880**（其 interf 分支实际 < result 分支）、
+  `output_workspace` 仍 12,000；ledger verify 通过。`test_p2c_hardening::test_output_full_resident_under_forced_write_chunking`
+  与 `test_m2_write_interf::test_output_full_peak_matches_plan_eff2_chunked` 还逐字节核对
+  `actual = result_final + result_partial + momenta + writeResultObservedMisc`。
+- **尾批 scan（eff2 + `CTPWA_TRUTH_BATCH=777/1333`）**：
+  - 777：`scan_workspace` **111,920 / 118,136**（计划含保守 `ws_weights=chunk*8`，差 6,216）、
+    `scan_runtime_cache` **2,309,512 / 19,841,588**、`batch_a` **74,592 / 960,000**；
+  - 1333：`scan_workspace` **191,984 / 202,648**（差 10,664）、`scan_runtime_cache`
+    **3,234,696 / 19,841,588**、`batch_a` **127,968 / 960,000**；
+  - 重复 `getFitFractions` 峰值保持 max（不增长、不下降），verify 通过；
+    `getFitFractions` 重复调用 maxdiff **1.271e-12**（777）/ **1.034e-12**（1333），属既有
+    OMP atomicAdd 归约级漂移（见 §9.6）。
+- **chunk override（构造期 env）**：eff2 `WR_BATCH=1234`、`TRUTH_BATCH=321` →
+  plan `writeResultBatchEvents=1234`、`batchScanEvents=321`；writeResult 后
+  `output_workspace` **29,616**（1234×(8+2×8)）/320,000、`output_full` 1,660,880/1,660,964；
+  `scan_workspace` plan 48,824。eff2 `HESS_CHUNK=1234`/`UH_CHUNK=2345` → plan 字段与 policy
+  均 1234/2345；Hessian 后 `hessian_transient` **807,272 / 811,688**（build6；cache2
+  早先 `+P²*8` 前为 811,560，差 128）。
+- **env 冻结**：eff2 构造后把 `CTPWA_JIT=1`、`CTPWA_NO_KIN=1`、`CTPWA_NO_STATIC=1`、
+  `CTPWA_NO_PROP6=1`、`CTPWA_SL_BATCH_MB=1`、`CTPWA_UH_CHUNK=1`、`CTPWA_HESS_CHUNK=1`、
+  `CTPWA_KEEP_SLAMP=1` 全部设置：`_fit_plan()` 前后完全相等、policy 仍 jit=false /
+  keepSlamp=false、Hessian 与冻结前 `allclose`（数值不变）、hessian chunk 仍 1234/2345、
+  ledger verify 通过；`CTPWA_JIT=1` 构造前构造直接抛错（`test_jit_enabled_before_construction_fails_fast`）。
+
+#### 9.4.4 Hessian 覆盖（61 configs 扫描 + build6 复核）
+
+- **p2c-cache2 汇报的扫描**：全部可用 configs（`a≤60, P≤25`，共 **61 个**；`custom_p17`
+  按 16-param cap 预期拒绝）运行 `getHessian`，比较 `hessian_transient actual <= planned`，
+  **0 超限**。示例（扫描时口径，`+P²*8` 前）：eff2 3,440,592/3,444,880；
+  with_trans 4,882,240/4,886,592；nested_free 1,168,208/3,553,792；
+  with_deep_trans 1,616,832/12,325,184；free_phsp 248,416/260,672。
+- **build6（11:02 `+P²*8` 小修后）复核**：eff2 3,440,592/**3,445,008**（+128）；
+  with_trans 4,882,240/**4,886,720**（+128）；free_phsp 248,416/260,672（P=0 不变）；
+  nested_free 1,168,208/3,553,792（segment 主导，不变）；with_deep_trans
+  1,616,832/12,325,184（P=0，不变）；eff2 + HESS/UH=1234/2345 → 807,272/**811,688**。
+  结论：最终 `+P²*8` 只会放宽 P>0 的 unified 预算，61-config 扫描的 0 超限结论保持；
+  极端 P 的余量由 `P²*8`（`res_hess`）与 `(2a+P)²*8`（输出张量）项封口（§9.6）。
+
+#### 9.4.5 GPU hybrid 实际峰值（单卡 RTX 5060 8GB，CUDA build6）
+
+> 口径：CUDA double `.so` 的 hybrid 档（`floatAmps=True`，A 存 float2、上转 double；
+> `_cuda.so` `b769b71-dirty / 2026-12-19T03:04:53Z`）。由 `build/p2c_gpu_peak_evidence2.log`
+> 与 `build/p2c_gpu_peak_evidence.log` 记录，均为 `actual/planned`（字节）；所有路径
+> `_memory_ledger()` verify 通过、**0 超限**。`simple` 只有 1 个 partial，`writeInterfResult`
+> 无合法 pair（[0,1] 越界），故 simple 无 interf 项；其余三配置覆盖 writeResult 与
+> writeInterfResult。
+
+| 配置（hybrid） | Gram `gram_workspace` | Hessian `hessian_transient` | `output_full`（writeResult / writeInterf） | `output_workspace` | `scan_workspace` | `scan_runtime_cache` |
+|---|---|---|---|---|---|---|
+| simple（floatAmps=True，42.25 MB） | 484,128 / 1,440,064 | 2,480,168 / 2,484,392 | 1,580,844 / 1,580,920（interf 不适用） | 640,000 / 640,000 | 0 / 1,520,016 | 0 / 16,640,908 |
+| with_trans（94.43 MB） | 2,881,152 / 8,642,304 | 7,762,240 / 7,766,720 | 1,981,024 / 4,640,380；**interf 4,640,228 / 4,640,380** | 3,440,000 / 4,640,000 | 0 / 6,320,032 | 0 / 30,082,844 |
+| eff2（53.88 MB） | 960,128 / 2,880,256 | 4,400,592 / 4,405,008 | 1,660,880 / 1,660,964（write 与 interf 同高水位） | 1,200,000 / 1,280,000 | 2,400,032 / 2,480,032 | 17,656,584 / 19,841,588 |
+| free_phsp（26.76 MB，streaming） | **2,880,256 / 2,880,256（=plan）** | 344,416 / 356,672 | write 1,660,880 / 1,660,964；streaming interf 同高水位 | write 1,200,000 / 1,280,000；interf **1,280,000 / 1,280,000** | 0 / 2,480,000 | 14,455,944 / 15,360,388 |
+
+补充（同日志）：
+
+- init 峰值：`simple` `gram_workspace` 484,128/1,440,064、`hessian_transient` 0/2,484,392、
+  `output_workspace` 0/640,000、`batch_a` 0/240,000（hybrid 的 `batch_a` 按 8B/元素计）；
+  `with_trans` `output_full` planned 4,640,380（interf+upcast 最大分支）、`hessian_transient`
+  planned 7,766,720；`eff2` `hessian_transient` planned 4,405,008（hybrid 上转比 CPU double
+  +960,000）；`free_phsp` init `batch_a` 480,000/480,000、`scan_runtime_cache`
+  14,455,944/15,360,388、`gram_workspace` 2,880,256/2,880,256。
+- `with_trans` writeInterfResult 覆盖 hybrid 全量上转：`output_full` 4,640,228，计划
+  4,640,380（`result_final+partial+momenta` 分支为 1,981,024；interf 分支含
+  `n_phsp*n_polar*n_amp*16=2,880,000` 上转 + total/partial/pairs，占计划 max 分支）。
+- `free_phsp` streaming `writeInterfResult` 的 `output_workspace` 为 1,280,000/1,280,000
+  （chunk=10000：upcast 960,000 + total 80,000 + partial 160,000 + 1 pair 80,000 = 1,280,000；
+  计划同口径），`output_full` 保持 writeResult 的 1,660,880（streaming 不分配全量 interf 缓冲）。
+- NLL 峰值示例：simple `nll_workspace` 796,928/1,037,032、`runtime_cache` 2,284,248/3,447,112；
+  with_trans 797,424/1,037,888、8,461,800/13,221,504；eff2 797,040/1,037,216、
+  4,568,464/6,894,192；free_phsp 24,176/24,288、1,015,760/1,920,192。
+- Hessian 持久 workspace：simple 216/240、with_trans 1,368/1,512、eff2 664/712、free_phsp
+  80/80。
+
+结论：GPU hybrid 下写出/Gram/Hessian/scan/NLL 的实际峰值均 ≤ 计划预算；`free_phsp`
+streaming `gram_workspace` 精确等于计划；`with_trans` hybrid 全量上转的 `output_full`
+（4,640,228 ≤ 4,640,380）验证了 `output_interf_upcast_bytes` 口径；无账本超限。
+
+### 9.5 测试与门禁矩阵（v2.1）
+
+| 门禁/批次 | 内容（v2.1 新增/更新） | 结果 | 日志/路径 | 状态/备注 |
+|---|---|---|---|---|
+| CPU 全量（build5） | 含新增/更新 `test_p2c_execution_plan.py` 16、`test_p2c_hardening.py` 11、`test_m2_boundaries.py` 19、`test_m2_write_interf.py` 14、`test_device_leak.py` 9、`test_runtime_boundaries.py` 33、`test_runtime_evaluator.py` 58 等 | **830 passed / 0 failed / 63 skipped / 0 errors**（门禁汇总口径） | `build/p2c_cpu_full_after_hardening.log`（11:03） | 11:02 后还有 `+P²*8`/`AnalysisWrite` 设备切换小修；build6 终跑见下行 |
+| CPU 全量（build6） | build6 重建（`_cpu.so` `b769b71-dirty / 2026-12-19T03:04:09Z`，11:04）后的最终全量 | **830 passed / 0 failed / 63 skipped / 0 errors**，`CPU_FULL_RC=0` | `build/p2c_cpu_full_final.log`（11:21）、`build/p2c_cpu_build6.log` | `test_p2c_execution_plan.py` 16/33 s、`test_p2c_hardening.py` 11/25 s、`test_m2_boundaries.py` 19、`test_device_leak.py` 9、`test_m2_write_interf.py` 14 均通过；与 build5 汇总一致 |
+| CPU 定向（build6） | `test_p2c_execution_plan.py` 16 + `test_p2c_hardening.py` 11 同批 | **27 passed / 60.93 s** | `build/p2c_final_run3.log` | 更早定向：plan 16 passed/34.92 s、hardening 11 passed/23.90 s（`p2c_plan_run2.log`/`p2c_hardening_run2.log`）；run1 的 3 failures 为测试口径修正（free_phsp 无 phsp_truth 的 scan_workspace、OMP 漂移容差），run2 通过 |
+| m2/写出/状态回归 | `m2_boundaries` 19 + `device_leak` 9 = 28 passed；`m2_write_interf` 14 + free_phsp/free_phsp_matrix/write_result_robustness 等 22 passed/7 skipped；G2B helper 异常单测 1 passed/4.95 s | 全通过 | build5 全量行；analysis2/core2 汇报 | 这些也在 build5 CPU 全量内；build6 定向复跑见上 |
+| C++ 纯 host 门禁 | `tests/cpu_backend/build_and_run.sh` 全量 rc=0：`test_backend` ALL PASSED；`test_fit_execution_plan` all passed（[1]–[8]，含 18 regions、2/3 卡 fake 公式/placement、SL keep 规则、skip fake query）；`test_fit_workspace_bytes` **109 checks**；`test_phsp_chunk` **26 checks**；`test_model_host_only` **11975 checks / 0 failures**（含 34 golden configs 通用不变量）；`test_result_writer`/`test_event_counts`/`test_output_window`/`test_decay_desc`/`test_perm_topology`/`test_rejection_sampler` 均通过 | rc=0 | `build/p2c_cpp_host_final.log` | 由 lead 运行；本文件作者亦直接跑过 prebuilt `test_fit_execution_plan`/`test_fit_workspace_bytes`/`test_phsp_chunk`/`test_backend`，均 rc=0 |
+| G2B helper 异常 | `test_device_leak.py::test_write_result_helper_exception_frees_partial_momenta`（`CTPWA_TEST_FAIL_MOMENTA_HELPER=after_alloc`；`_alloc_ledger` live=0） | 1 passed | `tests/test_device_leak.py`；build5 全量 row 9 passed | 与 `test_m2_boundaries` 19 + device_leak 9 = 28 passed 汇报一致 |
+| CPU golden/静态基线 | `test_model_host_only` 34 golden configs 通用不变量；`test_static_model_baseline.py` 86 passed/1 skipped（全量行）；`test_config_validation.py` 89 passed | 通过 | `build/p2c_cpp_host_final.log`；`build/p2c_cpu_full_after_hardening.log` | 无新 golden 语义变化 |
+| CPU A/B（M1 clean-parent） | `scripts/ab_m1_parent_vs_head.py`：parent `b901672` vs head `b769b71-dirty`（build6，`build_time 2026-12-19T03:04:09Z`）；capture static/ROOT + fingerprint 7 配置 | **PASS（expected differences only）**；unexpected_problems none；AB_RC=0；82.6 s；fresh 产物 7/7 fingerprint ok、0 坏点，nll Δ0、grad ≤2.592e-11、hess ≤2.274e-13；static/ROOT 仅预期差异 | `build/p2c_ab_final.log`、`build/ab_m1_artifacts/`（fresh）；`tests/baselines/ab_m1/` 保持旧 tracked 基线 | **注意**：`tests/baselines/ab_m1/` tracked 基线保持旧归档未改（如需归档 fresh 可后续单独做），本文件不把旧 baseline 数字当本轮结果；GPU A/B 本轮未单独跑 |
+| CUDA 构建（build6） | `CTPWA_BACKEND=cuda ... setup.py build_ext --inplace`；`_cuda.so` `b769b71-dirty / 2026-12-19T03:04:53Z` | **RC=0**（11:15） | `build/p2c_cuda_build6.log` | 与 build6 CPU 源码一致；GPU 测试开始 |
+| GPU 12 批（单卡 RTX 5060 8GB） | `scripts/run_tests_gpu.sh` 同命令分批（每批≤15min）：数值核心/精度档/份额·矩阵·写出/模型·约束/插值·嵌套/phsp·干涉/端到端·其它/M1 模型·计划 + Phase 2C/M1 基线·状态/M2 运行期/M2 状态·写结果 | **810 passed / 10 skipped / 1 xfailed**（初版 Phase 2C 794/10/1）。批次 1–8：48+1xfail、12+2skip、45+3skip、38、5、22、99+4skip、229；**`run_tests_gpu.sh` 单次 30min 上限在 Phase 2C 批开始后 SIGTERM**，剩余 4 批单独重跑：Phase 2C **27 passed/172.24 s**、M1 基线/状态 92+1skip、M2 运行期 135、M2 状态/写结果 58 | 批次 1–8：`build/p2c_gpu_full_final.log`；剩余：`build/p2c_gpu_phase2c.log`、`build/p2c_gpu_remaining_final.log` | 覆盖边界：`test_memory_monitor`（需 40GB）未跑、原生 float `.so` 未建、CUDA alloc ledger 未建、真实多卡硬件未跑；GPU 脚本外个别文件由 CPU 门禁覆盖 |
+| GPU golden / fingerprint | GPU golden 4 配置（simple/custom/constraints_fix/hess_mult）；GPU fingerprint 7 配置（simple/with_trans/flatte/gs/interp/ident2/ident3） | golden **CHECK OK: 4 configs match**；fingerprint **7/7 一致、0 坏点**（nll ≤4.547e-13、grad ≤2.728e-12、hess ≤2.037e-10） | `build/p2c_gpu_golden_final.log`、`build/p2c_gpu_fingerprint_cmp_final.log`、`build/p2c_gpu_fp_final.json` | 与 `tests/baselines/static_model_baseline.json` 对照；GPU 单卡 |
+| GPU hybrid 实际峰值 | 4 配置 hybrid（floatAmps=True）init/NLL/Hessian/写出/扫描峰值入账 | 全部 `actual ≤ planned`、ledger verify 通过（详见 §9.4.5：simple `hessian_transient` 2,480,168/2,484,392；with_trans 7,762,240/7,766,720、interf `output_full` 4,640,228/4,640,380；eff2 4,400,592/4,405,008；free_phsp 344,416/356,672、`gram_workspace` 2,880,256/2,880,256） | `build/p2c_gpu_peak_evidence2.log`、`build/p2c_gpu_peak_evidence.log` | `simple` npartials=1 无合法 interf pair；其余覆盖写出与干涉 |
+| GPU benchmark / GPU A/B | benchmark 重跑、GPU A/B | **本轮未重跑 GPU benchmark**；GPU A/B 未单独跑 | — | `tests/baselines/benchmark_baseline_gpu_sm120.json` 仍为旧 captured 值（不写成已更新）；A/B 为 CPU clean-parent（见上） |
+
+### 9.6 残余边界与签收状态（如实）
+
+1. **正式签收边界**：复审意见已实现并附证据，**G2C 正式签收待维护者/剩余硬件门禁**；本文件
+   与 PLAN 不代签，不写成“G2C 已签收”或“Phase 2 全部完成”。G0 仍缺大样本基线/真实多卡门禁；
+   G0/G1/G2A/G2B 签收边界不变；M2 初版 G2A/G2B 结论不改写（本轮补齐 G2B helper RAII 残余；
+   G2A 未触碰）。
+2. **真实多卡硬件未跑**：只做纯 host fake 2/3 卡放置/公式测试与单卡 GPU；多卡实际 P2P/
+   reduce、多卡 scan context 峰值、多卡 GPU 内存行为均未在真机验证（多卡结论仅来自计划公式
+   与 fake 设备测试）。
+3. **GPU 单卡 hybrid 已确认；多卡实际峰值未验证**：CPU build 为 double（`float_amps=false`）；
+   本轮 CUDA double `.so` hybrid 档（`floatAmps=True`）已在单卡 RTX 5060 8GB 上实测 4 配置
+   （§9.4.5）：`hessian_transient`/`output_full`/`gram_workspace`/`output_workspace`/
+   `scan_workspace`/`scan_runtime_cache`/`nll_workspace` 均 `actual ≤ planned`、ledger verify
+   通过（free_phsp streaming `gram_workspace` 2,880,256/2,880,256；with_trans interf
+   `output_full` 4,640,228/4,640,380）。**真实多卡**的 actual 峰值仍未跑，仍只有 fake 2/3 卡
+   公式；不把单卡 GPU/hybrid 证据夸大为多卡已验证。
+4. **`computeUnifiedHessian` 保留裸 `cudaMalloc/cudaFree`**：chunk 已由冻结 policy/参数控制、
+   瞬态峰值已计入 `hessian_transient` 报告（remote 输出、窗口/块临时、peer scratch 等）；
+   但其内部仍为裸分配（未全改 `DevBuffer` RAII），`reorderVVBlockInterleavedToGrouped` 亦保留
+   裸 `cudaMalloc`；异常安全性弱于已 RAII 化的 segment/HessianContrib 路径（现有错误路径显式
+   抛错，但不宣称逐分配 tracker）。
+5. **`JITCustom` 静态自门控保留**：`src/model/JITCustom.cu::jitEnabled()` 仍首次调用时读 env
+   并静态缓存，`jitCompileBlock` 以它自门控；analysis/fit 路径由 `policy.jit` 冻结
+   （`policy.jit=false` 时构造后设 `CTPWA_JIT=1` 不会启用 JIT；构造前 `CTPWA_JIT=1` 仍
+   fail-fast）。直接调用 JITCustom 的非 AmpCalc 路径仍受 env 影响，且 JIT 物化缓存仍未纳入
+   FitExecutionPlan（默认关闭；需启用时先扩展预算）。
+6. **极端 P 余量由 P² 封口**：`hessian_transient` 含 `res_hess P²*8`（build6 显式加入）与
+   `(2a+P)²*8` 输出张量项；极端 P（大 n_theta）下 P² 项为未单列的低阶小项封口（budget 随
+   P² 增长）；cache2 61-config 扫描（`+P²*8` 前）0 超限，build6 复核一致。该 region 是分段
+   上界报告口径，不是逐次 `cudaMalloc` 统计；新增瞬态项须同步更新公式。
+7. **CPU OMP>1 `getFitFractions` ~1e-12 漂移**：重复调用 `getFitFractions` 实测 maxdiff
+   1.271e-12（777）/1.034e-12（1333）；来自 `ComputeBF` 的 OMP `atomicAdd` 归约顺序（旧问题，
+   `OMP_NUM_THREADS=1` 逐位一致；旧基线亦 ~3.9e-13–5.4e-13）。测试容差按 CPU
+   `rtol=1e-10, atol=1e-12`（GPU 沿用 1e-6），与计划/账本无关，不记为计划超限。
+8. **`keep_slamp` / trans / var_equal**：`keep_slamp` 仅 `CTPWA_KEEP_SLAMP`（env-only）；
+   `trans` 使 `AmpProgram::early_static_sl_release_=false`（关闭逐 JP 早释放），但
+   `keep_slamp=false`；`var_equal` 存在独立字段、不进 `getConstraints()`，故 `var_equal`-only
+   的 early 保持旧行为；`Initialize` 末尾仍 `releaseStaticCasData()`（保留自由/conjugate 链、
+   释放固定链），仅 `keep_slamp` 整体跳过。`AmpProgram` 的 early 属性在程序构建时读取 env，
+   计划/运行期再与冻结 `policy.keep_slamp` 相与；正常 analysis 构造中两者同一时点。
+9. **计划上界的保守性**：`gram_workspace` 取 resident/stream 包络；`scan_runtime_cache` 以
+   `batch_a`（覆盖流式写出 chunk）为事件规模，故小尾批 actual 明显小于 planned；
+   `runtime_cache`/`nll_workspace` 含模型 AST aux 与保守缓冲；`output_full` 的 momenta 按全部
+   样本×config 粒子数；`input_weights` 按全样本；未用路径记 0。这些都是 `actual <= planned`
+   的保守上界，不是精确占用。
+10. **GPU alloc ledger / 覆盖边界**：CUDA 默认构建未开 `CTPWA_ALLOC_LEDGER`（G2B helper 的
+    live=0 在 CPU 构建验证；GPU 侧验证异常恢复/不崩溃，不称 GPU ledger 已验证）；`test_cpu_*`
+    CPU-only、`test_memory_monitor`（需 ~40GB 显存）未在 GPU 跑；GPU 脚本外个别文件由 CPU
+    门禁覆盖；不宣称 GPU 全仓无遗漏。GPU 12 批为 `scripts/run_tests_gpu.sh` 同命令分批，
+    但因单次 30min 上限在 Phase 2C 批开始后 SIGTERM，后 4 批单独重跑（日志见 §9.5），
+    不称“单次脚本跑完 12 批”。
+11. **既有保留项不变**：`getIntensity`/`generateMC` 的独立 batch 上下文不进 fit ledger；
+    `intensity()` 无条件 `reComputeAmps` 的性能债仍在；原生 float `.so` 未构建/未验证；
+    JIT 默认关闭且未入账。
+12. **benchmark / A-B 边界**：**本轮未重跑 GPU benchmark**（`tests/baselines/
+    benchmark_baseline_gpu_sm120.json` 仍为旧 captured 值，不写成已更新）；**GPU A/B 未单独
+    跑**（A/B 为 CPU clean-parent：`p2c_ab_final.log` PASS，fresh 产物 `build/ab_m1_artifacts/`；
+    `tests/baselines/ab_m1/` tracked 旧基线保持未改，如需归档 fresh 由 lead 后续单独处理）。
+
+### 9.7 工作树与提交注意事项
+
+- 本轮（v2.1）源码/测试改动**已由 lead 提交为 `6526b85`**
+  （`fix(p2c): close Phase 2C review findings (G2B RAII + G2C plan/ledger hardening)`，
+  47 files changed / 5992 insertions / 977 deletions），包含新增
+  `include/runtime/ExecutionPolicy.h`、`include/output/WriteMemoryPlan.h`、
+  `tests/test_p2c_hardening.py` 与下列修改（按目录，供追溯）：
+  `include/amplitude/AmpGen.cuh`、`include/app/{Analysis.h,AppSupport.h,ExecutionPlanApply.h,ResultBuilder.h}`、
+  `include/device/DeviceManager.cuh`、`include/fit/{BatchIntegrals.h,ComputeHessian.cuh,CouplingHessian.h,FullHessian.h,HessianContrib.h,PhspChunk.h,PhspGram.h,PhspGramBuild.h}`、
+  `include/output/OutputWorkspace.h`、`include/runtime/{ExecutionPlan.h,Runtime.h}`、
+  `scripts/run_tests_gpu.sh`、`src/amplitude/AmpGen.cu`、`src/app/{AnalysisMethods.cu,AnalysisWrite.cu,Initialize.cu,ResultBuilder.cu,main.cu}`、
+  `src/device/DeviceManager.cu`、`src/fit/{BatchIntegrals.cu,ComputeHessian.cu,CouplingHessian.cu,FullHessian.cu,HessianContrib.cu,PhspGram.cu,PhspGramBuild.cu}`、
+  `src/output/OutputWorkspace.cu`、`src/runtime/{ExecutionPlan.cu,Runtime.cu}`、
+  `tests/cpu_backend/{test_fit_execution_plan.cpp,test_fit_workspace_bytes.cpp,test_phsp_chunk.cpp}`、
+  `tests/test_device_leak.py`、`tests/test_m2_boundaries.py`、`tests/test_m2_write_interf.py`、
+  `tests/test_p2c_execution_plan.py`、`tests/test_runtime_boundaries.py`、`tests/test_runtime_evaluator.py`
+  （提交 `6526b85` 实测 47 files / +5992 / -977；本轮文档写域之外未改源码/测试）。
+- **文档跟踪**：`doc/architecture-m2-phase2c-notes.md` **已被 git 跟踪**（直接修改即可）；
+  `ARCHITECTURE_REFACTOR_PLAN.md`/`doc/architecture-m2-notes.md`/`CHANGELOG.md` 已跟踪；
+  新增 `doc/architecture-m2-phase2c-hardening.md` 被 `.gitignore` 忽略，提交时需
+  `git add -f doc/architecture-m2-phase2c-hardening.md`（lead 处理）。
+- `doc/architecture-m2-phase2c-notes.md` 既有 §1–§8 保留为初版历史；§9 为 v2.1 权威更新。
+  CHANGELOG 新条目已回填代码/测试 commit `6526b85`；文档本身尚未提交，由 lead 做 docs commit
+  （当前工作树仅有文档修改 + ignored 新文档 + 未跟踪备份 `ctpwa/_cuda.so.bak-before-abl`）。
+- 既有 Phase 2A/2B 结论不改写；M1/M2 历史文档中“2C 未完成”的时点表述仍由顶部状态与 §9 覆盖。
