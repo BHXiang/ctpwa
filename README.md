@@ -307,6 +307,10 @@ weighted_proposal=True)` 把 GENBOD 权重作为 `base_weights`。第一版 `Pha
 `ToyMC` 非线程安全；Python 侧只支持内建来源（自定义来源需 C++ 继承）。旧
 `analysis.generateMC/writeMC` 仍可用，内部走同一编排。
 
+当前参考系仅支持 **`mother_rest`**：`PhaseSpaceSource` 的 `final_state_order`/`nFinal()`/
+`frame`/`weightMax()` 在 `ToyMC` 构造、`generate` 与每批抽样时校验，非 `mother_rest`、空
+frame、order 不匹配、`nFinal`/`weightMax` 非法均显式报错。
+
 ### `Objective` / `LikelihoodTerm`
 
 `analysis.getObjective()` 返回统一目标（默认只含 NLL 项），`value` 保持可微，`gradient`/
@@ -317,6 +321,7 @@ obj = ana.getObjective()                      # 默认含 NLL
 val = obj.value(params)                       # 标量，可 backward
 grad = obj.gradient(params)                   # [nParams]
 H = obj.hessian(params)                       # [nParams, nParams]
+# obj.paramNames 布局为 [全部 Re | 全部 Im | θ]（+ nuisance），与 params 坐标一致
 
 # 追加合成约束项（indices 为 Objective 全局下标；注意 params 需在分析设备上）
 obj.addGaussianConstraint([0, 2], mean=[0.5, 1.6], sigma=[2.0, 0.5], name="prior")
@@ -327,7 +332,10 @@ obj_nuis = ana.getObjective(nuisance_names=["nuis_a"])
 
 `example/fit.py` 的 `UnifiedPWAOptimizer(objective=...)` 可注入自定义 Objective，目标
 value/gradient/Hessian 全部经该接口；当前拟合器要求 `nNuisanceParams == 0`（nuisance/profile
-拟合留待后续 feature track）。完整合同、证据与残余边界见
+拟合留待后续 feature track）。Python 侧 `analysis.getObjective()` 与 `ctpwa.Objective(ana)`
+返回的 Objective 会持住 `analysis`（`keep_alive`），`del ana` 后仍可求值；C++ 的
+`AnalysisModelBackend` 仍为非 owning（C++ 调用方需保证 analysis 存活）。完整合同、证据与
+残余边界见
 [doc/architecture-m2-phase3-4-notes.md](doc/architecture-m2-phase3-4-notes.md)。
 
 ## 开发与测试

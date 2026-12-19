@@ -68,6 +68,25 @@
 > 已归档**（见 Phase 3/4 notes §4）。**G3/G4 正式签收待维护者**
 > （不写“已签收”；G0/G1/G2A/G2B/G2C 既有结论与签收边界不变；Phase 3/4 不改模型/NLL/Hessian/
 > ROOT 输出命名）。详见 §5.3 与 [doc/architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md)。
+> **2026-12-19 晚（复审修复 turn-17；审查 session-69ecb397 turn 17，基线 HEAD `0dc4a4c`）**：
+> 4 项修复已实现并完成最终门禁归档（代码/测试提交 `458fa2c`，14 files +760/-81；文档提交紧随代码 `458fa2c`）：
+> ① `Objective.paramNames` 修正为 `[全部 Re | 全部 Im | θ]`（初版交错 bug；多耦合顺序/坐标
+> 回归）；② Python Objective 两入口 `keep_alive` 持住 analysis（C++ 仍非 owning）；③ Phase 2C
+> `RuntimeContext` 构造异常 release guard + 仅测试钩子 `CTPWA_TEST_FAIL_RUNTIME_CTX` +
+> `test_p2c_allocation_audit.py` 6 tests（失败构造台账 peak=507,880B、live=0、allocs=3/frees=3）；
+> ④ Phase 3 元数据校验加固（仅 `mother_rest`、每批 expected order/frame、共享 helper）+
+> TGen `setSeed` 自比较测试修正（`b4` vs `b`，实现未改）。新测试数：Phase 3 **20**、
+> Phase 4 **27**（16+11）、audit **6**、`test_runtime_boundaries` 33、总收集 **953**；本地定向：
+> Phase 3 **20 passed/83.45 s**、Phase 4 **27 passed/10.58 s**、audit 6 + boundaries 33 =
+> **39 passed/16.60 s**、构造异常台账 **1 passed/1.26 s**、`p34_t44_boundaries_cpu.log`
+> **62 passed/12.71 s**；CPU 17:20 重建 RC=0、CUDA 17:25 重建 RC=0；GPU 已确认 Phase 3
+> **20 passed/253.66 s**、Phase 4 **27 passed/41.82 s**（新批 47）、GPU 兼容 37/4 与 2 passed；
+> CPU 全量首轮并发 2 failed/887 passed/63 skipped/1 xfailed（717.33 s，RC=1；两例 Hessian FD
+> 容差失败，空闲单跑 2 passed/3.66 s，已弃用），无并发干净全量 `rev_cpu_full_final2.log`
+> **889 passed / 0 failed / 63 skipped / 1 xfailed（685.16 s，`CPU_FULL_RC=0`）**；**C++ host
+> RC=0、GPU 13 批 863/10/1 等效（新批 47/266.90 s）、golden 4 配置 CHECK OK、fingerprint
+> 7/7 一致 0 坏点、CPU A/B PASS（42.6 s）、提交 `458fa2c`**；**G3/G4 正式签收仍待维护者**。
+> 详见 §5.4 与 Phase 3/4 notes §10。
 > M2 合并时
 > 的历史验证记录保留在 §1.3/§2.4/§3.1–§3.5；当前权威状态、hotfix 清单与 2C 交接见 §4/§5。
 
@@ -1010,8 +1029,9 @@ GPU 构建上同一批注入用例验证异常恢复/状态一致/不崩溃（�
   `p34_cpu_full_final2.log` 883/0/63/1。**全部最终证据已归档**（Phase 3/4 notes §4）。
 - **未跑/残余**：Python 自定义 `PhaseSpaceSource`/`LikelihoodTerm`/`ModelObjectiveBackend`
   子类不支持（无 trampoline）；TGen 全局 `gRandom` 单线程、≤18 末态；GENBOD flat 高末态不可行
-  （显式报错）；nuisance/profile 拟合留 F1；`fit.py` 非目标接口仍用 analysis、Objective 对
-  analysis 非 owning；`analysis.generateMC` 候选 seed 派生改为 source 连续推进（旧签名/stats
+  （显式报错）；**Phase 3 参考系仅 `mother_rest`（turn-17）**；nuisance/profile 拟合留 F1；
+  `fit.py` 非目标接口仍用 analysis、**Objective 对 analysis 在 C++ 仍非 owning（Python 由
+  `keep_alive` 持住 analysis，turn-17）**；`analysis.generateMC` 候选 seed 派生改为 source 连续推进（旧签名/stats
   键/事件语义/可复现保留，不保证与旧实现逐事件逐位相同）；真实多卡/大样本/原生 float `.so`/
   CUDA alloc ledger/`test_memory_monitor`/GPU benchmark/GPU A/B 沿用 Phase 2C 未跑项。
 - **签收边界**：**G3/G4 实现与最终证据（CPU 专项/C++ host RC=0/CUDA 构建 RC=0/最终 CPU 全量
@@ -1020,3 +1040,65 @@ GPU 构建上同一批注入用例验证异常恢复/状态一致/不崩溃（�
   不写成“G3/G4 已签收”或
   “Phase 3/4 全部完成”；G0/G1/G2A/G2B/G2C
   签收边界与既有结论不变。
+
+### 5.4 Phase 3/4 复审修复（turn-17）交接索引（2026-12-19 晚）
+
+> 本节只做 M2 文档索引与状态更新，不改写 §5.3 的初版 Phase 3/4 归档结论；turn-17 的完整
+> 实现/测试/证据见 [doc/architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md) §10。
+> 审查 session-69ecb397 turn 17（基线 HEAD `0dc4a4c`）提出 4 项修复：① `Objective.paramNames`
+> 顺序（必修）→ task-43；② Python Objective `keep_alive` → task-43；③ `RuntimeContext` 构造
+> 异常清理 guard（Phase 2C 建议）→ task-45；④ Phase 3 frame/order 校验加固 + TGen `setSeed`
+> 自比较测试修正 → task-44。代码/测试提交 `458fa2c`（14 files +760/-81）、文档提交紧随代码
+> `458fa2c`；最终门禁已归档（§5.4 与 Phase 3/4 notes §10.6）；G3/G4（及 G2C 补丁）正式签收
+> 待维护者。
+
+- **① `Objective.paramNames` 顺序（task-43，必修）**：真实布局 `[全部 Re | 全部 Im | θ]`；
+  `AnalysisModelBackend::paramNames()` 改为 `Re(raw[0..n-1]) + Im(raw[0..n-1]) + raw[n..]`
+  （修正初版逐耦合交错 bug）；`Objective.paramNames` 长度 == `nParams`；`analysis.getParamNames()`
+  不变；新增 `test_objective_param_names_multi_coupling_order_and_coordinates`
+  （with_trans nVector=4 / eff2 / constraints_free；顺序 + 独立 name→坐标映射 + 合成项全局下标
+  1/nVector+1/2nVector 的 value/gradient/Hessian 回归）。
+- **② Python Objective 生命周期（task-43，建议）**：`analysis.getObjective` 绑
+  `keep_alive<0,1>`；`ctpwa.Objective(ana,...)` 构造 `keep_alive<1,2>`；Python 侧 Objective
+  持住 analysis（`test_objective_keep_alive_analysis_lifetime`：refcount/weakref；`del ana` 后
+  value/gradient 仍正确；全释后 analysis 可回收）；C++ `AnalysisModelBackend` 仍非 owning。
+- **③ `RuntimeContext` 构造异常保护（task-45，Phase 2C 建议）**：`src/runtime/Runtime.cu`
+  `release_amp_calc_if_context_ok` + `RuntimeContextConstructionGuard`（异常 release、成功
+  disarm；析构复用同一 helper）；仅测试故障注入钩子 `CTPWA_TEST_FAIL_RUNTIME_CTX`；
+  `tests/test_runtime_boundaries.py` 白名单仅允许该钩子；`tests/test_p2c_allocation_audit.py`
+  6 tests，新增 `test_runtime_context_construction_failure_releases_ampcalc`：失败构造台账
+  **peak=507,880B、live=0、allocs=3/frees=3**（`build/rev_runtime_guard_test.log` 1 passed/
+  1.26 s），正常 evaluator 后 live=0。Phase 2C 正式签收边界不变（2C notes 未在本轮写域内，
+  以 Phase 3/4 notes §10.4 为准）。
+- **④ Phase 3 元数据校验加固 + TGen 测试修正（task-44，建议）**：`PhaseSpaceSource.h` 共享
+  `kMotherRestFrameName`/`formatFinalStateOrder`/`validatePhaseSpaceReferenceFrame`/
+  `validatePhaseSpaceSourceMetadata`（仅 `mother_rest`；拒绝非 `mother_rest`/空 frame/order
+  不匹配/nFinal/weightMax 非法）；`RejectionSamplerCtx.expected_final_state_order`/
+  `expected_frame` 每批校验；ToyMC 构造与 generate 共用 helper、`frame()` 返回 `frame_name`；
+  C++ `test_rejection_sampler.cpp` 第 10–11 组（helper 单测 + fake source 负例）；
+  `test_phase3_toymc.py` 20 tests（修 TGen `setSeed` 自比较 `b4` vs `b`，实现未改；新增
+  metadata wiring static）。
+- **本地定向证据**：Phase 3 **20 passed/83.45 s**（`build/p34_t44_phase3_cpu.log`）；Phase 4
+  **27 passed/10.58 s**（16+11；`tmp/phase4_task43_cpu_tests.log`）；audit 6 + boundaries 33 =
+  **39 passed/16.60 s**（`build/rev_lead_cpu1.log`）；`p34_t44_boundaries_cpu.log`
+  **62 passed/12.71 s**；`test_rejection_sampler` 扩展 all checks passed（`rev_cpp_host.log`）；
+  总收集 **953**；CPU 17:20 重建 RC=0（`rev_cpu_build1.log`）、CUDA 17:25 重建 RC=0（`rev_cuda_build1.log`）；GPU 已确认
+  Phase 3 **20 passed/253.66 s**（`rev_phase3_gpu.log`）、Phase 4 **27 passed/41.82 s**
+  （`rev_phase4_gpu.log`）、GPU 兼容 **37 passed/4 skipped/67.35 s**、**2 passed/21.55 s**。
+  **CPU 全量首轮并发 2 failed/887 passed/63 skipped/1 xfailed（717.33 s，RC=1）**：失败仅
+  `test_cpu_numerics.py::test_hessian_full_matches_fd[hess_mult]` 与
+  `test_numerical.py::test_hessian_fd_report_mult_factor`（Hessian FD 容差）；空闲单跑两例
+  **2 passed/3.66 s**（`rev_fd_flake_rerun.log`），该次全量**已弃用**。
+- **最终门禁（已归档）**：C++ host **RC=0**（`rev_cpp_host.log`：`[cpu-backend] ALL PASSED`、
+  `test_rejection_sampler` 含 10–11 组 all checks passed、fit_workspace 142、model_host 11975/0、
+  execution plan all passed）；无并发干净 CPU 全量 `build/rev_cpu_full_final2.log`
+  **889 passed / 0 failed / 63 skipped / 1 xfailed，685.16 s，`CPU_FULL_RC=0`**；GPU 13 批
+  **863/10/1 等效**（12 旧批 816/10/1 + 新批 `rev_gpu_p34_batch.log` 47 passed/266.90 s；计入
+  CPU-only audit 6 skipped 则 863/16/1）；golden `rev_gpu_evidence.log` **CHECK OK: 4 configs
+  match**；fingerprint `rev_gpu_fp.json` **7/7 一致 0 坏点**（nll ≤4.547e-13、grad ≤2.728e-12、
+  hess ≤9.040e-10）；CPU A/B `rev_ab.log` **overall PASS（expected differences only，42.6 s）**；
+  代码/测试提交 `458fa2c`，文档提交紧随其后。
+- **残余与签收**：C++ `AnalysisModelBackend` 非 owning；参考系仅 `mother_rest`；
+  `CTPWA_TEST_FAIL_RUNTIME_CTX` 仅测试钩子；Python 自定义 source/term 子类不支持；
+  nuisance/profile 拟合留 F1；未跑项沿用 Phase 2C 边界。**G3/G4（及 G2C 补丁）正式签收待
+  维护者**；不写成“已签收”。

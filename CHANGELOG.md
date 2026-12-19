@@ -4,6 +4,71 @@
 
 ### Changed
 
+- **M2 Phase 3/4 复审修复 turn-17（2026-12-19 晚；session-69ecb397 turn 17；基线 `0dc4a4c`；代码/测试提交 `458fa2c`，14 files +760/-81；文档提交紧随代码 `458fa2c`；文档归档见 `doc/architecture-m2-phase3-4-notes.md` §10）**：
+  **4 项复审修复已实现并完成最终门禁归档；G3/G4（及 G2C 补丁）正式签收待维护者**
+  （不改写初版 `739340e`/`0dc4a4c` 归档结论；与下方初版条目冲突处以本条为准）：
+  - **① `Objective.paramNames` 顺序（必修，task-43）**：实际参数布局为 **`[全部 Re | 全部 Im | θ]`**；
+    初版 `AnalysisModelBackend::paramNames()` 逐耦合交错是 bug。已改为
+    `Re(raw[0..n-1]) + Im(raw[0..n-1]) + raw[n..]`；`Objective.paramNames` 长度 == `nParams`；
+    `analysis.getParamNames()` 不变。新增 `test_objective_param_names_multi_coupling_order_and_coordinates`
+    对 `with_trans`（nVector=4）/`eff2`/`constraints_free` 做顺序+独立 name→坐标映射+合成项
+    （全局下标 `1`/`nVector+1`/`2*nVector`）value/gradient/Hessian 回归；`_full_model_names`/
+    baseline 断言同步修正。
+  - **② Python Objective 生命周期 keep_alive（建议，task-43）**：`analysis.getObjective` 绑
+    `pybind11::keep_alive<0,1>()`；`ctpwa.Objective(ana,...)` 构造（new-style ctor）加
+    `keep_alive<1,2>()`，Python 侧 Objective 持住 analysis（refcount/weakref 测试：`del ana`
+    后两入口 Objective 仍可 value/gradient；释放一个仍由另一个持有；全释后可回收）。C++
+    `AnalysisModelBackend` 仍只持非 owning `analysis*`（C++ 调用方保证存活）。
+  - **③ `RuntimeContext` 构造异常保护（Phase 2C 建议，task-45）**：`src/runtime/Runtime.cu` 新增
+    `release_amp_calc_if_context_ok`（探测 context 有效后 release AmpCalc 持久缓冲并恢复设备）+
+    `RuntimeContextConstructionGuard`（构造异常 release、成功 `disarm`）；析构复用同一 helper；
+    仅测试故障注入钩子 `CTPWA_TEST_FAIL_RUNTIME_CTX`（blocks+varEqual 后、validate 前抛）；
+    `tests/test_runtime_boundaries.py` 静态白名单仅允许该测试钩子（其余 getenv 仍禁）；
+    `tests/test_p2c_allocation_audit.py` 6 tests，新增
+    `test_runtime_context_construction_failure_releases_ampcalc`：失败构造 CPU 真实台账
+    **peak=507,880B、live=0、allocs=3/frees=3**（`build/rev_runtime_guard_test.log` 1 passed/
+    1.26 s），正常 evaluator 后 live=0。
+  - **④ Phase 3 元数据校验加固 + TGen 测试修正（建议，task-44）**：`include/io/PhaseSpaceSource.h`
+    新增共享 `kMotherRestFrameName`/`formatFinalStateOrder`/`validatePhaseSpaceReferenceFrame`/
+    `validatePhaseSpaceSourceMetadata`（**仅支持 `mother_rest`**；拒绝非 `mother_rest`/空 frame/
+    order 不匹配/`nFinal` 不符/`weightMax` 非法）；`RejectionSamplerCtx` 新增
+    `expected_final_state_order`/`expected_frame` 并在每批 `validate()` 后校验（未设 expected_frame
+    也拒绝非 `mother_rest`，保留批次间一致性）；`ToyMC` 构造与 `generate` 共用 helper、
+    `frame()` 返回 `frame_name`；`tests/cpu_backend/test_rejection_sampler.cpp` 新增第 10–11 组
+    （helper 单测 + fake source 负例）；`tests/test_phase3_toymc.py` 修 TGen `setSeed` 自比较
+    （`b4` vs `b`，实现未改、同 seed 重放仍成立）+ 新增 metadata wiring 静态测试。
+  - **测试/证据（最终）**：`test_phase3_toymc.py` 20；`test_phase4_objective.py`
+    16 + `test_phase4_fit_driver.py` 11 = 27；`test_p2c_allocation_audit.py` 6（+1）；
+    `test_runtime_boundaries.py` 33；总收集 953。本地：Phase 3 **20 passed / 83.45 s**
+    （`build/p34_t44_phase3_cpu.log`）、Phase 4 **27 passed / 10.58 s**
+    （`tmp/phase4_task43_cpu_tests.log`，agent 日志）、audit 6 + boundaries 33 =
+    **39 passed / 16.60 s**（`build/rev_lead_cpu1.log`）、`p34_t44_boundaries_cpu.log`
+    **62 passed / 12.71 s**、构造异常台账 1 passed/1.26 s；CPU 17:20 重建 **RC=0**
+    （`build/rev_cpu_build1.log`；`git_revision=0dc4a4c-dirty`、`build_time=2026-12-19T09:19:58Z`，构建时工作树=`458fa2c` 内容）、
+    CUDA 17:25 重建 **RC=0**（`build/rev_cuda_build1.log`；`_cuda.so` 27,640,800 B，`build_time=2026-12-19T09:22:26Z`）；GPU 已确认
+    `rev_phase3_gpu.log` **20 passed / 253.66 s**、`rev_phase4_gpu.log` **27 passed / 41.82 s**、
+    GPU 兼容 **37 passed/4 skipped/67.35 s** 与 **2 passed/21.55 s**。**CPU 全量首轮
+    `build/rev_cpu_full_final.log` 与 GPU 批并发运行，出现 2 failed / 887 passed / 63 skipped /
+    1 xfailed（717.33 s，RC=1）**：失败仅 `test_cpu_numerics.py::test_hessian_full_matches_fd[hess_mult]`
+    与 `test_numerical.py::test_hessian_fd_report_mult_factor`（均 Hessian FD 容差）；空闲单跑两例
+    **2 passed / 3.66 s**（`build/rev_fd_flake_rerun.log`），与已知 CPU FD/线程抖动一致，**该次
+    全量已弃用**；无并发干净全量 `build/rev_cpu_full_final2.log` → **889 passed / 0 failed /
+    63 skipped / 1 xfailed，685.16 s（11:25），`CPU_FULL_RC=0`**（较初版 +6 = Phase 3 +1 +
+    Phase 4 objective +4 + audit +1）。**C++ host `rev_cpp_host.log` RC=0**（`[cpu-backend] ALL
+    PASSED`、`test_rejection_sampler` 含 10–11 组 all checks passed、fit_workspace 142、
+    model_host 11975/0、execution plan all passed）；**GPU 13 批等效 863 passed / 10 skipped /
+    1 xfailed**（12 旧批 816/10/1 + 新批 `rev_gpu_p34_batch.log` **47 passed/266.90 s**；计入 GPU 上
+    CPU-only audit 6 skipped 则 863/16/1；`rev_gpu_part1/2/3.log`）；**GPU golden
+    `rev_gpu_evidence.log` CHECK OK: 4 configs match**（golden_rc=0）；**fingerprint
+    `rev_gpu_fp.json` vs `p34_gpu_fp2.json` 7/7 一致 0 坏点**（nll ≤4.547e-13、grad ≤2.728e-12、
+    hess ≤9.040e-10；cmp_rc=0）；**CPU clean-parent A/B `rev_ab.log` overall PASS（expected
+    differences only，42.6 s；unexpected none；tracked `tests/baselines/ab_m1/` 已恢复旧基线）**。
+    代码/测试提交 `458fa2c`，文档提交紧随其后。
+  - **残余**：C++ `AnalysisModelBackend` 仍非 owning；参考系仅 `mother_rest`；
+    `CTPWA_TEST_FAIL_RUNTIME_CTX` 仅测试钩子；Python 自定义 source/term 子类不支持；
+    nuisance/profile 拟合留 F1；真实多卡/大样本/G0/原生 float `.so`/CUDA alloc ledger/
+    `test_memory_monitor`/GPU benchmark/GPU A/B 沿用 Phase 2C 未跑项。**G3/G4（及 G2C 补丁）
+    正式签收仍待维护者**；本条目不代签。
 - **M2 Phase 3/4（G3/G4；2026-12-19；独立 ToyMC / `PhaseSpaceSource` 与 `Objective` / `LikelihoodTerm`；代码/测试提交 `739340e`（30 files，+6669/-213）；文档归档见 `doc/architecture-m2-phase3-4-notes.md`）**：
   **实现完成，最终证据已归档：CPU 全量 883/0/63/1（`CPU_FULL_RC=0`）、C++ host RC=0、CUDA
   构建 RC=0、GPU 13 批等效 858/10/1（实际执行 881/10/1）、GPU golden 4 配置 CHECK OK、GPU
@@ -44,7 +109,8 @@
     （`ObjectiveEvalContext`、`LikelihoodTerm`、`ModelObjectiveBackend`、`NLLTerm`、
     `QuadraticPenaltyTerm`、`GaussianConstraintTerm`、`ObjectiveEvaluation`、`Objective`）；参数布局
     `[model params (2*nVector+nTheta) | nuisance params]`；完整 `paramNames`（`Re/Im` 展开+θ+
-    nuisance）；term 增删/替换/`clearTerms`/自动去重；`value` 可微；`gradient`/`hessian` 解析/
+    nuisance；**初版隐含逐耦合交错，turn-17 已修正为 `[全部 Re | 全部 Im | θ]`，见顶部条目**）；
+    term 增删/替换/`clearTerms`/自动去重；`value` 可微；`gradient`/`hessian` 解析/
     后端；无 term 显式报错；`include_nll`；`Objective` 不 include/引用模型/求值层，不暴露振幅
     导数（`∂A/∂θ` 仍在 `AmplitudeRuntime` 内部 API；`AmpEvaluator` 公共窄接口不变）。
   - **Analysis 后端与拟合器集成**：新增 `include/app/AnalysisObjective.h`/`src/app/AnalysisObjective.cu`
@@ -100,7 +166,8 @@
   - **残余边界**：Python 自定义 `PhaseSpaceSource`/`LikelihoodTerm`/`ModelObjectiveBackend` 子类
     不支持（无 trampoline）；TGen 全局 `gRandom` 单线程、≤18 末态；GENBOD flat 高末态显式报错；
     nuisance/profile 拟合留 F1；`fit.py` 非目标接口仍用 `analysis`；`Objective` 对 analysis 非
-    owning；`analysis.generateMC` 仍要求 params 在后端设备（独立 ToyMC 接受 CPU/后端设备 params）；
+    owning（**turn-17：C++ 仍非 owning，Python 由 `keep_alive` 持住 analysis**）；
+    `analysis.generateMC` 仍要求 params 在后端设备（独立 ToyMC 接受 CPU/后端设备 params）；
     真实多卡/大样本/原生 float `.so`/CUDA alloc ledger/`test_memory_monitor`/GPU benchmark/
     GPU A/B 沿用 Phase 2C 未跑项。**G3/G4 状态：实现已完成，最终证据已归档；正式签收待维护者**；
     本条目不代签。
