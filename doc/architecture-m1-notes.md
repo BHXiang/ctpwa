@@ -1,5 +1,13 @@
 # M1 实施合同与变更记录（ARCHITECTURE_REFACTOR_PLAN.md）
 
+> **公共 Python API 已精简（2026-12-19 晚）**：本文档为历史归档；文中涉及的 Python 类名/调试接口
+> （如 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC`/`RuntimeBuilder`/`AmpEvaluator`/`AmplitudeRuntime`/
+> `PhaseSpaceGenerator`/`Objective`/`PhaseSpaceSource` 等）现均位于 `ctpwa._internal`（下划线
+> 命名空间、**非公共 API**，仅测试/高级/调试；保留 `DecayInfo`/`DeviceManager`/`ToyMC` 别名）；
+> 顶层公共仅 4 个小写类 `ctpwa.decayinfo`/`devicemanager`/`analysis`/`toymc` +
+> `ctpwa.backend()`/`ctpwa.build_info()`。历史数字、结论与签收边界不变；详见 `CHANGELOG.md`
+> 顶部条目、`ARCHITECTURE_REFACTOR_PLAN.md` §3.6 与 `doc/architecture-m2-phase3-4-notes.md` §11。
+
 > 分支：`refactor/model-runtime-m1`（从 `b901672` 创建，代码基线同 `627bb24`）
 > 范围：M1 = Phase 0 / G0 + Phase 1 / G1
 > 状态：**M1 代码/CPU 资产与后续 G2A/G2B 已实施**（M1 提交 `83a4caf`/`32803dd`/`a2cbc88`，

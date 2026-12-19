@@ -186,7 +186,8 @@ print("NLL:", nll.item())
 print("gradient:", grad)
 ```
 
-参数布局为 `[Re(couplings), Im(couplings), resonance_parameters]`。实际拟合可使用
+参数布局为 `[全部 Re | 全部 Im | 共振参数]`（即 `Re_0..Re_{n-1}, Im_0..Im_{n-1}, θ...`）。
+实际拟合可使用
 PyTorch 优化器，或参考 [example/fit.py](example/fit.py) 中的完整流程。
 
 ### 3. 保存拟合结果
@@ -224,25 +225,41 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 算一次 `getHessian`）；成本 = `2·n_free` 趟积分（`n_free` = 自由耦合去掉参考方向 + θ）。
 `CTPWA_WR_NO_INTEGRALS=1` 跳过矩阵与 `integrals`，`CTPWA_WR_NO_ERR=1` 只跳过误差矩阵。
 
-## 常用 Python 接口
+## 公共 Python 接口
+
+顶层公共 API 刻意保持精简，只有 **4 个小写类** 加 2 个查询函数：
 
 | 接口 | 用途 |
 |---|---|
-| `ctpwa.analysis(config)` | 读取配置并初始化振幅、数据和设备缓冲区 |
+| `ctpwa.decayinfo(config)` | 解析配置、静态模型视图与参数计划（不读数据文件） |
+| `ctpwa.devicemanager()` | 设备探测、精度/显存查询与容量估算 |
+| `ctpwa.analysis(config, fit_mode=0)` | 读取配置并初始化振幅、数据和设备缓冲区；拟合/结果/兼容 MC 入口 |
+| `ctpwa.toymc(decayinfo_or_config, ...)` | 独立 ToyMC：不构造 `analysis`、不读数据文件；`source="genbod"\|"genbod-weighted"\|"tgen"` |
+| `ctpwa.backend()` / `ctpwa.build_info()` | 当前后端（`cuda`/`cpu`）与构建信息 |
+
+`analysis` 的常用方法：
+
+| 方法 | 用途 |
+|---|---|
 | `getNLL(params)` | 计算负对数似然，支持 PyTorch autograd |
 | `getHessian(params)` | 计算耦合及自由共振态参数的 Hessian |
+| `getObjective(...)` | 统一拟合目标（`value`/`gradient`/`hessian`；可追加合成约束项） |
 | `getFitFractions(...)` | 计算分波份额（非相干分母，`Σ_i FF_i = 1`） |
 | `getFitFractionMatrix(vector, sample="truth"\|"phsp")` | 原始积分矩阵 `M[i][i]=Σw\|A_i\|²`、`M[i][j]=Σw·2Re(A_iA_j*)`；`W=trace+Σ_{i<j}M_ij` 归一后即文献口径（`FF_i`、`FF_ij`），两样本 `W` 之比 = 模型加权平均效率 |
 | `getEfficiency(...)` | 计算效率修正 |
 | `writeResult(...)` | 输出 ROOT 拟合结果、投影和干涉矩阵 |
-| `writeInterfResult(...)` | 输出指定波对的逐事件干涉项 |
-| `PhaseSpaceGenerator(config)` | 生成平坦多体相空间 |
+| `writeInterfResult(...)` | 输出指定波对的逐事件干涉项（deprecated，保留兼容） |
 | `getIntensity(momenta, params)` | 计算任意四动量样本的逐事件强度 |
-| `generateMC(...)` / `writeMC(...)` | 生成并保存振幅加权 MC 样本 |
-| `ToyMC(...)` | 独立 ToyMC：不构造 `analysis`、不读数据文件；持有自己的 `AmpEvaluator`，可注入相空间来源 |
-| `GenbodPhaseSpaceSource` / `TGenPhaseSpaceSource` | 批次相空间来源：内建 GENBOD（flat 或 `weighted_proposal`）与 ROOT `TGenPhaseSpace`（≤18 末态，保留 proposal 权重） |
-| `analysis.getObjective(...)` / `Objective` | 统一拟合目标：`value`/`gradient`/`hessian`；默认含 NLL，可追加合成约束项 |
-| `QuadraticPenaltyTerm` / `GaussianConstraintTerm` | Objective 合成项（解析 value/gradient/Hessian） |
+| `generateMC(...)` / `writeMC(...)` | 兼容包装：生成并保存振幅加权 MC 样本（内部走与 `toymc` 同一编排） |
+
+> **内部/调试接口**：`RuntimeBuilder`、`AmpEvaluator`、`AmplitudeRuntime`、
+> `PhaseSpaceGenerator`/`PhaseSpaceSource`/`TGenPhaseSpaceSource`、`Objective` 及
+> `QuadraticPenaltyTerm`/`GaussianConstraintTerm` 等旧调试/实现类型不再出现在顶层，
+> 统一放在 `ctpwa._internal`（下划线命名空间，**非公共 API**，可能随重构调整；
+> 仅测试/高级/调试用途）。`ctpwa.__all__` 精确为上述 6 个公共名字；`_internal` 转发后端
+> 全部非下划线符号，并保留旧 `DecayInfo`/`DeviceManager`/`ToyMC` 别名（指向同一类型）与
+> `BACKEND`/`FALLBACK_REASON`。历史 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC` 已更名为
+> 小写公共名 `decayinfo`/`devicemanager`/`toymc`。`ctpwa.diagnostics` 仍是独立子模块。
 
 ## 大样本与精度
 
@@ -259,14 +276,10 @@ Constraints:
 ## Monte Carlo 样本
 
 ```python
-# 平坦相空间
-mcgen = ctpwa.PhaseSpaceGenerator("config.yml")
-events = mcgen.generate(100_000, seed=42)
-mcgen.write(events, "flat.root")
-
-# 平坦事例 + GENBOD 权重（weighted 输出只能写 .root，权重进 "mc" 树的 weight 分支）
-flat, w = mcgen.generateWeighted(100_000, seed=42)
-mcgen.write(flat, "flat_weighted.root", weights=w)
+# 独立 toymc：默认内建 GENBOD flat 相空间 + 振幅舍选/加权
+toy = ctpwa.toymc(ctpwa.decayinfo("config.yml"), source="genbod")
+events = toy.generate(100_000, params, seed=42, mode="unweighted")["events"]
+toy.write(events, "mc.root")
 
 # 按当前振幅舍选，生成等权 MC
 result = ana.generateMC(10_000, params.detach(), seed=42, mode="unweighted")
@@ -281,37 +294,39 @@ ana.writeMC(weighted["events"], "mc_weighted.root", weighted["weights"])
 
 ## 独立 ToyMC 与统一拟合目标（Phase 3/4）
 
-### 独立 ToyMC 与 `PhaseSpaceSource`
+### 独立 `toymc` 与来源选择（`source=`）
 
-ToyMC 可以完全脱离 `analysis` 与数据文件运行（`DecayInfo` + `ParameterPlan` + 可选 source）：
+`toymc` 可以完全脱离 `analysis` 与数据文件运行（`decayinfo` + 可选 `source` 字符串）：
 
 ```python
-info = ctpwa.DecayInfo("config.yml")          # 只展开静态模型，不读数据文件
+info = ctpwa.decayinfo("config.yml")          # 只展开静态模型，不读数据文件
 params_cpu = params.detach().cpu()            # [2*nVector + nTheta]，与所持 plan 一致
 
-# 默认：FREEPARAMS + 内建 GENBOD flat 候选
-toy = ctpwa.ToyMC(info)
+# 默认：FREEPARAMS + 内建 GENBOD flat 候选；也可显式 source="genbod"
+toy = ctpwa.toymc(info, source="genbod")
 res = toy.generate(10_000, params_cpu, seed=42, mode="unweighted", batch=10_000)
 toy.write(res["events"], "mc.root")           # 或 .dat；只依赖末态顺序
 
 # 外部来源：ROOT TGenPhaseSpace（保留 Generate() 的 proposal 权重到 base_weights；
 # ≤18 末态；gRandom 由适配器接管并恢复）
-tgen = ctpwa.TGenPhaseSpaceSource(info, seed=42)
-toy = ctpwa.ToyMC(info, source=tgen)
-res = toy.generate(10_000, params_cpu, seed=42, mode="weighted", batch=10_000)
+toy_tgen = ctpwa.toymc(info, source="tgen")
+res = toy_tgen.generate(10_000, params_cpu, seed=42, mode="weighted", batch=10_000)
+
+# GENBOD proposal 权重作 base_weights（非平坦来源语义）
+toy_gw = ctpwa.toymc(info, source="genbod-weighted")
 ```
 
 统一权重语义：`w_eff = base_weight × intensity`。`mode="weighted"` 输出 `weights = w_eff`；
-`mode="unweighted"` 接受概率 ∝ `w_eff / Imax`。`GenbodPhaseSpaceSource(...,
-weighted_proposal=True)` 把 GENBOD 权重作为 `base_weights`。第一版 `PhaseSpaceSource`/
-`ToyMC` 非线程安全；Python 侧只支持内建来源（自定义来源需 C++ 继承）。旧
+`mode="unweighted"` 接受概率 ∝ `w_eff / Imax`。`toymc`/来源第一版非线程安全；Python 侧
+只支持内建来源（`source="genbod"|"genbod-weighted"|"tgen"`；自定义来源需 C++ 继承或经
+`ctpwa._internal` 的 `PhaseSpaceSource` 对象）。旧
 `analysis.generateMC/writeMC` 仍可用，内部走同一编排。
 
-当前参考系仅支持 **`mother_rest`**：`PhaseSpaceSource` 的 `final_state_order`/`nFinal()`/
-`frame`/`weightMax()` 在 `ToyMC` 构造、`generate` 与每批抽样时校验，非 `mother_rest`、空
-frame、order 不匹配、`nFinal`/`weightMax` 非法均显式报错。
+当前参考系仅支持 **`mother_rest`**：来源的 `final_state_order`/`nFinal()`/`frame`/
+`weightMax()` 在 `toymc` 构造、`generate` 与每批抽样时校验，非 `mother_rest`、空 frame、
+order 不匹配、`nFinal`/`weightMax` 非法均显式报错。
 
-### `Objective` / `LikelihoodTerm`
+### 统一拟合目标（`analysis.getObjective()`）
 
 `analysis.getObjective()` 返回统一目标（默认只含 NLL 项），`value` 保持可微，`gradient`/
 `hessian` 给出目标参数导数；兼容 API `getNLL`/`getHessian` 不变：
@@ -325,17 +340,19 @@ H = obj.hessian(params)                       # [nParams, nParams]
 
 # 追加合成约束项（indices 为 Objective 全局下标；注意 params 需在分析设备上）
 obj.addGaussianConstraint([0, 2], mean=[0.5, 1.6], sigma=[2.0, 0.5], name="prior")
+obj.addQuadraticPenalty([1], center=0.0, weight=1.0, name="q")
 
-# nuisance 只扩展 Objective 参数布局（不进入 DecayInfo / ParameterPlan / getParamNames）
+# nuisance 只扩展 Objective 参数布局（不进入 decayinfo / 内部 ParameterPlan / getParamNames）
 obj_nuis = ana.getObjective(nuisance_names=["nuis_a"])
 ```
 
-`example/fit.py` 的 `UnifiedPWAOptimizer(objective=...)` 可注入自定义 Objective，目标
+`example/fit.py` 的 `UnifiedPWAOptimizer(objective=...)` 可注入自定义目标对象，目标
 value/gradient/Hessian 全部经该接口；当前拟合器要求 `nNuisanceParams == 0`（nuisance/profile
-拟合留待后续 feature track）。Python 侧 `analysis.getObjective()` 与 `ctpwa.Objective(ana)`
-返回的 Objective 会持住 `analysis`（`keep_alive`），`del ana` 后仍可求值；C++ 的
-`AnalysisModelBackend` 仍为非 owning（C++ 调用方需保证 analysis 存活）。完整合同、证据与
-残余边界见
+拟合留待后续 feature track）。Python 侧 `analysis.getObjective()` 返回的目标对象会持住
+`analysis`（`keep_alive`），`del ana` 后仍可求值；C++ 的 `AnalysisModelBackend` 仍为非
+owning（C++ 调用方需保证 analysis 存活）。`Objective`/`LikelihoodTerm` 及自定义 term 类属于
+`ctpwa._internal`（非公共 API）；公共用法只需 `analysis.getObjective()` 与上述便捷方法。
+完整合同、证据与残余边界见
 [doc/architecture-m2-phase3-4-notes.md](doc/architecture-m2-phase3-4-notes.md)。
 
 ## 开发与测试

@@ -81,6 +81,11 @@ python -u fit.py --optimizer reparam --amp-max 1000 --amp-lambda 1e-3  # 可选�
     Hessian** 的耦合块（θ 边际化）；流式 `phsp` 的 Gram 归一化修正。
   具体安装版本用 `python -c "import ctpwa; print(ctpwa.__version__)"` 查看；`≥ 0.3.27` 另附带
   双卡内存预检、大 n Hessian、大模型 SL 峰值与 BWR `q0=0` 的稳定性修复，推荐使用。
+  - **公共 Python API 精简（2026-12-19 晚）**：顶层公共仅 `ctpwa.decayinfo`/`devicemanager`/
+    `analysis`/`toymc` + `ctpwa.backend()`/`ctpwa.build_info()`；`BACKEND`/`FALLBACK_REASON`、
+    `PhaseSpaceGenerator`、`Objective` 及 term 类等移入 `ctpwa._internal`（非公共，测试/高级/
+    调试）。本仓库 `fit.py` 已改用 `ctpwa.devicemanager()`、`gen_phsp_mc.py` 已改用
+    `ctpwa._internal.PhaseSpaceGenerator`；详见仓库根 `README.md` 与 `CHANGELOG.md` 顶部条目。
 - **从源码编译**：`setup.py` 与上游一致（`-std=c++17` + 可选的 `CTPWA_GLIBCXX_ASSERTIONS=1`）。
   ⚠ 若用 torch ≥ 2.13 编译，其 C++ 头文件需要 C++20——此时需**在本机编译目录**临时把三处
   `-std=c++17` 改成 `-std=c++20`（不要提交）。
@@ -569,14 +574,14 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 
 - `ctpwa.backend()` → `'cuda'` / `'cpu'`；`ctpwa.build_info()` →
   `{'backend','precision','complex_bytes','has_cuda','git_revision','build_time'}`；
-  `ctpwa.BACKEND`、`ctpwa.FALLBACK_REASON`（auto 模式下的回退原因）。
+  `ctpwa._internal.BACKEND`、`ctpwa._internal.FALLBACK_REASON`（auto 模式下的回退原因）。
 - `CTPWA_QUIET=1` 抑制导入期的提示（不影响 `ctpwa.backend()` 的返回值）。
 - `fit.py` 启动 dump 会打印 `ctpwa=<加载的 .so 路径>`、
   `backend=… precision=… complex_bytes=… has_cuda=… revision=… build_time=…`；
   非 `cuda` 时额外 `log.warning`，方便在 `.log` 里一眼看出是否跑错后端。
 - **dtype**：`getFitFractions`/`getEfficiency` 的 C++ 入口要求 vector 的复数 dtype 与
   `.so` 编译精度一致，`fit.py` 按 `build_info()['complex_bytes']`（16→complex128 /
-  8→complex64）选，探测不到再用 `DeviceManager().compiledPrecision()` / params 精度兜底。
+  8→complex64）选，探测不到再用 `devicemanager().compiledPrecision()` / params 精度兜底。
 - ⚠ 仓库根有上游自带的 `ctpwa/` 门面**源码**目录（没有 `.so`），在 `python -m pytest` /
   `python -c`（cwd 进 `sys.path`）时会**遮蔽**已安装的 wheel → 报“没有可用的 ctpwa 后端”。
   跑在各自作业目录不受影响。
@@ -590,7 +595,9 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 本章四个脚本都**自包含**（不 import 本仓库其它文件，可单独拷到任何目录运行）：§10.1 画图、
 §10.2–§10.3 生成 MC、§10.4 读 `weight_best.root` 里的干涉矩阵。后两个 MC 生成
 脚本基于上游 DIYMC（`ctpwa ≥ 0.3.15`）的 `PhaseSpaceGenerator` / `generateMC` / `getIntensity` /
-`writeMC`，产物与 `fit.py` 的读取约定一致：`.dat` **每事件 n_final 行**、每行 `E px py pz`
+`writeMC`（公共 API 精简后：`gen_phsp_mc.py` 经 `ctpwa._internal.PhaseSpaceGenerator`；
+`gen_toy_mc.py` 用公共 `ctpwa.analysis`；模块级 `writeMC` 位于 `ctpwa._internal`），产物与
+`fit.py` 的读取约定一致：`.dat` **每事件 n_final 行**、每行 `E px py pz`
 （12 位小数、空格分隔），末态顺序 = config 的 `Data.order`；也支持 `.root`
 （`TTree "mc"`，TLorentzVector 分支）与 `.npy`（`(n, n_final, 4)`）。
 
