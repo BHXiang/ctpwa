@@ -12,11 +12,13 @@
 //   * Phase 2C 新增 FitExecutionPlan：由 RuntimeSpec + AmpProgram + RuntimeEventLayout
 //     派生 Fit/Resident 的完整内存账本（resident A / SL 峰值 / runtime cache /
 //     NLL / Hessian 持久+瞬态 / Output workspace + 全量写出 / 批扫描 A 与 workspace /
-//     单 scan 上下文 runtime cache / Gram 持久与构建工作区 / 分块 / 放置）；
+//     单 scan 上下文 runtime cache / batch API 上下文缓存（懒建，固定 device 0）/
+//     Gram 持久与构建工作区 / 分块 / 放置）；
 //     公式只在 ExecutionPlan.cu 计算，MemoryLedger 按 region 对账实际分配；
-//   * Phase 2C 复审加固（v2.1）：环境变量在计划构建期**一次**冻结为 ExecutionPolicy
-//     （include/runtime/ExecutionPolicy.h），运行期不再各自 getenv；18 个 region
-//     固定顺序见 ExecutionPlan.cu 文件头与 GpuMemoryPlan 注释；
+//   * Phase 2C 复审加固（v2.1/v2.2）：环境变量在计划构建期**一次**冻结为
+//     ExecutionPolicy（include/runtime/ExecutionPolicy.h），运行期不再各自 getenv；
+//     19 个 region 固定顺序见 ExecutionPlan.cu 文件头与 GpuMemoryPlan 注释；
+//     fit runtime 的 batch API 上下文懒建，其缓存计入 `batch_api_cache`（仅 device 0）；
 //   * 本头是纯 host 计划元数据：不得 include torch/CUDA/app/EventLayout/AmpGen/
 //     DevBuffer；只依赖标准库与 ParameterPlan（AmpProgram 仅前向声明）。
 //
@@ -215,17 +217,19 @@ struct RegionBudget {
 //   scan_workspace_bytes    BatchIntegrals/MatrixErrors 瞬态 workspace（与 chunk 对齐；
 //                           primary 另含 computeFileBatchIntegralsAtTheta 的 theta_dev）
 //   scan_runtime_cache_bytes 唯一 batch-scan 上下文（AmpCalc+cas）上界（保守）
+//   batch_api_cache_bytes   batch API 上下文（fit runtime 懒建；固定 1 GPU/device 0）
+//                           上界：仅 device 0 非零，其余卡 0；明细见 batch_api_* 字段
 //   gram_bytes              phsp Gram ctComplex 版（nAmp²*16；仅 gram_device）
 //   gram_double_bytes       phsp 流式模式 double Gram（nAmp²*16；仅 gram_device）
 //   gram_workspace_bytes    Gram 构建/重建瞬态工作区上界（resident 与 streaming 两
 //                           模式包络取大；分项见 gram_resident/stream_workspace）
 //   input_weights_bytes     EventData 原始每事件权重 double[n_events]（保守全样本）
 //   theta_bytes             primary 上的 θ 缓冲 double[n_theta]（仅 primary）
-// regions 汇总上述每一项（固定 18 个，顺序：resident_a, sl_table_peak, sl_table_aux,
+// regions 汇总上述每一项（固定 19 个，顺序：resident_a, sl_table_peak, sl_table_aux,
 //   sl_scratch_peak, runtime_cache, nll_workspace, hessian_workspace, hessian_transient,
-//   output_workspace, output_full, batch_a, scan_workspace, scan_runtime_cache, gram,
-//   gram_double, gram_workspace, input_weights, theta）；仅 resident_a exact=true，
-//   其余为 budget（actual <= planned）；total_bytes() = Σ regions。
+//   output_workspace, output_full, batch_a, scan_workspace, scan_runtime_cache,
+//   batch_api_cache, gram, gram_double, gram_workspace, input_weights, theta）；
+//   仅 resident_a exact=true，其余为 budget（actual <= planned）；total_bytes() = Σ regions。
 struct GpuMemoryPlan {
     int device = -1;
     int n_phsp = 0;
@@ -275,6 +279,29 @@ struct GpuMemoryPlan {
     std::size_t scan_sl_aux_bytes = 0;
     std::size_t scan_sl_scratch_bytes = 0;
     std::size_t scan_reduce_scratch_bytes = 0;
+    // batch API 上下文（fit runtime 懒建；固定 1 GPU/device 0；region
+    // `batch_api_cache`）：仅 device 0 非零，其余卡全 0。
+    //   batch_api_max_events = fit.batch_api_max_events（全局 cap；所有卡镜像该值）
+    //   N = batch_api_max_events（device 0 上）：
+    //     ampcalc   = ampcalc_cache_for_gpu(model, N, n_theta, ev_off_size,
+    //                                       amp_off_size, /*n_gpus=*/1, /*primary=*/true)
+    //     sl_peak   = N*n_polar*full_sl_rows*16
+    //     sl_aux    = cas_aux_for_gpu(model, N, n_polar_total, pol_map_size)
+    //     sl_scratch= sl_scratch_peak_for_gpu(model, N, policy.sl_batch_bytes)
+    //     a         = N*n_polar*n_amp*amp_elem_bytes(resolved)
+    //     workspace = align256(n_theta*8)+align256(n_amp*kComplexElemBytes)
+    //                 +(upcast? align256(N*n_polar*n_amp*16):0)（与 BatchExecutionPlan 同口径）
+    //     output    = N*8
+    //     cache     = ampcalc+sl_peak+sl_aux+sl_scratch+a+workspace+output
+    int batch_api_max_events = 0;
+    std::size_t batch_api_ampcalc_cache_bytes = 0;
+    std::size_t batch_api_sl_peak_bytes = 0;
+    std::size_t batch_api_sl_aux_bytes = 0;
+    std::size_t batch_api_sl_scratch_bytes = 0;
+    std::size_t batch_api_a_bytes = 0;
+    std::size_t batch_api_workspace_bytes = 0;
+    std::size_t batch_api_output_bytes = 0;
+    std::size_t batch_api_cache_bytes = 0;
     std::size_t gram_bytes = 0;
     std::size_t gram_double_bytes = 0;
     // Gram 构建/重建工作区（gram_workspace，budget）：
@@ -324,6 +351,10 @@ struct FitExecutionPlan {
     int phsp_gram_batch_events = 0;
     int phsp_stream_batch_events = 0;
     int write_result_batch_events = 0;
+    // batch API 事件分块上限 = max_g(batch_a_events_gpu)
+    // （与 GpuMemoryPlan::batch_api_max_events 相同；fit runtime 的 evaluate/intensity
+    //  在 N > 该值时按此 cap 顺序分块；非 fit runtime 不分块）。
+    int batch_api_max_events = 0;
     // = policy.hessian_*_chunk_events 的镜像（便于 consumer 直接读取）。
     int hessian_segment_chunk_events = 0;
     int hessian_unified_chunk_events = 0;

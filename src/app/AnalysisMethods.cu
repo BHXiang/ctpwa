@@ -296,7 +296,9 @@ void analysis::refreshMemoryLedger()
         //   hessian_transient: Full/CouplingHessianCtx.hessian_transient_peak（p2c-cache2）；
         //   scan_workspace   : BatchIntegrals workspace + primary 的 theta_dev（本层）；
         //   scan_runtime_cache: runtime 的唯一 scan context 上界报告（无 scan context
-        //                       时为 0 向量 → 记录 0，验证 0 <= budget）。
+        //                       时为 0 向量 → 记录 0，验证 0 <= budget）；
+        //   batch_api_cache  : fit runtime 的懒建 batch API 上下文（固定 1 GPU/device 0）
+        //                       报告；未建/非 fit 返回空 → 按 0 补齐 n_gpus（验证 0 <= budget）。
         ctpwa::ledgerRecordPerGpu(memory_ledger_, "output_full",
                                   output_full_peak_bytes_, n_gpus);
         ctpwa::ledgerRecordPerGpu(memory_ledger_, "gram_workspace",
@@ -317,6 +319,20 @@ void analysis::refreshMemoryLedger()
                 }
             }
             ctpwa::ledgerRecordPerGpu(memory_ledger_, "scan_runtime_cache", scan_cache,
+                                      n_gpus);
+        }
+        {
+            std::vector<std::size_t> batch_api(static_cast<std::size_t>(n_gpus), 0);
+            if (runtime_ != nullptr && runtime_->hasFitPlan()) {
+                const std::vector<std::size_t> reported =
+                    runtime_->fitBatchApiCachePeakBytesPerGpu();
+                for (int g = 0; g < n_gpus; ++g) {
+                    if (static_cast<std::size_t>(g) < reported.size())
+                        batch_api[static_cast<std::size_t>(g)] =
+                            reported[static_cast<std::size_t>(g)];
+                }
+            }
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "batch_api_cache", batch_api,
                                       n_gpus);
         }
 
@@ -786,8 +802,12 @@ pybind11::dict analysis::generateMC(int64_t n, torch::Tensor params,
         tc.intensity = [this, &params](const torch::Tensor& ev) {
             return getIntensity(ev, params);
         };
-        return ctpwa::generateMC(tc, n, params, seed, mode, batch,
-                                 max_weight, max_trials);
+        pybind11::dict result = ctpwa::generateMC(tc, n, params, seed, mode, batch,
+                                                  max_weight, max_trials);
+        // Phase 2C v2.2：generateMC 内部经 getIntensity 懒建 batch API 上下文；
+        // 末尾刷新账本，把 batch_api_cache 峰值入账并 verify（无生成时保持 0）。
+        refreshMemoryLedger();
+        return result;
 }
 
 void analysis::writeMC(torch::Tensor events, const std::string& filename,

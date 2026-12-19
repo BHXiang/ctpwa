@@ -443,6 +443,12 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "gram_workspace_bytes",
         "scan_ampcalc_cache_bytes", "scan_sl_peak_bytes", "scan_sl_aux_bytes",
         "scan_sl_scratch_bytes", "scan_reduce_scratch_bytes",
+        # v2.2 batch API 缓存（懒建；仅 device 0 非零）
+        "batch_api_max_events", "batch_api_ampcalc_cache_bytes",
+        "batch_api_sl_peak_bytes", "batch_api_sl_aux_bytes",
+        "batch_api_sl_scratch_bytes", "batch_api_a_bytes",
+        "batch_api_workspace_bytes", "batch_api_output_bytes",
+        "batch_api_cache_bytes",
     ):
         assert field in plan_h, f"GpuMemoryPlan 缺少字段 {field}"
     for field in (
@@ -453,6 +459,7 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "hessian_segment_chunk_events", "hessian_unified_chunk_events",
         "hessian_uh_sum_nt", "hessian_uh_sum_nt_pol",
         "hessian_uh_sum_nsl_npr_nsigma", "hessian_uh_sum_nres",
+        "batch_api_max_events",
     ):
         assert field in plan_h, f"FitExecutionPlan 缺少字段 {field}"
     assert re.search(r"std::vector\s*<\s*RegionBudget\s*>\s+regions", plan_h)
@@ -499,10 +506,31 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
         "runtime_cache", "nll_workspace", "hessian_workspace",
         "hessian_transient", "output_workspace", "output_full", "batch_a",
-        "scan_workspace", "scan_runtime_cache", "gram", "gram_double",
-        "gram_workspace", "input_weights", "theta",
+        "scan_workspace", "scan_runtime_cache", "batch_api_cache", "gram",
+        "gram_double", "gram_workspace", "input_weights", "theta",
     ):
         assert f'"{name}"' in plan_cu, f"ExecutionPlan.cu 缺少 region {name}"
+    # v2.2：19 regions 固定顺序（batch_api_cache 在 scan_runtime_cache 之后、gram 之前）。
+    assert "kRegionOrder[19]" in plan_cu
+    assert "gpu.regions.size() != 19" in plan_cu
+    p_scan = plan_cu.index('add_region("scan_runtime_cache"')
+    p_bapi = plan_cu.index('add_region("batch_api_cache"')
+    p_gram = plan_cu.index('add_region("gram"')
+    assert p_scan < p_bapi < p_gram, "19 region 顺序错误（batch_api_cache 位置）"
+    assert "batch_api_cache_for_device0" in plan_cu
+    assert "batch_api_max_events" in plan_cu
+    # offset cache 项必须移出 n_theta>0 分支（始终计入）：在 ampcalc_cache_for_gpu
+    # 函数体内 offset 项先于 if (n_theta > 0) 出现。
+    m_amp = re.search(
+        r"std::size_t\s+ampcalc_cache_for_gpu\s*\(.*?\n\}\n", plan_cu, flags=re.S
+    )
+    assert m_amp, "未找到 ampcalc_cache_for_gpu 定义"
+    body_amp = m_amp.group(0)
+    body_amp = body_amp[body_amp.index("{"):]
+    assert "ev_off_size" in body_amp and "amp_off_size" in body_amp
+    i_off = body_amp.index("ev_off_size")
+    i_theta = body_amp.index("if (n_theta > 0)")
+    assert i_off < i_theta, "offset cache 项仍在 if (n_theta>0) 分支内（应始终计入）"
     # v2.1：env 在计划期一次冻结为 ExecutionPolicy；consumer 不再各自 getenv。
     assert "executionPolicyFromEnv(max_known_sample_events)" in plan_cu
     assert 'p.keep_slamp = env_present("CTPWA_KEEP_SLAMP");' in plan_cu
@@ -530,6 +558,29 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
     ):
         assert tok in runtime_cu, f"Runtime.cu 缺少 {tok} 实现"
+    # v2.2：batch API 上下文懒建；batch API 事件分块；A 物化改走 computeBlockAmplitudes；
+    # Runtime 不再直接调用 AmpCasDecay::getAmps。
+    for tok in (
+        "fitBatchApiCachePeakBytesPerGpu", "ensure_batch_ctx()",
+        "effective_batch_api_chunk_cap()", "slice_momenta_batch(",
+        "computeBlockAmplitudes(", "blockCas(", "batch_api_cap_events_",
+        "batch_api_buf_peak_bytes_",
+    ):
+        assert tok in runtime_cu, f"Runtime.cu 缺少 v2.2 符号 {tok}"
+    assert "->getAmps(" not in runtime_cu and "cas->getAmps" not in runtime_cu, (
+        "Runtime.cu 仍直接调用 AmpCasDecay::getAmps（应改走 computeBlockAmplitudes）"
+    )
+    m_initf = re.search(
+        r"void\s+AmplitudeRuntime::Impl::init_fit_state\s*\(.*?\n\}\n",
+        runtime_cu,
+        flags=re.S,
+    )
+    assert m_initf, "未找到 init_fit_state 定义"
+    initf_body = m_initf.group(0)
+    assert "batch_ctx = std::make_unique<RuntimeContext>" not in initf_body, (
+        "fit runtime 的 init_fit_state 不得立即创建 batch_ctx（应懒建 ensure_batch_ctx）"
+    )
+    assert "fit_ctx = std::make_unique<RuntimeContext>" in initf_body
     # 多卡 reduce scratch 进入计划公式（runtime_cache / nll_workspace / scan）
     assert "n_theta) * kDoubleBytes" in plan_cu
     assert "3 * na * cpx" in plan_cu
@@ -607,6 +658,8 @@ def test_runtime_spec_fit_plan_wiring_and_reports():
         "fitScanRuntimeCacheBytesPerGpu()", "fitScanSlTablePeakBytesPerGpu()",
         "fitScanSlAuxPeakBytesPerGpu()", "fitScanSlScratchPeakBytesPerGpu()",
         "fitScanAmpCalcCacheBytesPerGpu()", "fitScanReduceScratchBytesPerGpu()",
+        # v2.2：batch API 上下文（懒建；仅 device0）报告
+        "fitBatchApiCachePeakBytesPerGpu()",
     ):
         assert tok in rt_h, f"Runtime.h 缺少 {tok}"
     # 旧 resolve_fit_runtime_spec 已合并进 ExecutionPlan；runtime 调 resolveRuntimeSpec
@@ -626,6 +679,11 @@ def test_runtime_spec_fit_plan_wiring_and_reports():
         "fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
         "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
         "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
+        "fitBatchApiCachePeakBytesPerGpu",
+        "batchApiMaxEvents", "batchApiAmpcalcCacheBytes",
+        "batchApiSlPeakBytes", "batchApiSlAuxBytes", "batchApiSlScratchBytes",
+        "batchApiABytes", "batchApiWorkspaceBytes", "batchApiOutputBytes",
+        "batchApiCacheBytes",
         "checkCapacityDetailed", "capacityKnown", "skipAllowed",
         '"_fit_plan"', '"_memory_ledger"',
         "deviceFreeMemoryKnown",
@@ -1172,7 +1230,8 @@ def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
     # v2.1：普通 batch/ToyMC runtime 无 fit scan context → 全部 scan 报告为空。
     for name in ("fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
                  "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
-                 "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu"):
+                 "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
+                 "fitBatchApiCachePeakBytesPerGpu"):
         assert list(getattr(rt, name)) == [], f"普通 runtime {name} 应为空"
 
     # FitResident 需 C++ 内部 makeFitRuntime(plan)；普通 makeRuntime/makeEvaluator 显式拒绝

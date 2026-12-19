@@ -7,7 +7,8 @@
 //   3) Fit 计划公式：resident A（exact）、SL 峰值、Gram（placement 到 primary）、
 //      runtime cache、NLL/Hessian 持久+瞬态/Output 分块+全量 workspace、batch A、
 //      单 scan 上下文 runtime cache breakdown、Gram 构建工作区、weights/theta、
-//      冻结 ExecutionPolicy、分块策略与 env 覆盖、18 regions 顺序/exact、总字节自洽；
+//      v2.2 batch API 缓存（懒建/仅 device0/事件分块 cap）、offset cache 始终计入、
+//      冻结 ExecutionPolicy、分块策略与 env 覆盖、19 regions 顺序/exact、总字节自洽；
 //   4) 2 卡 / 3 卡 fake layout 的事件拆分与放置（primary/gram 不在 0 号卡）；
 //   5) SL keep 规则（等价旧 planCasKeep）：no-fix_var=全表、fix_var 全固定/部分固定/
 //      free_var、with_trans/constraints_equal/trans_multi/with_deep_trans/example；
@@ -29,6 +30,7 @@
 #include <runtime/MemoryLedger.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -36,6 +38,7 @@
 #include <functional>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -188,20 +191,23 @@ void check_plan_invariants(const ctpwa::FitExecutionPlan& p, const char* ctx)
         PLAN_CHECK_MSG(find_region(gpu, "batch_a") != nullptr, ctx);
         PLAN_CHECK_MSG(find_region(gpu, "scan_workspace") != nullptr, ctx);
         PLAN_CHECK_MSG(find_region(gpu, "scan_runtime_cache") != nullptr, ctx);
+        PLAN_CHECK_MSG(find_region(gpu, "batch_api_cache") != nullptr, ctx);
         PLAN_CHECK_MSG(find_region(gpu, "gram") != nullptr, ctx);
         PLAN_CHECK_MSG(find_region(gpu, "gram_double") != nullptr, ctx);
         PLAN_CHECK_MSG(find_region(gpu, "gram_workspace") != nullptr, ctx);
-        PLAN_CHECK_MSG(gpu.regions.size() == 18, ctx);
+        PLAN_CHECK_MSG(gpu.regions.size() == 19, ctx);
         {
-            static const char* const kNames[18] = {
+            static const char* const kNames[19] = {
                 "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
                 "runtime_cache", "nll_workspace", "hessian_workspace",
                 "hessian_transient", "output_workspace", "output_full",
-                "batch_a", "scan_workspace", "scan_runtime_cache", "gram",
-                "gram_double", "gram_workspace", "input_weights", "theta"};
-            for (std::size_t ri = 0; ri < gpu.regions.size() && ri < 18; ++ri)
+                "batch_a", "scan_workspace", "scan_runtime_cache",
+                "batch_api_cache", "gram", "gram_double", "gram_workspace",
+                "input_weights", "theta"};
+            for (std::size_t ri = 0; ri < gpu.regions.size() && ri < 19; ++ri)
                 PLAN_CHECK_MSG(gpu.regions[ri].name == kNames[ri], ctx);
         }
+        PLAN_CHECK_MSG(gpu.batch_api_max_events == p.batch_api_max_events, ctx);
         const auto* ra = find_region(gpu, "resident_a");
         PLAN_CHECK_MSG(ra && ra->exact, ctx);
         for (const auto& r : gpu.regions) {
@@ -355,6 +361,191 @@ HessTransientExpected expected_hessian_transient(
     }
     out.total = std::max(out.segment, out.unified);
     return out;
+}
+
+// ---- v2.2 batch API 缓存 / offset cache 独立复算（与 ExecutionPlan.cu 同口径）----
+std::size_t align256_test(std::size_t bytes)
+{
+    return (bytes + 255u) & ~static_cast<std::size_t>(255u);
+}
+
+std::size_t expected_cas_aux_bytes(const ctpwa::AmpProgram& prog, int n_ev)
+{
+    const auto& final_order = prog.finalStateOrder();
+    const std::size_t pol_map = prog.polarizationMap().size();
+    const int n_polar_total = prog.nPolarizationsTotal();
+    std::size_t aux = 0;
+    for (const auto& c : prog.chains()) {
+        std::set<std::string> parts(final_order.begin(), final_order.end());
+        for (const auto& node : c.nodes) {
+            parts.insert(node.mother);
+            parts.insert(node.daug1);
+            parts.insert(node.daug2);
+        }
+        const std::size_t n_particles = parts.size();
+        std::size_t sl_slots = 0;
+        for (const auto& combo : c.sl_combinations) sl_slots += combo.size();
+        if (n_ev > 0) {
+            aux += static_cast<std::size_t>(c.n_sigma) *
+                   static_cast<std::size_t>(n_ev) * n_particles * 32u;
+            aux += static_cast<std::size_t>(c.n_sigma) * 16u;
+        }
+        aux += static_cast<std::size_t>(c.nodes.size()) * 64u;
+        aux += sl_slots * 8u;
+        if (pol_map > 0)
+            aux += pol_map * 4u;
+        else if (n_polar_total > 1)
+            aux += static_cast<std::size_t>(n_polar_total) * 4u;
+        if (c.n_sigma > 1) {
+            aux += static_cast<std::size_t>(c.n_sigma) * 8u;
+            aux += static_cast<std::size_t>(c.n_sigma) * 16u;
+        }
+    }
+    return aux;
+}
+
+std::size_t expected_scratch_per_sl(const ctpwa::AmpProgramChain& chain)
+{
+    std::vector<std::string> labels;
+    std::vector<std::size_t> shapes;
+    std::size_t scratch = 0;
+    for (std::size_t ni = 0; ni < chain.nodes.size(); ++ni) {
+        const auto& node = chain.nodes[ni];
+        const auto& jv = node.amp.getJValues();
+        const int dj = std::max(1, jv[0]);
+        const int dj1 = std::max(1, jv[1]);
+        const int dj2 = std::max(1, jv[2]);
+        const std::size_t amp_size =
+            static_cast<std::size_t>(dj) * dj1 * dj2;
+        const int max_dim = std::max(dj1, dj2);
+        const std::size_t transient =
+            2 * amp_size + static_cast<std::size_t>(dj1) * dj1 +
+            static_cast<std::size_t>(dj2) * dj2 +
+            2 * static_cast<std::size_t>(max_dim) * max_dim;
+        scratch += amp_size + transient;
+        if (ni == 0) {
+            labels = {node.mother, node.daug1, node.daug2};
+            shapes = {static_cast<std::size_t>(dj),
+                      static_cast<std::size_t>(dj1),
+                      static_cast<std::size_t>(dj2)};
+            continue;
+        }
+        std::size_t contract_index = labels.size();
+        for (std::size_t j = 0; j < labels.size(); ++j)
+            if (labels[j] == node.mother) {
+                contract_index = j;
+                break;
+            }
+        if (contract_index == labels.size()) return scratch;
+        std::size_t out_shape = 1;
+        for (std::size_t j = 0; j < shapes.size(); ++j)
+            if (j != contract_index) out_shape *= shapes[j];
+        out_shape *= static_cast<std::size_t>(dj1) * dj2;
+        scratch += out_shape;
+        labels.erase(labels.begin() + static_cast<std::ptrdiff_t>(contract_index));
+        shapes.erase(shapes.begin() + static_cast<std::ptrdiff_t>(contract_index));
+        labels.push_back(node.daug1);
+        shapes.push_back(static_cast<std::size_t>(dj1));
+        labels.push_back(node.daug2);
+        shapes.push_back(static_cast<std::size_t>(dj2));
+    }
+    return scratch;
+}
+
+std::size_t expected_sl_scratch_bytes(const ctpwa::AmpProgram& prog, int n_ev,
+                                      std::uint64_t sl_batch_bytes)
+{
+    if (n_ev <= 0) return 0;
+    const std::size_t cap = static_cast<std::size_t>(sl_batch_bytes);
+    std::size_t peak = 0;
+    for (const auto& c : prog.chains()) {
+        const std::size_t sps = expected_scratch_per_sl(c);
+        int bs = 1000000;
+        if (sps > 0) {
+            const std::size_t per_batch = static_cast<std::size_t>(bs) * sps * 16u;
+            if (per_batch > cap)
+                bs = static_cast<int>(
+                    std::max<std::size_t>(1, cap / (sps * 16u)));
+        }
+        const int nb = std::min(n_ev, bs);
+        const std::size_t bytes =
+            static_cast<std::size_t>(nb) * sps * 16u +
+            3u * static_cast<std::size_t>(c.nodes.size()) * 4u;
+        peak = std::max(peak, bytes);
+    }
+    return peak;
+}
+
+std::size_t expected_batch_api_workspace_bytes(const ctpwa::FitExecutionPlan& p,
+                                                int n_ev)
+{
+    const std::size_t n = static_cast<std::size_t>(std::max(0, n_ev));
+    const std::size_t cpx = ctIsFloatComplex ? 8u : 16u;
+    const bool up = p.resolved.float_amps && !ctIsFloatComplex;
+    const std::size_t theta =
+        align256_test(static_cast<std::size_t>(std::max(0, p.n_theta)) * 8u);
+    const std::size_t vec =
+        align256_test(static_cast<std::size_t>(p.n_amplitudes) * cpx);
+    const std::size_t upc =
+        up ? align256_test(n * static_cast<std::size_t>(p.n_polar) *
+                           static_cast<std::size_t>(p.n_amplitudes) * cpx)
+           : 0u;
+    return theta + vec + upc;
+}
+
+// 校验 batch API 计划字段：expect_max_events = max_g(batch_a_events_gpu)；
+// expect_ampcalc = device0 batch_api_ampcalc_cache_bytes（由调用方按 scan 关系或公式给出）。
+void check_batch_api_fields(const ctpwa::FitExecutionPlan& p,
+                            const ctpwa::AmpProgram& prog,
+                            const ctpwa::GpuMemoryPlan& gpu,
+                            int expect_max_events,
+                            std::size_t expect_ampcalc, const char* ctx)
+{
+    const std::size_t N = static_cast<std::size_t>(std::max(0, expect_max_events));
+    const std::size_t cpx = ctIsFloatComplex ? 8u : 16u;
+    const std::size_t elem = p.resolved.float_amps ? 8u : cpx;
+    PLAN_CHECK_MSG(p.batch_api_max_events == expect_max_events, ctx);
+    PLAN_CHECK_MSG(gpu.batch_api_max_events == expect_max_events, ctx);
+    if (gpu.device == 0) {
+        PLAN_CHECK_MSG(gpu.batch_api_ampcalc_cache_bytes == expect_ampcalc, ctx);
+        PLAN_CHECK_MSG(
+            gpu.batch_api_sl_peak_bytes ==
+                N * static_cast<std::size_t>(p.n_polar) * p.n_sl_full_rows * 16u,
+            ctx);
+        PLAN_CHECK_MSG(gpu.batch_api_sl_aux_bytes ==
+                           expected_cas_aux_bytes(prog, expect_max_events),
+                       ctx);
+        PLAN_CHECK_MSG(gpu.batch_api_sl_scratch_bytes ==
+                           expected_sl_scratch_bytes(prog, expect_max_events,
+                                                     p.policy.sl_batch_bytes),
+                       ctx);
+        PLAN_CHECK_MSG(gpu.batch_api_a_bytes ==
+                           N * static_cast<std::size_t>(p.n_polar) *
+                               static_cast<std::size_t>(p.n_amplitudes) * elem,
+                       ctx);
+        PLAN_CHECK_MSG(gpu.batch_api_workspace_bytes ==
+                           expected_batch_api_workspace_bytes(p,
+                                                              expect_max_events),
+                       ctx);
+        PLAN_CHECK_MSG(gpu.batch_api_output_bytes == N * 8u, ctx);
+        PLAN_CHECK_MSG(
+            gpu.batch_api_cache_bytes ==
+                gpu.batch_api_ampcalc_cache_bytes +
+                    gpu.batch_api_sl_peak_bytes + gpu.batch_api_sl_aux_bytes +
+                    gpu.batch_api_sl_scratch_bytes + gpu.batch_api_a_bytes +
+                    gpu.batch_api_workspace_bytes + gpu.batch_api_output_bytes,
+            ctx);
+    } else {
+        PLAN_CHECK_MSG(gpu.batch_api_ampcalc_cache_bytes == 0 &&
+                           gpu.batch_api_sl_peak_bytes == 0 &&
+                           gpu.batch_api_sl_aux_bytes == 0 &&
+                           gpu.batch_api_sl_scratch_bytes == 0 &&
+                           gpu.batch_api_a_bytes == 0 &&
+                           gpu.batch_api_workspace_bytes == 0 &&
+                           gpu.batch_api_output_bytes == 0 &&
+                           gpu.batch_api_cache_bytes == 0,
+                       ctx);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +864,30 @@ void test_fit_plan_single_gpu(const fs::path& configs)
         PLAN_CHECK(gpu.scan_sl_scratch_bytes > 0);
         PLAN_CHECK(gpu.scan_ampcalc_cache_bytes > 0);
         PLAN_CHECK(gpu.scan_sl_aux_bytes > 0);
+        // v2.2：batch API 缓存（单卡 N=a_ev；n_gpus=1 → ampcalc 与 scan 相同）。
+        check_batch_api_fields(plan, *prog, gpu, a_ev,
+                               gpu.scan_ampcalc_cache_bytes,
+                               "simple 1gpu batch_api");
+    }
+    // v2.2：offset cache 始终计入——追加一个 0 事件样本使 offsets size 各 +1，
+    // runtime_cache/scan_ampcalc/batch_api_ampcalc/cache 各 +8B（其余不变）。
+    {
+        const auto layout4 = make_layout(*prog, {{10, 20, 0, 0}});
+        ctpwa::RuntimeSpec s4 = spec;
+        s4.event_layout = layout4;
+        const auto plan4 = ctpwa::buildFitExecutionPlan(s4, *prog, layout4);
+        plan4.validate();
+        const auto& g4 = plan4.per_gpu[0];
+        PLAN_CHECK(g4.runtime_cache_bytes == gpu.runtime_cache_bytes + 8);
+        PLAN_CHECK(g4.scan_ampcalc_cache_bytes ==
+                   gpu.scan_ampcalc_cache_bytes + 8);
+        PLAN_CHECK(g4.batch_api_ampcalc_cache_bytes ==
+                   gpu.batch_api_ampcalc_cache_bytes + 8);
+        PLAN_CHECK(g4.batch_api_cache_bytes == gpu.batch_api_cache_bytes + 8);
+        PLAN_CHECK(g4.resident_a_bytes == gpu.resident_a_bytes);
+        PLAN_CHECK(g4.sl_table_peak_bytes == gpu.sl_table_peak_bytes);
+        PLAN_CHECK(g4.batch_a_bytes == gpu.batch_a_bytes);
+        PLAN_CHECK(g4.batch_api_a_bytes == gpu.batch_api_a_bytes);
     }
     // regions 完整 + exact 语义
     {
@@ -680,8 +895,8 @@ void test_fit_plan_single_gpu(const fs::path& configs)
             "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
             "runtime_cache", "nll_workspace", "hessian_workspace",
             "hessian_transient", "output_workspace", "output_full", "batch_a",
-            "scan_workspace", "scan_runtime_cache", "gram", "gram_double",
-            "gram_workspace", "input_weights", "theta"};
+            "scan_workspace", "scan_runtime_cache", "batch_api_cache", "gram",
+            "gram_double", "gram_workspace", "input_weights", "theta"};
         PLAN_CHECK(gpu.regions.size() == sizeof(names) / sizeof(names[0]));
         for (std::size_t ri = 0; ri < sizeof(names) / sizeof(names[0]); ++ri) {
             const char* nm = names[ri];
@@ -820,6 +1035,40 @@ void test_fit_plan_multi_gpu(const fs::path& configs)
             PLAN_CHECK(gpu.gram_stream_workspace_bytes == eg.stream);
             PLAN_CHECK(gpu.gram_workspace_bytes == eg.total);
         }
+        // v2.2 batch API cache：仅 device 0 非零；primary=1 时 g0 无 reduce scratch，
+        // 故 batch_api_ampcalc == scan g0 ampcalc。
+        {
+            int expect_max = 0;
+            for (int g = 0; g < 2; ++g) {
+                const auto& gpu = plan.per_gpu[static_cast<std::size_t>(g)];
+                const int stream_g =
+                    std::min(plan.phsp_stream_batch_events, gpu.n_phsp);
+                const int ev_g = std::max(
+                    {expected_scan_per_gpu(plan.batch_scan_events, 2), stream_g, 1});
+                expect_max = std::max(expect_max, ev_g);
+            }
+            PLAN_CHECK(expect_max == 30);
+            for (int g = 0; g < 2; ++g) {
+                const auto& gpu = plan.per_gpu[static_cast<std::size_t>(g)];
+                check_batch_api_fields(
+                    plan, *prog, gpu, expect_max,
+                    g == 0 ? plan.per_gpu[0].scan_ampcalc_cache_bytes : 0u,
+                    "2gpu batch_api");
+            }
+            // validate 自洽：batch_api_cache 仅 device0；batch_api_max_events 必须
+            // 等于 max_g(batch_a_events_gpu)。
+            {
+                ctpwa::FitExecutionPlan bad = plan;
+                bad.per_gpu[1].batch_api_cache_bytes = 1;
+                PLAN_CHECK(throws_runtime_error([&] { bad.validate(); }));
+                ctpwa::FitExecutionPlan bad2 = plan;
+                bad2.batch_api_max_events += 1;
+                PLAN_CHECK(throws_runtime_error([&] { bad2.validate(); }));
+                ctpwa::FitExecutionPlan bad3 = plan;
+                bad3.per_gpu[0].batch_api_a_bytes += 1;
+                PLAN_CHECK(throws_runtime_error([&] { bad3.validate(); }));
+            }
+        }
     }
 
     // ---- 2 卡等事件布局：隔离多卡 reduce scratch / Gram peer 放置差异 ----
@@ -872,6 +1121,26 @@ void test_fit_plan_multi_gpu(const fs::path& configs)
             PLAN_CHECK(gpu.hessian_unified_transient_bytes == eh.unified);
             PLAN_CHECK(gpu.hessian_transient_bytes == eh.total);
         }
+        // v2.2 batch API cache：N=20；primary=1 → batch ampcalc == scan g0 ampcalc；
+        // primary=0 → plan_p0 的 batch ampcalc == scan g0 ampcalc - reduce(ntheta*8)。
+        {
+            const int expect_max = 20;
+            const std::size_t g0_amp_p1 =
+                plan_p1.per_gpu[0].scan_ampcalc_cache_bytes;
+            for (int g = 0; g < 2; ++g)
+                check_batch_api_fields(plan_p1, *prog,
+                                       plan_p1.per_gpu[static_cast<std::size_t>(g)],
+                                       expect_max, g == 0 ? g0_amp_p1 : 0u,
+                                       "2gpu-eq p1 batch_api");
+            const std::size_t g0_amp_p0 =
+                plan_p0.per_gpu[0].scan_ampcalc_cache_bytes -
+                static_cast<std::size_t>(n_theta) * 8;
+            for (int g = 0; g < 2; ++g)
+                check_batch_api_fields(plan_p0, *prog,
+                                       plan_p0.per_gpu[static_cast<std::size_t>(g)],
+                                       expect_max, g == 0 ? g0_amp_p0 : 0u,
+                                       "2gpu-eq p0 batch_api");
+        }
     }
 
     // ---- 3 卡：splitEventsAcrossGpus + makeRuntimeEventLayout ----
@@ -920,6 +1189,25 @@ void test_fit_plan_multi_gpu(const fs::path& configs)
             PLAN_CHECK(gpu.gram_resident_workspace_bytes == eg.resident);
             PLAN_CHECK(gpu.gram_stream_workspace_bytes == eg.stream);
             PLAN_CHECK(gpu.gram_workspace_bytes == eg.total);
+        }
+        // v2.2 batch API cache：N=34；primary=2 → batch ampcalc == scan g0 ampcalc。
+        {
+            int expect_max = 0;
+            for (int g = 0; g < 3; ++g) {
+                const auto& gpu = plan.per_gpu[static_cast<std::size_t>(g)];
+                const int stream_g =
+                    std::min(plan.phsp_stream_batch_events, gpu.n_phsp);
+                const int ev_g = std::max(
+                    {expected_scan_per_gpu(plan.batch_scan_events, 3), stream_g, 1});
+                expect_max = std::max(expect_max, ev_g);
+            }
+            PLAN_CHECK(expect_max == 34);
+            for (int g = 0; g < 3; ++g)
+                check_batch_api_fields(
+                    plan, *prog, plan.per_gpu[static_cast<std::size_t>(g)],
+                    expect_max,
+                    g == 0 ? plan.per_gpu[0].scan_ampcalc_cache_bytes : 0u,
+                    "3gpu batch_api");
         }
         // 已知样本总事件数 = max(100 phsp, 50 data, 20 bkg) = 100 → batch_scan_events=100；
         // batch_a 每卡 ceil(100/3)=34。
@@ -996,6 +1284,17 @@ void test_streaming_and_invalid_layouts(const fs::path& configs)
         const auto eh = expected_hessian_transient(plan, gpu, true);
         PLAN_CHECK(gpu.hessian_transient_bytes == eh.total);
         PLAN_CHECK(plan.hessian_segment_chunk_events == 20);
+        // v2.2 batch API cache：N = max(ceil(20/1), min(stream,10),1) = 20；
+        // 单卡 → batch ampcalc == scan ampcalc；streaming offsets size=4+4（32B）。
+        {
+            const int stream_gpu =
+                std::min(plan.phsp_stream_batch_events, gpu.n_phsp);
+            const int ev_g = std::max(
+                {expected_scan_per_gpu(plan.batch_scan_events, 1), stream_gpu, 1});
+            check_batch_api_fields(plan, *prog, gpu, ev_g,
+                                   gpu.scan_ampcalc_cache_bytes,
+                                   "streaming batch_api");
+        }
 
         // streaming 标志与 layout 约定不符 → 显式失败
         ctpwa::RuntimeSpec non_stream = make_fit_spec(1, 0, false);
@@ -1091,6 +1390,29 @@ void test_chunks_and_env(const fs::path& configs)
     PLAN_CHECK(over.batch_scan_events == 777);
     PLAN_CHECK(over.per_gpu[0].batch_a_bytes ==
           (std::size_t)777 * prog->nPolarizations() * prog->nAmplitudes() * 16);
+    // v2.2：batch_api_max_events = max_g(batch_a_events_gpu) = max(777, stream=10, 1)
+    // = 777；batch API cache 按 N=777 重算（ampcalc 仍等于同 N 的 scan ampcalc）。
+    PLAN_CHECK(base.batch_api_max_events == 20);
+    PLAN_CHECK(over.batch_api_max_events == 777);
+    check_batch_api_fields(over, *prog, over.per_gpu[0], 777,
+                           over.per_gpu[0].scan_ampcalc_cache_bytes,
+                           "truth_batch=777 batch_api");
+    {
+        // 反例：CTPWA_TRUTH_BATCH=1 时 stream_events_gpu(10) 主导 cap。
+        setenv("CTPWA_TRUTH_BATCH", "1", 1);
+        const auto stream_dom = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+        unsetenv("CTPWA_TRUTH_BATCH");
+        const int expect_stream_ev =
+            std::min(stream_dom.phsp_stream_batch_events,
+                     stream_dom.per_gpu[0].n_phsp);
+        PLAN_CHECK(stream_dom.batch_api_max_events ==
+                   std::max({1, expect_stream_ev}));
+        check_batch_api_fields(
+            stream_dom, *prog, stream_dom.per_gpu[0],
+            stream_dom.batch_api_max_events,
+            stream_dom.per_gpu[0].scan_ampcalc_cache_bytes,
+            "truth_batch=1 stream-dominant batch_api");
+    }
     PLAN_CHECK(over.total_bytes() != base.total_bytes());
 
     // v2.1：Hessian chunk env 覆盖（CTPWA_HESS_CHUNK/CTPWA_UH_CHUNK）；
@@ -1214,6 +1536,34 @@ void test_fixed_theta_budgets(const fs::path& configs)
         PLAN_CHECK(gpu.output_full_bytes == eo.full);
         const auto eg = expected_gram_workspace(plan, gpu, true);
         PLAN_CHECK(gpu.gram_workspace_bytes == eg.total);
+        // v2.2 batch API cache（N=max(200, stream,1)）+ n_theta==0 的 offset cache。
+        const int stream_gpu =
+            std::min(plan.phsp_stream_batch_events, gpu.n_phsp);
+        const int ev_g = std::max(
+            {expected_scan_per_gpu(plan.batch_scan_events, 1), stream_gpu, 1});
+        check_batch_api_fields(plan, *prog, gpu, ev_g,
+                               gpu.scan_ampcalc_cache_bytes,
+                               "fixed-theta batch_api");
+    }
+    // v2.2：n_theta==0 也始终计入 offset cache——追加 0 事件样本使 offsets 各 +1
+    // 行 → runtime_cache / scan_ampcalc / batch_api_ampcalc / cache 各 +8B。
+    {
+        const auto layout4 = make_layout(*prog, {{200, 50, 0, 0}});
+        ctpwa::RuntimeSpec s4 = spec;
+        s4.event_layout = layout4;
+        const auto plan4 = ctpwa::buildFitExecutionPlan(s4, *prog, layout4);
+        plan4.validate();
+        const auto& g4 = plan4.per_gpu[0];
+        PLAN_CHECK(g4.runtime_cache_bytes == gpu.runtime_cache_bytes + 8);
+        PLAN_CHECK(g4.scan_ampcalc_cache_bytes ==
+                   gpu.scan_ampcalc_cache_bytes + 8);
+        PLAN_CHECK(g4.batch_api_ampcalc_cache_bytes ==
+                   gpu.batch_api_ampcalc_cache_bytes + 8);
+        PLAN_CHECK(g4.batch_api_cache_bytes == gpu.batch_api_cache_bytes + 8);
+        PLAN_CHECK(g4.sl_table_peak_bytes == gpu.sl_table_peak_bytes);
+        PLAN_CHECK(g4.sl_scratch_peak_bytes == gpu.sl_scratch_peak_bytes);
+        PLAN_CHECK(g4.batch_api_sl_scratch_bytes ==
+                   gpu.batch_api_sl_scratch_bytes);
     }
     // 流式固定 θ 不分配 phsp scratch（走 double_* 小项），预算仍 >0。
     const auto layout_s = make_layout(*prog, {{200, 50, 0}}, /*streaming=*/true);
@@ -1513,6 +1863,22 @@ void test_device_manager_b3(const fs::path& configs)
         PLAN_CHECK(fail.available_bytes == static_cast<double>(need - 1));
         PLAN_CHECK(!fail.failing_buffer.empty());
         PLAN_CHECK(fail.breakdown.size() == plan.per_gpu[0].regions.size());
+        // v2.2：预检 breakdown 覆盖 19 region（含 batch_api_cache），且总和 == need。
+        {
+            bool found_batch_api = false;
+            double bsum = 0.0;
+            for (const auto& [name, bytes] : fail.breakdown) {
+                bsum += bytes;
+                if (name == "batch_api_cache") {
+                    found_batch_api = true;
+                    PLAN_CHECK(bytes == static_cast<double>(
+                                           plan.per_gpu[0].batch_api_cache_bytes));
+                }
+            }
+            PLAN_CHECK(found_batch_api);
+            PLAN_CHECK(plan.per_gpu[0].batch_api_cache_bytes > 0);
+            PLAN_CHECK(bsum == static_cast<double>(need));
+        }
         // 最大 region 作为 failing_buffer
         const ctpwa::RegionBudget* worst = nullptr;
         for (const auto& r : plan.per_gpu[0].regions)
@@ -1521,6 +1887,17 @@ void test_device_manager_b3(const fs::path& configs)
         // v2.1：已知容量不足 → 允许 CTPWA_SKIP_MEM_CHECK 跳过（skip_allowed=true）。
         PLAN_CHECK(fail.capacity_known && fail.skip_allowed);
         PLAN_CHECK(capacity_skip_allowed(fail));
+    }
+    // v2.2：容量只差 batch_api_cache 这一块也必须 FAIL（证明预检已覆盖 19th region）。
+    {
+        const std::size_t ba = plan.per_gpu[0].batch_api_cache_bytes;
+        PLAN_CHECK(ba > 0 && need > ba + 1);
+        std::vector<DeviceInfo> devs = {
+            fake_device(0, 100ULL << 30, need - ba - 1)};
+        const auto only_ba_fail = evaluate_plan_capacity(plan, devs, 0.8);
+        PLAN_CHECK(only_ba_fail.overall == DeviceManager::CapacityStatus::FAIL);
+        PLAN_CHECK(only_ba_fail.required_bytes == static_cast<double>(need));
+        PLAN_CHECK(only_ba_fail.capacity_known && only_ba_fail.skip_allowed);
     }
     // B3 核心：free 查询失败（known=false）即使 free 数值看似足够也必须 FAIL，
     // 且不得回退 total_memory（total 很大）。

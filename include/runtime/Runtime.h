@@ -74,11 +74,15 @@ public:
     // 内部/不稳定测试 API（非稳定公共接口；稳定公共窄接口是 AmpEvaluator::intensity）：
     // 一批四动量 + 统一参数 [2*nVector + nTheta]（CPU float64）→ 逐事件强度
     // （CPU float64 [N]）。不写任何外部/全局状态。
+    // Phase 2C v2.2：fit runtime 若 N > batch_api_max_events（计划冻结点），自动按该
+    // cap 顺序分块求值并拼接结果（逐事件结果与分块调用一致）；非 fit runtime 不分块。
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
 
     // 内部拟合接口（内部/不稳定测试 API；稳定公共窄接口是 AmpEvaluator::intensity）：
     // 计算并保留本 batch 的 A 表（写入本 runtime 自己的 workspace）。
+    // Phase 2C v2.2：fit runtime 分块语义同 intensity（顺序执行各 chunk；lastPlan /
+    // amp_ptrs 为最后一块；任一块异常则 reset 后重抛）；非 fit runtime 不分块。
     void evaluateAmplitudes(const MomentaBatch& momenta,
                             const std::vector<double>& params);
     // 内部/不稳定测试 API：触发 ∂A/∂θ 计算并返回各 block 的布局描述；数值留在
@@ -160,6 +164,16 @@ public:
     std::vector<std::size_t> fitScanSlScratchPeakBytesPerGpu() const;
     std::vector<std::size_t> fitScanAmpCalcCacheBytesPerGpu() const;
     std::vector<std::size_t> fitScanReduceScratchBytesPerGpu() const;
+    // Phase 2C 复审加固（v2.2）：batch API 上下文内存报告（fit runtime 懒建；固定
+    // 1 GPU/device 0）。非 fit runtime 返回空 vector；fit runtime 返回
+    // size=fit_n_gpus 的零向量，仅当 batch_ctx 已创建时在 device 0 上累加：
+    //   batch_ctx->amp_calc.persistentCachePeakBytesPerGpu()[0]
+    //   + 各链 slTablePeakBytesPerGpu()[0] 之和
+    //   + 各链 slTableAuxPeakBytesPerGpu()[0] 之和
+    //   + max_链 slScratchPeakBytesPerGpu()[0]
+    //   + Impl 批缓冲（amp_tables + workspaces + intensity_outs）当前容量高水位
+    // 与 FitExecutionPlan `batch_api_cache` 同口径（计划略保守）；只读、可多次调用。
+    std::vector<std::size_t> fitBatchApiCachePeakBytesPerGpu() const;
 
     const RuntimeSpec& spec() const;
     const ResolvedRuntimeSpec& resolvedSpec() const;
@@ -182,9 +196,10 @@ private:
     // Phase 2C internal：由已构建的 FitExecutionPlan 创建 Fit runtime（存计划快照）。
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                      const FitExecutionPlan& plan);
-    // Phase 2B internal：Fit runtime（fit 上下文 n_gpus/primary_dev；独立 1-GPU
-    // batch 上下文供 intensity/getIntensity；唯一 batch-scan 上下文懒建，
-    // 其 tables 固定 n_gpus，k<n_gpus 的尾批复用它）。
+    // Phase 2B/2C internal：Fit runtime（fit 上下文 n_gpus/primary_dev；batch API
+    // 上下文（1-GPU/device 0）与唯一 batch-scan 上下文均懒建：前者首次 batch API
+    // 调用时创建，后者首次 evaluateBatchAmplitudes 时创建，其 tables 固定 n_gpus，
+    // k<n_gpus 的尾批复用）。
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                      int fit_n_gpus, int primary_dev);
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,

@@ -118,15 +118,19 @@ def test_write_result_helper_exception_frees_partial_momenta(dev, tmp_path,
     a = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
     try:
         params = make_params(a, dev)
+        # 显式传正定 H：避免 writeResult 内部走 getHessian()→
+        # Parameters::precomputeJacobian（每次 free+realloc 6 个持久 Jacobian 缓冲，
+        # 在逐指针台账里 reset 后会成为 live，干扰本用例只测 momenta RAII 的目标）。
+        H = torch.eye(a.getNParams(), dtype=torch.float64, device=dev) * 100.0
         out = tmp_path / "warm.root"
         # 先完整走一遍以建立一次性缓存（OutputWorkspace 等），再清零台账。
-        a.writeResult(params, str(out), 0, [])
+        a.writeResult(params, str(out), 0, [], H)
         ctpwa.analysis._alloc_ledger(True)
         assert _live() == 0
         monkeypatch.setenv("CTPWA_TEST_FAIL_MOMENTA_HELPER", "after_alloc")
         out2 = tmp_path / "fail.root"
         with pytest.raises(RuntimeError, match="CTPWA_TEST_FAIL_MOMENTA_HELPER"):
-            a.writeResult(params, str(out2), 0, [])
+            a.writeResult(params, str(out2), 0, [], H)
         _sync()
         assert _live() == 0, (
             "convertToLorentzVectors 构造途中异常后仍有存活设备分配（RAII 未覆盖 helper 内部）"

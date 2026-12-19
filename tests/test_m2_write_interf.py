@@ -1134,6 +1134,11 @@ def test_write_interf_result_streaming_failure_is_exception_safe(
         with pytest.raises(RuntimeError):
             ana.getPhspTensor()
 
+        # 台账从 warm 之前开启并持续跟踪（不 reset）：这样 warm 建立的持久缓冲
+        # 计入 baseline，失败调用中既有持久缓冲的 free+realloc 不会造成假的 live
+        # 增长；若失败路径残留任何临时/部分分配，live_count/live_bytes 会相对
+        # 调用前增长，从而被严格抓住。
+        ctpwa.analysis._alloc_ledger(True)
         warm = tmp_path / "wi_stream_warm.root"
         ana.writeInterfResult(p, str(warm), [[0, 1]])
         warm_sw = _read_saved_weight(warm)
@@ -1146,25 +1151,35 @@ def test_write_interf_result_streaming_failure_is_exception_safe(
                 ana.getPhspTensor()
 
         for stage in ("after_buffers", "in_stream_chunk", "before_writer"):
-            ctpwa.analysis._alloc_ledger(True)
+            before = ctpwa.analysis._alloc_ledger()
             monkeypatch.setenv(FAIL_WRITE_INTERF_ENV, stage)
             bad = tmp_path / f"wi_stream_fail_{stage}.root"
             with pytest.raises(RuntimeError, match=FAIL_WRITE_INTERF_ENV):
                 ana.writeInterfResult(p, str(bad), [[0, 1]])
-            live = ctpwa.analysis._alloc_ledger()["live_count"]
-            assert live == 0, (
+            after = ctpwa.analysis._alloc_ledger()
+            assert (after["live_count"], after["live_bytes"]) == (
+                before["live_count"], before["live_bytes"]
+            ), (
                 f"streaming writeInterfResult failure at {stage!r} leaked device "
-                f"allocations (live_count={live})"
+                f"allocations (live_count/live_bytes {before['live_count']}/"
+                f"{before['live_bytes']} -> {after['live_count']}/"
+                f"{after['live_bytes']})"
             )
             assert not bad.exists(), f"failed streaming write left partial file ({stage})"
             _check_state(f"after streaming writeInterfResult {stage} failure")
 
         monkeypatch.delenv(FAIL_WRITE_INTERF_ENV)
-        ctpwa.analysis._alloc_ledger(True)
+        before = ctpwa.analysis._alloc_ledger()
         good = tmp_path / "wi_stream_recovered.root"
         ana.writeInterfResult(p, str(good), [[0, 1]])
-        live = ctpwa.analysis._alloc_ledger()["live_count"]
-        assert live == 0, f"successful streaming writeInterfResult leaked (live={live})"
+        after = ctpwa.analysis._alloc_ledger()
+        assert (after["live_count"], after["live_bytes"]) == (
+            before["live_count"], before["live_bytes"]
+        ), (
+            f"successful streaming writeInterfResult changed live set "
+            f"({before['live_count']}/{before['live_bytes']} -> "
+            f"{after['live_count']}/{after['live_bytes']})"
+        )
         _check_state("after streaming writeInterfResult recovery")
 
         rec = _read_saved_weight(good)
@@ -1179,6 +1194,11 @@ def test_write_interf_result_streaming_failure_is_exception_safe(
     finally:
         monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
         ana.release()
+        snap = ctpwa.analysis._alloc_ledger()
+        assert (snap["live_count"], snap["live_bytes"]) == (0, 0), (
+            f"release() 后仍有存活设备分配: live_count={snap['live_count']} "
+            f"live_bytes={snap['live_bytes']}"
+        )
         ctpwa.analysis._alloc_ledger(True)
 
 
@@ -1441,18 +1461,26 @@ def test_write_result_compute_failure_is_exception_safe(
         nll2 = float(ana.getNLL(p2))
 
         warm = tmp_path / "wr_warm.root"
+        # 台账从 warm 之前开启并持续跟踪（不 reset）：warm 建立的持久缓冲计入
+        # baseline；失败调用中既有持久缓冲的 free+realloc 净变化为 0，而残留的
+        # 临时/部分分配会使 live_count/live_bytes 相对调用前增长。
+        ctpwa.analysis._alloc_ledger(True)
         ana.writeResult(p2, str(warm), 0, [], refs["H2_dev"])
 
         for stage in ("after_buffers", "in_gpu_loop", "before_release", "before_writer"):
-            ctpwa.analysis._alloc_ledger(True)
+            before = ctpwa.analysis._alloc_ledger()
             monkeypatch.setenv(FAIL_WRITE_RESULT_ENV, stage)
             bad = tmp_path / f"wr_fail_{stage}.root"
             with pytest.raises(RuntimeError, match=FAIL_WRITE_RESULT_ENV):
                 ana.writeResult(p2, str(bad), 0, [], refs["H2_dev"])
-            live = ctpwa.analysis._alloc_ledger()["live_count"]
-            assert live == 0, (
+            after = ctpwa.analysis._alloc_ledger()
+            assert (after["live_count"], after["live_bytes"]) == (
+                before["live_count"], before["live_bytes"]
+            ), (
                 f"writeResult failure at {stage!r} leaked device allocations "
-                f"(live_count={live})"
+                f"(live_count/live_bytes {before['live_count']}/"
+                f"{before['live_bytes']} -> {after['live_count']}/"
+                f"{after['live_bytes']})"
             )
             assert not bad.exists(), f"writeResult failure at {stage!r} left a partial file"
             _assert_state_consistent(
@@ -1460,11 +1488,17 @@ def test_write_result_compute_failure_is_exception_safe(
             )
 
         monkeypatch.delenv(FAIL_WRITE_RESULT_ENV)
-        ctpwa.analysis._alloc_ledger(True)
+        before = ctpwa.analysis._alloc_ledger()
         good = tmp_path / "wr_recovered.root"
         ana.writeResult(p2, str(good), 0, [], refs["H2_dev"])
-        live = ctpwa.analysis._alloc_ledger()["live_count"]
-        assert live == 0, f"successful writeResult leaked device allocations (live={live})"
+        after = ctpwa.analysis._alloc_ledger()
+        assert (after["live_count"], after["live_bytes"]) == (
+            before["live_count"], before["live_bytes"]
+        ), (
+            f"successful writeResult changed live set "
+            f"({before['live_count']}/{before['live_bytes']} -> "
+            f"{after['live_count']}/{after['live_bytes']})"
+        )
         keys = _root_keys(good)
         assert {"legends", "interference_rec", "interference_gen", "integrals"} <= keys
         _assert_state_consistent(ana, p2, cpl1, A2, ff2, nll2, "after writeResult recovery")
@@ -1472,4 +1506,9 @@ def test_write_result_compute_failure_is_exception_safe(
         monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
         monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
         ana.release()
+        snap = ctpwa.analysis._alloc_ledger()
+        assert (snap["live_count"], snap["live_bytes"]) == (0, 0), (
+            f"release() 后仍有存活设备分配: live_count={snap['live_count']} "
+            f"live_bytes={snap['live_bytes']}"
+        )
         ctpwa.analysis._alloc_ledger(True)

@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -86,6 +87,7 @@ REGION_NAMES = [
     "batch_a",
     "scan_workspace",
     "scan_runtime_cache",
+    "batch_api_cache",
     "gram",
     "gram_double",
     "gram_workspace",
@@ -229,12 +231,47 @@ def _params(ana, seed=42):
     return p.to(DEV)
 
 
+def _phsp_events(n):
+    """读取/平铺 tests/data/test_phsp.dat 为 [n, 3, 4] float64 CPU 四动量。"""
+    path = Path(__file__).resolve().parent / "data" / "test_phsp.dat"
+    arr = np.loadtxt(path)
+    ev = torch.from_numpy(np.asarray(arr, dtype=np.float64)).reshape(-1, 3, 4)
+    if n > ev.shape[0]:
+        reps = (n + ev.shape[0] - 1) // ev.shape[0]
+        ev = ev.repeat(reps, 1, 1)
+    return ev[:n].contiguous()
+
+
+def _write_config_with_truth(tmp_path, base_name, out_name):
+    """复制 config 并在 Data.phsp 后插入 phsp_truth（同一 test_phsp.dat）。"""
+    base = (CONFIGS_DIR / base_name).read_text(encoding="utf-8")
+    line = '  phsp: [dat, "./data/test_phsp.dat"]'
+    assert line in base, f"{base_name} 缺少预期 Data.phsp 行"
+    cfg = base.replace(
+        line, line + '\n  phsp_truth: [dat, "./data/test_phsp.dat"]', 1
+    )
+    p = tmp_path / out_name
+    p.write_text(cfg, encoding="utf-8")
+    return p
+
+
+def _write_free_phsp_without_bkg(tmp_path):
+    """复制 free_phsp.yml 并去掉 bkg 样本（2 样本布局：offsets 长度 3）。"""
+    base = (CONFIGS_DIR / "free_phsp.yml").read_text(encoding="utf-8")
+    bkg_line = '  bkg:  [dat, "./data/test_sideband.dat"]'
+    assert bkg_line in base
+    cfg = base.replace(bkg_line + "\n", "", 1)
+    p = tmp_path / "free_phsp_nobkg.yml"
+    p.write_text(cfg, encoding="utf-8")
+    return p
+
+
 def _plan_region(plan, g, name):
     return _regions(plan["perGpu"][g])[name]
 
 
-def _assert_all_18_recorded(ana, *, after_init=False):
-    """18 个 region 在每张卡上都有记录；exact 精确相等、budget 不超限。"""
+def _assert_all_19_recorded(ana, *, after_init=False):
+    """19 个 region 在每张卡上都有记录；exact 精确相等、budget 不超限。"""
     plan = ana._fit_plan()
     rows, ledger = _rows(ana)
     assert plan["nGpus"] >= 1
@@ -258,7 +295,12 @@ def _assert_all_18_recorded(ana, *, after_init=False):
                 )
         if after_init:
             # 未执行路径在 init 后应为 0（且已记录，verify 0<=budget）。
-            for name in ("output_full", "hessian_transient", "scan_workspace"):
+            for name in (
+                "output_full",
+                "hessian_transient",
+                "scan_workspace",
+                "batch_api_cache",
+            ):
                 assert rows[(g, name)]["actual"] == 0, (
                     f"after init {name} gpu {g} expected 0, got "
                     f"{rows[(g, name)]['actual']}"
@@ -295,8 +337,9 @@ def _assert_peak_reported(rows, plan, region, gpus=None):
 # ===========================================================================
 # A. Static wiring contracts (host-only)
 # ===========================================================================
-def test_peak_members_and_ledger_18_regions_wiring_static():
-    """Analysis.h 新峰值成员、Initialize 清零、release 清空、refresh 记录全部 18 项。"""
+def test_peak_members_and_ledger_19_regions_wiring_static():
+    """Analysis.h 峰值成员、Initialize 清零、release 清空、refresh 记录全部 19 项
+    （含第 19 region `batch_api_cache` 的懒建报告接线）。"""
     ana_h = _squash(_code(INCLUDE / "app" / "Analysis.h"))
     for member in (
         "std::vector<std::size_t> output_full_peak_bytes_;",
@@ -341,9 +384,16 @@ def test_peak_members_and_ledger_18_regions_wiring_static():
         "hessian_transient",
         "scan_workspace",
         "scan_runtime_cache",
+        "batch_api_cache",
     ):
         assert f'"{region}"' in am, f"refreshMemoryLedger missing region {region!r}"
     assert "runtime_->fitScanRuntimeCacheBytesPerGpu()" in am
+    assert "runtime_->fitBatchApiCachePeakBytesPerGpu()" in am
+    # batch API 懒建后 getIntensity/generateMC 触发 refresh（Initialize + AnalysisMethods）。
+    init_h = _squash(_code(SRC / "app" / "Initialize.cu"))
+    assert "refreshMemoryLedger();" in init_h
+    assert "runtime_->intensity(" in init_h
+    assert "refreshMemoryLedger();" in am
     # rebuildResidentGram passes plan chunk + peak vector.
     assert "&gram_workspace_peak_bytes_" in am
     # Hessian ctx: chunk/fast from plan policy + transient peak tracker.
@@ -421,10 +471,11 @@ def test_skip_mem_check_only_allows_known_insufficient_capacity_static():
 
 
 def test_new_plan_fields_mirrored_in_fit_plan_dict_static():
-    """_fit_plan() 镜像 output_full / gram_workspace / hessian / scan / policy 字段。"""
+    """_fit_plan() 镜像 output_full / gram_workspace / hessian / scan / batch_api / policy 字段。"""
     apply_h = _squash(_code(INCLUDE / "app" / "ExecutionPlanApply.h"))
     for key in (
         "nConfigParticles",
+        "batchApiMaxEvents",
         "hessianSegmentChunkEvents",
         "hessianUnifiedChunkEvents",
         "hessianUhSumNt",
@@ -473,6 +524,15 @@ def test_new_plan_fields_mirrored_in_fit_plan_dict_static():
         "scanSlAuxBytes",
         "scanSlScratchBytes",
         "scanReduceScratchBytes",
+        "batchApiMaxEvents",
+        "batchApiAmpcalcCacheBytes",
+        "batchApiSlPeakBytes",
+        "batchApiSlAuxBytes",
+        "batchApiSlScratchBytes",
+        "batchApiABytes",
+        "batchApiWorkspaceBytes",
+        "batchApiOutputBytes",
+        "batchApiCacheBytes",
     ):
         assert f'"{key}"' in apply_h, f"fitPlanDict perGpu missing key {key}"
 
@@ -482,10 +542,10 @@ def test_new_plan_fields_mirrored_in_fit_plan_dict_static():
 # ===========================================================================
 @needs_internal
 def test_plan_new_fields_and_init_ledger_general(clean_plan_env, make_analysis):
-    """simple: 18 regions 全记录；新计划字段自洽（output/gram/hessian/scan/policy）。"""
+    """simple: 19 regions 全记录；新计划字段自洽（output/gram/hessian/scan/batch_api/policy）。"""
     ana = make_analysis("simple", reuse=False)
     try:
-        plan, rows, _ = _assert_all_18_recorded(ana, after_init=True)
+        plan, rows, _ = _assert_all_19_recorded(ana, after_init=True)
 
         assert plan["mode"] == "fit_resident"
         assert plan["policy"]["jit"] is False
@@ -504,6 +564,23 @@ def test_plan_new_fields_and_init_ledger_general(clean_plan_env, make_analysis):
         elem = _elem_bytes(plan)
         cpx = _compiled_complex_bytes()
         upcast = _needs_upcast(plan)
+
+        def _align256(v):
+            return (v + 255) & ~255
+
+        nb0 = plan["batchScanEvents"]
+        scan_per_gpu0 = max(1, (nb0 + n_gpus - 1) // n_gpus) if nb0 > 0 else 0
+        batch_a_events = []
+        for gg in range(n_gpus):
+            nph = plan["eventLayout"]["events"][gg][0]
+            st = (
+                min(plan["phspStreamBatchEvents"], nph)
+                if (nph > 0 and plan["phspStreamBatchEvents"] > 0)
+                else 0
+            )
+            batch_a_events.append(max(scan_per_gpu0, st, 1))
+        batch_api_n = max(batch_a_events)
+        assert plan["batchApiMaxEvents"] == batch_api_n
 
         for g, gpu in enumerate(plan["perGpu"]):
             regs = _regions(gpu)
@@ -602,15 +679,63 @@ def test_plan_new_fields_and_init_ledger_general(clean_plan_env, make_analysis):
             assert gpu["scanRuntimeCacheBytes"] > 0
             assert regs["scan_runtime_cache"]["bytes"] == gpu["scanRuntimeCacheBytes"]
 
+            # ---- offset cache 始终计入 / batch_api_cache breakdown ----
+            off_g = (
+                max(1, len(plan["eventLayout"]["events_offsets"][g]))
+                + max(1, len(plan["eventLayout"]["amp_offsets"][g]))
+            ) * 4
+            assert gpu["runtimeCacheBytes"] >= off_g
+            assert gpu["scanAmpcalcCacheBytes"] >= off_g
+            assert gpu["batchApiMaxEvents"] == batch_api_n
+            if g == 0:
+                off0 = (
+                    max(1, len(plan["eventLayout"]["events_offsets"][0]))
+                    + max(1, len(plan["eventLayout"]["amp_offsets"][0]))
+                ) * 4
+                assert gpu["batchApiAmpcalcCacheBytes"] >= off0
+                assert gpu["batchApiSlPeakBytes"] == (
+                    batch_api_n * n_polar * plan["nSlFullRows"] * 16
+                )
+                assert gpu["batchApiSlAuxBytes"] > 0
+                assert gpu["batchApiSlScratchBytes"] > 0
+                assert gpu["batchApiABytes"] == batch_api_n * n_polar * n_amp * elem
+                assert gpu["batchApiOutputBytes"] == batch_api_n * 8
+                exp_ba_ws = (
+                    _align256(n_theta * 8)
+                    + _align256(n_amp * cpx)
+                    + (
+                        _align256(batch_api_n * n_polar * n_amp * cpx)
+                        if upcast
+                        else 0
+                    )
+                )
+                assert gpu["batchApiWorkspaceBytes"] == exp_ba_ws
+                assert gpu["batchApiCacheBytes"] == (
+                    gpu["batchApiAmpcalcCacheBytes"]
+                    + gpu["batchApiSlPeakBytes"]
+                    + gpu["batchApiSlAuxBytes"]
+                    + gpu["batchApiSlScratchBytes"]
+                    + gpu["batchApiABytes"]
+                    + gpu["batchApiWorkspaceBytes"]
+                    + gpu["batchApiOutputBytes"]
+                )
+                assert regs["batch_api_cache"]["bytes"] == gpu["batchApiCacheBytes"]
+            else:
+                for key in (
+                    "batchApiAmpcalcCacheBytes",
+                    "batchApiSlPeakBytes",
+                    "batchApiSlAuxBytes",
+                    "batchApiSlScratchBytes",
+                    "batchApiABytes",
+                    "batchApiWorkspaceBytes",
+                    "batchApiOutputBytes",
+                    "batchApiCacheBytes",
+                ):
+                    assert gpu[key] == 0
+                assert regs["batch_api_cache"]["bytes"] == 0
+
             # ---- batch_a covers batch_scan + streaming chunk (+1 placeholder) ----
-            scan_per_gpu = max(1, (nb + n_gpus - 1) // n_gpus) if nb > 0 else 1
-            stream_gpu = (
-                min(plan["phspStreamBatchEvents"], n_phsp)
-                if (n_phsp > 0 and plan["phspStreamBatchEvents"] > 0)
-                else 0
-            )
-            batch_a_events_gpu = max(scan_per_gpu, stream_gpu, 1)
-            assert gpu["batchABytes"] == batch_a_events_gpu * n_polar * n_amp * elem
+            assert gpu["batchABytes"] == batch_a_events[g] * n_polar * n_amp * elem
             assert regs["batch_a"]["bytes"] == gpu["batchABytes"]
 
         # gram_workspace recorded after init on the Gram device (if phsp exists).
@@ -631,6 +756,10 @@ def test_plan_new_fields_and_init_ledger_general(clean_plan_env, make_analysis):
                 f"gpu {g} gram_workspace actual={rows[(g, 'gram_workspace')]['actual']} "
                 f"expected mode envelope={expected_ws}"
             )
+        # batch API 上下文懒建：init 后 batch_api_cache 已记录且为 0（含 g==0）。
+        for g in range(n_gpus):
+            assert rows[(g, "batch_api_cache")]["recorded"] is True
+            assert rows[(g, "batch_api_cache")]["actual"] == 0
     finally:
         ana.release()
 
@@ -643,7 +772,7 @@ def test_output_full_resident_under_forced_write_chunking(clean_plan_env, tmp_pa
     clean_plan_env.setenv("CTPWA_WR_NO_INTEGRALS", "1")
     ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
     try:
-        plan, rows0, _ = _assert_all_18_recorded(ana, after_init=True)
+        plan, rows0, _ = _assert_all_19_recorded(ana, after_init=True)
         assert plan["writeResultBatchEvents"] == 500
         n_phsp = sum(g["nPhsp"] for g in plan["perGpu"])
         assert n_phsp > 500, f"eff2 must have N_phsp > forced chunk (got {n_phsp})"
@@ -694,7 +823,7 @@ def test_free_phsp_streaming_peaks_recorded(clean_plan_env, tmp_path):
     """
     ana = ctpwa.analysis(str(CONFIGS_DIR / "free_phsp.yml"))
     try:
-        plan, rows0, _ = _assert_all_18_recorded(ana, after_init=True)
+        plan, rows0, _ = _assert_all_19_recorded(ana, after_init=True)
         assert plan["streaming"] is True and plan["phspFreed"] is True
         assert plan["nTheta"] == 0
         gd = plan["gramDevice"]
@@ -772,7 +901,7 @@ def test_tail_batch_scan_peaks_recorded(clean_plan_env):
         clean_plan_env.setenv("CTPWA_TRUTH_BATCH", str(chunk))
         ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
         try:
-            plan, rows0, _ = _assert_all_18_recorded(ana, after_init=True)
+            plan, rows0, _ = _assert_all_19_recorded(ana, after_init=True)
             assert plan["batchScanEvents"] == chunk
             n_gpus = plan["nGpus"]
             n_theta = plan["nTheta"]
@@ -909,7 +1038,323 @@ def test_skip_mem_check_env_does_not_mask_missing_device_static_and_behavior(cle
     clean_plan_env.setenv("CTPWA_SKIP_MEM_CHECK", "1")
     ana = ctpwa.analysis(str(CONFIGS_DIR / "simple.yml"))
     try:
-        plan, rows, _ = _assert_all_18_recorded(ana, after_init=True)
+        plan, rows, _ = _assert_all_19_recorded(ana, after_init=True)
         assert plan["nGpus"] >= 1
+    finally:
+        ana.release()
+
+
+# ===========================================================================
+# C. Phase 2C v2.2（复审阻断 ①②）：19-region / batch API / getAmps 收口
+# ===========================================================================
+def test_getamps_transient_eliminated_and_offset_in_plan_static():
+    """getAmps 纯 kernel 发射（无瞬态 alloc/upload）、Runtime 改走 computeBlockAmplitudes。"""
+    amp_cu = _read(SRC / "amplitude" / "AmpGen.cu")
+    start = amp_cu.index("void AmpCasDecay::getAmps(")
+    end = amp_cu.index("void AmpCasDecay::releaseStaticData()", start)
+    body = _strip_comments(amp_cu[start:end])
+    sig = body[: body.index("{")]
+    for tok in (
+        "d_resonances",
+        "d_all_params",
+        "d_all_channels",
+        "d_amp_offsets",
+        "d_event_offsets",
+        "num_offsets",
+        "resonance_count",
+        "out_float",
+    ):
+        assert tok in sig, f"getAmps 新签名缺少持久指针参数 {tok}"
+    # 旧 Resonance 重载已删除（不再在内部重建 DeviceResonance/params/channels/offsets）。
+    assert "const std::vector<Resonance>& resonances" not in sig
+    for forbidden in ("cudaMalloc", "cudaFree", "cudaMemcpy"):
+        assert forbidden not in body, (
+            f"AmpCasDecay::getAmps 仍含瞬态分配/上传: {forbidden}"
+        )
+    # AmpGen.cuh：computeBlockAmplitudes 公开声明 + 报告注释不再排除 getAmps。
+    amp_h = _read(INCLUDE / "amplitude" / "AmpGen.cuh")
+    assert "computeBlockAmplitudes(" in amp_h
+    assert "ensureAmpOffsets(" in amp_h
+    assert "getAmps 内即用即弃" not in amp_h
+    assert "offset_cache" in amp_h and "n_theta==0" in amp_h
+    # Runtime 统一走 computeBlockAmplitudes，不再直接调用 cas->getAmps。
+    rt = _squash(_code(SRC / "runtime" / "Runtime.cu"))
+    assert "->getAmps(" not in rt and ".getAmps(" not in rt, (
+        "Runtime.cu 仍直接调用 cas->getAmps；应改为 amp_calc.computeBlockAmplitudes"
+    )
+    assert rt.count("computeBlockAmplitudes(") >= 2, (
+        "Runtime.cu 应在 run_chains_blocks 与 batch evaluate 两处调用 computeBlockAmplitudes"
+    )
+    # offset cache 公式项在 ExecutionPlan.cu 存在；精确 n_theta==0 行为由
+    # test_offset_cache_always_counted_even_n_theta_zero 的 8B delta 验证。
+    plan_cu = _read(REPO / "src" / "runtime" / "ExecutionPlan.cu")
+    assert "ampcalc_cache_for_gpu(" in plan_cu
+    assert "ev_off_size" in plan_cu and "amp_off_size" in plan_cu
+
+
+@needs_internal
+def test_offset_cache_always_counted_even_n_theta_zero(clean_plan_env, tmp_path):
+    """n_theta==0（free_phsp）也把 offset cache 计入 runtime/scan/batch_api 计划。
+
+    free_phsp 所有共振态固定（n_theta==0，ampcalc_cache 无 n_ev 项）。3 样本布局
+    （phsp+data+bkg，offsets 长度 4）→ offset=32B/卡/上下文；去掉 bkg 后 2 样本
+    （长度 3）→ 24B；因此各上下文计划字节应精确差 8B。若 offset 仍被 `n_theta>0`
+    条件排除，两者差值会是 0。
+    """
+    p_with = CONFIGS_DIR / "free_phsp.yml"
+    p_without = _write_free_phsp_without_bkg(tmp_path)
+    a_with = ctpwa.analysis(str(p_with))
+    try:
+        plan_w, _, _ = _assert_all_19_recorded(a_with, after_init=True)
+        a_without = ctpwa.analysis(str(p_without))
+        try:
+            plan_o, _, _ = _assert_all_19_recorded(a_without, after_init=True)
+            assert plan_w["nTheta"] == 0 and plan_o["nTheta"] == 0
+            assert plan_w["streaming"] and plan_o["streaming"]
+            assert (
+                len(plan_w["eventLayout"]["events_offsets"][0]),
+                len(plan_w["eventLayout"]["amp_offsets"][0]),
+            ) == (4, 4)
+            assert (
+                len(plan_o["eventLayout"]["events_offsets"][0]),
+                len(plan_o["eventLayout"]["amp_offsets"][0]),
+            ) == (3, 3)
+            gw, go = plan_w["perGpu"][0], plan_o["perGpu"][0]
+            assert gw["batchApiMaxEvents"] == go["batchApiMaxEvents"]
+            for key in (
+                "runtimeCacheBytes",
+                "scanAmpcalcCacheBytes",
+                "scanRuntimeCacheBytes",
+                "batchApiAmpcalcCacheBytes",
+                "batchApiCacheBytes",
+            ):
+                assert gw[key] - go[key] == 8, (
+                    f"n_theta==0 offset cache 未按 +8B 反映到 {key}: "
+                    f"with_bkg={gw[key]} no_bkg={go[key]}"
+                )
+            for plan in (plan_w, plan_o):
+                g0 = plan["perGpu"][0]
+                off = (
+                    max(1, len(plan["eventLayout"]["events_offsets"][0]))
+                    + max(1, len(plan["eventLayout"]["amp_offsets"][0]))
+                ) * 4
+                assert g0["runtimeCacheBytes"] >= off
+                assert g0["scanAmpcalcCacheBytes"] >= off
+                assert g0["batchApiAmpcalcCacheBytes"] >= off
+        finally:
+            a_without.release()
+    finally:
+        a_with.release()
+
+
+@needs_internal
+def test_batch_api_lazy_build_and_ledger(clean_plan_env):
+    """batch API 懒建：init 后 batch_api_cache=0（已记录）；getIntensity(20000) 后 >0 且 <= plan。"""
+    ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
+    try:
+        plan, rows0, ledger0 = _assert_all_19_recorded(ana, after_init=True)
+        n_gpus = plan["nGpus"]
+        assert len(ledger0["rows"]) == 19 * n_gpus
+        assert plan["batchApiMaxEvents"] > 0
+        for g in range(n_gpus):
+            r = rows0[(g, "batch_api_cache")]
+            assert r["recorded"] is True and r["actual"] == 0
+
+        p = _params(ana)
+        ev = _phsp_events(20000)
+        I = ana.getIntensity(ev, p)
+        assert I.dtype == torch.float64 and I.device.type == "cpu"
+        assert tuple(I.shape) == (20000,)
+        assert torch.isfinite(I).all() and float(I.min()) >= 0.0
+
+        rows, ledger = _rows(ana)
+        assert len(ledger["rows"]) == 19 * n_gpus
+        _assert_peak_reported(rows, plan, "batch_api_cache", gpus=[0])
+        for g in range(1, n_gpus):
+            assert rows[(g, "batch_api_cache")]["recorded"] is True
+            assert rows[(g, "batch_api_cache")]["actual"] == 0
+        for g, gpu in enumerate(plan["perGpu"]):
+            for reg in gpu["regions"]:
+                r = rows[(g, reg["name"])]
+                if reg["exact"]:
+                    assert r["actual"] == r["planned"]
+                else:
+                    assert r["actual"] <= r["planned"], (
+                        f"overrun {reg['name']} gpu {g}: {r['actual']}/{r['planned']}"
+                    )
+    finally:
+        ana.release()
+
+
+@needs_internal
+def test_batch_api_chunking_equivalence_and_generate_mc(clean_plan_env):
+    """fit runtime batch API 按 cap=10000 分块：N=20000 与逐段调用逐事件一致；generateMC 正常。"""
+    ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
+    try:
+        plan = ana._fit_plan()
+        cap = plan["batchApiMaxEvents"]
+        assert cap == 10000, f"eff2 batch API cap 应为 10000（got {cap}）"
+        p = _params(ana)
+        ev = _phsp_events(20000)
+        rtol = 1e-10 if not IS_CUDA else 1e-5
+        atol = 1e-12 if not IS_CUDA else 1e-7
+
+        full = ana.getIntensity(ev, p)
+        split = torch.cat(
+            [ana.getIntensity(ev[:cap], p), ana.getIntensity(ev[cap:], p)]
+        )
+        assert full.shape == split.shape == (20000,)
+        assert torch.isfinite(full).all() and torch.isfinite(split).all()
+        assert torch.allclose(full, split, rtol=rtol, atol=atol), (
+            "getIntensity(N>cap) 分块结果与逐段调用不一致："
+            f"max_abs={(full - split).abs().max().item()}"
+        )
+
+        # 非整倍尾块：15000 = 10000 + 5000。
+        ev15 = ev[:15000]
+        full15 = ana.getIntensity(ev15, p)
+        split15 = torch.cat(
+            [ana.getIntensity(ev15[:cap], p), ana.getIntensity(ev15[cap:], p)]
+        )
+        assert torch.allclose(full15, split15, rtol=rtol, atol=atol)
+
+        # generateMC 仍正常（小 n/batch；内部经 getIntensity 懒建/分块）。
+        res = ana.generateMC(20, p, seed=123, mode="unweighted", batch=2000)
+        assert res["events"].shape == (20, 3, 4)
+        assert res["events"].dtype == torch.float64
+        assert torch.isfinite(res["events"]).all()
+        rows, _ = _rows(ana)
+        _assert_peak_reported(rows, plan, "batch_api_cache", gpus=[0])
+    finally:
+        ana.release()
+
+
+@needs_internal
+def test_batch_scan_tail_coexistence(clean_plan_env, tmp_path):
+    """batch + scan + fit 三上下文共存（eff2 + TRUTH_BATCH=777）：每步 19 regions verify。"""
+    clean_plan_env.setenv("CTPWA_TRUTH_BATCH", "777")
+    ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
+    try:
+        plan, _, _ = _assert_all_19_recorded(ana, after_init=True)
+        assert plan["batchScanEvents"] == 777
+        n_gpus = plan["nGpus"]
+        p = _params(ana)
+        cpl = _coupling(ana, p)
+        H = (torch.eye(ana.getNParams(), dtype=torch.float64) * 100.0).to(DEV)
+        mom = _phsp_events(20000)
+
+        # 1) scan 上下文（尾批 777）建立并入账。
+        ff = ana.getFitFractions(cpl, H)
+        assert ff.numel() > 0 and torch.isfinite(ff).all()
+        rows1, _ = _rows(ana)
+        assert len(rows1) == 19 * n_gpus
+        _assert_peak_reported(rows1, plan, "scan_workspace")
+        _assert_peak_reported(rows1, plan, "scan_runtime_cache")
+        for g in range(n_gpus):
+            assert rows1[(g, "batch_api_cache")]["recorded"] is True
+            assert rows1[(g, "batch_api_cache")]["actual"] == 0
+
+        # 2) batch API 上下文懒建（N=20000 > cap=10000）。
+        I = ana.getIntensity(mom, p)
+        assert tuple(I.shape) == (20000,) and torch.isfinite(I).all()
+        rows2, _ = _rows(ana)
+        assert len(rows2) == 19 * n_gpus
+        _assert_peak_reported(rows2, plan, "batch_api_cache", gpus=[0])
+        for g in range(1, n_gpus):
+            assert rows2[(g, "batch_api_cache")]["actual"] == 0
+        _assert_peak_reported(rows2, plan, "scan_workspace")
+        _assert_peak_reported(rows2, plan, "scan_runtime_cache")
+
+        # 3) fit Hessian：三上下文同时存在（fit + scan + batch API）。
+        H2 = ana.getHessian(p)
+        assert tuple(H2.shape) == (ana.getNParams(), ana.getNParams())
+        rows3, _ = _rows(ana)
+        assert len(rows3) == 19 * n_gpus
+        _assert_peak_reported(
+            rows3, plan, "hessian_transient", gpus=[plan["primaryDevice"]]
+        )
+        _assert_peak_reported(rows3, plan, "batch_api_cache", gpus=[0])
+        _assert_peak_reported(rows3, plan, "scan_workspace")
+        _assert_peak_reported(rows3, plan, "scan_runtime_cache")
+
+        # 4) writeResult / writeInterfResult（跳过误差块以控时；三上下文仍共存）。
+        clean_plan_env.setenv("CTPWA_WR_NO_ERR", "1")
+        out = tmp_path / "coex_write.root"
+        ana.writeResult(p, str(out), 0, [], H2)
+        assert out.exists() and out.stat().st_size > 0
+        rows4, _ = _rows(ana)
+        assert len(rows4) == 19 * n_gpus
+        _assert_peak_reported(rows4, plan, "output_full")
+        _assert_peak_reported(rows4, plan, "batch_api_cache", gpus=[0])
+        _assert_peak_reported(rows4, plan, "scan_workspace")
+        _assert_peak_reported(rows4, plan, "scan_runtime_cache")
+
+        interf = tmp_path / "coex_interf.root"
+        ana.writeInterfResult(p, str(interf), [[0, 1]])
+        assert interf.exists() and interf.stat().st_size > 0
+        rows5, _ = _rows(ana)
+        assert len(rows5) == 19 * n_gpus
+        for g, gpu in enumerate(plan["perGpu"]):
+            for reg in gpu["regions"]:
+                r = rows5[(g, reg["name"])]
+                assert r["recorded"] is True
+                if reg["exact"]:
+                    assert r["actual"] == r["planned"]
+                else:
+                    assert r["actual"] <= r["planned"], (
+                        f"overrun {reg['name']} gpu {g}: {r['actual']}/{r['planned']}"
+                    )
+    finally:
+        ana.release()
+
+
+@needs_internal
+def test_large_aux_tail_scan_and_batch_api(clean_plan_env, tmp_path):
+    """大 aux（custom_p17 字节码 17 参数）+ 尾批 777：getFitFractions/batch API 峰值入账。
+
+    custom_p17 的 Hessian 超过 16 参数 cap（会按预期抛错），因此 getFitFractions 传
+    显式正定 H 避开 Hessian；scan/尾批与 batch API 仍完整覆盖大 aux 的 getAmps 路径。
+    """
+    clean_plan_env.setenv("CTPWA_TRUTH_BATCH", "777")
+    cfg = _write_config_with_truth(
+        tmp_path, "custom_p17.yml", "custom_p17_truth.yml"
+    )
+    ana = ctpwa.analysis(str(cfg))
+    try:
+        plan, _, _ = _assert_all_19_recorded(ana, after_init=True)
+        assert plan["batchScanEvents"] == 777
+        assert plan["nTheta"] == 17
+        # 大 aux/字节码证据：runtime_cache 显著大于普通小配置（CPU 实测 ~4.5MB）。
+        assert plan["perGpu"][0]["runtimeCacheBytes"] > 1_000_000
+
+        p = _params(ana)
+        cpl = _coupling(ana, p)
+        H = (torch.eye(ana.getNParams(), dtype=torch.float64) * 100.0).to(DEV)
+        ff = ana.getFitFractions(cpl, H)
+        assert ff.numel() > 0 and torch.isfinite(ff).all()
+        rows1, _ = _rows(ana)
+        assert len(rows1) == 19 * plan["nGpus"]
+        _assert_peak_reported(rows1, plan, "scan_workspace")
+        _assert_peak_reported(rows1, plan, "scan_runtime_cache")
+        for g in range(plan["nGpus"]):
+            assert rows1[(g, "batch_api_cache")]["recorded"] is True
+            assert rows1[(g, "batch_api_cache")]["actual"] == 0
+
+        # 大 aux 下 batch API 也入账（小批 256 事件；计划按 cap=10000 保守预算）。
+        mom = _phsp_events(256)
+        I = ana.getIntensity(mom, p)
+        assert tuple(I.shape) == (256,) and torch.isfinite(I).all()
+        rows2, _ = _rows(ana)
+        _assert_peak_reported(rows2, plan, "batch_api_cache", gpus=[0])
+        for g in range(1, plan["nGpus"]):
+            assert rows2[(g, "batch_api_cache")]["actual"] == 0
+
+        # 重复 getFitFractions：峰值保持 max（不因旧 getAmps 瞬态分配上涨），verify 通过。
+        ff2 = ana.getFitFractions(cpl, H)
+        assert torch.isfinite(ff2).all()
+        rows3, _ = _rows(ana)
+        for g in range(plan["nGpus"]):
+            assert rows3[(g, "scan_workspace")]["actual"] == rows1[(g, "scan_workspace")]["actual"]
+            assert rows3[(g, "batch_api_cache")]["actual"] >= rows2[(g, "batch_api_cache")]["actual"]
     finally:
         ana.release()

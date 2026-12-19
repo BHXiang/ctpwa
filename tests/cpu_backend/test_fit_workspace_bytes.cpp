@@ -16,8 +16,11 @@
 //       add；不逐次 malloc）/ multi_gpu_add_peer 的数值语义；
 //   [6] AmpCasDecay/AmpCalc 的报告接口由 amp_cache_bytes 相关测试/分析侧集成覆盖；
 //       Hessian 瞬态峰值报告辅助 reportTransientPeak（max 累计/扩容/nullptr）、
-//       CPU hessianFastPathEnabled 默认语义；本文件只验证 Fit 工作区与
-//       MultiGpuStorage（无需模型/数据文件）。
+//       CPU hessianFastPathEnabled 默认语义；
+//   [7] 复审阻断②（task-36）源码契约：AmpCasDecay::getAmps 实现体零瞬态
+//       cudaMalloc/cudaFree/cudaMemcpy、computeBlockAmplitudes/ensureAmpOffsets 接线、
+//       persistentCacheBreakdownPerGpu offset_cache 报告与 AmpGen.cuh 注释更新；
+//       本文件其余仍验证 Fit 工作区与 MultiGpuStorage（无需模型/数据文件）。
 //
 // 构建/运行：见 tests/cpu_backend/build_and_run.sh 中 test_fit_workspace_bytes
 // target（g++ -std=c++17 -O2 -fopenmp -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX，
@@ -36,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -426,6 +430,116 @@ static void test_hessian_transient_report()
     B_CHECK(ctpwa::hessianFastPathEnabled());
 }
 
+// ---------------------------------------------------------------------------
+// [7] 复审阻断②（task-36）：getAmps 零瞬态分配 / computeBlockAmplitudes 契约
+// 纯 host 源码静态断言（不链接 AmpGen；读仓库源码；构建脚本用绝对路径传入本文件，
+// 从 __FILE__ 逐级向上定位仓库根，失败时尝试 ./、../、../../）。
+// ---------------------------------------------------------------------------
+static std::string find_repo_root()
+{
+    std::vector<std::string> cands;
+    std::string p = __FILE__;
+    for (int i = 0; i < 10 && !p.empty(); ++i) {
+        cands.push_back(p);
+        const std::size_t sl = p.find_last_of('/');
+        if (sl == std::string::npos) break;
+        p = p.substr(0, sl);
+    }
+    cands.push_back(".");
+    cands.push_back("..");
+    cands.push_back("../..");
+    for (const auto& c : cands) {
+        std::ifstream probe(c + "/src/amplitude/AmpGen.cu");
+        if (probe.good()) return c;
+    }
+    return std::string();
+}
+
+static bool read_text_file(const std::string& path, std::string* out)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff n = in.tellg();
+    if (n < 0) return false;
+    in.seekg(0, std::ios::beg);
+    out->assign(static_cast<std::size_t>(n), '\0');
+    if (n > 0) in.read(&(*out)[0], n);
+    return in.good() || in.eof();
+}
+
+static std::string slice_between(const std::string& text, const std::string& begin,
+                                 const std::string& end)
+{
+    const std::size_t a = text.find(begin);
+    if (a == std::string::npos) return std::string();
+    const std::size_t b = text.find(end, a + begin.size());
+    if (b == std::string::npos) return std::string();
+    return text.substr(a, b - a);
+}
+
+static void test_ampgen_zero_transient_contract()
+{
+    std::printf("[7] getAmps zero-transient / computeBlockAmplitudes contract\n");
+    const std::string root = find_repo_root();
+    B_CHECK(!root.empty());
+    if (root.empty()) {
+        std::printf("  [skip] 未定位仓库根（src/amplitude/AmpGen.cu），跳过源码契约检查\n");
+        return;
+    }
+    std::string cu, cuh;
+    B_CHECK(read_text_file(root + "/src/amplitude/AmpGen.cu", &cu));
+    B_CHECK(read_text_file(root + "/include/amplitude/AmpGen.cuh", &cuh));
+    if (cu.empty() || cuh.empty()) return;
+
+    // getAmps 实现体：纯 kernel 发射，无瞬态设备分配/拷贝、无旧 Resonance 重载。
+    const std::string getamps =
+        slice_between(cu, "void AmpCasDecay::getAmps(",
+                      "void AmpCasDecay::releaseStaticData()");
+    B_CHECK(!getamps.empty());
+    B_CHECK(getamps.find("cudaMalloc") == std::string::npos);
+    B_CHECK(getamps.find("cudaFree") == std::string::npos);
+    B_CHECK(getamps.find("cudaMemcpy") == std::string::npos);
+    B_CHECK(getamps.find("const std::vector<Resonance>&") == std::string::npos);
+    B_CHECK(getamps.find("const DeviceResonance*") != std::string::npos);
+    B_CHECK(getamps.find("d_resonances[i]") != std::string::npos);
+    B_CHECK(getamps.find("d_amp_offsets[i]") != std::string::npos);
+    B_CHECK(getamps.find("d_event_offsets[i]") != std::string::npos);
+    B_CHECK(getamps.find("ensure_device(") != std::string::npos);
+    B_CHECK(getamps.find("CTPWA_LAUNCH_P") != std::string::npos);
+    B_CHECK(getamps.find("cudaDeviceSynchronize") != std::string::npos);
+
+    // computeBlockAmplitudes：持久 metadata/offset cache 入口；零直接瞬态分配。
+    const std::string cba =
+        slice_between(cu, "void AmpCalc::computeBlockAmplitudes(",
+                      "const std::shared_ptr<AmpCasDecay>& AmpCalc::blockCas");
+    B_CHECK(!cba.empty());
+    B_CHECK(cba.find("cudaMalloc") == std::string::npos);
+    B_CHECK(cba.find("cudaFree") == std::string::npos);
+    B_CHECK(cba.find("cudaMemcpy") == std::string::npos);
+    B_CHECK(cba.find("ensureAmpOffsets(") != std::string::npos);
+    B_CHECK(cba.find("cas->getAmps(") != std::string::npos);
+    B_CHECK(cba.find("updatePersistentCachePeaks()") != std::string::npos);
+
+    // 共享 offset cache helper（n_theta==0 也走这里）+ 报告口径。
+    const std::string ens = slice_between(cu, "void AmpCalc::ensureAmpOffsets(",
+                                          "void AmpCalc::computeBlockAmplitudes(");
+    B_CHECK(!ens.empty());
+    B_CHECK(ens.find("cached_ev_off_") != std::string::npos);
+    B_CHECK(ens.find("d_ev_off_bytes_") != std::string::npos);
+    B_CHECK(ens.find("d_amp_off_bytes_") != std::string::npos);
+    B_CHECK(cu.find("d.offset_cache += g < d_ev_off_bytes_.size()") != std::string::npos);
+    B_CHECK(cu.find("d.offset_cache += g < d_amp_off_bytes_.size()") != std::string::npos);
+
+    // 头文件契约与报告注释更新。
+    B_CHECK(cuh.find("const std::vector<const DeviceResonance*>& d_resonances") !=
+            std::string::npos);
+    B_CHECK(cuh.find("computeBlockAmplitudes(") != std::string::npos);
+    B_CHECK(cuh.find("blockCas(") != std::string::npos);
+    B_CHECK(cuh.find("getAmps 内即用即弃") == std::string::npos);
+    B_CHECK(cuh.find("getAmps 的 block metadata") != std::string::npos);
+}
+
 int main()
 {
     std::printf("[test_fit_workspace_bytes] backend=%s\n", ctpwa::backend_name());
@@ -435,6 +549,7 @@ int main()
     test_nll_workspace();
     test_multigpu_peer();
     test_hessian_transient_report();
+    test_ampgen_zero_transient_contract();
 
     if (g_failures == 0) {
         std::printf("\n[test_fit_workspace_bytes] all %d checks passed\n", g_checks);

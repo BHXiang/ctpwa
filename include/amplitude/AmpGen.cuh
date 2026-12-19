@@ -210,15 +210,27 @@ public:
     void setBatchSizes(const std::vector<int>& batchSizes);
 
     void computeSLAmps(const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta);
-    // void getAmps(Resonance &resonance);
-    // ctComplex *getAmps(const std::vector<Resonance> &resonances);
+    // 复审阻断②（task-36）：纯 kernel 发射版 getAmps。
+    // 所有设备指针都由调用方（AmpCalc::computeBlockAmplitudes）从持久缓冲传入：
+    //   d_resonances[g]   = ResBlock::d_resonances[g]（addBlock 持久模板）
+    //   d_all_params[g]   = ResBlock::d_all_params[g]（addBlock 持久分配；reComputeAmps 更新）
+    //   d_all_channels[g] = ResBlock::d_all_channels[g]（channels+aux/aux2）
+    //   d_amp_offsets[g]  = AmpCalc::d_amp_off_cache_[g]（持久 offset cache）
+    //   d_event_offsets[g]= AmpCalc::d_ev_off_cache_[g]（持久 offset cache）
+    //   num_offsets[g]    = 该卡 amp_offsets 的元素数
+    // 本函数不再挂任何瞬态设备缓冲、不做 host 元数据重建；内部只切设备、发射 kernel、
+    // 同步/错误检查。保留 nEvents==0 / nSL==0 / resonance_count==0 的跳过语义。
     void getAmps(std::vector<ctComplex*>& d_amplitudes,
-        const std::vector<Resonance>& resonances,
-        const int site,
-        const int n_amplitudes,
-        const std::vector<std::vector<int>>& event_offsets,
-        const std::vector<std::vector<int>>& amp_offsets,
-        bool out_float = false);  // true: 振幅写 float2（混合精度，双倍率内存）
+                 const std::vector<const DeviceResonance*>& d_resonances,
+                 const std::vector<const double*>& d_all_params,
+                 const std::vector<const double*>& d_all_channels,
+                 const std::vector<const int*>& d_amp_offsets,
+                 const std::vector<const int*>& d_event_offsets,
+                 const std::vector<int>& num_offsets,
+                 int resonance_count,
+                 int site,
+                 int n_amplitudes,
+                 bool out_float = false);  // true: 振幅写 float2（混合精度，双倍率内存）
 
     // 衰变顶点 SL 列表的最小 L（tf 宽度约定 Lmin；未找到返回 0）
     int getNodeLMin(const std::string& mother_name) const;
@@ -235,8 +247,9 @@ public:
     //   d_decayNodes_、d_polarization_map_、d_mom_structs_、d_mom_arrays_
     //   （computeSLAmps 建立、DevBuffer 唯一所有；releaseStaticData 会释放其中
     //    大片表，d_mom_structs_/d_mom_arrays_ 的 σ=0 段保留）。
-    // 不含：getAmps 内即用即弃的 d_resonances/d_all_params/d_all_channels 等
-    //   临时指针、kernel 局部内存与 JIT（JIT 归 AmpCalc 报告）。
+    // 不含：核函数局部内存与 JIT（JIT 归 AmpCalc 报告）。getAmps 的 block metadata
+    //   （d_resonances/d_all_params/d_all_channels）与 offsets 均复用 AmpCalc 持久
+    //   缓冲（block_metadata / offset_cache 项），本类不再持有 getAmps 瞬态。
     struct DeviceBytesBreakdown {
         std::size_t sl_amp_table = 0;       // d_slamp_tab_：nSigma*nEv*nPolar*nSL*16B
         std::size_t sign_table = 0;         // d_sign_tab_：nSigma*8B
@@ -445,7 +458,8 @@ public:
     //   d_T：computeEffectiveCoupling 懒分配的耦合表；
     //   block_metadata：d_resonances + d_all_params + d_all_channels；
     //   mapping：d_res_idx_/d_param_idx_/d_global_offset_/d_param_map_/d_global_idx_；
-    //   offset_cache：d_ev_off_cache_ + d_amp_off_cache_；
+    //   offset_cache：d_ev_off_cache_ + d_amp_off_cache_（computeBlockAmplitudes /
+    //                 reComputeAmps 上传；n_theta==0 也计入，供 getAmps 持久复用）；
     //   params_per_gpu：d_params_per_gpu_ + d_grad_per_gpu_（MultiGpuStorage）；
     //   ad_desc：d_ad_desc_（统一符号微分 kernel 的描述数组）；
     //   jit：per-GPU JIT 物化缓冲（默认关闭；仅 CTPWA_JIT=1 时非零）。
@@ -481,8 +495,9 @@ public:
     std::vector<CacheBytesBreakdown> persistentCacheBreakdownPerGpu() const;
     // 每卡当前持久缓存总字节（= persistentCacheBreakdownPerGpu 的 total）。
     std::vector<std::size_t> persistentCacheBytesPerGpu() const;
-    // 每卡持久缓存峰值（高水位；在 reComputeAmps/computeEffectiveCoupling/
-    // computeResonanceGradient/computeUnifiedHessian 及释放前更新；不含 cas 表）。
+    // 每卡持久缓存峰值（高水位；在 computeBlockAmplitudes/reComputeAmps/
+    // computeEffectiveCoupling/computeResonanceGradient/computeUnifiedHessian
+    // 及释放前更新；不含 cas 表）。
     std::vector<std::size_t> persistentCachePeakBytesPerGpu() const;
 
     // 参数槽：一个自由参数 → 对应哪个 block 的哪个共振态的哪个 params 下标
@@ -536,7 +551,7 @@ public:
     // 构造期 A 全部物化后调用：释放无自由参数链组合的静态 SL 表（大样本省数 GB/卡）。
     // 逃生阀 keep_slamp 仅由 env CTPWA_KEEP_SLAMP 冻结而来；trans/var_equal 的
     // early=false 只跳过逐 JP 早释放，末尾仍由本函数释放固定链。须在 initialize
-    // 尾部（所有 cas->getAmps 之后）。
+    // 尾部（所有 block 振幅物化之后）。
     void releaseStaticCasData();
 
     // 显式释放本实例持有的全部持久化设备缓冲，并清空 block/slot/cas 状态。
@@ -561,6 +576,26 @@ public:
                        const std::vector<std::vector<int>>& amp_offsets,
                        size_t n_polar,
                        int params_dev);
+
+    // 复审阻断②（task-36）：用持久 block metadata + 持久 offset cache 计算单个
+    // block 的振幅（AmpCasDecay::getAmps 的零瞬态替代入口）。
+    //   block_idx      : program.blocks() / addBlock 注册顺序下标
+    //   d_amplitudes   : 每 GPU 振幅输出表（active k = d_amplitudes.size()）
+    //   event_offsets  : 每 GPU 事件偏移（至少 k 行）；上传/复用到持久 d_ev_off_cache_
+    //   amp_offsets    : 每 GPU 振幅元素偏移（至少 k 行）；上传/复用到持久 d_amp_off_cache_
+    //   n_amplitudes   : A 表每事件每极化的振幅列数
+    //   out_float      : true = A 写 float2（混合精度）；false = ctComplex
+    // 契约：零瞬态 cudaMalloc/cudaFree；offset cache 首次/内容变化时才上传并计入
+    // persistentCacheBreakdownPerGpu().offset_cache（n_theta==0 也会分配/报告）。
+    void computeBlockAmplitudes(std::size_t block_idx,
+                                std::vector<ctComplex*>& d_amplitudes,
+                                const std::vector<std::vector<int>>& event_offsets,
+                                const std::vector<std::vector<int>>& amp_offsets,
+                                int n_amplitudes,
+                                bool out_float);
+    // 复审阻断②：block_idx → 所属 AmpCasDecay（与 RuntimeContext::cas_per_chain
+    // 做一致性校验用；越界/非法 cas_idx 显式抛错）。
+    const std::shared_ptr<AmpCasDecay>& blockCas(std::size_t block_idx) const;
 
     // 预计算有效耦合 T_{r,e,p} = Σ_i v_i * sl_i （对每个 block）
     // 必须在 computeResonanceGradient 之前调用，且在耦合向量 v 改变后重新调用
@@ -631,6 +666,13 @@ public:
 private:
     // Phase 2C：更新持久缓存峰值（分配/释放路径调用；不访问设备）。
     void updatePersistentCachePeaks();
+    // 复审阻断②（task-36）：把 event_offsets/amp_offsets 上传/复用到持久
+    // d_ev_off_cache_/d_amp_off_cache_（active n_gpu 行；按 cap 只增不缩；
+    // 内容不变复用；分配/内容变化时更新 bytes 与 cached_* 副本）。
+    // computeBlockAmplitudes（含 n_theta==0）与 reComputeAmps 共用。
+    void ensureAmpOffsets(const std::vector<std::vector<int>>& event_offsets,
+                          const std::vector<std::vector<int>>& amp_offsets,
+                          int n_gpu);
 
     bool float_out_ = false;
     bool dF_float_ = false;   // d_dF 表 float2 存储（precision:float 全 float 档）

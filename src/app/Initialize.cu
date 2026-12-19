@@ -796,5 +796,8 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
     // layout；不创建第二套模型）。输出 CPU float64 [N]。
     std::vector<double> out = runtime_->intensity(batch, p_vec);
     ctpwa::ensure_device(primary_dev_);
+    // Phase 2C v2.2：fit runtime 的 batch API 上下文懒建（首次调用）；刷新账本把
+    // batch_api_cache 峰值入账并 verify（构造后未调用前为 0）。
+    refreshMemoryLedger();
     return torch::tensor(out, opts);
 }

@@ -25,12 +25,14 @@ A. Static architecture contracts (host-only, no rebuilt ``.so`` required):
       ``writeInterfResult``;
    4. B3: ``DeviceManager::checkCapacity(plan)`` fails explicitly when the free
       memory query is unknown/zero and never falls back to ``total_memory``.
-   5. Phase 2C 复审加固（v2.1）：18 个 region（新增 output_full / gram_workspace /
-      hessian_transient；scan_workspace / scan_runtime_cache 也入账）在 init 后
-      全部记录（未用路径记 0，budget 校验 0 <= planned）；计划新增 output/gram/
-      hessian/scan breakdown 字段与冻结 ExecutionPolicy/chunks；写出、Gram 重建、
-      Hessian 瞬态与批扫描峰值均按计划预算对账。专项行为回归见
-      ``tests/test_p2c_hardening.py``。
+  5. Phase 2C 复审加固（v2.1/v2.2）：19 个 region（新增 output_full / gram_workspace /
+     hessian_transient / batch_api_cache；scan_workspace / scan_runtime_cache 也入账）
+     在 init 后全部记录（未用路径记 0，budget 校验 0 <= planned）；计划新增
+     output/gram/hessian/scan/batch_api breakdown 字段与冻结 ExecutionPolicy/chunks；
+     offset cache 始终计入（runtime_cache/scan_runtime_cache/batch_api_cache，含
+     n_theta==0）；写出、Gram 重建、Hessian 瞬态、批扫描与 batch API 峰值均按计划
+     预算对账。专项行为回归见 ``tests/test_p2c_hardening.py``；独立真实分配观测见
+     ``tests/test_p2c_allocation_audit.py``。
 
 B. Behavioural checks through the internal diagnostics bound in ``main.cu``
    (``analysis._fit_plan()`` / ``analysis._memory_ledger()``; lead-owned
@@ -109,6 +111,7 @@ REGION_NAMES = [
     "batch_a",
     "scan_workspace",
     "scan_runtime_cache",
+    "batch_api_cache",
     "gram",
     "gram_double",
     "gram_workspace",
@@ -356,7 +359,7 @@ def test_result_builder_and_write_chunks_come_from_plan():
     assert "fit_plan_, amp_offsets, layout.float_amps" in am_code
     assert "CTPWA_TRUTH_BATCH" not in am_code
     assert "cudaMemGetInfo" not in am_code
-    assert am_code.count("refreshMemoryLedger();") >= 6
+    assert am_code.count("refreshMemoryLedger();") >= 7
     # 复审加固：Hessian ctx 从计划/冻结策略填分块与瞬态峰值；批扫描峰值上报。
     assert "ctx.hessian_segment_chunk = fit_plan_.hessian_segment_chunk_events;" in am_code
     assert "ctx.hessian_unified_chunk = fit_plan_.hessian_unified_chunk_events;" in am_code
@@ -425,6 +428,7 @@ def test_ledger_recording_and_verify_wired():
     assert "memory_ledger_.verify();" in am_code
     # 复审加固：write/Gram/Hessian/scan 峰值统一入账（不再有未记录瞬态 budget）。
     assert "runtime_->fitScanRuntimeCacheBytesPerGpu()" in am_code
+    assert "runtime_->fitBatchApiCachePeakBytesPerGpu()" in am_code
     assert "output_full_peak_bytes_" in am_code
     assert "gram_workspace_peak_bytes_" in am_code
     assert "hessian_transient_peak_bytes_" in am_code
@@ -436,6 +440,7 @@ def test_ledger_recording_and_verify_wired():
         "fitSlScratchPeakBytesPerGpu",
         "fitAmpCalcCacheBytesPerGpu",
         "fitScanRuntimeCacheBytesPerGpu",
+        "fitBatchApiCachePeakBytesPerGpu",
     ):
         assert f"runtime_->{method}()" in am_code, f"ledger 未读取 {method}"
     assert "nll_ws_->totalBytesPerGpu()" in am_code
@@ -447,6 +452,10 @@ def test_ledger_recording_and_verify_wired():
     assert "ctx.hessian_fast = fit_plan_.policy.hess_fast;" in am_code
     assert "ctx.hessian_transient_peak = &hessian_transient_peak_bytes_;" in am_code
     assert "ctx.workspace_peak_bytes = &local_peak;" in am_code
+    # 复审 v2.2：getIntensity / generateMC 后刷新账本（batch_api_cache 懒建入账）。
+    init_code_raw = _squash(_code(SRC / "app" / "Initialize.cu"))
+    assert "refreshMemoryLedger();" in init_code_raw
+    assert "batch_api_cache" in am_code
 
     # Plan consumer uses plan fields only (no old layout formulas).
     apply_code = _squash(_code(INCLUDE / "app" / "ExecutionPlanApply.h"))
@@ -474,6 +483,15 @@ def test_ledger_recording_and_verify_wired():
         "scan_sl_aux_bytes",
         "scan_sl_scratch_bytes",
         "scan_reduce_scratch_bytes",
+        "batch_api_max_events",
+        "batch_api_ampcalc_cache_bytes",
+        "batch_api_sl_peak_bytes",
+        "batch_api_sl_aux_bytes",
+        "batch_api_sl_scratch_bytes",
+        "batch_api_a_bytes",
+        "batch_api_workspace_bytes",
+        "batch_api_output_bytes",
+        "batch_api_cache_bytes",
         "batch_a_bytes",
         "plan.gram_device",
         "plan.phsp_freed",
@@ -628,6 +646,26 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
     assert plan["hessianUnifiedChunkEvents"] > 0
     assert plan["nConfigParticles"] >= 4
 
+    def _align256(v):
+        return (v + 255) & ~255
+
+    # batch API 事件 cap = max_g(batch_a_events_gpu)；batch_api_cache 仅 device 0 非零。
+    nb = plan["batchScanEvents"]
+    scan_per_gpu = (
+        max(1, (nb + n_gpus - 1) // n_gpus) if nb > 0 else 0
+    )
+    batch_a_events = []
+    for g in range(n_gpus):
+        nph_g = ev["events"][g][0]
+        stream_g = (
+            min(plan["phspStreamBatchEvents"], nph_g)
+            if (nph_g > 0 and plan["phspStreamBatchEvents"] > 0)
+            else 0
+        )
+        batch_a_events.append(max(scan_per_gpu, stream_g, 1))
+    batch_api_n = max(batch_a_events)
+    assert plan["batchApiMaxEvents"] == batch_api_n
+
     total = 0
     for g, gpu in enumerate(plan["perGpu"]):
         assert gpu["device"] == g
@@ -737,7 +775,6 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
         )
         assert gpu["scanReduceScratchBytes"] == exp_reduce
         assert gpu["scanReduceScratchBytes"] <= gpu["scanAmpcalcCacheBytes"]
-        nb = plan["batchScanEvents"]
         if nb > 0:
             exp_scan_ws = (
                 nb * n_polar * cpx
@@ -750,22 +787,71 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
             assert regs["scan_workspace"]["bytes"] == exp_scan_ws
             assert gpu["scanRuntimeCacheBytes"] > 0
             assert regs["scan_runtime_cache"]["bytes"] == gpu["scanRuntimeCacheBytes"]
+        # ---- offset cache 始终计入（n_theta==0 也计入；计划按 layout offsets 尺寸保守）----
+        off_g = (
+            max(1, len(ev["events_offsets"][g])) + max(1, len(ev["amp_offsets"][g]))
+        ) * 4
+        assert gpu["runtimeCacheBytes"] >= off_g, (
+            f"runtimeCacheBytes 未计入 offset cache（gpu {g}: off={off_g}）"
+        )
+        assert gpu["scanAmpcalcCacheBytes"] >= off_g, (
+            f"scanAmpcalcCacheBytes 未计入 offset cache（gpu {g}: off={off_g}）"
+        )
+        # ---- batch_api_cache（fit runtime 懒建 batch API；固定 1 GPU/device 0）----
+        assert gpu["batchApiMaxEvents"] == batch_api_n
+        if g == 0:
+            off0 = (
+                max(1, len(ev["events_offsets"][0]))
+                + max(1, len(ev["amp_offsets"][0]))
+            ) * 4
+            assert gpu["batchApiAmpcalcCacheBytes"] >= off0, (
+                f"batchApiAmpcalcCacheBytes 未计入 offset cache（off={off0}）"
+            )
+            assert gpu["batchApiSlPeakBytes"] == (
+                batch_api_n * n_polar * plan["nSlFullRows"] * 16
+            )
+            assert gpu["batchApiSlAuxBytes"] > 0
+            assert gpu["batchApiSlScratchBytes"] > 0
+            assert gpu["batchApiABytes"] == batch_api_n * n_polar * n_amp * elem
+            assert gpu["batchApiOutputBytes"] == batch_api_n * 8
+            exp_ba_ws = (
+                _align256(n_theta * 8)
+                + _align256(n_amp * cpx)
+                + (_align256(batch_api_n * n_polar * n_amp * cpx) if upcast else 0)
+            )
+            assert gpu["batchApiWorkspaceBytes"] == exp_ba_ws
+            assert gpu["batchApiCacheBytes"] == (
+                gpu["batchApiAmpcalcCacheBytes"]
+                + gpu["batchApiSlPeakBytes"]
+                + gpu["batchApiSlAuxBytes"]
+                + gpu["batchApiSlScratchBytes"]
+                + gpu["batchApiABytes"]
+                + gpu["batchApiWorkspaceBytes"]
+                + gpu["batchApiOutputBytes"]
+            )
+            assert regs["batch_api_cache"]["bytes"] == gpu["batchApiCacheBytes"]
+        else:
+            for key in (
+                "batchApiAmpcalcCacheBytes",
+                "batchApiSlPeakBytes",
+                "batchApiSlAuxBytes",
+                "batchApiSlScratchBytes",
+                "batchApiABytes",
+                "batchApiWorkspaceBytes",
+                "batchApiOutputBytes",
+                "batchApiCacheBytes",
+            ):
+                assert gpu[key] == 0, (
+                    f"batch_api placement: {key} must be 0 on gpu {g}"
+                )
+            assert regs["batch_api_cache"]["bytes"] == 0
         # batch_a covers both batch_scan and streaming chunks
         pa = n_polar * n_amp
-        scan_per_gpu = (
-            max(1, (plan["batchScanEvents"] + n_gpus - 1) // n_gpus)
-            if plan["batchScanEvents"] > 0
-            else 0
-        )
-        stream_gpu = (
-            min(plan["phspStreamBatchEvents"], gpu["nPhsp"])
-            if (gpu["nPhsp"] > 0 and plan["phspStreamBatchEvents"] > 0)
-            else 0
-        )
-        assert gpu["batchABytes"] == max(scan_per_gpu, stream_gpu, 1) * pa * elem
+        assert gpu["batchABytes"] == batch_a_events[g] * pa * elem
     assert plan["totalBytes"] == total
     # placed-only regions
     assert plan["perGpu"][plan["gramDevice"]]["gramBytes"] > 0
+    assert plan["perGpu"][0]["batchApiCacheBytes"] > 0
     assert plan["perGpu"][plan["primaryDevice"]]["hessianWorkspaceBytes"] >= 0
 
     # ---- ledger reconciliation ----
@@ -793,10 +879,11 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
 def _expected_recorded_after_init(plan, g):
     """Which regions are recorded right after initialize.
 
-    Phase 2C 复审加固（v2.1）：18 个 region 在 init 后全部有记录——未用路径记 0
-    （output_full / hessian_transient / scan_workspace / scan_runtime_cache，
-    非 primary 的 theta/hessian_workspace，非 gram_device 的 gram/gram_double），
-    仍由 MemoryLedger::verify 校验 0 <= budget；仅 resident_a 为 exact。
+    Phase 2C 复审加固（v2.1/v2.2）：19 个 region 在 init 后全部有记录——未用路径记 0
+    （output_full / hessian_transient / scan_workspace / scan_runtime_cache /
+    batch_api_cache（懒建），非 primary 的 theta/hessian_workspace，非 gram_device
+    的 gram/gram_double），仍由 MemoryLedger::verify 校验 0 <= budget；仅 resident_a
+    为 exact。
     """
     return {name: True for name in REGION_NAMES}
 

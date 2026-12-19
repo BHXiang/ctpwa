@@ -226,6 +226,7 @@ pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
     d["phspGramBatchEvents"] = p.phsp_gram_batch_events;
     d["phspStreamBatchEvents"] = p.phsp_stream_batch_events;
     d["writeResultBatchEvents"] = p.write_result_batch_events;
+    d["batchApiMaxEvents"] = p.batch_api_max_events;
     d["hessianSegmentChunkEvents"] = p.hessian_segment_chunk_events;
     d["hessianUnifiedChunkEvents"] = p.hessian_unified_chunk_events;
     d["hessianUhSumNt"] = p.hessian_uh_sum_nt;
@@ -273,6 +274,15 @@ pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
         g["scanSlAuxBytes"] = gpu.scan_sl_aux_bytes;
         g["scanSlScratchBytes"] = gpu.scan_sl_scratch_bytes;
         g["scanReduceScratchBytes"] = gpu.scan_reduce_scratch_bytes;
+        g["batchApiMaxEvents"] = gpu.batch_api_max_events;
+        g["batchApiAmpcalcCacheBytes"] = gpu.batch_api_ampcalc_cache_bytes;
+        g["batchApiSlPeakBytes"] = gpu.batch_api_sl_peak_bytes;
+        g["batchApiSlAuxBytes"] = gpu.batch_api_sl_aux_bytes;
+        g["batchApiSlScratchBytes"] = gpu.batch_api_sl_scratch_bytes;
+        g["batchApiABytes"] = gpu.batch_api_a_bytes;
+        g["batchApiWorkspaceBytes"] = gpu.batch_api_workspace_bytes;
+        g["batchApiOutputBytes"] = gpu.batch_api_output_bytes;
+        g["batchApiCacheBytes"] = gpu.batch_api_cache_bytes;
         g["gramBytes"] = gpu.gram_bytes;
         g["gramDoubleBytes"] = gpu.gram_double_bytes;
         g["gramResidentWorkspaceBytes"] = gpu.gram_resident_workspace_bytes;
@@ -792,7 +802,13 @@ static void bind_ctpwa(pybind11::module_& m)
         .def_property_readonly("fitScanReduceScratchBytesPerGpu",
              &ctpwa::AmplitudeRuntime::fitScanReduceScratchBytesPerGpu,
              "**内部/不稳定**：scan context 多卡 reduce scratch（primary 的 n_theta*8；"
-             "为 fitScanAmpCalcCacheBytes 的子集，不是加项）。");
+             "为 fitScanAmpCalcCacheBytes 的子集，不是加项）。")
+        // Phase 2C v2.2：batch API 上下文内存报告（fit runtime 懒建；仅 device 0）。
+        .def_property_readonly("fitBatchApiCachePeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitBatchApiCachePeakBytesPerGpu,
+             "**内部/不稳定**：batch API 上下文缓存峰值（fit runtime 懒建；非 fit 为空；"
+             "fit 返回 size=n_gpus，仅 device 0 非零：ampcalc+SL+aux+scratch+批缓冲"
+             "高水位；与计划 batch_api_cache 同口径）。");
 
     pybind11::class_<ctpwa::RuntimeBuilder>(m, "RuntimeBuilder")
         // 同上：用重载构造函数而非 pybind11::init(factory)，兼容 nvcc 编译。
@@ -1074,7 +1090,11 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("getConstraintsValues", &analysis::getConstraintsValues)
         .def("getAmplitudeNames", &analysis::getAmplitudeNames)
         .def("getNPolarizations", &analysis::getNPolarizations)
-        // 分配台账（泄漏监测用，见 include/device/AllocLedger.h）
+        // 分配台账（泄漏监测 + 真实存活字节观测，见 include/device/AllocLedger.h）
+        // enable=None → 只读查询；True → reset 后开启（重新测量窗口）；False → 关闭
+        //              （不清空指针表/计数，关闭期间不记账）。reset 入口即 enable=True。
+        // CPU 构建：所有 ctpwa::alloc/dealloc 真实记账；CUDA 构建仅在
+        // CTPWA_ALLOC_LEDGER=1 时由 wrapper 记账（默认 CUDA 构建不跟踪）。
         .def_static("_alloc_ledger",
              [](pybind11::object enable) {
                  // enable=None → 只查询（不改变开关）；True/False → 重置并开/关
@@ -1083,9 +1103,13 @@ static void bind_ctpwa(pybind11::module_& m)
                      if (on) ctpwa::ledger::reset();
                      ctpwa::ledger::setEnabled(on);
                  }
+                 const bool enabled = ctpwa::ledger::enabled();
                  auto s = ctpwa::ledger::snapshot();
                  pybind11::dict d;
+                 d["enabled"] = enabled;
                  d["live_count"] = s.live_count;
+                 d["live_bytes"] = s.live_bytes;
+                 d["peak_live_bytes"] = s.peak_live_bytes;
                  d["alloc_bytes"] = s.alloc_bytes;
                  d["total_allocs"] = s.total_allocs;
                  d["total_frees"] = s.total_frees;

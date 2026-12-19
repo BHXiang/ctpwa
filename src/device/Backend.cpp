@@ -48,6 +48,8 @@ void* alloc(std::size_t bytes)
     if (bytes == 0)
         return nullptr;
     void* p = nullptr;
+    // CUDA 构建下记账由 AllocWrap.h 的 cudaMalloc 包装完成（仅 CTPWA_ALLOC_LEDGER=1）；
+    // 这里不能再调 noteAlloc，否则会与包装重复记账。
     cudaError_t err = cudaMalloc(&p, bytes);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[ctpwa] cudaMalloc(%zu) failed: %s\n", bytes,
@@ -59,6 +61,7 @@ void* alloc(std::size_t bytes)
 
 void dealloc(void* p)
 {
+    // CUDA 构建下记账由 AllocWrap.h 的 cudaFree 包装完成（仅 CTPWA_ALLOC_LEDGER=1）。
     if (p)
         cudaFree(p);
 }
@@ -314,18 +317,19 @@ void* alloc(std::size_t bytes)
         std::fprintf(stderr, "[ctpwa] alloc(%zu) failed\n", bytes);
         return nullptr;
     }
-    // 分配台账（tests/test_device_leak.py）：CPU 后端所有分配都经过这里，
+    // 分配台账（tests/test_device_leak.py 及独立分配审计）：CPU 后端所有分配都经过这里，
     // 于是"漏释放"这种纯逻辑错误在**没有 GPU 的 CI 上同样能被 pytest 抓住**。
-    if (ctpwa::ledger::enabled())
-        ctpwa::ledger::noteAlloc(static_cast<std::int64_t>(bytes));
+    // 按指针记账（live_bytes / peak_live_bytes）；noteAlloc 内部检查 enabled（关闭时零开销）。
+    ctpwa::ledger::noteAlloc(p, static_cast<std::int64_t>(bytes));
     return p;
 }
 
 void dealloc(void* p)
 {
+    // 先注销再释放：按指针记账需要读到分配时的字节数，且避免 free 后地址被其它线程
+    // 复用时记账错位。nullptr 与未知指针由 noteFree 安全忽略。
+    ctpwa::ledger::noteFree(p);
     ::free(p);
-    if (p != nullptr && ctpwa::ledger::enabled())
-        ctpwa::ledger::noteFree();
 }
 
 void copy(void* dst, const void* src, std::size_t bytes, Dir /*dir*/)

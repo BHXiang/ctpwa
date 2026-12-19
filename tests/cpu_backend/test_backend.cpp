@@ -10,10 +10,14 @@
 
 #include "Backend.h"
 
+#include <AllocLedger.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 #ifdef _OPENMP
 #  include <omp.h>
@@ -423,6 +427,176 @@ int main()
         T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, nullptr, 1, 3));
         T_CHECK(!ctpwa::peer_reduce_sum(dst, -1, src, 0, 3));
         T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, src, -1, 3));
+    }
+
+    // ---- 11. AllocLedger：live_bytes / peak_live_bytes 独立台账 ----
+    std::printf("[11] AllocLedger live_bytes / peak_live_bytes\n");
+    {
+        using ctpwa::ledger::Snapshot;
+
+        // 11a) 基本记账：100B + 200B → 峰值 300 → 释放 100 → 200 → 释放 200 → 0
+        ctpwa::ledger::setEnabled(true);
+        ctpwa::ledger::reset();
+        int a = 0, b = 0, c = 0;
+        ctpwa::ledger::noteAlloc(&a, 100);
+        ctpwa::ledger::noteAlloc(&b, 200);
+        Snapshot s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 2);
+        T_CHECK(s.live_bytes == 300);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.alloc_bytes == 300);
+        T_CHECK(s.total_allocs == 2);
+        T_CHECK(s.total_frees == 0);
+
+        ctpwa::ledger::noteFree(&a);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1);
+        T_CHECK(s.live_bytes == 200);
+        T_CHECK(s.peak_live_bytes == 300);   // 峰值不随释放回落
+        T_CHECK(s.total_frees == 1);
+
+        ctpwa::ledger::noteFree(&b);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.total_frees == 2);
+
+        // 11b) 未知/重复 free 与 nullptr 安全：不产生负值，不增加 total_frees
+        ctpwa::ledger::noteFree(&a);         // 重复 free
+        ctpwa::ledger::noteFree(&c);         // 从未登记
+        ctpwa::ledger::noteFree(nullptr);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.total_frees == 2);
+
+        // 11c) reset 前分配 → reset 后 free：未知 free 忽略，不出现负值
+        ctpwa::ledger::noteAlloc(&c, 64);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1 && s.live_bytes == 64);
+        ctpwa::ledger::reset();
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.peak_live_bytes == 0 &&
+                s.alloc_bytes == 0 && s.total_allocs == 0 && s.total_frees == 0);
+        ctpwa::ledger::noteFree(&c);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 0);
+        T_CHECK(s.total_frees == 0);
+
+        // 重复 reset 幂等
+        ctpwa::ledger::reset();
+        ctpwa::ledger::reset();
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.peak_live_bytes == 0 &&
+                s.alloc_bytes == 0 && s.total_allocs == 0 && s.total_frees == 0);
+
+        // 11d) 同一指针未注销即重复登记：按最新字节替换，不重复计数
+        ctpwa::ledger::noteAlloc(&a, 100);
+        ctpwa::ledger::noteAlloc(&a, 150);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1);
+        T_CHECK(s.live_bytes == 150);
+        T_CHECK(s.peak_live_bytes == 150);
+        T_CHECK(s.alloc_bytes == 250);
+        T_CHECK(s.total_allocs == 2);
+        ctpwa::ledger::noteFree(&a);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0);
+
+        // 11e) 关闭时快路径：不记账、不改变已有计数
+        ctpwa::ledger::reset();
+        ctpwa::ledger::noteAlloc(&a, 128);
+        const Snapshot before_off = ctpwa::ledger::snapshot();
+        ctpwa::ledger::setEnabled(false);
+        ctpwa::ledger::noteAlloc(&b, 256);
+        ctpwa::ledger::noteFree(&a);
+        const Snapshot after_off = ctpwa::ledger::snapshot();
+        T_CHECK(after_off.live_count == before_off.live_count);
+        T_CHECK(after_off.live_bytes == before_off.live_bytes);
+        T_CHECK(after_off.peak_live_bytes == before_off.peak_live_bytes);
+        T_CHECK(after_off.total_allocs == before_off.total_allocs);
+        T_CHECK(after_off.total_frees == before_off.total_frees);
+        ctpwa::ledger::setEnabled(true);
+        ctpwa::ledger::reset();
+
+        // 11f) 真实分配出口：CPU 后端 ctpwa::alloc/dealloc 走真实字节台账
+        //      （CUDA 默认构建未开 CTPWA_ALLOC_LEDGER，不跟踪，此处只释放）。
+        void* p1 = ctpwa::alloc(100);
+        void* p2 = ctpwa::alloc(200);
+        T_CHECK(p1 != nullptr && p2 != nullptr);
+        s = ctpwa::ledger::snapshot();
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            T_CHECK(s.live_count == 2);
+            T_CHECK(s.live_bytes == 300);
+            T_CHECK(s.peak_live_bytes == 300);
+            T_CHECK(s.alloc_bytes == 300);
+            ctpwa::dealloc(p1);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 1);
+            T_CHECK(s.live_bytes == 200);
+            T_CHECK(s.peak_live_bytes == 300);
+            ctpwa::dealloc(p2);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 0);
+            T_CHECK(s.live_bytes == 0);
+            T_CHECK(s.peak_live_bytes == 300);
+            T_CHECK(s.total_frees == 2);
+        } else {
+            ctpwa::dealloc(p1);
+            ctpwa::dealloc(p2);
+        }
+
+        // alloc(0) / dealloc(nullptr) 不记
+        ctpwa::ledger::reset();
+        T_CHECK(ctpwa::alloc(0) == nullptr);
+        ctpwa::dealloc(nullptr);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.total_allocs == 0);
+        T_CHECK(s.alloc_bytes == 0 && s.total_frees == 0);
+
+        // 11g) 并发记账一致性（多线程同时 alloc/dealloc，互不破坏 map/计数器）
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            ctpwa::ledger::reset();
+            constexpr int n_threads = 4;
+            constexpr int iters = 500;
+            constexpr std::size_t chunk = 16;
+            std::atomic<int> alloc_failures{0};
+            std::vector<std::thread> workers;
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([chunk, iters, &alloc_failures]() {
+                    for (int i = 0; i < iters; ++i) {
+                        void* q = ctpwa::alloc(chunk);
+                        if (!q) {
+                            alloc_failures.fetch_add(1);
+                            continue;
+                        }
+                        ctpwa::dealloc(q);
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            T_CHECK(alloc_failures.load() == 0);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 0);
+            T_CHECK(s.live_bytes == 0);
+            T_CHECK(s.peak_live_bytes >= static_cast<std::int64_t>(chunk));
+            T_CHECK(s.peak_live_bytes <=
+                    static_cast<std::int64_t>(chunk) * n_threads);
+            T_CHECK(s.total_allocs ==
+                    static_cast<std::int64_t>(n_threads) * iters);
+            T_CHECK(s.total_frees ==
+                    static_cast<std::int64_t>(n_threads) * iters);
+            T_CHECK(s.alloc_bytes ==
+                    static_cast<std::int64_t>(n_threads) * iters *
+                        static_cast<std::int64_t>(chunk));
+        }
+
+        ctpwa::ledger::reset();
+        ctpwa::ledger::setEnabled(false);
     }
 
     if (g_failures == 0) {

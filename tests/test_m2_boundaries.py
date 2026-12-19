@@ -1358,7 +1358,7 @@ def test_cpp_state_contract_test_source_present_and_covers_contract():
 # 9) Phase 2C 复审加固 boundary contracts (v2.1)
 # ===========================================================================
 def test_phase_2c_hardening_boundary_contracts():
-    """18 regions / 峰值成员 / 策略与写出计划纯 host / skip 语义 / RAII 边界。"""
+    """19 regions / batch_api_cache / getAmps 收口 / 峰值成员 / 策略与写出计划纯 host / skip 语义 / RAII 边界。"""
     # --- Analysis.h: 4 个峰值成员 + 只读诊断 getter（不引入 FitSnapshot/FitResult 成员）。
     ana_h = _code(INCLUDE / "app" / "Analysis.h")
     for member in (
@@ -1369,11 +1369,11 @@ def test_phase_2c_hardening_boundary_contracts():
     ):
         assert member in ana_h, f"Analysis.h missing peak member {member}"
 
-    # --- 18 regions 固定顺序，仅 resident_a exact。
+    # --- 19 regions 固定顺序，仅 resident_a exact（含第 19 region batch_api_cache）。
     plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
     for name in (
         "output_full", "gram_workspace", "hessian_transient", "scan_workspace",
-        "scan_runtime_cache",
+        "scan_runtime_cache", "batch_api_cache",
     ):
         assert name in plan_h, f"ExecutionPlan.h missing region {name}"
     plan_cu = _read(REPO / "src" / "runtime" / "ExecutionPlan.cu")
@@ -1381,8 +1381,8 @@ def test_phase_2c_hardening_boundary_contracts():
         "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
         "runtime_cache", "nll_workspace", "hessian_workspace", "hessian_transient",
         "output_workspace", "output_full", "batch_a", "scan_workspace",
-        "scan_runtime_cache", "gram", "gram_double", "gram_workspace",
-        "input_weights", "theta",
+        "scan_runtime_cache", "batch_api_cache", "gram", "gram_double",
+        "gram_workspace", "input_weights", "theta",
     ):
         assert f'add_region("{name}"' in plan_cu, f"ExecutionPlan.cu missing region {name}"
     # 只有 resident_a 允许 exact=true（其它 region 全部 budget）。
@@ -1425,6 +1425,42 @@ def test_phase_2c_hardening_boundary_contracts():
     for key in (
         "outputFullBytes", "outputMomentaBytes", "gramWorkspaceBytes",
         "hessianTransientBytes", "hessianSegmentChunkEvents",
-        "scanRuntimeCacheBytes", "scanReduceScratchBytes", "policy",
+        "scanRuntimeCacheBytes", "scanReduceScratchBytes",
+        "batchApiMaxEvents", "batchApiAmpcalcCacheBytes", "batchApiSlPeakBytes",
+        "batchApiSlAuxBytes", "batchApiSlScratchBytes", "batchApiABytes",
+        "batchApiWorkspaceBytes", "batchApiOutputBytes", "batchApiCacheBytes",
+        "policy",
     ):
         assert f'"{key}"' in apply_h, f"fitPlanDict missing {key}"
+
+    # --- 第 19 region batch_api_cache + batch API 报告接线（v2.2 复审阻断①）---
+    assert "batch_api_cache_bytes" in plan_h and "batch_api_max_events" in plan_h
+    assert "fitBatchApiCachePeakBytesPerGpu" in _code(INCLUDE / "runtime" / "Runtime.h")
+    am = re.sub(r"\s+", " ", _code(SRC / "app" / "AnalysisMethods.cu"))
+    assert "runtime_->fitBatchApiCachePeakBytesPerGpu()" in am
+    assert '"batch_api_cache"' in _read(SRC / "app" / "AnalysisMethods.cu")
+    assert "refreshMemoryLedger();" in re.sub(
+        r"\s+", " ", _code(SRC / "app" / "Initialize.cu")
+    )
+
+    # --- getAmps 收口（v2.2 复审阻断②）---
+    amp_cu = _read(SRC / "amplitude" / "AmpGen.cu")
+    start = amp_cu.index("void AmpCasDecay::getAmps(")
+    end = amp_cu.index("void AmpCasDecay::releaseStaticData()", start)
+    get_amps_body = _strip_comments(amp_cu[start:end])
+    sig = get_amps_body[: get_amps_body.index("{")]
+    for tok in ("d_resonances", "d_all_params", "d_all_channels",
+                "d_amp_offsets", "d_event_offsets", "num_offsets"):
+        assert tok in sig, f"AmpCasDecay::getAmps 新签名缺少持久指针参数 {tok}"
+    for forbidden in ("cudaMalloc", "cudaFree", "cudaMemcpy"):
+        assert forbidden not in get_amps_body, (
+            f"AmpCasDecay::getAmps 仍存在瞬态分配/上传: {forbidden}"
+        )
+    amp_h = _read(INCLUDE / "amplitude" / "AmpGen.cuh")
+    assert "computeBlockAmplitudes(" in amp_h
+    assert "getAmps 内即用即弃" not in amp_h, "AmpGen.cuh 报告注释仍排除 getAmps 瞬态"
+    rt = re.sub(r"\s+", " ", _code(SRC / "runtime" / "Runtime.cu"))
+    assert "->getAmps(" not in rt and ".getAmps(" not in rt, (
+        "Runtime.cu 仍直接调用 cas->getAmps（应改用 computeBlockAmplitudes）"
+    )
+    assert rt.count("computeBlockAmplitudes(") >= 2

@@ -324,6 +324,8 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
     d["phspGramBatchEvents"] = plan.phsp_gram_batch_events;
     d["phspStreamBatchEvents"] = plan.phsp_stream_batch_events;
     d["writeResultBatchEvents"] = plan.write_result_batch_events;
+    // Phase 2C v2.2：batch API 事件分块上限（fit runtime 懒建上下文；固定 device0）。
+    d["batchApiMaxEvents"] = plan.batch_api_max_events;
     // Phase 2C 复审加固：冻结的执行策略与 Hessian chunk 镜像（env 构造期一次冻结；
     // 构造后修改 CTPWA_UH_CHUNK/CTPWA_HESS_CHUNK 等不得改变此处）。
     d["hessianSegmentChunkEvents"] = plan.hessian_segment_chunk_events;
@@ -405,6 +407,15 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
         item["scanSlAuxBytes"] = gpu.scan_sl_aux_bytes;
         item["scanSlScratchBytes"] = gpu.scan_sl_scratch_bytes;
         item["scanReduceScratchBytes"] = gpu.scan_reduce_scratch_bytes;
+        item["batchApiMaxEvents"] = gpu.batch_api_max_events;
+        item["batchApiAmpcalcCacheBytes"] = gpu.batch_api_ampcalc_cache_bytes;
+        item["batchApiSlPeakBytes"] = gpu.batch_api_sl_peak_bytes;
+        item["batchApiSlAuxBytes"] = gpu.batch_api_sl_aux_bytes;
+        item["batchApiSlScratchBytes"] = gpu.batch_api_sl_scratch_bytes;
+        item["batchApiABytes"] = gpu.batch_api_a_bytes;
+        item["batchApiWorkspaceBytes"] = gpu.batch_api_workspace_bytes;
+        item["batchApiOutputBytes"] = gpu.batch_api_output_bytes;
+        item["batchApiCacheBytes"] = gpu.batch_api_cache_bytes;
         item["gramBytes"] = gpu.gram_bytes;
         item["gramDoubleBytes"] = gpu.gram_double_bytes;
         item["gramResidentWorkspaceBytes"] = gpu.gram_resident_workspace_bytes;
