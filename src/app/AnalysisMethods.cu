@@ -39,6 +39,11 @@ void analysis::release()
         memory_ledger_ = ctpwa::MemoryLedger();
         fit_plan_ = ctpwa::FitExecutionPlan{};
         batch_a_peak_bytes_.clear();
+        // Phase 2C 复审加固：各路径工作区峰值记账随 release 一并清空。
+        output_full_peak_bytes_.clear();
+        gram_workspace_peak_bytes_.clear();
+        hessian_transient_peak_bytes_.clear();
+        scan_workspace_peak_bytes_.clear();
 
         if (ctx_ok) {
             ctpwa::ensure_device(primary_dev_);
@@ -176,6 +181,14 @@ void analysis::refreshMemoryLedger()
 {
         if (fit_plan_.n_gpus <= 0 || memory_ledger_.rows().empty()) return;
         const int n_gpus = fit_plan_.n_gpus;
+        // 把单卡字节放到指定 GPU 的 per-GPU 向量（其余卡记 0）；用于“仅某卡持有”
+        // 的 region（gram/theta/hessian_workspace），保证 init 后 18 个 region
+        // 全部有记录（未用路径记 0，verify 时 0 <= budget 恒成立）。
+        auto perGpuOnly = [n_gpus](std::size_t bytes, int at) {
+            std::vector<std::size_t> v(static_cast<std::size_t>(n_gpus), 0);
+            if (at >= 0 && at < n_gpus) v[static_cast<std::size_t>(at)] = bytes;
+            return v;
+        };
 
         // ---- 计划管理的 exact / 状态缓存 region（来自 AnalysisState）----
         if (state_.initialized()) {
@@ -191,11 +204,14 @@ void analysis::refreshMemoryLedger()
             }
             if (state_.gramValid()) {
                 const auto& gram = state_.gram();
-                ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram", fit_plan_.gram_device,
-                                             gram.d_phsp_matrix.bytes());
-                ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram_double",
-                                             fit_plan_.gram_device,
-                                             gram.d_phsp_matrix_double.bytes());
+                ctpwa::ledgerRecordPerGpu(
+                    memory_ledger_, "gram",
+                    perGpuOnly(gram.d_phsp_matrix.bytes(), fit_plan_.gram_device),
+                    n_gpus);
+                ctpwa::ledgerRecordPerGpu(
+                    memory_ledger_, "gram_double",
+                    perGpuOnly(gram.d_phsp_matrix_double.bytes(), fit_plan_.gram_device),
+                    n_gpus);
             }
             if (state_.thetaValid()) {
                 // 逻辑字节（不触发 D2H；NLL 热路径也不复制 θ）。
@@ -204,8 +220,9 @@ void analysis::refreshMemoryLedger()
                     theta.defined()
                         ? static_cast<std::size_t>(theta.numel()) * sizeof(double)
                         : 0u;
-                ctpwa::ledgerRecordIfPresent(memory_ledger_, "theta",
-                                             fit_plan_.primary_device, theta_bytes);
+                ctpwa::ledgerRecordPerGpu(
+                    memory_ledger_, "theta",
+                    perGpuOnly(theta_bytes, fit_plan_.primary_device), n_gpus);
             }
         }
 
@@ -254,9 +271,10 @@ void analysis::refreshMemoryLedger()
             if (nll_ws_) nll = nll_ws_->totalBytesPerGpu();
             ctpwa::ledgerRecordPerGpu(memory_ledger_, "nll_workspace", nll, n_gpus);
         }
-        ctpwa::ledgerRecordIfPresent(memory_ledger_, "hessian_workspace",
-                                     fit_plan_.primary_device,
-                                     hess_ws_ ? hess_ws_->totalBytes() : 0u);
+        ctpwa::ledgerRecordPerGpu(
+            memory_ledger_, "hessian_workspace",
+            perGpuOnly(hess_ws_ ? hess_ws_->totalBytes() : 0u, fit_plan_.primary_device),
+            n_gpus);
         {
             std::vector<std::size_t> outb(static_cast<std::size_t>(n_gpus), 0);
             for (int g = 0; g < n_gpus; ++g) {
@@ -271,10 +289,36 @@ void analysis::refreshMemoryLedger()
         // ---- batch scan / 流式写出 A 表峰值 ----
         ctpwa::ledgerRecordPerGpu(memory_ledger_, "batch_a", batch_a_peak_bytes_, n_gpus);
 
-        // ---- scan_workspace / scan_runtime_cache ----
-        // 这两块是 BatchIntegrals/MatrixErrors 内部的瞬态 cudaMalloc 缓冲，当前没有
-        // 实际字节报告接口 → 保持未记录 budget（MemoryLedger::verify 允许跳过未记录
-        // 的 budget；预算仍由计划约束并在报告中说明）。
+        // ---- Phase 2C 复审加固：write/Gram/Hessian/scan 实际峰值入账 ----
+        // 各向量由对应写入者按 GPU 取 max 更新（Initialize 清零、release 清空）：
+        //   output_full      : writeResult/writeInterfResult 全量写出缓冲（p2c-write 更新）；
+        //   gram_workspace   : PhspGram* 构建/重建工作区（p2c-gram 输出参数）；
+        //   hessian_transient: Full/CouplingHessianCtx.hessian_transient_peak（p2c-cache2）；
+        //   scan_workspace   : BatchIntegrals workspace + primary 的 theta_dev（本层）；
+        //   scan_runtime_cache: runtime 的唯一 scan context 上界报告（无 scan context
+        //                       时为 0 向量 → 记录 0，验证 0 <= budget）。
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "output_full",
+                                  output_full_peak_bytes_, n_gpus);
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "gram_workspace",
+                                  gram_workspace_peak_bytes_, n_gpus);
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "hessian_transient",
+                                  hessian_transient_peak_bytes_, n_gpus);
+        ctpwa::ledgerRecordPerGpu(memory_ledger_, "scan_workspace",
+                                  scan_workspace_peak_bytes_, n_gpus);
+        {
+            std::vector<std::size_t> scan_cache(static_cast<std::size_t>(n_gpus), 0);
+            if (runtime_ != nullptr && runtime_->hasFitPlan()) {
+                const std::vector<std::size_t> reported =
+                    runtime_->fitScanRuntimeCacheBytesPerGpu();
+                for (int g = 0; g < n_gpus; ++g) {
+                    if (static_cast<std::size_t>(g) < reported.size())
+                        scan_cache[static_cast<std::size_t>(g)] =
+                            reported[static_cast<std::size_t>(g)];
+                }
+            }
+            ctpwa::ledgerRecordPerGpu(memory_ledger_, "scan_runtime_cache", scan_cache,
+                                      n_gpus);
+        }
 
         // 对账：exact 必须精确相等、已记录 budget 不得超限；不满足显式抛错。
         memory_ledger_.verify();
@@ -291,7 +335,10 @@ void analysis::rebuildResidentGram(const ctpwa::AmplitudeCache& amps,
             amps.d_all_amplitudes.data(), event_data_.events(),
             event_data_.phspWeights(), layout.float_amps, layout.n_amplitudes,
             layout.n_polar, primary_dev_, gram.d_phsp_matrix.data(),
-            [this]() { return phspGramBatchEvents(); });
+            [this]() { return phspGramBatchEvents(); },
+            &gram_workspace_peak_bytes_);
+        // Phase 2C 复审加固：rebuild 的实际工作区峰值由 rebuildPhspGram 写入
+        // gram_workspace_peak_bytes_；随后由调用方/本层 refresh 入账。
 }
 
 // ============================================================================
@@ -328,10 +375,12 @@ double analysis::computeFileBatchIntegralsAtTheta(
         // 重传；runtime 的 batch eval 不 D2H。
         ctpwa::DevBuffer<double> theta_dev;
         const double* theta_ptr = nullptr;
+        std::size_t theta_bytes = 0;
         if (!theta_host.empty()) {
             theta_dev.allocate(primary_dev_, theta_host.size());
             TORCH_CHECK(theta_dev.data() != nullptr,
                 "computeFileBatchIntegrals: theta device allocation failed");
+            theta_bytes = theta_dev.bytes();
             ctpwa::ensure_device(primary_dev_);
             const cudaError_t err = cudaMemcpy(
                 theta_dev.data(), theta_host.data(),
@@ -340,6 +389,30 @@ double analysis::computeFileBatchIntegralsAtTheta(
                 "computeFileBatchIntegrals: theta H2D failed: ", cudaGetErrorString(err));
             theta_ptr = theta_dev.data();
         }
+
+        // Phase 2C 复审加固：批扫描 workspace 峰值统一由本层合并进
+        // scan_workspace_peak_bytes_（取历次 max）：
+        //   * BatchIntegrals 上报每卡 ws_complex/ws_matrix/(upcast)/(weights)；
+        //   * primary 另加本函数持有的 theta_dev（n_theta*8），与 FitExecutionPlan
+        //     的 scan_workspace primary 公式一致；
+        //   * 用 scope-exit 合并，异常中断也保留已发生的保守峰值；refreshMemoryLedger
+        //     入账并 verify（实际 <= 计划预算）。
+        std::vector<std::size_t> local_peak(
+            static_cast<std::size_t>(std::max(1, event_data_.nGpus())), 0);
+        auto merge_scan_peak = [this, &local_peak, theta_bytes]() {
+            std::vector<std::size_t> merged = local_peak;
+            if (theta_bytes > 0 && primary_dev_ >= 0 &&
+                static_cast<std::size_t>(primary_dev_) < merged.size()) {
+                merged[static_cast<std::size_t>(primary_dev_)] += theta_bytes;
+            }
+            if (scan_workspace_peak_bytes_.size() < merged.size())
+                scan_workspace_peak_bytes_.resize(merged.size(), 0);
+            for (std::size_t g = 0; g < merged.size(); ++g) {
+                if (merged[g] > scan_workspace_peak_bytes_[g])
+                    scan_workspace_peak_bytes_[g] = merged[g];
+            }
+        };
+        auto scan_peak_guard = makeScopeExit([&]() { merge_scan_peak(); });
 
         ctpwa::BatchIntegralCtx ctx;
         ctx.data_files = &config_parser_.getDataFiles();
@@ -358,6 +431,8 @@ double analysis::computeFileBatchIntegralsAtTheta(
         ctx.batch_size = fit_plan_.batch_scan_events;
         // 显式 θ（不再读全局 fit_state_.theta）；每批振幅走 runtime batch eval。
         ctx.current_theta_host = [&theta_host]() { return theta_host; };
+        // Phase 2C 复审加固：批扫描 workspace 峰值输出（本地收集后合并，见上）。
+        ctx.workspace_peak_bytes = &local_peak;
         ctx.calculate_amplitudes =
             [this, &local_ev_off, &local_amp_off, theta_ptr](
                 const std::vector<std::map<std::string, std::vector<LorentzVector>>>& Vp4,
@@ -390,10 +465,14 @@ double analysis::computeFileBatchIntegrals(
         TORCH_CHECK(state_.thetaValid(), "computeFileBatchIntegrals: state theta is not valid");
         // 显式取 state 当前记录 θ（快照语义：批量积分与 resident A/Gram 同一 θ 点）。
         const std::vector<double> theta_host = state_.thetaHost();
-        return computeFileBatchIntegralsAtTheta(
+        const double result = computeFileBatchIntegralsAtTheta(
             file_key, theta_host, ev_center, ev_perturbed_p, ev_perturbed_m,
             out_partial, out_scattering, out_square,
             out_p_partial, out_p_scattering, out_m_partial, out_m_scattering, npartials);
+        // Phase 2C 复审加固：批积分路径（getFitFractions/efficiency/matrixForSample
+        // 的底层）完成后刷新账本，把 scan_workspace 峰值入账并 verify。
+        refreshMemoryLedger();
+        return result;
 }
 
 // ============================================================================
@@ -517,6 +596,13 @@ torch::Tensor analysis::getHessian(torch::Tensor params)
         ctx.nll_ws = &nllWorkspace();
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
+        // Phase 2C 复审加固：Hessian 分块/快路径从冻结策略（计划）读取，不再查
+        // env/空闲显存；瞬态峰值写入本对象成员 → refresh 记入 region
+        // hessian_transient 并 verify。
+        ctx.hessian_segment_chunk = fit_plan_.hessian_segment_chunk_events;
+        ctx.hessian_unified_chunk = fit_plan_.hessian_unified_chunk_events;
+        ctx.hessian_fast = fit_plan_.policy.hess_fast;
+        ctx.hessian_transient_peak = &hessian_transient_peak_bytes_;
         // FullHessian 已移除内部 reComputeAmps/rebuildPhspGram：A/∂A/∂θ 与 Gram
         // 已由上面的 ensure 步骤对齐到 params θ。
         torch::Tensor out = ctpwa::getHessian(ctx, params);
@@ -587,7 +673,15 @@ torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
         ctx.bkg_integral = event_data_.bkgIntegral();
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& v) { return freeParamsToAmplitudes(v); };
-        return ctpwa::computeCouplingHessian(ctx, vector);
+        // Phase 2C 复审加固：与 getHessian 同源填 Hessian 分块/快路径/瞬态峰值。
+        ctx.hessian_segment_chunk = fit_plan_.hessian_segment_chunk_events;
+        ctx.hessian_unified_chunk = fit_plan_.hessian_unified_chunk_events;
+        ctx.hessian_fast = fit_plan_.policy.hess_fast;
+        ctx.hessian_transient_peak = &hessian_transient_peak_bytes_;
+        torch::Tensor out = ctpwa::computeCouplingHessian(ctx, vector);
+        // Phase 2C 复审加固：耦合 Hessian 的瞬态峰值也入账并 verify。
+        refreshMemoryLedger();
+        return out;
 }
 
 // ============================================================================

@@ -312,6 +312,9 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
     d["nPolar"] = plan.n_polar;
     d["nTheta"] = plan.n_theta;
     d["nParticles"] = plan.n_particles;
+    d["nConfigParticles"] = plan.n_config_particles;
+    d["nPartials"] = plan.n_partials;
+    d["nSlFullRows"] = plan.n_sl_full_rows;
     d["nSlPeak"] = plan.n_sl_peak;
     d["phspFreed"] = plan.phsp_freed;
     d["earlySlRelease"] = plan.early_sl_release;
@@ -321,6 +324,33 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
     d["phspGramBatchEvents"] = plan.phsp_gram_batch_events;
     d["phspStreamBatchEvents"] = plan.phsp_stream_batch_events;
     d["writeResultBatchEvents"] = plan.write_result_batch_events;
+    // Phase 2C 复审加固：冻结的执行策略与 Hessian chunk 镜像（env 构造期一次冻结；
+    // 构造后修改 CTPWA_UH_CHUNK/CTPWA_HESS_CHUNK 等不得改变此处）。
+    d["hessianSegmentChunkEvents"] = plan.hessian_segment_chunk_events;
+    d["hessianUnifiedChunkEvents"] = plan.hessian_unified_chunk_events;
+    d["hessianUhSumNt"] = plan.hessian_uh_sum_nt;
+    d["hessianUhSumNtPol"] = plan.hessian_uh_sum_nt_pol;
+    d["hessianUhSumNslNprNsigma"] = plan.hessian_uh_sum_nsl_npr_nsigma;
+    d["hessianUhSumNres"] = plan.hessian_uh_sum_nres;
+    {
+        pybind11::dict policy;
+        policy["jit"] = plan.policy.jit;
+        policy["prop6"] = plan.policy.prop6;
+        policy["kin"] = plan.policy.kin;
+        policy["staticFactors"] = plan.policy.static_factors;
+        policy["keepSlamp"] = plan.policy.keep_slamp;
+        policy["ad"] = plan.policy.ad;
+        policy["lift"] = plan.policy.lift;
+        policy["liftGrad"] = plan.policy.lift_grad;
+        policy["bwrSpec"] = plan.policy.bwr_spec;
+        policy["hessFast"] = plan.policy.hess_fast;
+        policy["slBatchBytes"] = plan.policy.sl_batch_bytes;
+        policy["hessianSegmentChunkEvents"] =
+            plan.policy.hessian_segment_chunk_events;
+        policy["hessianUnifiedChunkEvents"] =
+            plan.policy.hessian_unified_chunk_events;
+        d["policy"] = policy;
+    }
     d["totalBytes"] = plan.total_bytes();
     d["floatAmps"] = plan.resolved.float_amps;
     d["dFFloat"] = plan.resolved.d_f_float;
@@ -351,12 +381,35 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
         item["runtimeCacheBytes"] = gpu.runtime_cache_bytes;
         item["nllWorkspaceBytes"] = gpu.nll_workspace_bytes;
         item["hessianWorkspaceBytes"] = gpu.hessian_workspace_bytes;
+        item["hessianSegmentChunkEvents"] = gpu.hessian_segment_chunk_events;
+        item["hessianUnifiedChunkEvents"] = gpu.hessian_unified_chunk_events;
+        item["hessianSegmentTransientBytes"] = gpu.hessian_segment_transient_bytes;
+        item["hessianUnifiedTransientBytes"] = gpu.hessian_unified_transient_bytes;
+        item["hessianTransientBytes"] = gpu.hessian_transient_bytes;
         item["outputWorkspaceBytes"] = gpu.output_workspace_bytes;
+        item["outputParticles"] = gpu.output_particles;
+        item["outputResultFinalBytes"] = gpu.output_result_final_bytes;
+        item["outputResultPartialBytes"] = gpu.output_result_partial_bytes;
+        item["outputMomentaBytes"] = gpu.output_momenta_bytes;
+        item["outputInterfTotalBytes"] = gpu.output_interf_total_bytes;
+        item["outputInterfPartialBytes"] = gpu.output_interf_partial_bytes;
+        item["outputInterfPairsBytes"] = gpu.output_interf_pairs_bytes;
+        item["outputInterfUpcastBytes"] = gpu.output_interf_upcast_bytes;
+        item["outputMiscBytes"] = gpu.output_misc_bytes;
+        item["outputFullBytes"] = gpu.output_full_bytes;
         item["batchABytes"] = gpu.batch_a_bytes;
         item["scanWorkspaceBytes"] = gpu.scan_workspace_bytes;
         item["scanRuntimeCacheBytes"] = gpu.scan_runtime_cache_bytes;
+        item["scanAmpcalcCacheBytes"] = gpu.scan_ampcalc_cache_bytes;
+        item["scanSlPeakBytes"] = gpu.scan_sl_peak_bytes;
+        item["scanSlAuxBytes"] = gpu.scan_sl_aux_bytes;
+        item["scanSlScratchBytes"] = gpu.scan_sl_scratch_bytes;
+        item["scanReduceScratchBytes"] = gpu.scan_reduce_scratch_bytes;
         item["gramBytes"] = gpu.gram_bytes;
         item["gramDoubleBytes"] = gpu.gram_double_bytes;
+        item["gramResidentWorkspaceBytes"] = gpu.gram_resident_workspace_bytes;
+        item["gramStreamWorkspaceBytes"] = gpu.gram_stream_workspace_bytes;
+        item["gramWorkspaceBytes"] = gpu.gram_workspace_bytes;
         item["inputWeightsBytes"] = gpu.input_weights_bytes;
         item["thetaBytes"] = gpu.theta_bytes;
         pybind11::list regions;

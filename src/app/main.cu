@@ -182,18 +182,42 @@ pybind11::dict plan_info_dict(const ctpwa::BatchExecutionPlan& p)
     return d;
 }
 
+// 执行策略诊断视图（内部/不稳定；env 在计划构建期冻结一次）。
+pybind11::dict execution_policy_dict(const ctpwa::ExecutionPolicy& p)
+{
+    pybind11::dict d;
+    d["jit"] = p.jit;
+    d["prop6"] = p.prop6;
+    d["kin"] = p.kin;
+    d["staticFactors"] = p.static_factors;
+    d["keepSlamp"] = p.keep_slamp;
+    d["ad"] = p.ad;
+    d["lift"] = p.lift;
+    d["liftGrad"] = p.lift_grad;
+    d["bwrSpec"] = p.bwr_spec;
+    d["hessFast"] = p.hess_fast;
+    d["slBatchBytes"] = p.sl_batch_bytes;
+    d["hessianSegmentChunkEvents"] = p.hessian_segment_chunk_events;
+    d["hessianUnifiedChunkEvents"] = p.hessian_unified_chunk_events;
+    return d;
+}
+
 // FitExecutionPlan 诊断视图（内部/不稳定；供后续 analysis 迁移/测试核对）。
 pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
 {
     pybind11::dict d;
     d["spec"] = p.spec;
     d["resolved"] = resolved_spec_dict(p.resolved);
+    d["policy"] = execution_policy_dict(p.policy);
     d["nGpus"] = p.n_gpus;
     d["nAmplitudes"] = p.n_amplitudes;
     d["nPolar"] = p.n_polar;
     d["nTheta"] = p.n_theta;
     d["nParticles"] = p.n_particles;
+    d["nConfigParticles"] = p.n_config_particles;
+    d["nPartials"] = p.n_partials;
     d["nSlPeak"] = p.n_sl_peak;
+    d["nSlFullRows"] = p.n_sl_full_rows;
     d["phspFreed"] = p.phsp_freed;
     d["earlySlRelease"] = p.early_sl_release;
     d["primaryDevice"] = p.primary_device;
@@ -202,6 +226,12 @@ pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
     d["phspGramBatchEvents"] = p.phsp_gram_batch_events;
     d["phspStreamBatchEvents"] = p.phsp_stream_batch_events;
     d["writeResultBatchEvents"] = p.write_result_batch_events;
+    d["hessianSegmentChunkEvents"] = p.hessian_segment_chunk_events;
+    d["hessianUnifiedChunkEvents"] = p.hessian_unified_chunk_events;
+    d["hessianUhSumNt"] = p.hessian_uh_sum_nt;
+    d["hessianUhSumNtPol"] = p.hessian_uh_sum_nt_pol;
+    d["hessianUhSumNslNprNsigma"] = p.hessian_uh_sum_nsl_npr_nsigma;
+    d["hessianUhSumNres"] = p.hessian_uh_sum_nres;
     d["totalBytes"] = p.total_bytes();
     pybind11::list gpus;
     for (const auto& gpu : p.per_gpu) {
@@ -219,12 +249,35 @@ pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
         g["runtimeCacheBytes"] = gpu.runtime_cache_bytes;
         g["nllWorkspaceBytes"] = gpu.nll_workspace_bytes;
         g["hessianWorkspaceBytes"] = gpu.hessian_workspace_bytes;
+        g["hessianSegmentChunkEvents"] = gpu.hessian_segment_chunk_events;
+        g["hessianUnifiedChunkEvents"] = gpu.hessian_unified_chunk_events;
+        g["hessianSegmentTransientBytes"] = gpu.hessian_segment_transient_bytes;
+        g["hessianUnifiedTransientBytes"] = gpu.hessian_unified_transient_bytes;
+        g["hessianTransientBytes"] = gpu.hessian_transient_bytes;
         g["outputWorkspaceBytes"] = gpu.output_workspace_bytes;
+        g["outputParticles"] = gpu.output_particles;
+        g["outputResultFinalBytes"] = gpu.output_result_final_bytes;
+        g["outputResultPartialBytes"] = gpu.output_result_partial_bytes;
+        g["outputMomentaBytes"] = gpu.output_momenta_bytes;
+        g["outputInterfTotalBytes"] = gpu.output_interf_total_bytes;
+        g["outputInterfPartialBytes"] = gpu.output_interf_partial_bytes;
+        g["outputInterfPairsBytes"] = gpu.output_interf_pairs_bytes;
+        g["outputInterfUpcastBytes"] = gpu.output_interf_upcast_bytes;
+        g["outputMiscBytes"] = gpu.output_misc_bytes;
+        g["outputFullBytes"] = gpu.output_full_bytes;
         g["batchABytes"] = gpu.batch_a_bytes;
         g["scanWorkspaceBytes"] = gpu.scan_workspace_bytes;
         g["scanRuntimeCacheBytes"] = gpu.scan_runtime_cache_bytes;
+        g["scanAmpcalcCacheBytes"] = gpu.scan_ampcalc_cache_bytes;
+        g["scanSlPeakBytes"] = gpu.scan_sl_peak_bytes;
+        g["scanSlAuxBytes"] = gpu.scan_sl_aux_bytes;
+        g["scanSlScratchBytes"] = gpu.scan_sl_scratch_bytes;
+        g["scanReduceScratchBytes"] = gpu.scan_reduce_scratch_bytes;
         g["gramBytes"] = gpu.gram_bytes;
         g["gramDoubleBytes"] = gpu.gram_double_bytes;
+        g["gramResidentWorkspaceBytes"] = gpu.gram_resident_workspace_bytes;
+        g["gramStreamWorkspaceBytes"] = gpu.gram_stream_workspace_bytes;
+        g["gramWorkspaceBytes"] = gpu.gram_workspace_bytes;
         g["inputWeightsBytes"] = gpu.input_weights_bytes;
         g["thetaBytes"] = gpu.theta_bytes;
         pybind11::list regions;
@@ -717,7 +770,29 @@ static void bind_ctpwa(pybind11::module_& m)
              "**内部/不稳定**：SL 主表同时峰值（逐卡；resident 物化后更新）。")
         .def_property_readonly("fitSlScratchPeakBytesPerGpu",
              &ctpwa::AmplitudeRuntime::fitSlScratchPeakBytesPerGpu,
-             "**内部/不稳定**：computeSLAmps 瞬时 scratch 峰值（逐卡）。");
+             "**内部/不稳定**：computeSLAmps 瞬时 scratch 峰值（逐卡）。")
+        // Phase 2C v2.1：唯一 batch-scan 上下文内存报告（无 scan context 返回空
+        // list；普通 batch runtime 恒为空）。
+        .def_property_readonly("fitScanRuntimeCacheBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanRuntimeCacheBytesPerGpu,
+             "**内部/不稳定**：唯一 scan context 的 runtime cache 上界（ampcalc+"
+             "SL 主表+aux+scratch；与计划 scan_runtime_cache 同口径）。")
+        .def_property_readonly("fitScanSlTablePeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanSlTablePeakBytesPerGpu,
+             "**内部/不稳定**：scan context 全链 SL 主表峰值之和（逐卡）。")
+        .def_property_readonly("fitScanSlAuxPeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanSlAuxPeakBytesPerGpu,
+             "**内部/不稳定**：scan context cas 辅助表峰值之和（逐卡）。")
+        .def_property_readonly("fitScanSlScratchPeakBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanSlScratchPeakBytesPerGpu,
+             "**内部/不稳定**：scan context computeSLAmps scratch 峰值（逐卡）。")
+        .def_property_readonly("fitScanAmpCalcCacheBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanAmpCalcCacheBytesPerGpu,
+             "**内部/不稳定**：scan context AmpCalc 持久缓存峰值（含多卡 reduce scratch）。")
+        .def_property_readonly("fitScanReduceScratchBytesPerGpu",
+             &ctpwa::AmplitudeRuntime::fitScanReduceScratchBytesPerGpu,
+             "**内部/不稳定**：scan context 多卡 reduce scratch（primary 的 n_theta*8；"
+             "为 fitScanAmpCalcCacheBytes 的子集，不是加项）。");
 
     pybind11::class_<ctpwa::RuntimeBuilder>(m, "RuntimeBuilder")
         // 同上：用重载构造函数而非 pybind11::init(factory)，兼容 nvcc 编译。
@@ -802,6 +877,25 @@ static void bind_ctpwa(pybind11::module_& m)
             return std::make_tuple((int)r.overall, r.failing_device,
                                    r.failing_buffer, r.required_bytes,
                                    r.available_bytes); })
+        .def("checkCapacityDetailed", [](const DeviceManager& dm,
+                                          std::vector<int> events_per_gpu,
+                                          int n_amps, int n_pol, int n_sl,
+                                          int n_part, bool has_bkg) {
+            auto r = dm.checkCapacity(events_per_gpu, n_amps, n_pol, n_sl,
+                                      n_part, has_bkg);
+            pybind11::dict d;
+            d["overall"] = (int)r.overall;
+            d["failingDevice"] = r.failing_device;
+            d["failingBuffer"] = r.failing_buffer;
+            d["requiredBytes"] = r.required_bytes;
+            d["availableBytes"] = r.available_bytes;
+            d["capacityKnown"] = r.capacity_known;
+            d["skipAllowed"] = r.skip_allowed;
+            d["skipAllowedByHelper"] = capacity_skip_allowed(r);
+            return d;
+        },
+             "**内部/不稳定**：checkCapacity 详细结果（含 B3/CTPWA_SKIP_MEM_CHECK 语义："
+             "capacityKnown / skipAllowed / skipAllowedByHelper）。")
         .def("complexSize", &DeviceManager::complexSize)
         .def("setComplexPrecision", [](DeviceManager& dm, int p) {
             dm.setComplexPrecision(p == 0 ? ComplexPrecision::Float

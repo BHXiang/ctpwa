@@ -15,6 +15,11 @@
 //   * intensity 在 host 按 CouplingMap 重建扩展耦合向量 v_ext（复基/乘法链公式，与
 //     multiplicativeCouplingKernel 等价），拷贝到设备后 computeTotalIntensity；
 //   * 不可重入 / 非线程安全：同一 runtime 不可并发调用；不同 runtime 互不共享可变状态。
+//   * Phase 2C 复审加固（v2.1）：RuntimeContext 接收计划期冻结的 ExecutionPolicy
+//     （addBlock 前 applyExecutionPolicy；cas 构造后 setSlBatchBytes），运行期不再
+//     各自 getenv；batch-scan 只保留**唯一** scan context（fit runtime: n_gpus；
+//     普通 runtime: 1），所有 k≤cap 调用复用；其内存峰值由 fitScan*BytesPerGpu()
+//     报告并与 FitExecutionPlan::scan_runtime_cache 同口径。
 #include <runtime/Runtime.h>
 
 #include <AmpGen.cuh>
@@ -72,13 +77,17 @@ namespace {
 // Phase 2B：可复用运行时上下文（AmpCalc + 每 chain AmpCasDecay）与批次校验辅助
 // ----------------------------------------------------------------------------
 //
-// 一个 AmplitudeRuntime 内可以有多个互相隔离的 RuntimeContext：
+// 一个 AmplitudeRuntime 内可以有互相隔离的 RuntimeContext：
 //   * batch API 上下文（n_gpus=1, theta_dev=0）：Phase 2A 的 intensity /
 //     evaluateAmplitudes / amplitudeDerivatives（普通 runtime 与 fit runtime 都有）；
 //   * fit 上下文（n_gpus=fit_n_gpus, theta_dev=primary_dev）：resident A / ∂A/∂θ /
 //     ampCalc()（仅 makeFitRuntime 创建）；
-//   * batch-scan 上下文（按 k=batch.momenta.size() 懒建，n_gpus=k）：evaluateBatchAmplitudes
-//     （任意 batch 的 A；与 fit/resident 与 batch API 状态均隔离）。
+//   * batch-scan 上下文（唯一；fit runtime 固定 n_gpus=fit_n_gpus，普通 runtime=1）：
+//     evaluateBatchAmplitudes（任意 batch 的 A；与 fit/resident 与 batch API 状态均隔离；
+//     k<cap 的尾批复用同一 context，表仍 cap 张、按 k 提供 momenta/offsets）。
+//   每个 context 构造时接收冻结的 ExecutionPolicy：在 addBlock 前调用
+//   AmpCalc::applyExecutionPolicy(policy)、cas 构造后调用
+//   AmpCasDecay::setSlBatchBytes(policy.sl_batch_bytes)。
 // RuntimeContext 只持有模型运行期对象（AmpCalc/AmpCasDecay）；A 表由调用方
 // （AnalysisState/batch 扫描）或 Impl 的 batch 缓冲拥有，不在上下文内。
 
@@ -508,12 +517,13 @@ struct RuntimeContext {
     int theta_dev = 0; // reComputeAmps 的 θ 源设备（主设备；可不在 0..n_gpus-1）
     bool float_amps = false;
     bool d_f_float = false;
+    ExecutionPolicy policy;  // 冻结策略（构造期 apply 到 AmpCalc；cas 取 sl_batch_bytes）
 
     AmpCalc amp_calc;
     std::vector<std::shared_ptr<AmpCasDecay>> cas_per_chain;  // 与 program->chains() 对齐
 
     RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec& resolved,
-                   int n_gpus_in, int theta_dev_in);
+                   int n_gpus_in, int theta_dev_in, const ExecutionPolicy& policy_in);
     ~RuntimeContext();
 
     RuntimeContext(const RuntimeContext&) = delete;
@@ -523,12 +533,14 @@ struct RuntimeContext {
 };
 
 RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec& resolved,
-                               int n_gpus_in, int theta_dev_in)
+                               int n_gpus_in, int theta_dev_in,
+                               const ExecutionPolicy& policy_in)
     : program(&prog),
       n_gpus(n_gpus_in),
       theta_dev(theta_dev_in),
       float_amps(resolved.float_amps),
-      d_f_float(resolved.d_f_float)
+      d_f_float(resolved.d_f_float),
+      policy(policy_in)
 {
     if (n_gpus < 1)
         throw std::runtime_error("RuntimeContext: n_gpus must be >= 1 (got " +
@@ -538,6 +550,8 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
                                  std::to_string(theta_dev) + ")");
     amp_calc.setFloatOutput(float_amps);
     amp_calc.setDFloat(d_f_float);
+    // 冻结策略在 addBlock 之前应用（AmpCalc 不再自行 getenv/懒缓存环境变量）。
+    amp_calc.applyExecutionPolicy(policy);
 
     // 1) 逐 chain program 重建 AmpCasDecay（在无 momenta 时预先建立权威索引空间，
     //    使 addBlock 的 getParticleIndex/getDaughterMassDep 立即可用）。
@@ -569,6 +583,8 @@ RuntimeContext::RuntimeContext(const AmpProgram& prog, const ResolvedRuntimeSpec
         cas->setPermTopology(chain.perm_index_space, chain.perm_maps,
                              chain.perm_signs, chain.identical_groups);
         cas->prepareModelIndices(final_order);
+        // SL 批上限来自冻结策略（cas 不再在 computeSLAmps 里读 CTPWA_SL_BATCH_MB）。
+        cas->setSlBatchBytes(policy.sl_batch_bytes);
         cas_per_chain.push_back(std::move(cas));
     }
 
@@ -696,6 +712,9 @@ struct AmplitudeRuntime::Impl {
     // （n_gpus/primary_dev/precision/flags，供 analysis 侧对齐 prec_mode）。
     RuntimeSpec spec;
     ResolvedRuntimeSpec resolved;
+    // Phase 2C v2.1：运行期冻结策略（构造时 env 一次读取，或继承 FitExecutionPlan::policy）；
+    // 所有 RuntimeContext 只消费该值，不再各自 getenv。
+    ExecutionPolicy policy;
     // Phase 2A batch API 的计划口径（1 GPU/device 0；fit runtime 的 intensity/
     // evaluateAmplitudes 仍走它，lastPlan 也是该计划的快照）。普通 runtime 与
     // spec/resolved 相同；fit runtime 在 double .so 的 precision=float 档下用
@@ -714,7 +733,9 @@ struct AmplitudeRuntime::Impl {
     // ---- 互相隔离的运行期上下文（每个独占 AmpCalc + 每 chain AmpCasDecay）----
     std::unique_ptr<RuntimeContext> batch_ctx;  // batch API（1 GPU, θ 源 device 0）
     std::unique_ptr<RuntimeContext> fit_ctx;    // fit resident/∂A/ampCalc（仅 fit runtime）
-    std::map<int, std::unique_ptr<RuntimeContext>> scan_ctxs;  // k -> batch-scan 上下文
+    // 唯一 batch-scan 上下文（fit runtime: n_gpus=fit_n_gpus；普通 runtime: 1）；
+    // 所有 k≤cap 的 evaluateBatchAmplitudes 复用它（不再按 k 缓存多上下文）。
+    std::unique_ptr<RuntimeContext> scan_ctx;
 
     // 每卡 batch workspace 布局：直接来自 plan.workspace_layouts_per_gpu（唯一来源），
     // 不在 runtime 重算区域公式；theta/v_ext 区与事件数无关，仅 upcast 区随每卡
@@ -758,7 +779,7 @@ struct AmplitudeRuntime::Impl {
     void evaluate_batch_amplitudes(const ResidentMomentaBatchView& batch,
                                    const double* theta_dev,
                                    const std::vector<ctComplex*>& out_amplitudes);
-    RuntimeContext& scan_context(int n_gpus);
+    RuntimeContext& scan_context();
 
     // ---- 内部辅助 ----
     void init_batch_state(const RuntimeSpec& spec_in);
@@ -790,6 +811,9 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
     if (!program)
         throw std::runtime_error("AmplitudeRuntime: null AmpProgram");
     validate_program_layout(*program);
+    // Phase 2C v2.1：env 在 runtime 构造时冻结一次（keep_slamp 仅取 env
+    // CTPWA_KEEP_SLAMP；early release 另用 program 静态属性推导，见 evaluate_resident）。
+    policy = executionPolicyFromEnv();
     if (spec.mode == RuntimeMode::FitResident)
         init_fit_state(spec);
     else
@@ -815,7 +839,7 @@ AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
 // 不重读 env/chunk、不修改 plan；上下文/精度/设备全部消费 plan.spec/resolved。
 AmplitudeRuntime::Impl::Impl(std::shared_ptr<const AmpProgram> program_in,
                              const FitExecutionPlan& plan_in)
-    : program(std::move(program_in)), fit_plan(plan_in)
+    : program(std::move(program_in)), policy(plan_in.policy), fit_plan(plan_in)
 {
     if (!program)
         throw std::runtime_error("AmplitudeRuntime (fit plan): null AmpProgram");
@@ -871,7 +895,8 @@ void AmplitudeRuntime::Impl::init_batch_state(const RuntimeSpec& spec_in)
     fit_sl_peak_bytes.clear();
 
     // 2) 独立 1-GPU batch API 上下文。
-    batch_ctx = std::make_unique<RuntimeContext>(*program, batch_plan_resolved, 1, 0);
+    batch_ctx = std::make_unique<RuntimeContext>(*program, batch_plan_resolved, 1, 0,
+                                                 policy);
 
     need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
 
@@ -923,8 +948,9 @@ void AmplitudeRuntime::Impl::init_fit_state(const RuntimeSpec& fit_spec_ref)
     // batch API 上下文使用 fit resolved 的精度档（含 double .so 全 float 档的
     // dF_float，与旧 getIntensity 的临时 AmpCalc 设置一致）；其 A 布局与
     // batch_plan_resolved（hybrid 表达）一致。
-    batch_ctx = std::make_unique<RuntimeContext>(*program, resolved, 1, 0);
-    fit_ctx = std::make_unique<RuntimeContext>(*program, resolved, fit_n_gpus, fit_primary_dev);
+    batch_ctx = std::make_unique<RuntimeContext>(*program, resolved, 1, 0, policy);
+    fit_ctx = std::make_unique<RuntimeContext>(*program, resolved, fit_n_gpus,
+                                               fit_primary_dev, policy);
     need_upcast = batch_plan_resolved.float_amps && !ctIsFloatComplex;
     fit_sl_peak_bytes.assign(static_cast<std::size_t>(fit_n_gpus), 0);
 
@@ -1455,18 +1481,18 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
 // Phase 2B Fit/Resident 与任意 batch 求值
 // ============================================================================
 
-RuntimeContext& AmplitudeRuntime::Impl::scan_context(int n_gpus)
+RuntimeContext& AmplitudeRuntime::Impl::scan_context()
 {
-    auto it = scan_ctxs.find(n_gpus);
-    if (it != scan_ctxs.end()) return *it->second;
-    // batch-scan 上下文的 θ 源设备：fit runtime 为主设备；普通 runtime 为 device 0。
-    // 注意尾批可能 k < fit_n_gpus（BatchIntegrals active_gpus），theta_dev 可不在
-    // 0..k-1 内（reComputeAmps 支持从源设备广播到 0..k-1 各卡）。
+    if (scan_ctx) return *scan_ctx;
+    // 唯一 batch-scan 上下文：fit runtime 固定 n_gpus=fit_n_gpus，普通 runtime=1。
+    // 尾批可能 k < cap（BatchIntegrals active_gpus）：tables 仍 cap 张，按 k 提供
+    // momenta/offsets；theta 源设备保持主设备（可不在 0..k-1 内，reComputeAmps 支持
+    // 从源设备广播到 0..k-1 各卡）。
+    const int cap = fit_mode ? fit_n_gpus : 1;
     const int theta_dev = fit_mode ? fit_primary_dev : batch_plan_resolved.device;
-    auto ctx = std::make_unique<RuntimeContext>(*program, resolved, n_gpus, theta_dev);
-    RuntimeContext& ref = *ctx;
-    scan_ctxs.emplace(n_gpus, std::move(ctx));
-    return ref;
+    scan_ctx = std::make_unique<RuntimeContext>(*program, resolved, cap, theta_dev,
+                                                policy);
+    return *scan_ctx;
 }
 
 void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatch& batch,
@@ -1492,7 +1518,10 @@ void AmplitudeRuntime::Impl::evaluate_resident(const ResidentMomentaBatchView& b
         *program, fit_n_gpus, batch, "evaluateResidentAmplitudes");
     validate_amp_ptrs(d_all_amplitudes, events_per_gpu, "evaluateResidentAmplitudes");
 
-    const bool early = program->earlyStaticSLReleaseEnabled();
+    // 与冻结策略一致：逐 JP 早释放 = program 静态早释放属性 && !env-only keep_slamp
+    // （不再二次 getenv；trans/var_equal 仍会在末尾 releaseStaticCasData 释放固定链）。
+    const bool early =
+        program->earlyStaticSLReleaseEnabled() && !policy.keep_slamp;
     std::vector<bool> cas_keep;
     if (early) cas_keep = compute_cas_keep(*program);
     // Phase 2C：跟踪 SL 主表同时峰值（供 fitSlTablePeakBytesPerGpu 对账）。
@@ -1596,8 +1625,8 @@ void AmplitudeRuntime::Impl::evaluate_batch_amplitudes(
     const int fallback_dev = fit_mode ? fit_primary_dev : batch_plan_resolved.device;
     RuntimeContext* ctx = nullptr;
     try {
-        // 独立 batch-scan 上下文（按 k 懒建并缓存；与 fit/resident 及 batch API 状态隔离）。
-        ctx = &scan_context(k);
+        // 唯一 batch-scan 上下文（懒建一次；与 fit/resident 及 batch API 状态隔离）。
+        ctx = &scan_context();
         // 每批先失效批次相关缓存（d_dF/d_prop6/d_kin/d_static），再物化 SL+A。
         ctx->amp_calc.invalidateBatchCaches();
         run_chains_blocks(*ctx, batch, out_amplitudes, nullptr);
@@ -1857,6 +1886,88 @@ std::vector<std::size_t> AmplitudeRuntime::fitRuntimeCacheBytesPerGpu() const
     std::vector<std::size_t> aux = fitCasAuxPeakBytesPerGpu();
     for (std::size_t g = 0; g < amp.size() && g < aux.size(); ++g) amp[g] += aux[g];
     return amp;
+}
+
+// ---- Phase 2C v2.1：唯一 batch-scan 上下文内存报告（无 scan context 返回空）----
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanSlTablePeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    // scan 上下文全链 SL 主表同时存在（每链各自持有表），峰值按链求和。
+    for (const auto& cas : impl_->scan_ctx->cas_per_chain) {
+        const std::vector<std::size_t> v = cas->slTablePeakBytesPerGpu();
+        for (std::size_t g = 0; g < ng && g < v.size(); ++g) out[g] += v[g];
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanSlAuxPeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    for (const auto& cas : impl_->scan_ctx->cas_per_chain) {
+        const std::vector<std::size_t> v = cas->slTableAuxPeakBytesPerGpu();
+        for (std::size_t g = 0; g < ng && g < v.size(); ++g) out[g] += v[g];
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanSlScratchPeakBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    // computeSLAmps 瞬时 scratch 逐链串行，取各链最大值。
+    for (const auto& cas : impl_->scan_ctx->cas_per_chain) {
+        const std::vector<std::size_t> v = cas->slScratchPeakBytesPerGpu();
+        for (std::size_t g = 0; g < ng && g < v.size(); ++g)
+            if (v[g] > out[g]) out[g] = v[g];
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanAmpCalcCacheBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    std::vector<std::size_t> out =
+        impl_->scan_ctx->amp_calc.persistentCachePeakBytesPerGpu();
+    out.resize(static_cast<std::size_t>(impl_->fit_n_gpus), 0);
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanReduceScratchBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out(ng, 0);
+    // d_grad_per_gpu_ reduce scratch 位于 primary（n_theta doubles）；它是
+    // fitScanAmpCalcCacheBytesPerGpu 的子集（AmpCalc 持久缓存报告已包含），不是加项。
+    const int n_theta = impl_->program->nTheta();
+    if (impl_->fit_n_gpus > 1 && n_theta > 0 && impl_->fit_primary_dev >= 0 &&
+        impl_->fit_primary_dev < impl_->fit_n_gpus)
+        out[static_cast<std::size_t>(impl_->fit_primary_dev)] =
+            static_cast<std::size_t>(n_theta) * sizeof(double);
+    return out;
+}
+
+std::vector<std::size_t> AmplitudeRuntime::fitScanRuntimeCacheBytesPerGpu() const
+{
+    if (!impl_->fit_mode || !impl_->scan_ctx) return {};
+    const std::size_t ng = static_cast<std::size_t>(impl_->fit_n_gpus);
+    std::vector<std::size_t> out = fitScanAmpCalcCacheBytesPerGpu();
+    out.resize(ng, 0);
+    const std::vector<std::size_t> sl = fitScanSlTablePeakBytesPerGpu();
+    const std::vector<std::size_t> aux = fitScanSlAuxPeakBytesPerGpu();
+    const std::vector<std::size_t> scratch = fitScanSlScratchPeakBytesPerGpu();
+    for (std::size_t g = 0; g < ng; ++g) {
+        if (g < sl.size()) out[g] += sl[g];
+        if (g < aux.size()) out[g] += aux[g];
+        if (g < scratch.size()) out[g] += scratch[g];
+    }
+    return out;
 }
 
 const RuntimeSpec& AmplitudeRuntime::spec() const { return impl_->spec; }

@@ -1352,3 +1352,79 @@ def test_cpp_state_contract_test_source_present_and_covers_contract():
         "phsp_freed",
     ):
         assert token in raw, f"test_analysis_state.cpp does not cover {token}"
+
+
+# ===========================================================================
+# 9) Phase 2C 复审加固 boundary contracts (v2.1)
+# ===========================================================================
+def test_phase_2c_hardening_boundary_contracts():
+    """18 regions / 峰值成员 / 策略与写出计划纯 host / skip 语义 / RAII 边界。"""
+    # --- Analysis.h: 4 个峰值成员 + 只读诊断 getter（不引入 FitSnapshot/FitResult 成员）。
+    ana_h = _code(INCLUDE / "app" / "Analysis.h")
+    for member in (
+        "std::vector<std::size_t> output_full_peak_bytes_;",
+        "std::vector<std::size_t> gram_workspace_peak_bytes_;",
+        "std::vector<std::size_t> hessian_transient_peak_bytes_;",
+        "std::vector<std::size_t> scan_workspace_peak_bytes_;",
+    ):
+        assert member in ana_h, f"Analysis.h missing peak member {member}"
+
+    # --- 18 regions 固定顺序，仅 resident_a exact。
+    plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
+    for name in (
+        "output_full", "gram_workspace", "hessian_transient", "scan_workspace",
+        "scan_runtime_cache",
+    ):
+        assert name in plan_h, f"ExecutionPlan.h missing region {name}"
+    plan_cu = _read(REPO / "src" / "runtime" / "ExecutionPlan.cu")
+    for name in (
+        "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
+        "runtime_cache", "nll_workspace", "hessian_workspace", "hessian_transient",
+        "output_workspace", "output_full", "batch_a", "scan_workspace",
+        "scan_runtime_cache", "gram", "gram_double", "gram_workspace",
+        "input_weights", "theta",
+    ):
+        assert f'add_region("{name}"' in plan_cu, f"ExecutionPlan.cu missing region {name}"
+    # 只有 resident_a 允许 exact=true（其它 region 全部 budget）。
+    for m in re.finditer(r'add_region\("([^"]+)",\s*[^,]+,\s*(true|false)\)', plan_cu):
+        name, exact = m.group(1), m.group(2)
+        assert (name == "resident_a") == (exact == "true"), (
+            f"region {name} exact={exact} breaks 'only resident_a exact'"
+        )
+
+    # --- 冻结策略 / 写出计划头必须是纯 host（不依赖 torch/CUDA/app/state）。
+    forbidden = (
+        "torch/", "cuda_runtime", "cublas", "AmpGen", "DevBuffer", "Analysis.h",
+        "EventData.h", "AnalysisState.h", "DeviceManager",
+    )
+    for rel in ("include/runtime/ExecutionPolicy.h", "include/output/WriteMemoryPlan.h"):
+        incs = _norm_inc_all(_includes(REPO / rel))
+        bad = [i for i in incs if any(f in i for f in forbidden)]
+        assert not bad, f"{rel} 含不允许的依赖: {bad}"
+        code = _code(REPO / rel)
+        assert "cudaMalloc" not in code and "cudaMemGetInfo" not in code
+
+    # --- BatchIntegrals: workspace DevBuffer RAII + 可选峰值报告；chunk 仍来自计划。
+    bi_h = _code(INCLUDE / "fit" / "BatchIntegrals.h")
+    assert "std::vector<std::size_t>* workspace_peak_bytes = nullptr;" in bi_h
+    bi_cu = _code(SRC / "fit" / "BatchIntegrals.cu")
+    assert "ctpwa::DevBuffer<ctComplex>" in bi_cu
+    assert "ctpwa::DevBuffer<double>" in bi_cu
+    assert "cudaMalloc" not in bi_cu and "cudaFree" not in bi_cu
+    assert "ctx.batch_size" in bi_cu
+    assert "workspace_peak_bytes" in bi_cu
+
+    # --- Initialize SKIP 语义：仅已知容量不足 + env 才跳过；query failure 不可绕过。
+    init = re.sub(r"\s+", " ", _read(SRC / "app" / "Initialize.cu"))
+    assert "cap.capacity_known" in init and "cap.skip_allowed" in init
+    assert "capacity_skip_allowed(cap)" in init
+    assert "cannot bypass" in init
+
+    # --- 新计划字段已镜像进 _fit_plan() 诊断 dict。
+    apply_h = _read(INCLUDE / "app" / "ExecutionPlanApply.h")
+    for key in (
+        "outputFullBytes", "outputMomentaBytes", "gramWorkspaceBytes",
+        "hessianTransientBytes", "hessianSegmentChunkEvents",
+        "scanRuntimeCacheBytes", "scanReduceScratchBytes", "policy",
+    ):
+        assert f'"{key}"' in apply_h, f"fitPlanDict missing {key}"

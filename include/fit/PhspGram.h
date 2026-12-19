@@ -6,14 +6,17 @@
 //
 // 这是 P4 的复用模板：**先显式化输入，再搬函数**——比直接搬要安全的，因为编译器会
 // 逐个字段告诉调用方漏了什么。
+//
+// Phase 2C 复审加固（task-31）：Gram 构建/重建的 chunk 与工作区字节全部由
+// FitExecutionPlan 派生；`rebuildPhspGram` 不再按空闲显存收窄，并可选报告每卡
+// 实际工作区峰值（见 `workspace_peak_bytes_per_gpu` 与 include/fit/PhspChunk.h）。
 #pragma once
-
-#include <PhspChunk.h>
 
 #include "ComplexType.h"
 
 #include <torch/extension.h>
 
+#include <cstddef>
 #include <functional>
 #include <vector>
 
@@ -32,13 +35,18 @@ struct PhspGramInputs {
 
 // 重新构建常驻 B̄（phsp Gram）：Σ_ev,p (w/W)·A·A^H，分块构建以压峰值显存。
 //   d_matrix_io : 读写 —— 既被 memset，也被逐块 axpy 累加
-//   batch_events: 每块事件数（依赖当前空闲显存，故用回调而不是常量）
+//   batch_events: 每块事件数 = FitExecutionPlan::phsp_gram_batch_events（计划唯一
+//                 来源；回调返回值必须 > 0，不查询/不按空闲显存收窄）
+//   workspace_peak_bytes_per_gpu: 可选输出；按 GPU 记录本次 Gram 重建的工作区
+//                 峰值字节（口径见 include/fit/PhspChunk.h）。若传入向量为空/
+//                 过短则扩展补 0，已有值逐卡取 max（不清零）。
 void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                      const std::vector<std::vector<int>>& events,
                      const std::vector<double*>& phsp_weights,
                      bool float_amps, int n_amplitudes, int n_polar, int primary_dev,
                      ctComplex* d_matrix_io,
-                     std::function<int()> batch_events);
+                     std::function<int()> batch_events,
+                     std::vector<std::size_t>* workspace_peak_bytes_per_gpu = nullptr);
 
 // B̄ 收缩成 npartials×npartials 归一化干涉矩阵 M[p][q]。
 //   vector  : 扩展后的振幅向量 [n_amplitudes]（与 .so 复数精度一致）

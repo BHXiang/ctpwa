@@ -17,6 +17,7 @@
 
 #include <HessianWorkspace.h>
 
+#include <cstddef>
 #include <functional>
 #include <vector>
 
@@ -65,6 +66,23 @@ struct FullHessianCtx {
 
     // ---- 唯一剩下的算法回调（乘法链映射）----
     std::function<torch::Tensor(const torch::Tensor&)> free_params_to_amplitudes;
+
+    // ---- Phase 2C 复审加固：Hessian chunk 计划化与瞬态峰值报告 ----
+    // 以下分块参数由 FitExecutionPlan/ExecutionPolicy 冻结后由 analysis 填入；
+    // 默认 0/true 兼容旧调用（但执行路径不再读 env 或按空闲显存决定分块）：
+    //   hessian_segment_chunk  每段/每上转窗口事件数（0 → 默认 50000）
+    //   hessian_unified_chunk  θ-Hessian 事件窗口（0 → AmpCalc 冻结策略，默认 150000）
+    //   hessian_fast           true=fast 路径；false=legacy（CPU 后端仍强制 fast）
+    //   hessian_transient_peak 可选输出：每 GPU 本次 getHessian 实际瞬态峰值字节
+    //                          （max 累计；含 vv Hessian 缓冲、segment 瞬态、
+    //                          unified 窗口/remote/权重等；coupling 模式下同时计入
+    //                          非返回的临时总 Hessian `hessian`；**不含**常驻 A/Gram、
+    //                          HessianWorkspace 持久缓冲与最终返回的 Hessian/hess_fit
+    //                          输出张量；详见 FullHessian.cu 的实现注释）。
+    int hessian_segment_chunk = 0;
+    int hessian_unified_chunk = 0;
+    bool hessian_fast = true;
+    std::vector<std::size_t>* hessian_transient_peak = nullptr;
 };
 
 // 返回统一 Hessian [2n+nt, 2n+nt]（float64，在主设备上）。

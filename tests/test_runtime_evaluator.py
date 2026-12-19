@@ -899,6 +899,10 @@ def test_amplitude_runtime_internal_interface(case, runtime_env):
         "hasFitPlan", "fitPlan", "fitRuntimeCacheBytesPerGpu",
         "fitAmpCalcCacheBytesPerGpu", "fitCasAuxPeakBytesPerGpu",
         "fitSlTablePeakBytesPerGpu", "fitSlScratchPeakBytesPerGpu",
+        # v2.1：唯一 scan context 的只读内存报告（内部/不稳定；不含指针/缓冲）。
+        "fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
+        "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
+        "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
     }
     assert all(
         not any(tok in n.lower() for tok in ("workspace", "ampcalc", "amp_calc", "buffer"))

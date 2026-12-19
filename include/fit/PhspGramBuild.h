@@ -6,6 +6,13 @@
 //
 // 把它们收进本模块之后：`analysis` 只负责准备输入并调用，per-GPU 循环不再出现在 app 层。
 //
+// Phase 2C 复审加固（task-31）：
+//   * chunk 全部来自 FitExecutionPlan（phsp_gram_batch_events / phsp_stream_batch_events），
+//     不查询空闲显存、不做运行期收窄；
+//   * 设备临时缓冲全部 DevBuffer/RAII 持有，异常路径自动释放；
+//   * 三个入口均可选报告每卡 Gram 工作区峰值（`workspace_peak_bytes_per_gpu`；口径见
+//     include/fit/PhspChunk.h），供 analysis 记入 MemoryLedger region `gram_workspace`。
+//
 // ⚠ **仅单卡验证**：本机只有 1 张卡，P2P 归并（gpu != primary 的分支）在这里跑不到。
 #pragma once
 
@@ -15,6 +22,7 @@
 #include <DevBuffer.h>
 #include <MultiGpuStorage.h>
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <string>
@@ -39,12 +47,18 @@ struct PhspGramBuildCtx {
     // 输出：B̄（ctComplex 版）在主卡累加
     DevBuffer<ctComplex>* d_phsp_matrix = nullptr;
 
-    // 每卡每批需要多少事件（依赖空闲显存，由调用方提供）
+    // 每卡每批事件数：来自 FitExecutionPlan::phsp_gram_batch_events（计划唯一来源；
+    // 必须 > 0，不再查询空闲显存，也不在运行期收窄）
     std::function<int()> batch_events;
 };
 
 // 常驻模式：从 d_all_amplitudes 的 phsp 段按块重建 B̄。
-void buildPhspGramResident(const PhspGramBuildCtx& ctx);
+//   workspace_peak_bytes_per_gpu: 可选输出；按 GPU 记录本次构建的工作区峰值字节
+//   （resident 口径：scaled+matrix+part+peer，见 PhspChunk.h）。若向量为空/过短则
+//   扩展补 0，已有值逐卡取 max。
+void buildPhspGramResident(
+    const PhspGramBuildCtx& ctx,
+    std::vector<std::size_t>* workspace_peak_bytes_per_gpu = nullptr);
 
 // 流式模式（phsp 振幅不驻留）：每批现算振幅 → 同时累加 ctComplex 版与 double 版 B̄。
 //   * 分块靠临时改写 layout 的 offsets 驱动 calculateAmplitudes，末尾恢复；
@@ -66,7 +80,13 @@ struct PhspGramStreamCtx {
         const std::vector<std::map<std::string, std::vector<LorentzVector>>>&)> calculate_amplitudes;
 };
 
-void buildPhspGramStreaming(const PhspGramStreamCtx& ctx,
-                            int batch_cap, const std::vector<double*>& phsp_weights_vec);
+//   batch_cap: 每批事件数上限，来自 FitExecutionPlan::phsp_stream_batch_events
+//              （必须 > 0；不查询空闲显存）
+//   workspace_peak_bytes_per_gpu: 可选输出；streaming 口径
+//              （upcast+scaled+m_c+batch_d+m_d+peer，见 PhspChunk.h）
+void buildPhspGramStreaming(
+    const PhspGramStreamCtx& ctx,
+    int batch_cap, const std::vector<double*>& phsp_weights_vec,
+    std::vector<std::size_t>* workspace_peak_bytes_per_gpu = nullptr);
 
 }  // namespace ctpwa

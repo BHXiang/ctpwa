@@ -46,6 +46,11 @@ struct DeviceDemand {
 
 // 容量判据公共实现（B3：free 查询未知/free==0/设备不可用/缺失一律显式 FAIL，
 // 不回退 total_memory）。只检查 demands 涉及的设备；其余设备 usage 记 0。
+// Phase 2C v2.1（CTPWA_SKIP_MEM_CHECK 语义）：
+//   * capacity_known=false：任一所需设备容量未知（缺失/不可用/free 查询失败/
+//     free==0/无设备）；此时 skip_allowed=false（不得被 CTPWA_SKIP_MEM_CHECK 绕过）；
+//   * skip_allowed=true：仅当全部所需设备容量已知且 overall==FAIL（need>free）时；
+//   * OK/WARN：capacity_known=true、skip_allowed=false。
 DeviceManager::CapacityResult evaluate_demands(
     const std::vector<DeviceDemand>& demands,
     const std::vector<DeviceInfo>& devices,
@@ -58,8 +63,12 @@ DeviceManager::CapacityResult evaluate_demands(
         result.overall = DeviceManager::CapacityStatus::FAIL;
         result.failing_device = -1;
         result.failing_buffer = "(no devices)";
+        result.capacity_known = false;
+        result.skip_allowed = false;
         return result;
     }
+    // 任一所需设备容量未知 → 整体不可安全跳过（即使另一张卡是已知 OOM）。
+    bool any_unknown = false;
 
     auto record_fail = [&result](int dev, const std::string& buffer, double need,
                                  double avail,
@@ -77,6 +86,7 @@ DeviceManager::CapacityResult evaluate_demands(
         const int i = demand.device;
         if (i < 0 || i >= static_cast<int>(devices.size())) {
             record_fail(i, "(device missing)", demand.bytes, 0.0, demand.breakdown);
+            any_unknown = true;
             continue;
         }
         if (usage_out) (*usage_out)[static_cast<std::size_t>(i)] = demand.bytes;
@@ -85,12 +95,14 @@ DeviceManager::CapacityResult evaluate_demands(
         if (!d.available) {
             record_fail(i, "(device unavailable)", demand.bytes, 0.0,
                         demand.breakdown);
+            any_unknown = true;
             continue;
         }
         // B3：查询失败（unknown）或 free==0 都是显式失败，不再用 total_memory 兜底。
         if (!d.free_memory_known || d.free_memory == 0) {
             record_fail(i, "(free memory query failed)", demand.bytes, 0.0,
                         demand.breakdown);
+            any_unknown = true;
             continue;
         }
         const double avail = static_cast<double>(d.free_memory);
@@ -109,6 +121,13 @@ DeviceManager::CapacityResult evaluate_demands(
             result.overall = DeviceManager::CapacityStatus::WARN;
         }
     }
+    if (any_unknown) {
+        result.capacity_known = false;
+        result.skip_allowed = false;
+    } else {
+        result.capacity_known = true;
+        result.skip_allowed = (result.overall == DeviceManager::CapacityStatus::FAIL);
+    }
     return result;
 }
 
@@ -123,6 +142,12 @@ std::vector<std::pair<std::string, double>> plan_breakdown(
 }
 
 }  // namespace
+
+bool capacity_skip_allowed(const DeviceManager::CapacityResult& result)
+{
+    return result.overall == DeviceManager::CapacityStatus::FAIL &&
+           result.capacity_known && result.skip_allowed;
+}
 
 // ============================================================
 // 设备检测

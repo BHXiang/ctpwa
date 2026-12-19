@@ -762,6 +762,25 @@ public:
     // 分配。release() 后 plan 清空、ledger 行清空。
     const ctpwa::FitExecutionPlan& fitPlan() const { return fit_plan_; }
     const ctpwa::MemoryLedger& memoryLedger() const { return memory_ledger_; }
+    // Phase 2C 复审加固：各路径实际工作区峰值的只读诊断（每卡字节；不进入
+    // 稳定公共窄接口；与 ledger region output_full / gram_workspace /
+    // hessian_transient / scan_workspace 一一对应）。
+    const std::vector<std::size_t>& outputFullPeakBytes() const
+    {
+        return output_full_peak_bytes_;
+    }
+    const std::vector<std::size_t>& gramWorkspacePeakBytes() const
+    {
+        return gram_workspace_peak_bytes_;
+    }
+    const std::vector<std::size_t>& hessianTransientPeakBytes() const
+    {
+        return hessian_transient_peak_bytes_;
+    }
+    const std::vector<std::size_t>& scanWorkspacePeakBytes() const
+    {
+        return scan_workspace_peak_bytes_;
+    }
 
     // phsp Gram 的分块事件数：唯一来源 = FitExecutionPlan::phsp_gram_batch_events
     // （由 ExecutionPlan.cu 的 512MB/150k 公式派生，不查询空闲显存）。plan 未建/
@@ -786,7 +805,8 @@ public:
                                event_data_.amplitudeLayout().n_amplitudes,
                                event_data_.amplitudeLayout().n_polar, primary_dev_,
                                state_.gram().d_phsp_matrix.data(),
-                               [this]() { return phspGramBatchEvents(); });
+                               [this]() { return phspGramBatchEvents(); },
+                               &gram_workspace_peak_bytes_);
     }
 
     void reCalcAmp(torch::Tensor params);
@@ -861,6 +881,24 @@ private:
     // 内部 batch scan / 流式写出 A 表的每卡峰值字节（evaluateBatchStorage 更新；
     // 供 ledger 的 batch_a region 对账，不参与任何尺寸公式）。
     std::vector<std::size_t> batch_a_peak_bytes_;
+    // Phase 2C 复审加固：各路径实际设备工作区峰值的每卡记账（Initialize 中按
+    // plan.n_gpus 清零；release() 清空；各写入者按 GPU 取 max 更新）：
+    //   * output_full_peak_bytes_       writeResult / writeInterfResult 的全量写出
+    //                                   （结果+四动量+干涉；ResultBuilderOps 与
+    //                                   AnalysisWrite 写入）→ ledger region output_full；
+    //   * gram_workspace_peak_bytes_    Gram 构建/重建工作区峰值（PhspGram* 输出参数）
+    //                                   → ledger region gram_workspace；
+    //   * hessian_transient_peak_bytes_ Hessian 瞬时工作区峰值（Full/Coupling
+    //                                   HessianCtx.hessian_transient_peak 输出）
+    //                                   → ledger region hessian_transient；
+    //   * scan_workspace_peak_bytes_    BatchIntegrals/MatrixErrors 批扫描 workspace
+    //                                   峰值（含 primary 的 theta_dev）→ ledger region
+    //                                   scan_workspace（scan_runtime_cache 由 runtime
+    //                                   report 提供）。
+    std::vector<std::size_t> output_full_peak_bytes_;
+    std::vector<std::size_t> gram_workspace_peak_bytes_;
+    std::vector<std::size_t> hessian_transient_peak_bytes_;
+    std::vector<std::size_t> scan_workspace_peak_bytes_;
 
     // amplitude 信息（静态模型只读视图；模型展开在 runtime_ 内唯一）
     std::vector<std::string> amplitude_names_;

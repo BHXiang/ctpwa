@@ -355,6 +355,16 @@ void analysis::initialize(std::string config_file)
                 fit_plan_.resolved.d_f_float, ", expected float_amps=", float_amps,
                 ", d_f_float=", d_f_float, ", precision=", req, ")");
             memory_ledger_.reset(fit_plan_);
+            // Phase 2C 复审加固：各路径实际工作区峰值记账向量按 GPU 初始化为 0
+            // （随后由 Gram 构建 / Hessian / 写出 / 批扫描写入者取 max 更新；
+            // release 时清空）。未执行路径保持 0 → ledger region 记录 0 且
+            // verify 0 <= budget。
+            const std::size_t n_plan_gpus = static_cast<std::size_t>(fit_plan_.n_gpus);
+            output_full_peak_bytes_.assign(n_plan_gpus, 0);
+            gram_workspace_peak_bytes_.assign(n_plan_gpus, 0);
+            hessian_transient_peak_bytes_.assign(n_plan_gpus, 0);
+            scan_workspace_peak_bytes_.assign(n_plan_gpus, 0);
+            batch_a_peak_bytes_.assign(n_plan_gpus, 0);
 
             // ---- 内存预检（B3）：用 plan per-GPU total 对比空闲显存；查询失败显式 FAIL ----
             {
@@ -380,9 +390,28 @@ void analysis::initialize(std::string config_file)
                         std::cerr << "    - " << name << ": "
                                   << bytes / 1048576.0 << " MiB" << std::endl;
                     }
-                    if (std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr) {
-                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，跳过预检；"
-                                     "若实际显存不足会在 cudaMalloc 处报错。" << std::endl;
+                    // B3 / 复审 3.4：CTPWA_SKIP_MEM_CHECK 只放行**已知容量不足**
+                    // （need > free 且 free 来自成功查询）；查询失败 / 容量未知 /
+                    // 设备不可用或缺失（capacity_known=false）时必须显式抛错，
+                    // SKIP 不得绕过 query failure。
+                    const bool skip_requested =
+                        std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr;
+                    // 唯一放行判据来自 DeviceManager::CapacityResult：显式要求
+                    // capacity_known && skip_allowed 且 helper 复核，env 单独不构成许可。
+                    const bool known_insufficient =
+                        cap.capacity_known && cap.skip_allowed &&
+                        capacity_skip_allowed(cap);
+                    if (known_insufficient && skip_requested) {
+                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，且预检失败为"
+                                     "已知容量不足；跳过预检（若实际显存不足会在 "
+                                     "cudaMalloc 处报错）。" << std::endl;
+                    } else if (!known_insufficient) {
+                        throw std::runtime_error(
+                            "memory precheck failed for an unknown/unavailable capacity "
+                            "condition (" + cap.failing_buffer +
+                            "): CTPWA_SKIP_MEM_CHECK only allows skipping a known "
+                            "insufficient-capacity failure and cannot bypass a failed/"
+                            "unknown device-memory query, unavailable or missing device");
                     } else {
                         throw std::runtime_error("input data exceeds device memory");
                     }
@@ -543,7 +572,8 @@ void analysis::initialize(std::string config_file)
                         v, local_layout.events_offsets, local_layout.amp_offsets, nullptr);
                 };
             ctpwa::buildPhspGramStreaming(
-                sg_ctx, batch_cap, event_data_.phspWeights());
+                sg_ctx, batch_cap, event_data_.phspWeights(),
+                &gram_workspace_peak_bytes_);
             std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
                       << std::endl;
         } else {
@@ -558,7 +588,7 @@ void analysis::initialize(std::string config_file)
             pg_ctx.d_all_amplitudes = &amps_cache.d_all_amplitudes;
             pg_ctx.d_phsp_matrix = &gram_cache.d_phsp_matrix;
             pg_ctx.batch_events = [this]() { return phspGramBatchEvents(); };
-            ctpwa::buildPhspGramResident(pg_ctx);
+            ctpwa::buildPhspGramResident(pg_ctx, &gram_workspace_peak_bytes_);
         }
 
         // ---- 初始 θ（= 参数计划初值；A 已按配置初值物化，二者严格同一点）----

@@ -108,6 +108,9 @@ public:
     // theta_dev 非空时用该设备 θ（主设备）重算 A；为空则用模板初值。
     // batch.momenta.size() 可 ≤ runtime 的 batch GPU 上限（fit runtime 按 n_gpus 建；
     // 普通 batch runtime 仅 1）。
+    // Phase 2C 复审加固（v2.1）：**唯一** scan context（fit runtime: n_gpus=fit_n_gpus；
+    // 普通 runtime: 1），所有 k≤cap 的调用复用它；首次调用后其内存峰值可由
+    // fitScan*BytesPerGpu() 报告。
     void evaluateBatchAmplitudes(const ResidentMomentaBatch& batch,
                                  const double* theta_dev,
                                  const std::vector<ctComplex*>& out_amplitudes);
@@ -139,6 +142,24 @@ public:
     std::vector<std::size_t> fitCasAuxPeakBytesPerGpu() const;
     std::vector<std::size_t> fitAmpCalcCacheBytesPerGpu() const;
     std::vector<std::size_t> fitRuntimeCacheBytesPerGpu() const;
+    // Phase 2C 复审加固（v2.1）：**唯一** batch-scan 上下文的内存报告。
+    // 仅 fit runtime 创建过 scan context 后返回 size=n_gpus 向量；未调用过
+    // evaluateBatchAmplitudes / 普通 batch runtime 返回空 vector（调用方按 0 处理）。
+    //   fitScanSlTablePeakBytesPerGpu     scan 上下文全链 SL 主表峰值之和（逐卡）
+    //   fitScanSlAuxPeakBytesPerGpu       scan 上下文 cas 辅助表峰值之和（逐卡）
+    //   fitScanSlScratchPeakBytesPerGpu   scan 上下文 SL scratch 峰值（各链 max）
+    //   fitScanAmpCalcCacheBytesPerGpu    scan 上下文 AmpCalc 持久缓存峰值（含
+    //                                     primary 多卡 d_grad_per_gpu_ reduce scratch）
+    //   fitScanReduceScratchBytesPerGpu   (primary && n_gpus>1) ? n_theta*8 : 0；
+    //                                     它是 fitScanAmpCalcCacheBytes 的子集，不是加项
+    //   fitScanRuntimeCacheBytesPerGpu    = ampcalc + sl_table_peak + sl_aux + sl_scratch
+    //                                     （与 FitExecutionPlan scan_runtime_cache 同口径）
+    std::vector<std::size_t> fitScanRuntimeCacheBytesPerGpu() const;
+    std::vector<std::size_t> fitScanSlTablePeakBytesPerGpu() const;
+    std::vector<std::size_t> fitScanSlAuxPeakBytesPerGpu() const;
+    std::vector<std::size_t> fitScanSlScratchPeakBytesPerGpu() const;
+    std::vector<std::size_t> fitScanAmpCalcCacheBytesPerGpu() const;
+    std::vector<std::size_t> fitScanReduceScratchBytesPerGpu() const;
 
     const RuntimeSpec& spec() const;
     const ResolvedRuntimeSpec& resolvedSpec() const;
@@ -162,7 +183,8 @@ private:
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                      const FitExecutionPlan& plan);
     // Phase 2B internal：Fit runtime（fit 上下文 n_gpus/primary_dev；独立 1-GPU
-    // batch 上下文供 intensity/getIntensity；batch-scan 上下文按批 GPU 数懒建）。
+    // batch 上下文供 intensity/getIntensity；唯一 batch-scan 上下文懒建，
+    // 其 tables 固定 n_gpus，k<n_gpus 的尾批复用它）。
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,
                      int fit_n_gpus, int primary_dev);
     AmplitudeRuntime(std::shared_ptr<const AmpProgram> program,

@@ -15,7 +15,9 @@
 //       reduce_sum_to / reduce_scaled_to（peer_copy + 持久 reduce scratch + 本地
 //       add；不逐次 malloc）/ multi_gpu_add_peer 的数值语义；
 //   [6] AmpCasDecay/AmpCalc 的报告接口由 amp_cache_bytes 相关测试/分析侧集成覆盖；
-//       本文件只验证 Fit 工作区与 MultiGpuStorage（无需模型/数据文件）。
+//       Hessian 瞬态峰值报告辅助 reportTransientPeak（max 累计/扩容/nullptr）、
+//       CPU hessianFastPathEnabled 默认语义；本文件只验证 Fit 工作区与
+//       MultiGpuStorage（无需模型/数据文件）。
 //
 // 构建/运行：见 tests/cpu_backend/build_and_run.sh 中 test_fit_workspace_bytes
 // target（g++ -std=c++17 -O2 -fopenmp -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX，
@@ -24,6 +26,7 @@
 #include "Backend.h"
 #include "DevBuffer.h"
 #include "FitWorkspace.h"
+#include "HessianContrib.h"
 #include "HessianWorkspace.h"
 #include "MultiGpuStorage.h"
 #include "OutputWorkspace.h"
@@ -245,15 +248,29 @@ static void test_nll_workspace()
     ws.d_w_bkg_bufs[1] =
         ctpwa::DevBuffer<ctComplex>::view(1, aux_wb1.data(), 2);  // 32
 
-    // 触发一次跨卡归约，产生 d_P_part 的 reduce 中转缓冲
-    //（dst_dev=0，30 元素 = 480 B；按容量复用）。
+    // 触发跨卡归约，产生 3 个 MultiGpuStorage 的 reduce 中转缓冲
+    //（dst_dev=0；按容量复用）：d_P_part(30×16B) + d_grad_per_gpu(12×16B)
+    // + d_grad_bkg_per_gpu(6×16B) —— 三者 scratch 全部归 primary(0)。
+    // 这正是 FitExecutionPlan nll_workspace 在 primary 且 n_gpus>1 时
+    // +3*n_amp*16 的实际报告口径。
     std::vector<ctComplex> dst(30, ctMake(0.0, 0.0));
     ws.d_P_part.reduce_scaled_to(0, dst.data(), 30, ctMake(0.5, 1.0));
     const std::size_t p_scratch = ws.d_P_part.scratchBytes();
     B_CHECK_EQ(p_scratch, 30u * sizeof(ctComplex));
     B_CHECK_EQ(ws.d_P_part.scratchDevice(), 0);
+    std::vector<ctComplex> dst_g(12, ctMake(0.0, 0.0));
+    std::vector<ctComplex> dst_gb(6, ctMake(0.0, 0.0));
+    ws.d_grad_per_gpu.reduce_sum_to(0, dst_g.data(), 12);
+    ws.d_grad_bkg_per_gpu.reduce_scaled_to(0, dst_gb.data(), 6, ctMake(-1.0, 0.0));
+    const std::size_t gp_scratch = ws.d_grad_per_gpu.scratchBytes();
+    const std::size_t gb_scratch = ws.d_grad_bkg_per_gpu.scratchBytes();
+    B_CHECK_EQ(gp_scratch, 12u * sizeof(ctComplex));
+    B_CHECK_EQ(gb_scratch, 6u * sizeof(ctComplex));
+    B_CHECK_EQ(ws.d_grad_per_gpu.scratchDevice(), 0);
+    B_CHECK_EQ(ws.d_grad_bkg_per_gpu.scratchDevice(), 0);
 
-    const std::size_t per0 = 2080 + 320 + 480 + 640 + 64 + 192 + 96 + 144 + 48 + p_scratch;
+    const std::size_t per0 = 2080 + 320 + 480 + 640 + 64 + 192 + 96 + 144 + 48 +
+                             p_scratch + gp_scratch + gb_scratch;
     const std::size_t per1 = 56 + 80 + 480 + 192 + 96 + 64 + 32;
 
     auto per = ws.totalBytesPerGpu();
@@ -359,6 +376,54 @@ static void test_multigpu_peer()
         B_CHECK_NEAR(cbuf2[i].y, 0.0, 1e-14);
     }
     B_CHECK_EQ(cs2.scratchBytes(), 2u * sizeof(ctComplex));
+
+    // 单卡存储 reduce 不需要中转 scratch（need_scratch=false）→ 0 字节；
+    // 对应计划中 primary&&n_gpus>1 才加 reduce scratch 的条件。
+    std::vector<double> solo(4, 2.0);
+    ctpwa::MultiGpuStorage<double> single;
+    single.set_views({solo.data()}, {4});
+    double out_solo[4] = {0.0, 0.0, 0.0, 0.0};
+    single.reduce_sum_to(0, out_solo, 4);
+    for (int i = 0; i < 4; ++i) B_CHECK_NEAR(out_solo[i], 2.0, 1e-15);
+    B_CHECK_EQ(single.scratchBytes(), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// [6] Hessian 瞬态峰值报告辅助（Phase 2C 复审加固）
+// ---------------------------------------------------------------------------
+static void test_hessian_transient_report()
+{
+    std::printf("[6] Hessian transient peak reporting helpers\n");
+    // reportTransientPeak：max 累计、按需扩容、nullptr 无操作（与 FullHessian/
+    // CouplingHessian/AmpCalc::computeUnifiedHessian 的报告口径一致）。
+    std::vector<std::size_t> peak;
+    ctpwa::reportTransientPeak(&peak, 1, 100);
+    B_CHECK_EQ(peak.size(), 2u);
+    if (peak.size() == 2) {
+        B_CHECK_EQ(peak[0], 0u);
+        B_CHECK_EQ(peak[1], 100u);
+    }
+    ctpwa::reportTransientPeak(&peak, 1, 50);   // 较小值不覆盖高水位
+    if (peak.size() == 2) B_CHECK_EQ(peak[1], 100u);
+    ctpwa::reportTransientPeak(&peak, 0, 4096);
+    if (peak.size() == 2) B_CHECK_EQ(peak[0], 4096u);
+    ctpwa::reportTransientPeak(nullptr, 0, 123456);  // 未请求报告时无操作
+    ctpwa::reportTransientPeak(&peak, -1, 123456);   // 非法 gpu 忽略
+    if (peak.size() == 2) B_CHECK_EQ(peak[1], 100u);
+
+    // 预置尺寸（analysis 预分配 n_gpus 个 0）下同样 max 累计。
+    std::vector<std::size_t> pre(2, 7);
+    ctpwa::reportTransientPeak(&pre, 0, 3);
+    ctpwa::reportTransientPeak(&pre, 1, 9);
+    B_CHECK_EQ(pre[0], 7u);
+    B_CHECK_EQ(pre[1], 9u);
+
+    // CPU 后端 hessianFastPathEnabled 恒 true（即便 CTPWA_HESS_FAST=0 只告警）；
+    // 仅作为计划构建期兼容默认，执行路径已改用 ctx.hessian_fast（冻结值）。
+    setenv("CTPWA_HESS_FAST", "0", 1);
+    B_CHECK(ctpwa::hessianFastPathEnabled());
+    unsetenv("CTPWA_HESS_FAST");
+    B_CHECK(ctpwa::hessianFastPathEnabled());
 }
 
 int main()
@@ -369,6 +434,7 @@ int main()
     test_fit_workspace();
     test_nll_workspace();
     test_multigpu_peer();
+    test_hessian_transient_report();
 
     if (g_failures == 0) {
         std::printf("\n[test_fit_workspace_bytes] all %d checks passed\n", g_checks);

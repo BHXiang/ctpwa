@@ -891,6 +891,125 @@ def test_write_paths_use_raii_device_buffers():
     )
 
 
+WRITE_PLAN_H = REPO_DIR / "include" / "output" / "WriteMemoryPlan.h"
+RESULT_BUILDER_H = REPO_DIR / "include" / "app" / "ResultBuilder.h"
+RESULT_BUILDER_CU = REPO_DIR / "src" / "app" / "ResultBuilder.cu"
+OUTPUT_WORKSPACE_H = REPO_DIR / "include" / "output" / "OutputWorkspace.h"
+OUTPUT_WORKSPACE_CU = REPO_DIR / "src" / "output" / "OutputWorkspace.cu"
+
+
+def _squash_cpp(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def test_write_full_output_buffers_planned_peak_and_legacy_window():
+    """Phase 2C 复审加固：全量写出缓冲入计划 / 峰值上报 / legacy window helper。
+
+    Static contract only (no rebuilt .so): ResultBuilder/AnalysisWrite consume the
+    FitExecutionPlan output_* bytes through the pure-host ``WriteMemoryPlan``
+    view; ``writeResultWindowEvents`` is a legacy static/env helper with no
+    free-memory query (chunks come from the plan only).
+    """
+    # 1) WriteMemoryPlan: pure host view (ResultBuilder must not depend on runtime
+    #    headers); carries the per-GPU output_* fields + full_bytes + misc口径.
+    assert WRITE_PLAN_H.exists(), "include/output/WriteMemoryPlan.h missing"
+    wmp = WRITE_PLAN_H.read_text(encoding="utf-8")
+    for field in (
+        "output_result_final_bytes",
+        "output_result_partial_bytes",
+        "output_momenta_bytes",
+        "output_interf_total_bytes",
+        "output_interf_partial_bytes",
+        "output_interf_pairs_bytes",
+        "output_interf_upcast_bytes",
+        "output_misc_bytes",
+        "full_bytes",
+    ):
+        assert field in wmp, f"WriteMemoryPlan missing field {field!r}"
+    for forbidden in ("#include <runtime/", "#include <ExecutionPlan.h>",
+                      "#include <app/", "#include <Analysis.h>"):
+        assert forbidden not in wmp, f"WriteMemoryPlan must stay pure host: {forbidden}"
+    assert "updateObservedPeak" in wmp
+    assert "writeResultObservedMiscBytes" in wmp
+    assert "writeInterfObservedMiscBytes" in wmp
+
+    # 2) ResultBuilder: plan-driven full buffers + momenta + output_full peak.
+    rb_h_raw = RESULT_BUILDER_H.read_text(encoding="utf-8")
+    assert "#include <WriteMemoryPlan.h>" in rb_h_raw
+    rb_h = _squash_cpp(_strip_cpp_for_scope(rb_h_raw))
+    assert "std::vector<ctpwa::WriteMemoryPlan> write_memory_plan;" in rb_h
+    assert "std::vector<std::size_t>* output_full_peak_bytes = nullptr;" in rb_h
+    rb = _squash_cpp(_strip_cpp_for_scope(RESULT_BUILDER_CU.read_text(encoding="utf-8")))
+    for token in (
+        "ops.write_memory_plan",
+        "output_result_final_bytes",
+        "output_result_partial_bytes",
+        "output_momenta_bytes",
+        "output_misc_bytes",
+        "outputPlanMismatch",
+        "throw std::runtime_error",
+        "writeResultObservedMiscBytes",
+        "updateObservedPeak(ops.output_full_peak_bytes",
+    ):
+        assert token in rb, f"ResultBuilder.cu missing {token!r}"
+    assert (
+        "convertToLorentzVectors((*ctx.Vp4_all), particleToIndex, &momenta_bytes_per_gpu)"
+        in rb
+    ), "ResultBuilder must pass planned momenta bytes to convertToLorentzVectors"
+    # 四动量计划口径必须是全部样本（nPhsp+nData+nBkg），不得按 n_phsp 推导。
+    assert "n_total_events" in rb
+    assert "n_phsp * n_particles" not in rb and "n_phsp*n_particles" not in rb
+
+    # 3) AnalysisWrite: inject plan into ResultBuilderOps; writeInterfResult resident
+    #    allocates full-size buffers by plan bytes and reports the peak.
+    aw_raw = ANALYSIS_WRITE_CU.read_text(encoding="utf-8")
+    aw = _squash_cpp(_strip_cpp_for_scope(aw_raw))
+    for token in (
+        "rb_ops.write_memory_plan",
+        "rb_ops.output_full_peak_bytes = &output_full_peak_bytes_;",
+        "output_result_final_bytes",
+        "output_result_partial_bytes",
+        "output_momenta_bytes",
+        "output_interf_total_bytes",
+        "output_interf_partial_bytes",
+        "output_interf_pairs_bytes",
+        "output_interf_upcast_bytes",
+        "output_misc_bytes",
+        "output_full_bytes",
+        "interfPlanMismatch",
+        "writeInterfObservedMiscBytes",
+        "updateObservedPeak(&output_full_peak_bytes_",
+        "fit_plan_.per_gpu",
+        "throw std::runtime_error",
+    ):
+        assert token in aw, f"AnalysisWrite.cu missing {token!r}"
+    interf_body = _squash_cpp(_function_body(
+        _strip_cpp_for_scope(aw_raw),
+        r"void\s+analysis::writeInterfResult\s*\(",
+    ))
+    assert "interf_needs_upcast" in interf_body
+    assert "gpu_plan.output_interf_upcast_bytes / sizeof(ctComplex)" in interf_body, (
+        "d_amp_dbl must be allocated by planned upcast bytes (0 -> no alloc)"
+    )
+    assert "gpu_plan.output_interf_pairs_bytes / sizeof(double)" in interf_body
+
+    # 4) OutputWorkspace: chunk buffers are plan-driven only; legacy window helper
+    #    is pure static/env arithmetic (no free-memory query).
+    ow_h_raw = OUTPUT_WORKSPACE_H.read_text(encoding="utf-8")
+    assert "FitExecutionPlan" in ow_h_raw and "唯一来源" in ow_h_raw
+    assert "legacy" in ow_h_raw.lower() and "deprecated" in ow_h_raw.lower()
+    ow_cu_raw = OUTPUT_WORKSPACE_CU.read_text(encoding="utf-8")
+    ow_cu = _strip_cpp_for_scope(ow_cu_raw)
+    assert "query_device_memory" not in ow_cu, (
+        "OutputWorkspace must not narrow chunks by free memory (plan is the only source)"
+    )
+    assert "cudaMemGetInfo" not in ow_cu
+    assert "Backend.h" not in ow_cu_raw
+    assert "CTPWA_WR_BATCH" in ow_cu_raw
+    assert "static_cap_bytes" in ow_cu
+    assert "2000" in ow_cu
+
+
 def _read_saved_weight(path) -> dict:
     uproot = pytest.importorskip("uproot")
     with uproot.open(str(path)) as f:
@@ -1061,6 +1180,245 @@ def test_write_interf_result_streaming_failure_is_exception_safe(
         monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
         ana.release()
         ctpwa.analysis._alloc_ledger(True)
+
+
+# ---------------------------------------------------------------------------
+# 7) Phase 2C 复审加固：全量写出缓冲入计划 / 实测峰值 / legacy window helper
+# ---------------------------------------------------------------------------
+def _ledger_rows(ana) -> dict:
+    ledger = ana._memory_ledger()
+    rows = {}
+    for r in ledger["rows"]:
+        key = (r["device"], r["region"])
+        assert key not in rows, f"duplicate ledger row {key}"
+        rows[key] = r
+    assert ledger["verified"] is True
+    return rows
+
+
+def _write_needs_upcast(plan) -> bool:
+    # 原生 float .so（complex_bytes=8）不需要 float2→double 上转；double .so 的
+    # hybrid/auto/float 档（floatAmps=True）需要。
+    return bool(plan["resolved"]["floatAmps"]) and int(
+        ctpwa.build_info()["complex_bytes"]
+    ) != 8
+
+
+def _assert_output_full_plan_fields(plan, n_partials: int):
+    """Independent re-derivation of the plan's output_* fields (per GPU)."""
+    n_amp = plan["nAmplitudes"]
+    n_polar = plan["nPolar"]
+    npairs_max = n_partials * (n_partials - 1) // 2
+    upcast = _write_needs_upcast(plan)
+    exp_misc = n_partials * 8 + npairs_max * 4 + n_amp * 32 + 80
+    for g, gpu in enumerate(plan["perGpu"]):
+        ev_row = plan["eventLayout"]["events"][g]
+        n_phsp = ev_row[0]
+        n_total = sum(ev_row)  # phsp + data + bkg（EventData.momenta 全样本）
+        assert gpu["outputParticles"] == plan["nConfigParticles"]
+        assert gpu["outputResultFinalBytes"] == n_phsp * 8
+        assert gpu["outputResultPartialBytes"] == n_phsp * n_partials * 8
+        # 四动量事件数 = 全部样本；粒子数 = config Particles 全量（非 cas n_particles）。
+        assert gpu["outputMomentaBytes"] == n_total * plan["nConfigParticles"] * 32
+        assert gpu["outputInterfTotalBytes"] == n_phsp * 8
+        assert gpu["outputInterfPartialBytes"] == n_phsp * n_partials * 8
+        assert gpu["outputInterfPairsBytes"] == n_phsp * npairs_max * 8
+        assert gpu["outputInterfUpcastBytes"] == (
+            n_phsp * n_polar * n_amp * 16 if upcast else 0
+        )
+        assert gpu["outputMiscBytes"] == exp_misc
+        result_full = (
+            gpu["outputResultFinalBytes"]
+            + gpu["outputResultPartialBytes"]
+            + gpu["outputMomentaBytes"]
+        )
+        interf_full = (
+            gpu["outputInterfTotalBytes"]
+            + gpu["outputInterfPartialBytes"]
+            + gpu["outputInterfPairsBytes"]
+            + gpu["outputInterfUpcastBytes"]
+        )
+        assert gpu["outputFullBytes"] == max(result_full, interf_full) + exp_misc
+        regs = {r["name"]: r for r in gpu["regions"]}
+        assert regs["output_full"]["bytes"] == gpu["outputFullBytes"]
+        assert regs["output_full"]["exact"] is False
+    return exp_misc, npairs_max, upcast
+
+
+def _write_result_misc_actual(n_partials: int, n_amp: int) -> int:
+    # writeResultObservedMiscBytes(has_waves=false, n_partials, n_amp):
+    # d_nSLvectors(4*npart) + d_total_integral(8) + 2x extended torch vector(16*n_amp*2).
+    return max(1, n_partials) * 4 + 8 + 2 * max(0, n_amp) * 16
+
+
+def _write_interf_misc_actual(n_partials: int, n_pairs: int, n_amp: int) -> int:
+    # writeInterfObservedMiscBytes: d_nsl(4*npart) + d_pair_list(4*npairs) +
+    # d_total_integral(8) + 2x extended torch vector.
+    return (
+        max(1, n_partials) * 4
+        + max(1, n_pairs) * 4
+        + 8
+        + 2 * max(0, n_amp) * 16
+    )
+
+
+def test_output_full_peak_matches_plan_eff2_chunked(tmp_path, monkeypatch, dev):
+    """eff2 + CTPWA_WR_BATCH=500（N_phsp > chunk）：全量写出缓冲严格按计划分配，
+    output_full 峰值 = 计划大缓冲 + 实际 misc，账本 actual <= planned 且 verify。"""
+    if not (hasattr(ctpwa.analysis, "_fit_plan") and
+            hasattr(ctpwa.analysis, "_memory_ledger")):
+        pytest.skip("需要 _fit_plan()/_memory_ledger() 内部诊断绑定")
+    monkeypatch.setenv("CTPWA_WR_BATCH", "500")
+    monkeypatch.setenv("CTPWA_WR_NO_ERR", "1")
+    monkeypatch.setenv("CTPWA_WR_NO_INTEGRALS", "1")
+    monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+    monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+    ana = ctpwa.analysis(str(CONFIGS_DIR / f"{CONFIG}.yml"))
+    try:
+        plan = ana._fit_plan()
+        assert plan["writeResultBatchEvents"] == 500
+        n_phsp_total = sum(g["nPhsp"] for g in plan["perGpu"])
+        assert n_phsp_total > 500, f"need N_phsp > chunk, got {n_phsp_total}"
+        n_partials = int(ana.getSLVectors().numel())
+        n_amp = plan["nAmplitudes"]
+        exp_misc, npairs_max, _ = _assert_output_full_plan_fields(plan, n_partials)
+        assert exp_misc == plan["perGpu"][0]["outputMiscBytes"]
+
+        rows0 = _ledger_rows(ana)
+        for g in range(plan["nGpus"]):
+            assert rows0[(g, "output_full")]["recorded"] is True
+            assert rows0[(g, "output_full")]["actual"] == 0, (
+                "output_full must be 0 after init (no write yet)"
+            )
+
+        p = _params(ana, dev)
+        out = tmp_path / "chunked_output_full.root"
+        ana.writeResult(p, str(out), 0, [])
+        assert out.exists() and out.stat().st_size > 0
+        rows = _ledger_rows(ana)
+        wr_misc = _write_result_misc_actual(n_partials, n_amp)
+        wr_expected = {}
+        for g, gpu in enumerate(plan["perGpu"]):
+            r = rows[(g, "output_full")]
+            assert r["recorded"] is True
+            assert r["planned"] == gpu["outputFullBytes"]
+            expected = (
+                gpu["outputResultFinalBytes"]
+                + gpu["outputResultPartialBytes"]
+                + gpu["outputMomentaBytes"]
+                + wr_misc
+            )
+            wr_expected[g] = expected
+            assert r["actual"] == expected, (
+                f"gpu {g}: writeResult output_full actual={r['actual']} expected="
+                f"{expected} (big={gpu['outputResultFinalBytes']}+"
+                f"{gpu['outputResultPartialBytes']}+{gpu['outputMomentaBytes']}, "
+                f"misc={wr_misc})"
+            )
+            assert r["actual"] <= r["planned"]
+
+        # writeInterfResult resident: d_total/d_partial/d_intf/upcast by plan bytes;
+        # peak is the high-water max of the two write paths.
+        out2 = tmp_path / "chunked_output_full_interf.root"
+        ana.writeInterfResult(p, str(out2), [[0, 1]])
+        assert out2.exists() and out2.stat().st_size > 0
+        rows2 = _ledger_rows(ana)
+        npairs = 1
+        assert npairs <= npairs_max
+        interf_misc = _write_interf_misc_actual(n_partials, npairs, n_amp)
+        for g, gpu in enumerate(plan["perGpu"]):
+            r = rows2[(g, "output_full")]
+            assert r["recorded"] is True
+            assert r["planned"] == gpu["outputFullBytes"]
+            interf_expected = (
+                gpu["outputInterfTotalBytes"]
+                + gpu["outputInterfPartialBytes"]
+                + gpu["outputInterfPairsBytes"]
+                + gpu["outputInterfUpcastBytes"]
+                + interf_misc
+            )
+            assert r["actual"] == max(wr_expected[g], interf_expected), (
+                f"gpu {g}: output_full high-water {r['actual']} != "
+                f"max(writeResult={wr_expected[g]}, writeInterf={interf_expected})"
+            )
+            assert r["actual"] <= r["planned"]
+    finally:
+        monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+        ana.release()
+
+
+def test_output_full_streaming_free_phsp_paths(tmp_path, monkeypatch, dev):
+    """free_phsp streaming：writeInterfResult 不分配全量缓冲（output_full 不更新）；
+    writeResult 仍分配全量结果+四动量缓冲并按计划字节上报。"""
+    if not (hasattr(ctpwa.analysis, "_fit_plan") and
+            hasattr(ctpwa.analysis, "_memory_ledger")):
+        pytest.skip("需要 _fit_plan()/_memory_ledger() 内部诊断绑定")
+    monkeypatch.setenv("CTPWA_WR_NO_ERR", "1")
+    monkeypatch.setenv("CTPWA_WR_NO_INTEGRALS", "1")
+    monkeypatch.delenv("CTPWA_WR_BATCH", raising=False)
+    monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+    monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+    ana = ctpwa.analysis(str(CONFIGS_DIR / f"{FREE_PHSP_CONFIG}.yml"), 0)
+    try:
+        plan = ana._fit_plan()
+        assert plan["streaming"] is True and plan["phspFreed"] is True
+        n_partials = int(ana.getSLVectors().numel())
+        n_amp = plan["nAmplitudes"]
+        _assert_output_full_plan_fields(plan, n_partials)
+        p = _params(ana, dev, seed=11)
+
+        rows0 = _ledger_rows(ana)
+        for g in range(plan["nGpus"]):
+            assert rows0[(g, "output_full")]["actual"] == 0
+
+        # 1) streaming writeInterfResult: only OutputWorkspace chunk + batch_a;
+        #    no full-size output buffers -> output_full stays 0.
+        interf0 = tmp_path / "free_phsp_interf_only.root"
+        ana.writeInterfResult(p, str(interf0), [[0, 1]])
+        assert interf0.exists() and interf0.stat().st_size > 0
+        rows_i0 = _ledger_rows(ana)
+        for g in range(plan["nGpus"]):
+            r = rows_i0[(g, "output_full")]
+            assert r["recorded"] is True
+            assert r["actual"] == 0, (
+                "streaming writeInterfResult must not allocate full-size buffers"
+            )
+
+        # 2) streaming writeResult: full result + momenta buffers are still
+        #    allocated (by plan bytes, momenta = all samples × config particles).
+        out = tmp_path / "free_phsp_write_full.root"
+        ana.writeResult(p, str(out), 0)
+        assert out.exists() and out.stat().st_size > 0
+        rows_w = _ledger_rows(ana)
+        wr_misc = _write_result_misc_actual(n_partials, n_amp)
+        wr_expected = {}
+        for g, gpu in enumerate(plan["perGpu"]):
+            r = rows_w[(g, "output_full")]
+            expected = (
+                gpu["outputResultFinalBytes"]
+                + gpu["outputResultPartialBytes"]
+                + gpu["outputMomentaBytes"]
+                + wr_misc
+            )
+            wr_expected[g] = expected
+            assert r["actual"] == expected
+            assert r["actual"] <= r["planned"]
+
+        # 3) streaming writeInterfResult after writeResult: high-water unchanged
+        #    (no full-size buffers allocated on the streaming path).
+        interf1 = tmp_path / "free_phsp_interf_after.root"
+        ana.writeInterfResult(p, str(interf1), [[0, 1]])
+        assert interf1.exists() and interf1.stat().st_size > 0
+        rows_i1 = _ledger_rows(ana)
+        for g in range(plan["nGpus"]):
+            r = rows_i1[(g, "output_full")]
+            assert r["actual"] == wr_expected[g]
+            assert r["actual"] <= r["planned"]
+    finally:
+        monkeypatch.delenv(FAIL_WRITE_RESULT_ENV, raising=False)
+        monkeypatch.delenv(FAIL_WRITE_INTERF_ENV, raising=False)
+        ana.release()
 
 
 def test_write_result_compute_failure_is_exception_safe(

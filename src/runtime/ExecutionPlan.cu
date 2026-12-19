@@ -10,10 +10,17 @@
 //     计划（events_per_gpu / offsets / A 表字节 / 强度输出字节 / workspace 布局）；
 //   * buildFitExecutionPlan：由 RuntimeSpec + AmpProgram + RuntimeEventLayout 派生
 //     Fit/Resident 完整内存账本（resident A / SL 峰值 / cas 辅助 / runtime cache /
-//     NLL / Hessian / Output workspace / 批扫描 A 与 workspace / Gram / 分块 /
-//     放置）；MemoryLedger 按 region 对账实际分配；
+//     NLL / Hessian 持久+瞬态 / Output 分块+全量 / 批扫描 A 与 workspace / 单 scan
+//     上下文 cache / Gram 持久+构建工作区 / 分块 / 放置）；MemoryLedger 按 region
+//     对账实际分配；
 //   * splitEventsAcrossGpus / makeRuntimeEventLayout：原 FitAllocationAdapter 中的
 //     事件分卡与 resident 布局构造规则迁入计划层（task-32 删除适配器后仍可用）。
+//   * Phase 2C 复审加固（v2.1）：env 在计划构建入口**一次**冻结为 ExecutionPolicy
+//     （include/runtime/ExecutionPolicy.h）；analyze_static_model 与各预算公式只消费
+//     冻结值，不再二次 getenv；18 个 region 固定顺序见 buildFitExecutionPlan()；
+//     hessian_transient / output_full / gram_workspace 把写出、Gram、Hessian 的
+//     全部临时分配纳入账本；多卡 reduce scratch 在 runtime_cache / nll_workspace /
+//     scan_runtime_cache 中显式计入；scan_runtime_cache 按唯一 scan context 计。
 //
 // 口径说明（与 M2/2A 交接及 analysis 旧路径对齐）：
 //   * Batch 偏移表与旧 `getIntensity` / `EventLayout` 一致：
@@ -29,8 +36,10 @@
 //       sl_table_peak     = n_resident[g] * n_polar * sl_peak_rows * 16
 //                           sl_peak_rows 由 chain×JP SL 行数（nSL*nSigma）与
 //                           early_sl_release + plan keep 规则（等价旧 planCasKeep）
-//                           的峰值累计得到；early=false（含 CTPWA_KEEP_SLAMP）时
-//                           为全表 Σ nSL*nSigma。
+//                           的峰值累计得到；early = program.earlyStaticSLReleaseEnabled()
+//                           && !policy.keep_slamp，early=false（trans/var_equal
+//                           关闭逐 JP 早释放，或 env CTPWA_KEEP_SLAMP）时为全表
+//                           Σ nSL*nSigma（计划预算取全表保守上界）。
 //       sl_table_aux      = Σ_cas（σ 动量数组 nSigma*nEv*n_particles*32 +
 //                           d_mom_structs/d_mom_tab/d_sign_tab/d_decayNodes/
 //                           d_slCombination/d_polarization_map）上界；cas 释放后
@@ -53,19 +62,34 @@
 //       hessian_workspace = HessianWorkspace 公式（P=n_theta，nAmp；hess/mixed/
 //                           phsp/cons/quad/grad；仅 primary）。
 //       output_workspace  = 写出分块上界（chunk=min(write_result_batch_events,nPhsp)；
-//                           amp upcast + total + partial + interf 最坏 pair 数）。
-//       batch_a           = ceil(batch_scan_events / n_gpus) * n_polar * n_amp *
-//                           amp_elem_bytes（内部 BatchIntegrals 批 A 每卡上限）。
+//                           OutputWorkspace：amp upcast + total + partial + interf）。
+//       output_full       = 全量写出缓冲上界：max(result_final+result_partial+momenta,
+//                           interf_total+interf_partial+pairs+upcast)+misc；
+//                           momenta=n_total[g]*n_config_particles*32（全部样本事件，
+//                           config Particles 全量）；misc=npart*8+npairs*4+nAmp*32+80。
+//       batch_a           = max(ceil(batch_scan_events/n_gpus), stream_events_gpu, 1)
+//                           * n_polar * n_amp * amp_elem_bytes（每卡上限）。
 //       scan_workspace    = batch_scan_events*(n_polar*16 + n_polar*n_amp*16
-//                           + upcast?n_polar*n_amp*16:0 + 8)（BatchIntegrals/
-//                           MatrixErrors 每卡瞬态 ws_* 上界）。
-//       scan_runtime_cache= 懒建 batch-scan 上下文（AmpCalc+cas）上界：同一
-//                           runtime_cache 公式以 nEv=ceil(batch_scan_events/n_gpus)
-//                           + 全表 SL + 全量 cas aux（保守；实际常 < 计划）。
+//                           + upcast?n_polar*n_amp*16:0 + 8)
+//                           + (primary? n_theta*8 : 0)（BatchIntegrals/MatrixErrors
+//                           每卡瞬态 ws_* + AtTheta theta_dev）。
+//       scan_runtime_cache= 唯一 batch-scan 上下文（n_gpus 全量）上界：
+//                           ampcalc_cache_for_gpu(nEv=batch_a_events_gpu,n_gpus)
+//                           + batch_a_events_gpu*n_polar*full_sl_rows*16
+//                           + cas_aux_for_gpu(nEv=batch_a_events_gpu)
+//                           + sl_scratch_peak_for_gpu(model,batch_a_events_gpu)
+//                           （primary&&n_gpus>1 的 reduce scratch 已含在 ampcalc 项内，
+//                           并单独以 scan_reduce_scratch_bytes 暴露为子集）。
 //       gram / gram_double= nAmp²*16（primary；streaming 另加 double 版）。
+//       gram_workspace    = max(resident_ws, stream_ws)（Gram 构建/重建工作区包络；
+//                           resident: chunk*nP*nA*16+nA²*16+(nA==1?4096:0)+peer；
+//                           stream: upcast+scaled+m_c+batch_d+m_d+peer）。
+//       hessian_transient = Hessian 调用期瞬态（vv/segment + unified + remote +
+//                           peer scratch + db weights + 返回张量；详见
+//                           hessian_transient_for_gpu() 注释）。
 //       input_weights     = Σ_all_samples events[g][*] * 8（EventData 原始权重上界）。
 //       theta             = n_theta*8（primary）。
-//     分块策略（不查空闲显存；env 覆盖保留）：
+//     分块策略（不查空闲显存；env 在计划构建期一次冻结；Hessian chunks 来自 policy）：
 //       write_result_batch_events：CTPWA_WR_BATCH>0 优先；否则 100000 与
 //           200MB/per_ev（per_ev=nPolar*nAmp*8+npartials*8+8）取小，下限 2000；
 //       phsp_gram_batch_events：min(150000, 512MB/(nPolar*nAmp*16))，下限 1；
@@ -74,9 +98,16 @@
 //           min(100000, max(已知样本事件数))（data/phsp/bkg 各自的总事件数取最大；
 //           外部 truth 文件更大时由 BatchIntegrals 按该 chunk 分批，仍受计划约束，
 //           小样本不再按 100000 虚高预算）。
-//   * CTPWA_JIT=1 的 JIT 物化缓存未纳入上述公式：buildFitExecutionPlan 显式抛错
-//     （默认 JIT 关闭；需 JIT 时请先扩展预算公式）。
-//   * 空 batch（Batch 计划 N=0）合法：保留结构；Fit 计划允许 n_resident[g]=0。
+//       hessian_segment/unified_chunk_events：CTPWA_HESS_CHUNK / CTPWA_UH_CHUNK>0
+//           覆盖；否则 min(50000/150000, max(1, 已知样本总事件数最大值))。
+//   * CTPWA_JIT=1（policy.jit=true）的 JIT 物化缓存未纳入上述公式：
+//     buildFitExecutionPlan 显式抛错（默认 JIT 关闭；需 JIT 时请先扩展预算公式）。
+//   * 多卡 reduce scratch：runtime_cache 的 ampcalc_cache_for_gpu 在 primary 且
+//     n_gpus>1 且 n_theta>0 时 + n_theta*8（d_grad_per_gpu_）；nll_workspace 在
+//     primary 且 n_gpus>1 时 + 3*n_amp*kComplexElemBytes（d_P_part/d_grad_per_gpu/
+//     d_grad_bkg_per_gpu）。
+//   * 空 batch（Batch 计划 N=0）合法：保留结构；Fit 计划要求每卡 n_resident[g]>0
+//     （空 GPU 分片显式 fail-fast，见 buildFitExecutionPlan 注释）。
 
 #include <runtime/ExecutionPlan.h>
 
@@ -441,6 +472,15 @@ struct FitStaticModel {
     std::size_t sl_peak_rows = 0;   // early release 峰值 / 全表
     int n_particles = 0;
     int n_blocks_with_free = 0;
+    // unified Hessian 瞬态预算的静态模型系数（见 hessian_transient_for_gpu）：
+    //   uh_sum_nt             = Σ_{n_free>0} n_free * max(1, n_res)（NT 上界）
+    //   uh_sum_nt_pol         = uh_sum_nt * n_polar
+    //   uh_sum_nsl_npr_nsigma = Σ_{n_free>0} nSL * n_free * nSigma
+    //   uh_sum_nres           = Σ_{n_free>0} n_res
+    std::size_t uh_sum_nt = 0;
+    std::size_t uh_sum_nt_pol = 0;
+    std::size_t uh_sum_nsl_npr_nsigma = 0;
+    std::size_t uh_sum_nres = 0;
 };
 
 std::size_t compute_scratch_per_sl(const AmpProgramChain& chain)
@@ -496,7 +536,8 @@ std::size_t compute_scratch_per_sl(const AmpProgramChain& chain)
     return scratch;
 }
 
-FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_elem)
+FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_elem,
+                                    const ExecutionPolicy& policy)
 {
     const auto& chains = program.chains();
     const auto& blocks = program.blocks();
@@ -627,8 +668,11 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
     }
     std::size_t peak = 0;
     std::size_t retained = 0;
-    const bool early = program.earlyStaticSLReleaseEnabled() &&
-                       !env_present("CTPWA_KEEP_SLAMP");
+    // Phase 2C v2.1：early 由 program 静态属性与冻结的 env-only policy.keep_slamp
+    // 推导（不再二次 getenv）。trans/var_equal 使 program.early=false，仅关闭逐 JP
+    // 早释放；keep_slamp 只表示 CTPWA_KEEP_SLAMP（releaseStaticCasData 跳过释放）。
+    const bool early =
+        program.earlyStaticSLReleaseEnabled() && !policy.keep_slamp;
     for (int ci = 0; ci < n_chains; ++ci) {
         const std::size_t rows =
             static_cast<std::size_t>(out.chains[static_cast<std::size_t>(ci)].n_slcombs) *
@@ -645,9 +689,9 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
 
     // ---- block 预算 ----
     out.blocks.resize(static_cast<std::size_t>(n_blocks));
-    const bool no_prop6 = env_present("CTPWA_NO_PROP6");
-    const bool no_kin = env_present("CTPWA_NO_KIN");
-    const bool no_static = env_present("CTPWA_NO_STATIC");
+    const bool no_prop6 = !policy.prop6;
+    const bool no_kin = !policy.kin;
+    const bool no_static = !policy.static_factors;
     for (int bi = 0; bi < n_blocks; ++bi) {
         const AmpProgramBlock& blk = blocks[static_cast<std::size_t>(bi)];
         const int ci = blk.chain_program_index;
@@ -675,7 +719,19 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
             throw std::runtime_error(
                 "buildFitExecutionPlan: block " + std::to_string(bi) +
                 " has negative n_free/n_sl");
-        if (b.n_free > 0) out.n_blocks_with_free++;
+        if (b.n_free > 0) {
+            out.n_blocks_with_free++;
+            const std::size_t nt_upper =
+                static_cast<std::size_t>(b.n_free) *
+                static_cast<std::size_t>(std::max(1, b.n_res));
+            out.uh_sum_nt += nt_upper;
+            out.uh_sum_nt_pol += nt_upper * static_cast<std::size_t>(n_polar);
+            out.uh_sum_nsl_npr_nsigma +=
+                static_cast<std::size_t>(std::max(0, b.n_sl)) *
+                static_cast<std::size_t>(b.n_free) *
+                static_cast<std::size_t>(b.n_sigma);
+            out.uh_sum_nres += static_cast<std::size_t>(std::max(0, b.n_res));
+        }
 
         // metadata：d_resonances + d_all_params + d_all_channels（channels+aux+aux2）
         std::size_t params_doubles = 0;
@@ -725,10 +781,13 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
 
 // AmpCalc 持久缓存上界（每卡）：
 //   metadata_always（所有块）+ θ>0 时的 maps/ad_desc/off caches/params+grad +
-//   nEv * Σ_{n_free>0}(dF + d_T + prop6 + kin + static)
+//   nEv * Σ_{n_free>0}(dF + d_T + prop6 + kin + static)；
+//   多卡 reduce scratch：primary 且 n_gpus>1 且 n_theta>0 时 + n_theta*8
+//   （d_grad_per_gpu_ 的 MultiGpuStorage reduce 中转缓冲，随 persistent 报告口径）。
 std::size_t ampcalc_cache_for_gpu(const FitStaticModel& model, int n_ev,
                                   int n_theta, std::size_t ev_off_size,
-                                  std::size_t amp_off_size)
+                                  std::size_t amp_off_size, int n_gpus,
+                                  bool is_primary)
 {
     std::size_t total = 0;
     for (const BlockBudgetInfo& b : model.blocks) total += b.meta_always;
@@ -742,6 +801,11 @@ std::size_t ampcalc_cache_for_gpu(const FitStaticModel& model, int n_ev,
                   std::max<std::size_t>(1, amp_off_size)) * sizeof(int);
         // d_params_per_gpu_ + d_grad_per_gpu_（每卡 n_theta doubles）
         total += 2 * static_cast<std::size_t>(n_theta) * kDoubleBytes;
+        // 多卡归约 scratch：d_grad_per_gpu_.reduce_sum_to(primary, ...) 在 primary
+        // 上惰性分配 n_theta*8（AmpCalc::persistentCacheBreakdownPerGpu 把它计入
+        // params_per_gpu；计划在此显式预算，避免 multi-GPU 实际 > 计划）。
+        if (is_primary && n_gpus > 1)
+            total += static_cast<std::size_t>(n_theta) * kDoubleBytes;
     }
     for (const BlockBudgetInfo& b : model.blocks) {
         if (b.n_free <= 0) continue;
@@ -782,15 +846,14 @@ std::size_t cas_aux_for_gpu(const FitStaticModel& model, int n_ev,
 }
 
 // computeSLAmps 瞬时 scratch 峰值上界（每卡；max over chains）。
-std::size_t sl_scratch_peak_for_gpu(const FitStaticModel& model, int n_ev)
+// sl_batch_bytes 来自冻结的 ExecutionPolicy（CTPWA_SL_BATCH_MB 在计划期一次读取；
+// 不再在此二次 getenv）。cas 构造后将收到同一 setSlBatchBytes 值。
+std::size_t sl_scratch_peak_for_gpu(const FitStaticModel& model, int n_ev,
+                                    std::uint64_t sl_batch_bytes)
 {
     if (n_ev <= 0) return 0;
     int batch_size = 1000000;
-    std::size_t cap = kSlBatchCapBytes;
-    if (const char* e = std::getenv("CTPWA_SL_BATCH_MB")) {
-        const int mb = std::atoi(e);
-        if (mb > 0) cap = static_cast<std::size_t>(mb) << 20;
-    }
+    const std::size_t cap = static_cast<std::size_t>(sl_batch_bytes);
     std::size_t peak = 0;
     for (const ChainBudgetInfo& c : model.chains) {
         int bs = batch_size;
@@ -811,10 +874,13 @@ std::size_t sl_scratch_peak_for_gpu(const FitStaticModel& model, int n_ev)
     return peak;
 }
 
-// NLL 持久+scratch workspace 上界（每卡；含 primary 专属缓冲）。
+// NLL 持久+scratch workspace 上界（每卡；含 primary 专属缓冲 + 多卡 reduce scratch）。
+// 多卡：primary 且 n_gpus>1 时 + 3*n_amp*kComplexElemBytes（d_P_part /
+// d_grad_per_gpu / d_grad_bkg_per_gpu 的 MultiGpuStorage reduce 中转缓冲）。
 std::size_t nll_workspace_for_gpu(int n_phsp, int n_data, int n_bkg, int n_amp,
                                   int n_polar, int n_theta, bool float_amps,
-                                  bool streaming, bool is_primary)
+                                  bool streaming, bool is_primary,
+                                  int n_gpus)
 {
     const std::size_t na = static_cast<std::size_t>(std::max(0, n_amp));
     const std::size_t np = static_cast<std::size_t>(std::max(0, n_polar));
@@ -837,6 +903,8 @@ std::size_t nll_workspace_for_gpu(int n_phsp, int n_data, int n_bkg, int n_amp,
         total += 16;           // FitWorkspace::d_phsp_r + d_phsp_i（2×double）
         if (n_theta > 0)
             total += static_cast<std::size_t>(n_theta) * kDoubleBytes;  // d_grad_res
+        if (n_gpus > 1)
+            total += 3 * na * cpx;  // 多卡 reduce scratch（三个 MultiGpuStorage）
     }
     if (n_theta > 0 && !streaming) {
         total += na * cpx;          // d_P_part
@@ -924,8 +992,9 @@ std::size_t output_workspace_for_gpu(int n_phsp_g, int chunk_global,
 // BatchIntegrals/MatrixErrors 每卡瞬态 workspace（与 chunk 对齐）：
 //   ws_complex(batch*nPolar*ctComplex) + ws_matrix(batch*nPolar*nAmp*ctComplex)
 //   + upcast? batch*nPolar*nAmp*16 + ws_weights(batch*8)
+//   + primary 的 computeFileBatchIntegralsAtTheta theta_dev（n_theta*8）
 std::size_t scan_workspace_for_gpu(int batch_scan_events, int n_polar, int n_amp,
-                                   bool float_amps)
+                                   bool float_amps, bool is_primary, int n_theta)
 {
     if (batch_scan_events <= 0) return 0;
     const std::size_t nb = static_cast<std::size_t>(batch_scan_events);
@@ -937,10 +1006,291 @@ std::size_t scan_workspace_for_gpu(int batch_scan_events, int n_polar, int n_amp
     if (float_amps && !kCompiledFloatSo)
         total += nb * np * na * 16;                 // ws_upcast
     total += nb * kDoubleBytes;                     // ws_weights（保守，可能无权重）
+    if (is_primary && n_theta > 0)
+        total += static_cast<std::size_t>(n_theta) * kDoubleBytes;  // theta_dev
     return total;
 }
 
+// ---- output_full（写出全量缓冲）----
+// 每卡：ResultBuilder/writeInterfResult 的 full-size 设备输出 + momenta + 小缓冲：
+//   result_final   = n_phsp*8（d_final_result_vec）
+//   result_partial = n_phsp*npartials*8（d_partial_result_vec）
+//   momenta        = n_total[g] * n_config_particles * 32（convertToLorentzVectors；
+//                    n_total = nPhsp+nData+nBkg，config Particles 全量）
+//   interf_total/partial/pairs = n_phsp*8 / n_phsp*npartials*8 /
+//                    n_phsp*npairs*8（writeInterfResult resident 缓冲）
+//   interf_upcast  = hybrid && double .so ? n_phsp*n_polar*n_amp*16 : 0
+//   misc           = npartials*8 + npairs*4 + n_amp*32 + 80（p2c-write 同口径上界）
+//   full           = max(result_final+result_partial+momenta,
+//                        interf_total+interf_partial+pairs+upcast) + misc
+struct OutputFullBudget {
+    int n_particles = 0;
+    std::size_t result_final = 0;
+    std::size_t result_partial = 0;
+    std::size_t momenta = 0;
+    std::size_t interf_total = 0;
+    std::size_t interf_partial = 0;
+    std::size_t interf_pairs = 0;
+    std::size_t interf_upcast = 0;
+    std::size_t misc = 0;
+    std::size_t full = 0;
+};
+
+OutputFullBudget output_full_for_gpu(int n_phsp, int n_total, int n_cfg_particles,
+                                     int n_polar, int n_amp, int n_partials,
+                                     bool float_amps)
+{
+    OutputFullBudget b;
+    const std::size_t ph = static_cast<std::size_t>(std::max(0, n_phsp));
+    const std::size_t tot = static_cast<std::size_t>(std::max(0, n_total));
+    const std::size_t np = static_cast<std::size_t>(std::max(0, n_polar));
+    const std::size_t na = static_cast<std::size_t>(std::max(0, n_amp));
+    const std::size_t npart = static_cast<std::size_t>(std::max(1, n_partials));
+    const std::size_t npairs = npart > 1 ? npart * (npart - 1) / 2 : 0u;
+    b.n_particles = std::max(0, n_cfg_particles);
+    b.result_final = ph * kDoubleBytes;
+    b.result_partial = ph * npart * kDoubleBytes;
+    b.momenta = tot * static_cast<std::size_t>(b.n_particles) * kLorentzBytes;
+    b.interf_total = ph * kDoubleBytes;
+    b.interf_partial = ph * npart * kDoubleBytes;
+    b.interf_pairs = ph * npairs * kDoubleBytes;
+    b.interf_upcast = (float_amps && !kCompiledFloatSo) ? ph * np * na * 16 : 0u;
+    // misc 覆盖：ResultBuilder nSL(npart*4)+total(8)+has_waves(wave_mask npart*4+
+    // selected 8)；writeInterf nsl(npart*4)+pair_list(npairs*4)+total(8)；
+    // 2×extended torch vector(2*nAmp*16)；+64B 余量 → npart*8+npairs*4+nAmp*32+80。
+    b.misc = npart * 8 + npairs * 4 + na * 32 + 80;
+    const std::size_t result_branch =
+        b.result_final + b.result_partial + b.momenta;
+    const std::size_t interf_branch =
+        b.interf_total + b.interf_partial + b.interf_pairs + b.interf_upcast;
+    b.full = std::max(result_branch, interf_branch) + b.misc;
+    return b;
+}
+
+// ---- gram_workspace（Gram 构建/重建工作区）----
+// resident/rebuild:
+//   chunk=min(phsp_gram_batch_events,n_phsp[g]); scaled=chunk*nPolar*nAmp*16;
+//   matrix=nAmp²*16; part=(nAmp==1 ? 2*256*8 : 0); peer=(g==gram_device?matrix:0)
+// streaming:
+//   chunk=min(phsp_stream_batch_events,n_phsp[g]); upcast=(hybrid?chunk*nP*nA*16:0);
+//   scaled=chunk*nP*nA*16; m_c=nAmp²*16; batch_d=chunk*nP*nA*16; m_d=nAmp²*16;
+//   peer=(g==gram_device ? 2*nAmp²*16 : 0)
+// gram_workspace_bytes = max(resident, stream)（模式包络）。
+struct GramWorkspaceBudget {
+    std::size_t resident = 0;
+    std::size_t stream = 0;
+    std::size_t total = 0;
+};
+
+GramWorkspaceBudget gram_workspace_for_gpu(int n_phsp, int n_polar, int n_amp,
+                                           bool float_amps, bool is_gram_device,
+                                           int gram_batch_events,
+                                           int stream_batch_events)
+{
+    GramWorkspaceBudget b;
+    const std::size_t na = static_cast<std::size_t>(std::max(0, n_amp));
+    const std::size_t np = static_cast<std::size_t>(std::max(0, n_polar));
+    const std::size_t matrix_bytes = na * na * kSlElemBytes;
+    const int nphsp = std::max(0, n_phsp);
+
+    const int chunk_res = std::min(std::max(0, gram_batch_events), nphsp);
+    const std::size_t scaled_res =
+        static_cast<std::size_t>(chunk_res) * np * na * 16;
+    const std::size_t part = (na == 1) ? 2u * 256u * kDoubleBytes : 0u;
+    const std::size_t peer_res = is_gram_device ? matrix_bytes : 0u;
+    b.resident = scaled_res + matrix_bytes + part + peer_res;
+
+    const int chunk_str = std::min(std::max(0, stream_batch_events), nphsp);
+    const std::size_t upcast =
+        (float_amps && !kCompiledFloatSo)
+            ? static_cast<std::size_t>(chunk_str) * np * na * 16
+            : 0u;
+    const std::size_t scaled_str =
+        static_cast<std::size_t>(chunk_str) * np * na * 16;
+    const std::size_t batch_d =
+        static_cast<std::size_t>(chunk_str) * np * na * 16;
+    const std::size_t peer_str = is_gram_device ? 2u * matrix_bytes : 0u;
+    b.stream = upcast + scaled_str + matrix_bytes + batch_d + matrix_bytes +
+               peer_str;
+    b.total = std::max(b.resident, b.stream);
+    return b;
+}
+
+// ---- hessian_transient（Hessian 调用期瞬态；budget；持久 workspace 另归 hessian_workspace）----
+// 记 P=n_theta, a=n_amp, p=n_polar, ext=a+P（保守：实际 extended_vector ≤ a）。
+//   hessian_output = (2a+P)²*8（返回的 hessian / hess_fit 张量；coupling reduced ≤ 此）
+//   uh_res_hess    = P²*8（UH θθ 段的 res_hess 返回张量；FullHessian 报告峰值含此项；
+//                    与 hessian_output 同时存活，故并入 uh_misc）
+//   vv_hess = (2*ext)²*8；vv_total=(primary?2:1)*vv_hess
+//       （FullHessian: hess_ext + hess_peer_buf；remote: hess_gpu_buf；
+//        primary direct-write 优化后为 2 份，p2c-cache2 保证实际 ≤ 此）
+//   seg: nSeg=max(n_data,n_bkg); sc=min(seg_chunk,nSeg)
+//        fast     = 2*sc*p*a*16 + sc*p*16 + sc*8 + 2*a²*16
+//        fallback = sc*a²*16 + sc*4*a²*8（legacy chunk 由 policy 封顶）
+//        upcast   = hybrid ? sc*p*a*16 : 0
+//        weights  = nSeg*8（bkg HessianContrib 的 d_w_own）
+//        misc     = 4096 + 2*ext*16 + hessian_output
+//        seg_total= vv_total + upcast + max(fast,fallback) + weights + misc
+//   unified（P>0；静态系数来自 FitStaticModel::uh_sum_*）：
+//     对 db(nEv=n_data+n_bkg) 与 phsp(nEv=n_phsp) 分别 ch=min(uh_chunk,nEv)；
+//     ch>0 时：
+//       upcast   = hybrid ? ch*p*a*16 : 0
+//       si       = ch*(2p+1)*8（d_S_re+d_S_im+d_I_full）
+//       block_temps = ch*(sum_NT*8 + sum_NT_pol*16 + sum_nSL_Npr_nSigma*16)
+//                     + 4*sum_NT + 8*sum_Nres
+//       remote   = (g!=primary) ? 2*P²*8 + (4*a*P + P + 2*a)*8 + 16 : 0
+//     db_call = call_db + (n_data+n_bkg)*8（db_bufs 权重）
+//     phsp_call = call_phsp
+//     peer_scratch = (primary && n_gpus>1) ? max(P²,2aP,2a,P,1)*8 : 0
+//     uh_misc = 4096 + ext*40 + hessian_output + P²*8(res_hess) + peer_scratch
+//     uh_total = max(db_call, phsp_call) + uh_misc
+//   hessian_transient_bytes = max(seg_total, uh_total)（P==0 时 uh_total=0）。
+struct HessianTransientBudget {
+    std::size_t segment = 0;
+    std::size_t unified = 0;
+    std::size_t total = 0;
+};
+
+HessianTransientBudget hessian_transient_for_gpu(
+    const FitStaticModel& model, int n_data, int n_bkg, int n_phsp, int n_amp,
+    int n_polar, int n_theta, bool float_amps, bool is_primary, int n_gpus,
+    int seg_chunk, int uh_chunk)
+{
+    HessianTransientBudget out;
+    const std::size_t a = static_cast<std::size_t>(std::max(0, n_amp));
+    const std::size_t p = static_cast<std::size_t>(std::max(0, n_polar));
+    const std::size_t P = static_cast<std::size_t>(std::max(0, n_theta));
+    const std::size_t ext = a + P;
+    const bool hybrid_upcast = float_amps && !kCompiledFloatSo;
+
+    const std::size_t vv_hess = (2 * ext) * (2 * ext) * kDoubleBytes;
+    const std::size_t vv_total = (is_primary ? 2u : 1u) * vv_hess;
+    const std::size_t hessian_output =
+        (2 * a + P) * (2 * a + P) * kDoubleBytes;
+
+    const int n_seg = std::max(0, std::max(n_data, n_bkg));
+    const std::size_t sc = static_cast<std::size_t>(
+        std::min(std::max(0, seg_chunk), n_seg));
+    const std::size_t fast =
+        2 * sc * p * a * 16 + sc * p * 16 + sc * 8 + 2 * a * a * 16;
+    const std::size_t fallback = sc * a * a * 16 + sc * 4 * a * a * 8;
+    const std::size_t seg_upcast = hybrid_upcast ? sc * p * a * 16 : 0u;
+    const std::size_t seg_weights =
+        static_cast<std::size_t>(n_seg) * kDoubleBytes;
+    const std::size_t seg_misc = 4096 + 2 * ext * 16 + hessian_output;
+    const std::size_t seg_ws =
+        seg_upcast + std::max(fast, fallback) + seg_weights + seg_misc;
+    out.segment = vv_total + seg_ws;
+
+    std::size_t uh_total = 0;
+    if (n_theta > 0) {
+        auto call_bytes = [&](int n_ev, bool db) -> std::size_t {
+            const int ch_i =
+                std::min(std::max(0, uh_chunk), std::max(0, n_ev));
+            if (ch_i <= 0) return 0;
+            const std::size_t ch = static_cast<std::size_t>(ch_i);
+            const std::size_t upcast = hybrid_upcast ? ch * p * a * 16 : 0u;
+            const std::size_t si = ch * (2 * p + 1) * kDoubleBytes;
+            const std::size_t block_temps =
+                ch * (model.uh_sum_nt * kDoubleBytes +
+                      model.uh_sum_nt_pol * 16 +
+                      model.uh_sum_nsl_npr_nsigma * 16) +
+                4 * model.uh_sum_nt + 8 * model.uh_sum_nres;
+            std::size_t remote = 0;
+            if (!is_primary) {
+                remote = 2 * P * P * kDoubleBytes +
+                         (2 * a * P * 2 + P + 2 * a) * kDoubleBytes + 16;
+            }
+            std::size_t bytes = upcast + si + block_temps + remote;
+            if (db)
+                bytes += static_cast<std::size_t>(std::max(0, n_ev)) *
+                         kDoubleBytes;
+            return bytes;
+        };
+        const std::size_t db_call = call_bytes(n_data + n_bkg, true);
+        const std::size_t phsp_call = call_bytes(n_phsp, false);
+        std::size_t peer_scratch = 0;
+        if (is_primary && n_gpus > 1) {
+            peer_scratch =
+                std::max({P * P, 2 * a * P, 2 * a, P, std::size_t{1}}) *
+                kDoubleBytes;
+        }
+        const std::size_t uh_misc =
+            4096 + ext * 40 + hessian_output + P * P * kDoubleBytes +
+            peer_scratch;
+        uh_total = std::max(db_call, phsp_call) + uh_misc;
+    }
+    out.unified = uh_total;
+    out.total = std::max(out.segment, out.unified);
+    return out;
+}
+
 }  // namespace
+
+// ============================================================================
+// Phase 2C 复审加固（v2.1）：ExecutionPolicy（env 只读一次并冻结）
+// ============================================================================
+
+ExecutionPolicy executionPolicyFromEnv()
+{
+    return executionPolicyFromEnv(-1);
+}
+
+ExecutionPolicy executionPolicyFromEnv(int max_known_sample_events)
+{
+    ExecutionPolicy p;
+    // jit：与 JITCustom.cu::jitEnabled / 旧 jit_enabled_by_env 同口径。
+    p.jit = jit_enabled_by_env();
+    // prop6/kin/static：与 AmpGen prop6Enabled/staticEnabled/NO_KIN 同口径
+    // （环境变量存在即关闭）。
+    p.prop6 = !env_present("CTPWA_NO_PROP6");
+    p.kin = !env_present("CTPWA_NO_KIN");
+    p.static_factors = !env_present("CTPWA_NO_STATIC");
+    p.keep_slamp = env_present("CTPWA_KEEP_SLAMP");
+    {
+        const char* e = std::getenv("CTPWA_AD");
+        p.ad = !(e != nullptr && e[0] == '0');
+    }
+    {
+        const char* e = std::getenv("CTPWA_NO_LIFT");
+        p.lift = !(e != nullptr && e[0] == '1');
+    }
+    {
+        const char* e = std::getenv("CTPWA_LIFT_GRAD");
+        p.lift_grad = (e != nullptr && e[0] == '1');
+    }
+    p.bwr_spec = !env_present("CTPWA_NO_BWR_SPEC");
+#if defined(CTPWA_BACKEND_CPU)
+    // CPU 后端只实现了 fast 路径（hessianFastPathEnabled 恒 true）。
+    p.hess_fast = true;
+#else
+    {
+        const char* e = std::getenv("CTPWA_HESS_FAST");
+        p.hess_fast = (e == nullptr || std::atoi(e) != 0);
+    }
+#endif
+    {
+        std::uint64_t cap = static_cast<std::uint64_t>(kSlBatchCapBytes);
+        if (const char* e = std::getenv("CTPWA_SL_BATCH_MB")) {
+            const int mb = std::atoi(e);
+            if (mb > 0) cap = static_cast<std::uint64_t>(mb) << 20;
+        }
+        p.sl_batch_bytes = cap;
+    }
+    // Hessian chunk：env 覆盖优先；否则按已知样本总事件数封顶（未知用默认上限）。
+    const int capped =
+        max_known_sample_events >= 0 ? std::max(1, max_known_sample_events) : -1;
+    auto resolve_chunk = [capped](const char* env_name, int def) {
+        if (const char* e = std::getenv(env_name)) {
+            const int v = std::atoi(e);
+            if (v > 0) return v;
+        }
+        return capped >= 0 ? std::min(def, capped) : def;
+    };
+    p.hessian_segment_chunk_events = resolve_chunk("CTPWA_HESS_CHUNK", 50000);
+    p.hessian_unified_chunk_events = resolve_chunk("CTPWA_UH_CHUNK", 150000);
+    return p;
+}
 
 const char* runtimeBackendName(RuntimeBackend backend)
 {
@@ -1438,11 +1788,6 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
             "buildFitExecutionPlan: requires RuntimeSpec.mode=fit_resident (got " +
             std::string(runtimeModeName(spec.mode)) +
             "); use buildBatchExecutionPlan for batch/toymc");
-    if (jit_enabled_by_env())
-        throw std::runtime_error(
-            "buildFitExecutionPlan: CTPWA_JIT=1 enables JIT materialization buffers "
-            "that are not yet accounted in FitExecutionPlan; unset CTPWA_JIT (or "
-            "set CTPWA_NO_JIT=1) to use the plan budget");
     if (spec.event_layout.has_value() && !layout_equals(*spec.event_layout, layout))
         throw std::runtime_error(
             "buildFitExecutionPlan: RuntimeSpec.event_layout differs from the "
@@ -1486,18 +1831,7 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
                 "per-event memory budget would underestimate DevBuffer's "
                 "1-element placeholder; reduce n_gpus or move events");
     }
-    const FitStaticModel model = analyze_static_model(program, df_elem_bytes(resolved));
 
-    // 分块策略
-    const int n_partials = profile.n_sl_groups > 0
-                               ? profile.n_sl_groups
-                               : std::max(1, profile.n_waves);
-    const int write_result_batch_events =
-        compute_write_result_batch_events(n_polar, n_amp, n_partials);
-    const int phsp_gram_batch_events =
-        compute_phsp_gram_batch_events(n_polar, n_amp);
-    const int phsp_stream_batch_events =
-        compute_phsp_stream_batch_events(n_polar, n_amp);
     // 已知样本（Data.phsp / Data.data / Data.bkg）各自总事件数的最大值。BatchIntegrals
     // 每次只扫一个文件，并在 ctx.batch_size 处分块；用已知样本规模给默认 chunk 封顶，
     // 避免小样本的 scan_workspace/scan_runtime_cache/batch_a 仍按 100000 虚高，
@@ -1515,6 +1849,30 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
         max_known_sample_events = static_cast<int>(
             std::max({sum_phsp, sum_data, sum_bkg}));
     }
+
+    // Phase 2C 复审加固（v2.1）：env 在此**一次**冻结为 ExecutionPolicy（Hessian
+    // chunks 按已知样本总事件数封顶；keep_slamp 为 env-only CTPWA_KEEP_SLAMP）。
+    const ExecutionPolicy policy =
+        executionPolicyFromEnv(max_known_sample_events);
+    if (policy.jit)
+        throw std::runtime_error(
+            "buildFitExecutionPlan: CTPWA_JIT=1 enables JIT materialization buffers "
+            "that are not yet accounted in FitExecutionPlan; unset CTPWA_JIT (or "
+            "set CTPWA_NO_JIT=1) to use the plan budget");
+
+    const FitStaticModel model =
+        analyze_static_model(program, df_elem_bytes(resolved), policy);
+
+    // 分块策略（与冻结 policy 对齐）
+    const int n_partials = profile.n_sl_groups > 0
+                               ? profile.n_sl_groups
+                               : std::max(1, profile.n_waves);
+    const int write_result_batch_events =
+        compute_write_result_batch_events(n_polar, n_amp, n_partials);
+    const int phsp_gram_batch_events =
+        compute_phsp_gram_batch_events(n_polar, n_amp);
+    const int phsp_stream_batch_events =
+        compute_phsp_stream_batch_events(n_polar, n_amp);
     const int default_batch_scan_events =
         std::min(100000, std::max(1, max_known_sample_events));
     const int batch_scan_events =
@@ -1524,21 +1882,33 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
     fit.spec = spec;
     fit.resolved = resolved;
     fit.event_layout = layout;
+    fit.policy = policy;
     fit.n_gpus = resolved.n_gpus;
     fit.n_amplitudes = n_amp;
     fit.n_polar = n_polar;
     fit.n_theta = n_theta;
     fit.n_particles = model.n_particles;
+    fit.n_config_particles = static_cast<int>(program.particles().size());
+    fit.n_partials = n_partials;
     fit.n_sl_peak = static_cast<int>(model.sl_peak_rows);
+    fit.n_sl_full_rows = model.full_sl_rows;
     fit.phsp_freed = streaming;
+    // early_sl_release = program 静态早释放属性 && !冻结的 env-only keep_slamp
+    // （trans/var_equal 关闭逐 JP 早释放；Initialize 末尾仍按 keep_slamp 释放固定链）。
     fit.early_sl_release =
-        program.earlyStaticSLReleaseEnabled() && !env_present("CTPWA_KEEP_SLAMP");
+        program.earlyStaticSLReleaseEnabled() && !policy.keep_slamp;
     fit.primary_device = spec.device;
     fit.gram_device = spec.device;
     fit.batch_scan_events = batch_scan_events;
     fit.phsp_gram_batch_events = phsp_gram_batch_events;
     fit.phsp_stream_batch_events = phsp_stream_batch_events;
     fit.write_result_batch_events = write_result_batch_events;
+    fit.hessian_segment_chunk_events = policy.hessian_segment_chunk_events;
+    fit.hessian_unified_chunk_events = policy.hessian_unified_chunk_events;
+    fit.hessian_uh_sum_nt = model.uh_sum_nt;
+    fit.hessian_uh_sum_nt_pol = model.uh_sum_nt_pol;
+    fit.hessian_uh_sum_nsl_npr_nsigma = model.uh_sum_nsl_npr_nsigma;
+    fit.hessian_uh_sum_nres = model.uh_sum_nres;
 
     const std::size_t elem = amp_elem_bytes(resolved);
     const std::size_t gram_bytes =
@@ -1586,20 +1956,34 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
             cas_aux_for_gpu(model, n_resident, n_polar_total, pol_map_size);
         // computeSLAmps 瞬时 scratch
         gpu.sl_scratch_peak_bytes =
-            sl_scratch_peak_for_gpu(model, n_resident);
+            sl_scratch_peak_for_gpu(model, n_resident, policy.sl_batch_bytes);
         // AmpCalc 持久缓存
         gpu.runtime_cache_bytes =
             ampcalc_cache_for_gpu(model, n_resident, n_theta, ev_off_size,
-                                  amp_off_size);
+                                  amp_off_size, n_gpus,
+                                  g == fit.primary_device);
         // NLL / Hessian / Output
         gpu.nll_workspace_bytes =
             nll_workspace_for_gpu(n_phsp, n_data, n_bkg, n_amp, n_polar, n_theta,
                                   resolved.float_amps, streaming,
-                                  g == fit.primary_device);
+                                  g == fit.primary_device, n_gpus);
         gpu.hessian_workspace_bytes =
             (g == fit.primary_device)
                 ? hessian_workspace_bytes(n_amp, n_theta)
                 : 0u;
+        // Hessian 瞬态（vv/segment + unified + remote + peer + db weights + 返回张量）
+        {
+            const HessianTransientBudget hb = hessian_transient_for_gpu(
+                model, n_data, n_bkg, n_phsp, n_amp, n_polar, n_theta,
+                resolved.float_amps, g == fit.primary_device, n_gpus,
+                policy.hessian_segment_chunk_events,
+                policy.hessian_unified_chunk_events);
+            gpu.hessian_segment_chunk_events = policy.hessian_segment_chunk_events;
+            gpu.hessian_unified_chunk_events = policy.hessian_unified_chunk_events;
+            gpu.hessian_segment_transient_bytes = hb.segment;
+            gpu.hessian_unified_transient_bytes = hb.unified;
+            gpu.hessian_transient_bytes = hb.total;
+        }
         gpu.output_workspace_bytes =
             output_workspace_for_gpu(
                 n_phsp,
@@ -1608,35 +1992,79 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
                 // （两者公式相近，且 planning 阶段无法区分调用路径）。
                 std::max(write_result_batch_events, phsp_stream_batch_events),
                 n_polar, n_amp, n_partials, resolved.float_amps);
+        // 写出全量缓冲（full-size 输出 + momenta + misc）
+        {
+            const OutputFullBudget ob = output_full_for_gpu(
+                n_phsp, counts.n_total[gi], fit.n_config_particles, n_polar,
+                n_amp, n_partials, resolved.float_amps);
+            gpu.output_particles = ob.n_particles;
+            gpu.output_result_final_bytes = ob.result_final;
+            gpu.output_result_partial_bytes = ob.result_partial;
+            gpu.output_momenta_bytes = ob.momenta;
+            gpu.output_interf_total_bytes = ob.interf_total;
+            gpu.output_interf_partial_bytes = ob.interf_partial;
+            gpu.output_interf_pairs_bytes = ob.interf_pairs;
+            gpu.output_interf_upcast_bytes = ob.interf_upcast;
+            gpu.output_misc_bytes = ob.misc;
+            gpu.output_full_bytes = ob.full;
+        }
         // 内部 batch scan / 流式写出 chunk（A / workspace / 懒建 runtime context）
         const int stream_events_gpu =
             (n_phsp > 0 && phsp_stream_batch_events > 0)
                 ? std::min(phsp_stream_batch_events, n_phsp)
                 : 0;
         const int batch_a_events_gpu =
-            std::max(batch_scan_events_per_gpu, stream_events_gpu);
+            std::max({batch_scan_events_per_gpu, stream_events_gpu, 1});
         gpu.batch_a_bytes =
             static_cast<std::size_t>(batch_a_events_gpu) *
             static_cast<std::size_t>(n_polar) *
             static_cast<std::size_t>(n_amp) * elem;
         gpu.scan_workspace_bytes =
             scan_workspace_for_gpu(batch_scan_events, n_polar, n_amp,
-                                   resolved.float_amps);
-        if (batch_a_events_gpu > 0) {
-            const std::size_t scan_cache =
-                ampcalc_cache_for_gpu(model, batch_a_events_gpu, n_theta,
-                                      ev_off_size, amp_off_size) +
+                                   resolved.float_amps, g == fit.primary_device,
+                                   n_theta);
+        // 唯一 scan context（n_gpus 全量）的 runtime cache 上界与 breakdown：
+        // primary && n_gpus>1 的 d_grad_per_gpu_ reduce scratch 已含在 ampcalc 项内，
+        // 并单独暴露为 scan_reduce_scratch_bytes（子集，不是加项）。
+        {
+            const std::size_t scan_ampcalc = ampcalc_cache_for_gpu(
+                model, batch_a_events_gpu, n_theta, ev_off_size, amp_off_size,
+                n_gpus, g == fit.primary_device);
+            const std::size_t scan_sl_peak =
                 static_cast<std::size_t>(batch_a_events_gpu) *
-                    static_cast<std::size_t>(n_polar) * model.full_sl_rows *
-                    kSlElemBytes +
+                static_cast<std::size_t>(n_polar) * model.full_sl_rows *
+                kSlElemBytes;
+            const std::size_t scan_sl_aux =
                 cas_aux_for_gpu(model, batch_a_events_gpu, n_polar_total,
                                 pol_map_size);
-            gpu.scan_runtime_cache_bytes = scan_cache;
+            const std::size_t scan_sl_scratch = sl_scratch_peak_for_gpu(
+                model, batch_a_events_gpu, policy.sl_batch_bytes);
+            const std::size_t scan_reduce =
+                (g == fit.primary_device && n_gpus > 1)
+                    ? static_cast<std::size_t>(n_theta) * kDoubleBytes
+                    : 0u;
+            gpu.scan_ampcalc_cache_bytes = scan_ampcalc;
+            gpu.scan_sl_peak_bytes = scan_sl_peak;
+            gpu.scan_sl_aux_bytes = scan_sl_aux;
+            gpu.scan_sl_scratch_bytes = scan_sl_scratch;
+            gpu.scan_reduce_scratch_bytes = scan_reduce;
+            gpu.scan_runtime_cache_bytes =
+                scan_ampcalc + scan_sl_peak + scan_sl_aux + scan_sl_scratch;
         }
         // Gram（仅 gram_device）
         gpu.gram_bytes = (g == fit.gram_device) ? gram_bytes : 0u;
         gpu.gram_double_bytes =
             (g == fit.gram_device && streaming) ? gram_bytes : 0u;
+        // Gram 构建/重建工作区（resident 与 streaming 包络）
+        {
+            const GramWorkspaceBudget gb = gram_workspace_for_gpu(
+                n_phsp, n_polar, n_amp, resolved.float_amps,
+                g == fit.gram_device, phsp_gram_batch_events,
+                phsp_stream_batch_events);
+            gpu.gram_resident_workspace_bytes = gb.resident;
+            gpu.gram_stream_workspace_bytes = gb.stream;
+            gpu.gram_workspace_bytes = gb.total;
+        }
         // 数据侧权重（保守：仍按全部样本事件计；无权重时实际更小）
         gpu.input_weights_bytes =
             static_cast<std::size_t>(counts.n_total[gi]) * kDoubleBytes;
@@ -1657,12 +2085,15 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
         add_region("runtime_cache", gpu.runtime_cache_bytes, false);
         add_region("nll_workspace", gpu.nll_workspace_bytes, false);
         add_region("hessian_workspace", gpu.hessian_workspace_bytes, false);
+        add_region("hessian_transient", gpu.hessian_transient_bytes, false);
         add_region("output_workspace", gpu.output_workspace_bytes, false);
+        add_region("output_full", gpu.output_full_bytes, false);
         add_region("batch_a", gpu.batch_a_bytes, false);
         add_region("scan_workspace", gpu.scan_workspace_bytes, false);
         add_region("scan_runtime_cache", gpu.scan_runtime_cache_bytes, false);
         add_region("gram", gpu.gram_bytes, false);
         add_region("gram_double", gpu.gram_double_bytes, false);
+        add_region("gram_workspace", gpu.gram_workspace_bytes, false);
         add_region("input_weights", gpu.input_weights_bytes, false);
         add_region("theta", gpu.theta_bytes, false);
 
@@ -1682,6 +2113,21 @@ void FitExecutionPlan::validate() const
     if (spec.mode != RuntimeMode::FitResident)
         fail("spec.mode must be fit_resident (got " +
              std::string(runtimeModeName(spec.mode)) + ")");
+    if (policy.jit)
+        fail("policy.jit must be false (JIT materialization buffers are not budgeted)");
+    if (policy.keep_slamp && early_sl_release)
+        fail("early_sl_release must be false when policy.keep_slamp is true");
+    if (hessian_segment_chunk_events != policy.hessian_segment_chunk_events ||
+        hessian_unified_chunk_events != policy.hessian_unified_chunk_events)
+        fail("hessian chunk fields must mirror policy");
+    if (hessian_segment_chunk_events <= 0 ||
+        hessian_unified_chunk_events <= 0)
+        fail("hessian chunk events must be > 0");
+    if (n_config_particles < 0 || n_partials <= 0)
+        fail("invalid n_config_particles/n_partials");
+    if (hessian_uh_sum_nt_pol !=
+        hessian_uh_sum_nt * static_cast<std::size_t>(n_polar))
+        fail("hessian_uh_sum_nt_pol != hessian_uh_sum_nt * n_polar");
     const ResolvedRuntimeSpec expect = resolveRuntimeSpec(spec);
     if (resolved.is_cuda != expect.is_cuda || resolved.device != expect.device ||
         resolved.n_gpus != expect.n_gpus ||
@@ -1719,6 +2165,20 @@ void FitExecutionPlan::validate() const
     const std::size_t gram_bytes =
         static_cast<std::size_t>(n_amplitudes) *
         static_cast<std::size_t>(n_amplitudes) * 16;
+    // 校验用静态模型投影（仅含 formula 所需的全局系数/行数）。
+    FitStaticModel model_proj;
+    model_proj.full_sl_rows = n_sl_full_rows;
+    model_proj.uh_sum_nt = hessian_uh_sum_nt;
+    model_proj.uh_sum_nt_pol = hessian_uh_sum_nt_pol;
+    model_proj.uh_sum_nsl_npr_nsigma = hessian_uh_sum_nsl_npr_nsigma;
+    model_proj.uh_sum_nres = hessian_uh_sum_nres;
+    static const char* const kRegionOrder[18] = {
+        "resident_a",       "sl_table_peak",      "sl_table_aux",
+        "sl_scratch_peak",  "runtime_cache",      "nll_workspace",
+        "hessian_workspace", "hessian_transient", "output_workspace",
+        "output_full",      "batch_a",            "scan_workspace",
+        "scan_runtime_cache", "gram",             "gram_double",
+        "gram_workspace",   "input_weights",      "theta"};
 
     for (int g = 0; g < n_gpus; ++g) {
         const std::size_t gi = static_cast<std::size_t>(g);
@@ -1749,6 +2209,69 @@ void FitExecutionPlan::validate() const
             fail(ctx + "theta_bytes placed on non-primary device");
         if (gpu.hessian_workspace_bytes != 0 && g != primary_device)
             fail(ctx + "hessian_workspace_bytes placed on non-primary device");
+        if (gpu.hessian_segment_chunk_events != hessian_segment_chunk_events ||
+            gpu.hessian_unified_chunk_events != hessian_unified_chunk_events)
+            fail(ctx + "hessian chunk fields disagree with FitExecutionPlan");
+        // 新 region 公式自洽（output_full / gram_workspace / hessian_transient）。
+        {
+            const OutputFullBudget ob = output_full_for_gpu(
+                gpu.n_phsp, counts.n_total[gi], n_config_particles, n_polar,
+                n_amplitudes, n_partials, resolved.float_amps);
+            if (gpu.output_particles != n_config_particles ||
+                gpu.output_result_final_bytes != ob.result_final ||
+                gpu.output_result_partial_bytes != ob.result_partial ||
+                gpu.output_momenta_bytes != ob.momenta ||
+                gpu.output_interf_total_bytes != ob.interf_total ||
+                gpu.output_interf_partial_bytes != ob.interf_partial ||
+                gpu.output_interf_pairs_bytes != ob.interf_pairs ||
+                gpu.output_interf_upcast_bytes != ob.interf_upcast ||
+                gpu.output_misc_bytes != ob.misc ||
+                gpu.output_full_bytes != ob.full)
+                fail(ctx + "output_full fields disagree with formula");
+            const GramWorkspaceBudget gb = gram_workspace_for_gpu(
+                gpu.n_phsp, n_polar, n_amplitudes, resolved.float_amps,
+                g == gram_device, phsp_gram_batch_events,
+                phsp_stream_batch_events);
+            if (gpu.gram_resident_workspace_bytes != gb.resident ||
+                gpu.gram_stream_workspace_bytes != gb.stream ||
+                gpu.gram_workspace_bytes != gb.total)
+                fail(ctx + "gram_workspace fields disagree with formula");
+            const HessianTransientBudget hb = hessian_transient_for_gpu(
+                model_proj, gpu.n_data, gpu.n_bkg, gpu.n_phsp, n_amplitudes,
+                n_polar, n_theta, resolved.float_amps, g == primary_device,
+                n_gpus, hessian_segment_chunk_events,
+                hessian_unified_chunk_events);
+            if (gpu.hessian_segment_transient_bytes != hb.segment ||
+                gpu.hessian_unified_transient_bytes != hb.unified ||
+                gpu.hessian_transient_bytes != hb.total)
+                fail(ctx + "hessian_transient fields disagree with formula");
+            if (gpu.scan_runtime_cache_bytes !=
+                    gpu.scan_ampcalc_cache_bytes + gpu.scan_sl_peak_bytes +
+                        gpu.scan_sl_aux_bytes + gpu.scan_sl_scratch_bytes)
+                fail(ctx + "scan_runtime_cache_bytes != breakdown sum");
+            const std::size_t expect_reduce =
+                (g == primary_device && n_gpus > 1)
+                    ? static_cast<std::size_t>(n_theta) * kDoubleBytes
+                    : 0u;
+            if (gpu.scan_reduce_scratch_bytes != expect_reduce)
+                fail(ctx + "scan_reduce_scratch_bytes mismatch");
+            if (gpu.scan_reduce_scratch_bytes > gpu.scan_ampcalc_cache_bytes)
+                fail(ctx + "scan_reduce_scratch_bytes must be a subset of scan_ampcalc_cache_bytes");
+        }
+
+        // regions：固定 18 个、顺序/名称/exact 标志固定。
+        if (gpu.regions.size() != 18)
+            fail(ctx + "regions size (" +
+                 std::to_string(gpu.regions.size()) + ") != 18");
+        for (std::size_t ri = 0; ri < gpu.regions.size(); ++ri) {
+            if (gpu.regions[ri].name != kRegionOrder[ri])
+                fail(ctx + "region[" + std::to_string(ri) + "] name '" +
+                     gpu.regions[ri].name + "' != expected '" +
+                     kRegionOrder[ri] + "'");
+            if (gpu.regions[ri].exact != (ri == 0))
+                fail(ctx + "region '" + gpu.regions[ri].name +
+                     "' exact flag mismatch (only resident_a is exact)");
+        }
 
         // 字段与 regions 一致性
         std::size_t region_sum = 0;
@@ -1768,12 +2291,15 @@ void FitExecutionPlan::validate() const
             find_region("runtime_cache") != gpu.runtime_cache_bytes ||
             find_region("nll_workspace") != gpu.nll_workspace_bytes ||
             find_region("hessian_workspace") != gpu.hessian_workspace_bytes ||
+            find_region("hessian_transient") != gpu.hessian_transient_bytes ||
             find_region("output_workspace") != gpu.output_workspace_bytes ||
+            find_region("output_full") != gpu.output_full_bytes ||
             find_region("batch_a") != gpu.batch_a_bytes ||
             find_region("scan_workspace") != gpu.scan_workspace_bytes ||
             find_region("scan_runtime_cache") != gpu.scan_runtime_cache_bytes ||
             find_region("gram") != gpu.gram_bytes ||
             find_region("gram_double") != gpu.gram_double_bytes ||
+            find_region("gram_workspace") != gpu.gram_workspace_bytes ||
             find_region("input_weights") != gpu.input_weights_bytes ||
             find_region("theta") != gpu.theta_bytes)
             fail(ctx + "region bytes disagree with GpuMemoryPlan fields");

@@ -15,6 +15,11 @@
 //   * Phase 2C：输出/流式分块大小全部取 FitExecutionPlan 的 write_result_batch_events
 //     / phsp_stream_batch_events（不再查空闲显存或写第二套公式）；写出后刷新
 //     MemoryLedger（output_workspace / runtime 峰值等）并 verify。
+//   * Phase 2C 复审加固：写出全量设备缓冲（最终结果 / partial / 四动量 /
+//     writeInterfResult 的 total+partial+interf+全量上转）按 FitExecutionPlan 的
+//     output_* 字节分配（经纯 host 的 WriteMemoryPlan 注入 ResultBuilder），
+//     实测每卡 full 峰值高水位写入 output_full_peak_bytes_ → ledger output_full；
+//     计划缺失/布局不一致显式抛 std::runtime_error。
 #include <Analysis.h>
 #include <EventCounts.h>
 #include <FitResult.h>
@@ -27,6 +32,7 @@
 #include <AmplitudeStore.h>   // 局部非 owning 视图（ResultBuilder 兼容）
 #include <EventLayout.h>
 #include <DevBuffer.h>        // writeInterfResult 的 RAII 设备缓冲
+#include <WriteMemoryPlan.h>  // Phase 2C：全量写出缓冲计划视图（output_full）
 
 #include <algorithm>
 #include <cstdlib>
@@ -73,6 +79,16 @@ void maybeFailTestStage(const char* env_name, const char* stage)
         throw std::runtime_error(std::string("injected test failure: ") +
                                  env_name + "=" + stage);
     }
+}
+
+// Phase 2C 复审加固：writeInterfResult 全量缓冲计划 vs 实际布局不一致时的错误文本。
+std::string interfPlanMismatch(std::size_t gpu, const char* what,
+                               std::size_t plan, std::size_t layout)
+{
+    return "writeInterfResult: output plan mismatch on gpu " +
+           std::to_string(gpu) + " for " + what + " (plan=" +
+           std::to_string(plan) + ", layout=" + std::to_string(layout) +
+           "); FitExecutionPlan output_interf_* fields are stale or mismatched";
 }
 
 // 把 params 完整 host 拷贝进 FitResult（统一参数布局 [Re(v), Im(v), θ]）。
@@ -305,6 +321,43 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             // Phase 2C：输出分块大小唯一来源 = FitExecutionPlan。
             rb_ops.write_result_batch_events = fit_plan_.write_result_batch_events;
             rb_ops.phsp_stream_batch_events = fit_plan_.phsp_stream_batch_events;
+            // Phase 2C 复审加固：全量写出缓冲（最终结果 / partial / 四动量）计划
+            // 与实测峰值指针；ResultBuilder 严格按计划字节分配并回写高水位。
+            rb_ops.write_memory_plan.clear();
+            rb_ops.write_memory_plan.reserve(fit_plan_.per_gpu.size());
+            const int n_pairs_max = npartials * (npartials - 1) / 2;
+            for (std::size_t gi = 0; gi < fit_plan_.per_gpu.size(); ++gi) {
+                const auto& gpu_plan = fit_plan_.per_gpu[gi];
+                ctpwa::WriteMemoryPlan wp;
+                wp.output_result_final_bytes =
+                    gpu_plan.output_result_final_bytes;
+                wp.output_result_partial_bytes =
+                    gpu_plan.output_result_partial_bytes;
+                wp.output_momenta_bytes = gpu_plan.output_momenta_bytes;
+                wp.output_interf_total_bytes = gpu_plan.output_interf_total_bytes;
+                wp.output_interf_partial_bytes =
+                    gpu_plan.output_interf_partial_bytes;
+                wp.output_interf_pairs_bytes = gpu_plan.output_interf_pairs_bytes;
+                wp.output_interf_upcast_bytes =
+                    gpu_plan.output_interf_upcast_bytes;
+                wp.output_misc_bytes = gpu_plan.output_misc_bytes;
+                wp.full_bytes = gpu_plan.output_full_bytes;
+                // 可选布局元数据：供 ResultBuilder 做计划 vs 布局交叉校验。
+                wp.n_phsp = gpu_plan.n_phsp;
+                wp.n_total_events = gpu_plan.n_phsp + gpu_plan.n_data +
+                                    gpu_plan.n_bkg;
+                if (gi < fit_plan_.event_layout.events_offsets.size() &&
+                    !fit_plan_.event_layout.events_offsets[gi].empty()) {
+                    wp.n_total_events =
+                        fit_plan_.event_layout.events_offsets[gi].back();
+                }
+                wp.n_partials = npartials;
+                wp.n_pairs_max = n_pairs_max;
+                wp.n_particles = gpu_plan.output_particles;
+                wp.upcast = (layout.float_amps && !ctIsFloatComplex);
+                rb_ops.write_memory_plan.push_back(wp);
+            }
+            rb_ops.output_full_peak_bytes = &output_full_peak_bytes_;
             fit_result = ctpwa::buildFitResult(
                 actx, rb_ops, extended_vector, wave_mask_host, has_waves);
             fillFitParameters(fit_result, params, getParamNames(),
@@ -483,6 +536,9 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             pair_named.emplace_back(i, j);
         }
         const int npairs = (int)pair_list.size();
+        const int npairs_max = npartials * (npartials - 1) / 2;
+        const bool interf_needs_upcast =
+            (layout.float_amps && !ctIsFloatComplex);
 
         torch::Device dev = params.device();
         torch::Tensor extended_vector =
@@ -496,6 +552,14 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
         {
             ctpwa::FitSnapshot snap = state_.snapshot(event_data_);
             const auto& snap_events = snap.events();
+            if (fit_plan_.per_gpu.size() !=
+                static_cast<std::size_t>(snap_events.nGpus())) {
+                throw std::runtime_error(
+                    "writeInterfResult: FitExecutionPlan per_gpu size (" +
+                    std::to_string(fit_plan_.per_gpu.size()) +
+                    ") != n_gpus (" + std::to_string(snap_events.nGpus()) +
+                    "); output_interf_* plan missing/mismatched");
+            }
             const auto& events = snap_events.events();
             const auto& A = snap.amplitudes();
             const auto& gram = snap.gram();   // 保持 snapshot 一致（B̄ 已对应当前 θ）
@@ -521,6 +585,13 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 int ne = events[(size_t)gpu][0];
                 if (ne == 0) continue;
                 ctpwa::ensure_device(gpu);
+                if ((std::size_t)gpu >= fit_plan_.per_gpu.size())
+                    throw std::runtime_error(
+                        "writeInterfResult: FitExecutionPlan per_gpu missing gpu " +
+                        std::to_string(gpu) + " (per_gpu=" +
+                        std::to_string(fit_plan_.per_gpu.size()) + ")");
+                const ctpwa::GpuMemoryPlan& gpu_plan =
+                    fit_plan_.per_gpu[(std::size_t)gpu];
                 // 每 GPU 自己的归约/索引/结果缓冲：DevBuffer RAII（异常路径自动释放）。
                 ctpwa::DevBuffer<double> d_total_integral((int)gpu, 1);
                 ctpwa::DevBuffer<int> d_pair_list((int)gpu, (size_t)npairs);
@@ -533,12 +604,103 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 ctpwa::DevBuffer<double> d_partial;
                 ctpwa::DevBuffer<double> d_intf;
                 if (!layout.phsp_freed) {
-                    // phsp 驻留模式: 每 GPU 全尺寸结果缓冲
-                    d_total.allocate(gpu, (size_t)ne);
-                    d_partial.allocate(gpu, (size_t)ne * (size_t)npartials);
-                    cudaMemset(d_partial.data(), 0,
-                        (size_t)ne * (size_t)npartials * sizeof(double));
-                    d_intf.allocate(gpu, (size_t)ne * (size_t)npairs);
+                    // phsp 驻留模式: 每 GPU 全尺寸结果缓冲。Phase 2C 复审加固：
+                    // 严格按 FitExecutionPlan output_interf_* 计划字节分配并校验
+                    // layout；请求的 pairs 可为子集，但 d_intf 按计划上限
+                    // npairs_max 分配（实际峰值上报见下方）。
+                    const std::size_t exp_total =
+                        (std::size_t)ne * sizeof(double);
+                    const std::size_t exp_partial =
+                        (std::size_t)ne * (std::size_t)npartials * sizeof(double);
+                    const std::size_t exp_pairs =
+                        (std::size_t)ne * (std::size_t)npairs_max * sizeof(double);
+                    const std::size_t exp_upcast =
+                        interf_needs_upcast
+                            ? (std::size_t)ne * (std::size_t)layout.n_polar *
+                                  (std::size_t)layout.n_amplitudes * 16u
+                            : 0u;
+                    if (gpu_plan.output_interf_total_bytes != exp_total)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_total_bytes",
+                            gpu_plan.output_interf_total_bytes, exp_total));
+                    if (gpu_plan.output_interf_partial_bytes != exp_partial)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_partial_bytes",
+                            gpu_plan.output_interf_partial_bytes, exp_partial));
+                    if (gpu_plan.output_interf_pairs_bytes != exp_pairs)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_pairs_bytes",
+                            gpu_plan.output_interf_pairs_bytes, exp_pairs));
+                    if (gpu_plan.output_interf_upcast_bytes != exp_upcast)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_upcast_bytes",
+                            gpu_plan.output_interf_upcast_bytes, exp_upcast));
+                    const std::size_t interf_misc_bytes =
+                        ctpwa::writeInterfObservedMiscBytes(
+                            npartials, npairs, layout.n_amplitudes);
+                    if (interf_misc_bytes > gpu_plan.output_misc_bytes) {
+                        throw std::runtime_error(
+                            "writeInterfResult: misc small-buffer bytes (" +
+                            std::to_string(interf_misc_bytes) +
+                            ") exceed plan output_misc_bytes (" +
+                            std::to_string(gpu_plan.output_misc_bytes) +
+                            ") on gpu " + std::to_string(gpu));
+                    }
+                    std::size_t plan_big = 0;
+                    {
+                        const std::size_t plan_result =
+                            gpu_plan.output_result_final_bytes +
+                            gpu_plan.output_result_partial_bytes +
+                            gpu_plan.output_momenta_bytes;
+                        const std::size_t plan_interf =
+                            gpu_plan.output_interf_total_bytes +
+                            gpu_plan.output_interf_partial_bytes +
+                            gpu_plan.output_interf_pairs_bytes +
+                            gpu_plan.output_interf_upcast_bytes;
+                        plan_big = std::max(plan_result, plan_interf);
+                    }
+                    if (gpu_plan.output_full_bytes !=
+                        plan_big + gpu_plan.output_misc_bytes) {
+                        throw std::runtime_error(
+                            "writeInterfResult: output plan full_bytes (" +
+                            std::to_string(gpu_plan.output_full_bytes) +
+                            ") != max(result,interf)+misc (" +
+                            std::to_string(plan_big +
+                                           gpu_plan.output_misc_bytes) +
+                            ") on gpu " + std::to_string(gpu));
+                    }
+                    if (exp_total > 0) {
+                        d_total.allocate(
+                            gpu, gpu_plan.output_interf_total_bytes / sizeof(double));
+                        if (d_total.bytes() != gpu_plan.output_interf_total_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_total_bytes",
+                                gpu_plan.output_interf_total_bytes,
+                                d_total.bytes()));
+                    }
+                    if (exp_partial > 0) {
+                        d_partial.allocate(
+                            gpu, gpu_plan.output_interf_partial_bytes / sizeof(double));
+                        if (d_partial.bytes() != gpu_plan.output_interf_partial_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_partial_bytes",
+                                gpu_plan.output_interf_partial_bytes,
+                                d_partial.bytes()));
+                        cudaMemset(d_partial.data(), 0,
+                            gpu_plan.output_interf_partial_bytes);
+                    }
+                    if (exp_pairs > 0) {
+                        d_intf.allocate(
+                            gpu, gpu_plan.output_interf_pairs_bytes / sizeof(double));
+                        if (d_intf.bytes() != gpu_plan.output_interf_pairs_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_pairs_bytes",
+                                gpu_plan.output_interf_pairs_bytes,
+                                d_intf.bytes()));
+                    }
                 }
                 // 本函数只用逐事例干涉项（d_intf）与 partial，矩阵传 nullptr
                 cudaMemset(d_total_integral.data(), 0, sizeof(double));
@@ -549,12 +711,35 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 if (!layout.phsp_freed) {
                     const ctComplex* d_amp_res = A.d_all_amplitudes[(size_t)gpu];
                     ctpwa::DevBuffer<ctComplex> d_amp_dbl;
-                    if (layout.float_amps && !ctIsFloatComplex) {
+                    if (interf_needs_upcast) {
                         size_t nElem = (size_t)ne * layout.n_polar * layout.n_amplitudes;
-                        d_amp_dbl.allocate(gpu, nElem);
+                        // 计划字节已在上方校验 == nElem*16；按计划字节分配
+                        // （计划为 0 时不得分配；needs_upcast 下计划必 > 0）。
+                        d_amp_dbl.allocate(
+                            gpu, gpu_plan.output_interf_upcast_bytes / sizeof(ctComplex));
+                        if (d_amp_dbl.bytes() != gpu_plan.output_interf_upcast_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_upcast_bytes",
+                                gpu_plan.output_interf_upcast_bytes,
+                                d_amp_dbl.bytes()));
                         d_amp_res = upcastAmpSegToDouble(d_amp_res, nElem,
                                                          d_amp_dbl.data());
                     }
+                    // Phase 2C：此刻全尺寸输出缓冲（total/partial/intf/upcast +
+                    // 小缓冲）同时存活；上报本卡 output_full 高水位（max），由
+                    // refreshMemoryLedger 记入 ledger region output_full。
+                    const std::size_t interf_misc_bytes =
+                        ctpwa::writeInterfObservedMiscBytes(
+                            npartials, npairs, layout.n_amplitudes);
+                    const std::size_t observed_full =
+                        gpu_plan.output_interf_total_bytes +
+                        gpu_plan.output_interf_partial_bytes +
+                        gpu_plan.output_interf_pairs_bytes +
+                        gpu_plan.output_interf_upcast_bytes +
+                        interf_misc_bytes;
+                    ctpwa::updateObservedPeak(&output_full_peak_bytes_,
+                                              (std::size_t)gpu, observed_full);
                     computeResults(d_amp_res,
                         reinterpret_cast<const ctComplex*>(ev_per_gpu[(size_t)gpu].data_ptr()),
                         d_total.data(), d_total_integral.data(), d_partial.data(), nullptr,
@@ -647,7 +832,8 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                 // 流式模式: host 结果已在分块循环内逐批拷出
                 ev_cum += ne;
             } // 每 GPU 的 DevBuffer 在此析构释放
-            ctpwa::ensure_device(dev.index());
+            // CPU 张量的 dev.index() == -1（非法设备号）；恢复主设备用 primary_dev_。
+            ctpwa::ensure_device(primary_dev_);
 
             // 与 writeResult 同口径：phsp_weights 进入逐事件 total/partial/interf
             // （saved_weight 树的总权重与逐分波权重都应带 phsp 权重）。
@@ -665,7 +851,7 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
                             h_interf[(size_t)q * (size_t)N_phsp + (size_t)i] *=
                                 w_host[(size_t)i];
                 }
-                ctpwa::ensure_device(dev.index());
+                ctpwa::ensure_device(primary_dev_);
             }
 
             double h_phsp_integral = 0.0;

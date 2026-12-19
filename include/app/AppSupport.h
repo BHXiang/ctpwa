@@ -20,8 +20,10 @@
 
 #include <algorithm>       // std::fill
 #include <cctype>          // std::isalnum
+#include <cstdlib>         // getenv / atoi（窄测试故障注入）
 #include <iostream>        // std::cerr / std::endl
 #include <map>
+#include <stdexcept>       // std::runtime_error
 #include <string>
 #include <vector>
 
@@ -158,18 +160,66 @@ inline std::vector<double*> readWeightsFromFile(const std::vector<std::string>& 
     return d_weights_ptrs;
 }
 
-inline std::vector<LorentzVector*> convertToLorentzVectors(
+// writeResult 的逐 GPU 四动量设备缓冲（RAII）。
+//
+// 关键点（G2B 复审残余）：所有权必须从**第一次 cudaMalloc 起**就归某个 RAII
+// 对象所有，而不是等 helper 全部分配完再交给调用方——否则后续 GPU 的 host
+// 分配/CUDA 拷贝抛异常时，前面已分配的设备指针无人释放。
+// 因此 helper 内部把每个新指针立即登记进返回对象；任何异常都会在局部对象析构
+// 时释放全部已分配指针。
+struct DeviceMomentaList {
+    std::vector<LorentzVector*> ptrs;
+    DeviceMomentaList() = default;
+    ~DeviceMomentaList() { reset(); }
+    DeviceMomentaList(const DeviceMomentaList&) = delete;
+    DeviceMomentaList& operator=(const DeviceMomentaList&) = delete;
+    DeviceMomentaList(DeviceMomentaList&& other) noexcept
+        : ptrs(std::move(other.ptrs))
+    {
+        other.ptrs.clear();
+    }
+    DeviceMomentaList& operator=(DeviceMomentaList&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            ptrs = std::move(other.ptrs);
+            other.ptrs.clear();
+        }
+        return *this;
+    }
+    void reset() noexcept
+    {
+        for (std::size_t i = 0; i < ptrs.size(); ++i) {
+            if (ptrs[i] != nullptr) {
+                ctpwa::ensure_device(static_cast<int>(i));
+                cudaFree(ptrs[i]);
+                ptrs[i] = nullptr;
+            }
+        }
+        ptrs.clear();
+    }
+    std::size_t size() const { return ptrs.size(); }
+    bool empty() const { return ptrs.empty(); }
+    LorentzVector* operator[](std::size_t i) const { return ptrs[i]; }
+};
+
+// 将各 GPU 的末态四动量整理成 [event][particle] 设备数组。
+//
+// planned_bytes_per_gpu（可选；Phase 2C）：来自 FitExecutionPlan 的每卡
+// output_momenta_bytes。给出时按计划字节分配并校验与 (n_events × n_particles)
+// 推导值一致；不一致显式抛错（计划/布局漂移不得静默）。分配/拷贝异常时，已登记
+// 指针由局部 DeviceMomentaList 析构释放。
+//
+// 窄测试钩子：环境变量 CTPWA_TEST_FAIL_MOMENTA_HELPER=after_alloc 或 GPU 下标
+// （0,1,...）时，在对应 GPU 的设备指针登记后抛出 std::runtime_error，用于验证
+// “helper 构造途中异常”不泄漏；正常路径零行为。
+inline DeviceMomentaList convertToLorentzVectors(
     const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta,
-    const std::map<std::string, int>& particleToIndex)
+    const std::map<std::string, int>& particleToIndex,
+    const std::vector<std::size_t>* planned_bytes_per_gpu = nullptr)
 {
-    std::vector<LorentzVector*> d_momenta(finalMomenta.size(), nullptr);
-    // cudaMalloc(&d_momenta, sizeof(DeviceMomenta));
-    // for (size_t i = 0; i < finalMomenta.size(); ++i)
-    // {
-    //     DeviceMomenta* d_momenta_i;
-    //     cudaMalloc(&d_momenta_i, sizeof(DeviceMomenta));
-    //     d_momenta.push_back(d_momenta_i);
-    // }
+    DeviceMomentaList out;
+    out.ptrs.assign(finalMomenta.size(), nullptr);
 
     for (size_t i = 0; i < finalMomenta.size(); ++i)
     {
@@ -205,15 +255,56 @@ inline std::vector<LorentzVector*> convertToLorentzVectors(
         }
 
         // 第二步：将数据复制到设备
-        // 在设备端分配四动量数组
-        LorentzVector* d_momenta_i;
-        cudaMalloc(&d_momenta_i, host_momenta.size() * sizeof(LorentzVector));
-        cudaMemcpy(d_momenta_i, host_momenta.data(), host_momenta.size() * sizeof(LorentzVector), cudaMemcpyHostToDevice);
-
-        d_momenta[i] = d_momenta_i;
+        // 计划给定则按计划字节分配并交叉校验；否则按事件×粒子数推导。
+        const std::size_t bytes =
+            host_momenta.size() * sizeof(LorentzVector);
+        if (planned_bytes_per_gpu != nullptr) {
+            if (i >= planned_bytes_per_gpu->size()) {
+                throw std::runtime_error(
+                    "convertToLorentzVectors: planned_bytes_per_gpu missing gpu " +
+                    std::to_string(i));
+            }
+            const std::size_t planned = (*planned_bytes_per_gpu)[i];
+            if (planned != bytes) {
+                throw std::runtime_error(
+                    "convertToLorentzVectors: plan/layout momenta bytes mismatch on gpu " +
+                    std::to_string(i) + " (plan=" + std::to_string(planned) +
+                    ", layout=" + std::to_string(bytes) + ")");
+            }
+        }
+        LorentzVector* d_momenta_i = nullptr;
+        const cudaError_t alloc_err = cudaMalloc(
+            &d_momenta_i, planned_bytes_per_gpu != nullptr
+                              ? (*planned_bytes_per_gpu)[i]
+                              : bytes);
+        if (alloc_err != cudaSuccess || d_momenta_i == nullptr) {
+            throw std::runtime_error(
+                "convertToLorentzVectors: cudaMalloc failed on gpu " +
+                std::to_string(i) + " (" + std::to_string(bytes) + " bytes): " +
+                cudaGetErrorString(alloc_err));
+        }
+        // 先登记所有权，再做拷贝/故障注入：后续任何异常都由 out 析构释放。
+        out.ptrs[i] = d_momenta_i;
+        if (const char* fail = std::getenv("CTPWA_TEST_FAIL_MOMENTA_HELPER")) {
+            const std::string mode(fail);
+            if (mode == "after_alloc" ||
+                mode == std::to_string(i)) {
+                throw std::runtime_error(
+                    "injected test failure: CTPWA_TEST_FAIL_MOMENTA_HELPER=" +
+                    mode + " (gpu " + std::to_string(i) + ")");
+            }
+        }
+        const cudaError_t copy_err = cudaMemcpy(
+            d_momenta_i, host_momenta.data(), bytes, cudaMemcpyHostToDevice);
+        if (copy_err != cudaSuccess) {
+            throw std::runtime_error(
+                "convertToLorentzVectors: cudaMemcpy failed on gpu " +
+                std::to_string(i) + " (" + std::to_string(bytes) + " bytes): " +
+                cudaGetErrorString(copy_err));
+        }
     }
 
-    return d_momenta;
+    return out;
 }
 
 

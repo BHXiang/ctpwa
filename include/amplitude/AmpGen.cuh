@@ -10,6 +10,7 @@
 #include <DevBuffer.h>       // AmpCasDecay 四动量缓冲的唯一所有者
 #include <MultiGpuStorage.h>
 #include <DecayChainDesc.h>  // 衰变链描述（P3：从本类抽出）
+#include <runtime/ExecutionPolicy.h>  // Phase 2C 复审加固：冻结执行策略（JIT/缓存/SL batch）
 
 #include <array>
 #include "ComplexType.h"
@@ -129,6 +130,9 @@ private:
     // prepareModelIndices 已建立权威 particleToIndex_/置换拓扑：computeSLAmps 会
     // 校验其与本次最终态一致（不一致显式抛错，避免 addBlock 的 particle_idx 失配）。
     bool model_indices_prepared_ = false;
+    // Phase 2C 复审加固：SL 批次 scratch 上限（字节）。构造时从 env 冻结一次；
+    // setSlBatchBytes 可覆盖（plan.policy）。computeSLAmps 不再读 env。
+    std::size_t sl_batch_bytes_ = 2ULL << 30;
     // Phase 2C（P2C.2）：内存报告峰值（仅分配/释放路径更新；报告方法只读）。
     std::vector<std::size_t> sl_table_peak_bytes_;    // [gpu] d_slamp_tab_ 峰值
     std::vector<std::size_t> aux_peak_bytes_;         // [gpu] 辅助表峰值
@@ -188,6 +192,11 @@ public:
     // M2/2A：声明本 cas 期望的每卡表数量（供 computeSLAmps 之前的 nGpuTables()；
     // computeSLAmps 仍按 finalMomenta.size() 建表并校验与提示一致）。
     void setNGpuTables(int n);
+    // Phase 2C 复审加固：SL 批次 scratch 上限（字节，默认构造时从 CTPWA_SL_BATCH_MB
+    // 冻结一次；RuntimeContext 在首次 computeSLAmps 前用 plan.policy.sl_batch_bytes
+    // 覆盖）。computeSLAmps 只消费该成员，不再执行路径 getenv。
+    void setSlBatchBytes(std::size_t bytes);
+    std::size_t slBatchBytes() const { return sl_batch_bytes_; }
     // M2/2A：在 computeSLAmps 之前（无 momenta 时）按与 computeSLAmps 完全相同的
     // 字母序索引空间建立 particleToIndex_ 并生成置换拓扑，供 AmpCalc::addBlock
     // 的 getParticleIndex/getDaughterMassDep 使用。须在 addDecay 与
@@ -487,8 +496,25 @@ public:
         std::string name;   // 可读名: "resonance_param"（trans 折叠后唯一）
     };
 
-    AmpCalc() = default;
+    AmpCalc();
     ~AmpCalc();
+
+    // Phase 2C 复审加固：冻结执行策略（必须在 addBlock 之前调用；RuntimeContext 在
+    // 构造 context 时用 plan.policy / 一次 env 快照调用）。默认构造也会从 env 冻结
+    // 一次，以兼容独立 AmpCalc（旧测试/旧路径）；applyExecutionPolicy 覆盖之。
+    // 之后执行路径（JIT/prop6/kin/static/AD/lift/lift_grad/bwr_spec/SL batch/
+    // Hessian chunks/keep_slamp 等）只消费成员，不再懒读 env（纯诊断 env 除外）。
+    void applyExecutionPolicy(const ctpwa::ExecutionPolicy& policy);
+    const ctpwa::ExecutionPolicy& executionPolicy() const { return policy_; }
+    bool jitExecutionEnabled() const { return jit_enabled_; }
+    bool prop6ExecutionEnabled() const { return prop6_enabled_; }
+    bool kinExecutionEnabled() const { return kin_enabled_; }
+    bool staticExecutionEnabled() const { return static_enabled_; }
+    bool keepSlampEnabled() const { return keep_slamp_; }
+    bool adExecutionEnabled() const { return ad_enabled_; }
+    bool liftExecutionEnabled() const { return lift_enabled_; }
+    bool liftGradExecutionEnabled() const { return lift_grad_enabled_; }
+    bool bwrSpecExecutionEnabled() const { return bwr_spec_enabled_; }
 
     // 由 calculateAmplitudes 调用：接管 cas 和共振态组合
     // free_indices: 与 resonances 对应，每个共振态的自由参数下标；空=不拟合，{-1}=全部
@@ -508,7 +534,9 @@ public:
     // 必须在所有 addBlock 之后、首次使用参数之前调用。
     void applyVarEqual(const std::vector<std::vector<std::string>>& var_equal_groups);
     // 构造期 A 全部物化后调用：释放无自由参数链组合的静态 SL 表（大样本省数 GB/卡）。
-    // 逃生阀 CTPWA_KEEP_SLAMP=1 跳过。须在 initialize 尾部（所有 cas->getAmps 之后）。
+    // 逃生阀 keep_slamp 仅由 env CTPWA_KEEP_SLAMP 冻结而来；trans/var_equal 的
+    // early=false 只跳过逐 JP 早释放，末尾仍由本函数释放固定链。须在 initialize
+    // 尾部（所有 cas->getAmps 之后）。
     void releaseStaticCasData();
 
     // 显式释放本实例持有的全部持久化设备缓冲，并清空 block/slot/cas 状态。
@@ -573,7 +601,13 @@ public:
         double* d_phsp_hessA = nullptr,
         double* d_mixed_out = nullptr,
         double* d_phsp_mixed_sum = nullptr,
-        double* d_phsp_mixed_t3 = nullptr);
+        double* d_phsp_mixed_t3 = nullptr,
+        // Phase 2C 复审加固：θ-Hessian 事件窗口（0 → 冻结 policy 的
+        // hessian_unified_chunk_events；不再读 CTPWA_UH_CHUNK）；transient_peak
+        // 可选回报每 GPU 本函数内部实际瞬态峰值（max 累计；不含调用方基座，
+        // 由 FullHessian 叠加）。
+        int chunk_events = 0,
+        std::vector<std::size_t>* transient_peak = nullptr);
 
     int nFreeResParams() const { return static_cast<int>(slots_.size()); }
     bool empty() const { return blocks_.empty(); }
@@ -637,6 +671,20 @@ private:
     int d_ad_desc_cap_ = 0;                           // 每 GPU 已分配容量（block 数）
     // Phase 2C：持久缓存峰值高水位（每 GPU 总字节；分配/释放路径更新，报告只读）。
     mutable std::vector<std::size_t> persistent_cache_peak_bytes_;
+    // ---- Phase 2C 复审加固：冻结执行策略与派生态（构造/applyExecutionPolicy 设定；
+    // 运行期只读，不再 getenv）----
+    ctpwa::ExecutionPolicy policy_;
+    bool jit_enabled_ = false;
+    bool jit_hessian_env_ = false;      // CTPWA_JIT_HESSIAN 仅在构造时快照
+    bool jit_hessian_enabled_ = false;  // policy.jit && jit_hessian_env_
+    bool prop6_enabled_ = true;
+    bool kin_enabled_ = true;
+    bool static_enabled_ = true;
+    bool keep_slamp_ = false;
+    bool ad_enabled_ = true;
+    bool lift_enabled_ = true;
+    bool lift_grad_enabled_ = false;
+    bool bwr_spec_enabled_ = true;
 };
 
 // 核函数声明

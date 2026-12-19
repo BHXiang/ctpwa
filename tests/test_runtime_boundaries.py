@@ -136,6 +136,7 @@ def _runtime_sources() -> list[str]:
 
 def _runtime_all_files() -> list[str]:
     out = [
+        "include/runtime/ExecutionPolicy.h",
         "include/runtime/ExecutionPlan.h",
         "include/runtime/MemoryLedger.h",
         "include/runtime/AmpProgram.h",
@@ -393,10 +394,12 @@ def test_workspace_layout_has_single_plan_source_no_runtime_formula():
 # ---------------------------------------------------------------------------
 
 def test_fit_plan_layer_and_memory_ledger_are_host_only():
-    """G2C：ExecutionPlan v2 / MemoryLedger 纯 host、只声明、不含设备/求值器句柄。"""
+    """G2C：ExecutionPolicy / ExecutionPlan v2.1 / MemoryLedger 纯 host、只声明。"""
     plan_h = _code(INCLUDE / "runtime" / "ExecutionPlan.h")
     ledger_h = _code(INCLUDE / "runtime" / "MemoryLedger.h")
+    policy_h = _code(INCLUDE / "runtime" / "ExecutionPolicy.h")
     plan_cu = _code(SRC / "runtime" / "ExecutionPlan.cu")
+    runtime_cu = _code(SRC / "runtime" / "Runtime.cu")
     ledger_path = INCLUDE / "runtime" / "MemoryLedger.h"
 
     forbidden = {
@@ -405,6 +408,7 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "Analysis.h", "EventLayout.h", "DataReader.h",
     }
     for rel, code in (
+        ("include/runtime/ExecutionPolicy.h", policy_h),
         ("include/runtime/ExecutionPlan.h", plan_h),
         ("include/runtime/MemoryLedger.h", ledger_h),
     ):
@@ -427,15 +431,44 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
         "resident_a_bytes", "sl_table_peak_bytes", "runtime_cache_bytes",
         "nll_workspace_bytes", "hessian_workspace_bytes", "output_workspace_bytes",
         "batch_a_bytes", "scan_workspace_bytes", "gram_bytes", "gram_double_bytes",
+        # v2.1 新增：写出全量 / Gram 工作区 / Hessian 瞬态 / scan breakdown / 配置粒子数
+        "hessian_transient_bytes", "hessian_segment_transient_bytes",
+        "hessian_unified_transient_bytes", "hessian_segment_chunk_events",
+        "hessian_unified_chunk_events",
+        "output_particles", "output_result_final_bytes", "output_result_partial_bytes",
+        "output_momenta_bytes", "output_interf_total_bytes",
+        "output_interf_partial_bytes", "output_interf_pairs_bytes",
+        "output_interf_upcast_bytes", "output_misc_bytes", "output_full_bytes",
+        "gram_resident_workspace_bytes", "gram_stream_workspace_bytes",
+        "gram_workspace_bytes",
+        "scan_ampcalc_cache_bytes", "scan_sl_peak_bytes", "scan_sl_aux_bytes",
+        "scan_sl_scratch_bytes", "scan_reduce_scratch_bytes",
     ):
         assert field in plan_h, f"GpuMemoryPlan 缺少字段 {field}"
     for field in (
         "batch_scan_events", "phsp_gram_batch_events", "phsp_stream_batch_events",
         "write_result_batch_events", "primary_device", "gram_device",
         "early_sl_release", "phsp_freed", "per_gpu",
+        "policy", "n_config_particles", "n_partials", "n_sl_full_rows",
+        "hessian_segment_chunk_events", "hessian_unified_chunk_events",
+        "hessian_uh_sum_nt", "hessian_uh_sum_nt_pol",
+        "hessian_uh_sum_nsl_npr_nsigma", "hessian_uh_sum_nres",
     ):
         assert field in plan_h, f"FitExecutionPlan 缺少字段 {field}"
     assert re.search(r"std::vector\s*<\s*RegionBudget\s*>\s+regions", plan_h)
+    # v2.1 冻结策略头：纯 host、字段齐全、executionPolicyFromEnv 签名。
+    assert "#include <cstdint>" in policy_h
+    for field in (
+        "jit", "prop6", "kin", "static_factors", "keep_slamp", "ad", "lift",
+        "lift_grad", "bwr_spec", "hess_fast", "sl_batch_bytes",
+        "hessian_segment_chunk_events", "hessian_unified_chunk_events",
+    ):
+        assert re.search(rf"\b{field}\b", policy_h), f"ExecutionPolicy 缺少 {field}"
+    assert "ExecutionPolicy executionPolicyFromEnv();" in policy_h
+    assert "ExecutionPolicy executionPolicyFromEnv(int max_known_sample_events);" in policy_h
+    # keep_slamp 语义必须是 env-only（CTPWA_KEEP_SLAMP）；不得与 program 的
+    # earlyStaticSLReleaseEnabled 取 OR（trans 只关闭逐 JP 早释放）。
+    assert "keep_slamp = policy.keep_slamp ||" not in policy_h
 
     # MemoryLedger 接口齐全（host-only header）
     for tok in (
@@ -465,10 +498,41 @@ def test_fit_plan_layer_and_memory_ledger_are_host_only():
     for name in (
         "resident_a", "sl_table_peak", "sl_table_aux", "sl_scratch_peak",
         "runtime_cache", "nll_workspace", "hessian_workspace",
-        "output_workspace", "batch_a", "scan_workspace", "scan_runtime_cache",
-        "gram", "gram_double", "input_weights", "theta",
+        "hessian_transient", "output_workspace", "output_full", "batch_a",
+        "scan_workspace", "scan_runtime_cache", "gram", "gram_double",
+        "gram_workspace", "input_weights", "theta",
     ):
         assert f'"{name}"' in plan_cu, f"ExecutionPlan.cu 缺少 region {name}"
+    # v2.1：env 在计划期一次冻结为 ExecutionPolicy；consumer 不再各自 getenv。
+    assert "executionPolicyFromEnv(max_known_sample_events)" in plan_cu
+    assert 'p.keep_slamp = env_present("CTPWA_KEEP_SLAMP");' in plan_cu
+    assert "withProgramStaticPolicy" not in plan_cu
+    assert "withProgramStaticPolicy" not in runtime_cu
+    assert "program.earlyStaticSLReleaseEnabled() && !policy.keep_slamp" in plan_cu
+    assert "program->earlyStaticSLReleaseEnabled() && !policy.keep_slamp" in runtime_cu
+    assert "applyExecutionPolicy(policy)" in runtime_cu, (
+        "RuntimeContext 未在 addBlock 前调用 AmpCalc::applyExecutionPolicy(policy)"
+    )
+    assert "setSlBatchBytes(policy.sl_batch_bytes)" in runtime_cu, (
+        "RuntimeContext 未调用 AmpCasDecay::setSlBatchBytes(policy.sl_batch_bytes)"
+    )
+    assert "getenv" not in runtime_cu, "Runtime.cu 不应再 getenv（策略应在计划/构造期冻结）"
+    assert "scan_ctxs" not in runtime_cu and "scan_context(int" not in runtime_cu, (
+        "Runtime.cu 仍按 k 缓存多个 scan context；应改为唯一 scan_ctx"
+    )
+    assert "scan_context()" in runtime_cu
+    assert re.search(r"scan_ctx\s*=\s*std::make_unique<RuntimeContext>", runtime_cu)
+    assert re.search(r"batches|batch\.momenta\.size\(\)", runtime_cu)
+    # Runtime 消费冻结 policy 与唯一 scan context 的报告接口
+    for tok in (
+        "fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
+        "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
+        "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
+    ):
+        assert tok in runtime_cu, f"Runtime.cu 缺少 {tok} 实现"
+    # 多卡 reduce scratch 进入计划公式（runtime_cache / nll_workspace / scan）
+    assert "n_theta) * kDoubleBytes" in plan_cu
+    assert "3 * na * cpx" in plan_cu
     # 不查空闲显存（chunk 策略）：ExecutionPlan.cu 不调用 query/GetInfo
     assert "cudaMemGetInfo" not in plan_cu
     assert "query_device_memory" not in plan_cu
@@ -504,6 +568,12 @@ def test_device_manager_b3_query_failure_never_falls_back_to_total_memory():
     ), "DeviceManager 缺少 checkCapacity(FitExecutionPlan)"
     assert "evaluate_plan_capacity" in dm_h and "evaluate_plan_capacity" in dm_cu
     assert "plan.per_gpu" in dm_cu or "per_gpu" in dm_cu
+    # v2.1：skip 语义字段与 helper（只有已知容量不足才允许 CTPWA_SKIP_MEM_CHECK）。
+    for tok in ("capacity_known", "skip_allowed", "capacity_skip_allowed"):
+        assert tok in dm_h, f"DeviceManager.cuh 缺少 {tok}"
+        assert tok in dm_cu, f"DeviceManager.cu 缺少 {tok}"
+    assert "skip_allowed = (result.overall == DeviceManager::CapacityStatus::FAIL)" in dm_cu
+    assert "any_unknown" in dm_cu
     # MemoryLayout 依赖已移除（task-32 删除头文件后仍可编译）
     assert "MemoryLayout.h" not in dm_h
     assert "MemoryLayout.h" not in _code(SRC / "device" / "DeviceManager.cu")
@@ -533,6 +603,10 @@ def test_runtime_spec_fit_plan_wiring_and_reports():
         "hasFitPlan()", "fitPlan()", "fitSlTablePeakBytesPerGpu()",
         "fitSlScratchPeakBytesPerGpu()", "fitCasAuxPeakBytesPerGpu()",
         "fitAmpCalcCacheBytesPerGpu()", "fitRuntimeCacheBytesPerGpu()",
+        # v2.1：唯一 scan context 报告
+        "fitScanRuntimeCacheBytesPerGpu()", "fitScanSlTablePeakBytesPerGpu()",
+        "fitScanSlAuxPeakBytesPerGpu()", "fitScanSlScratchPeakBytesPerGpu()",
+        "fitScanAmpCalcCacheBytesPerGpu()", "fitScanReduceScratchBytesPerGpu()",
     ):
         assert tok in rt_h, f"Runtime.h 缺少 {tok}"
     # 旧 resolve_fit_runtime_spec 已合并进 ExecutionPlan；runtime 调 resolveRuntimeSpec
@@ -549,6 +623,10 @@ def test_runtime_spec_fit_plan_wiring_and_reports():
         "fitRuntimeCacheBytesPerGpu", "fitSlTablePeakBytesPerGpu",
         "fitAmpCalcCacheBytesPerGpu", "fitCasAuxPeakBytesPerGpu",
         "fitSlScratchPeakBytesPerGpu",
+        "fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
+        "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
+        "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu",
+        "checkCapacityDetailed", "capacityKnown", "skipAllowed",
         '"_fit_plan"', '"_memory_ledger"',
         "deviceFreeMemoryKnown",
     ):
@@ -1091,6 +1169,11 @@ def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
     assert rt.hasFitPlan is False and rt.fitPlan is None
     assert list(rt.fitRuntimeCacheBytesPerGpu) == []
     assert list(rt.fitSlTablePeakBytesPerGpu) == []
+    # v2.1：普通 batch/ToyMC runtime 无 fit scan context → 全部 scan 报告为空。
+    for name in ("fitScanRuntimeCacheBytesPerGpu", "fitScanSlTablePeakBytesPerGpu",
+                 "fitScanSlAuxPeakBytesPerGpu", "fitScanSlScratchPeakBytesPerGpu",
+                 "fitScanAmpCalcCacheBytesPerGpu", "fitScanReduceScratchBytesPerGpu"):
+        assert list(getattr(rt, name)) == [], f"普通 runtime {name} 应为空"
 
     # FitResident 需 C++ 内部 makeFitRuntime(plan)；普通 makeRuntime/makeEvaluator 显式拒绝
     for maker in (builder.makeRuntime, builder.makeEvaluator):

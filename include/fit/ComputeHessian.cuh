@@ -5,6 +5,17 @@
 #include <cuda_runtime.h>
 #include <AmpGen.cuh>
 
+#include <cstddef>
+
+// Phase 2C 复审加固（Hessian chunk 计划化）：
+//   * chunk_events 由调用方（FitExecutionPlan/ExecutionPolicy 冻结的
+//     hessian_segment_chunk_events）传入；0 → 默认 50000（**不再查空闲显存**）。
+//   * peak_bytes（可选输出）回报本次调用实际分配的 chunk 工作缓冲峰值字节
+//     （仅本函数内部临时缓冲；不含调用方持有的 A/权重/上转窗口）。
+// 说明：chunk 只改变分块方式，不改变数学/累加语义；同一输入下不同 chunk 仅可能
+// 因浮点归约顺序出现 ~1e-12 级差异（与既有 chunked 实现一致）。
+constexpr int kDefaultHessChunkEvents = 50000;
+
 // 计算data/bkg事件的Hessian贡献（含权重）
 // d_amp: nEvents×n_polar×n_amplitudes (行主序)
 // d_vector: n_amplitudes 复数参数
@@ -14,7 +25,9 @@ void computeDataHessianContrib(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes);
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events = 0,
+    std::size_t* peak_bytes = nullptr);
 
 // 完整 Hessian 快速路径（与 computeDataHessianContrib 数学完全一致，~4× 快）：
 //   H = Σ_e 4w·Bu·Bu^T/I² − 2·tildeB(A^H diag(w/I) A)
@@ -25,7 +38,9 @@ void computeDataHessianContribFast(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes);
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events = 0,
+    std::size_t* peak_bytes = nullptr);
 
 // Gauss-Newton 近似（丢弃 -2w·tildeB/I 项）：
 //   H_GN = Σ_e 4w·Bu·Bu^T/I²   (~4.5× 快)
@@ -34,7 +49,9 @@ void computeDataHessianContribGN(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes);
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events = 0,
+    std::size_t* peak_bytes = nullptr);
 
 // 计算phsp项的Hessian贡献: weight * [2*tildeP/T - 4*(tildeP*u)*(tildeP*u)^T/T²]
 // d_phsp_matrix: n×n Hermitian (A_phsp^H * A_phsp, 未除N_phsp)

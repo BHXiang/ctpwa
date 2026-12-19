@@ -25,6 +25,12 @@ A. Static architecture contracts (host-only, no rebuilt ``.so`` required):
       ``writeInterfResult``;
    4. B3: ``DeviceManager::checkCapacity(plan)`` fails explicitly when the free
       memory query is unknown/zero and never falls back to ``total_memory``.
+   5. Phase 2C 复审加固（v2.1）：18 个 region（新增 output_full / gram_workspace /
+      hessian_transient；scan_workspace / scan_runtime_cache 也入账）在 init 后
+      全部记录（未用路径记 0，budget 校验 0 <= planned）；计划新增 output/gram/
+      hessian/scan breakdown 字段与冻结 ExecutionPolicy/chunks；写出、Gram 重建、
+      Hessian 瞬态与批扫描峰值均按计划预算对账。专项行为回归见
+      ``tests/test_p2c_hardening.py``。
 
 B. Behavioural checks through the internal diagnostics bound in ``main.cu``
    (``analysis._fit_plan()`` / ``analysis._memory_ledger()``; lead-owned
@@ -80,6 +86,10 @@ _PLAN_ENV_VARS = (
     "CTPWA_NO_STATIC",
     "CTPWA_SL_BATCH_MB",
     "CTPWA_JIT",
+    "CTPWA_NO_JIT",
+    "CTPWA_UH_CHUNK",
+    "CTPWA_HESS_CHUNK",
+    "CTPWA_HESS_FAST",
     "CTPWA_WR_NO_ERR",
     "CTPWA_WR_NO_INTEGRALS",
     "CTPWA_SKIP_MEM_CHECK",
@@ -93,12 +103,15 @@ REGION_NAMES = [
     "runtime_cache",
     "nll_workspace",
     "hessian_workspace",
+    "hessian_transient",
     "output_workspace",
+    "output_full",
     "batch_a",
     "scan_workspace",
     "scan_runtime_cache",
     "gram",
     "gram_double",
+    "gram_workspace",
     "input_weights",
     "theta",
 ]
@@ -228,6 +241,9 @@ def test_initialize_orders_events_plan_precheck_runtime_alloc():
         "fit_plan_.phsp_stream_batch_events",
         "phspGramBatchEvents()",
         "runtime_->hasFitPlan()",
+        # 复审加固：峰值记账向量初始化 + 计划 chunk/预算接线。
+        "gram_workspace_peak_bytes_",
+        "capacity_skip_allowed(cap)",
     ):
         assert needle in code, f"Initialize.cu missing Phase 2C step/symbol: {needle!r}"
 
@@ -289,6 +305,11 @@ def test_no_second_chunk_or_free_memory_formula_in_app_and_fit():
     pg_code = _code(SRC / "fit" / "PhspGramBuild.cu")
     assert "cudaMemGetInfo" not in pg_code
     assert "query_device_memory" not in pg_code
+    # 复审加固：Gram 构建/重建与写出路径不再查询空闲显存（chunk 全部来自计划）。
+    for rel in ("src/fit/PhspGram.cu", "src/output/OutputWorkspace.cu"):
+        c = _code(REPO / rel)
+        assert "cudaMemGetInfo" not in c, f"{rel} still calls raw cudaMemGetInfo"
+        assert "query_device_memory" not in c, f"{rel} should not query free memory"
 
 
 def test_result_builder_and_write_chunks_come_from_plan():
@@ -303,11 +324,15 @@ def test_result_builder_and_write_chunks_come_from_plan():
     rb_h = _squash(_code(INCLUDE / "app" / "ResultBuilder.h"))
     assert "int write_result_batch_events = 0;" in rb_h
     assert "int phsp_stream_batch_events = 0;" in rb_h
+    assert "std::vector<ctpwa::WriteMemoryPlan> write_memory_plan;" in rb_h
+    assert "std::vector<std::size_t>* output_full_peak_bytes = nullptr;" in rb_h
 
     aw_code = _squash(_code(SRC / "app" / "AnalysisWrite.cu"))
     assert "fit_plan_.phsp_stream_batch_events" in aw_code
     assert "rb_ops.write_result_batch_events = fit_plan_.write_result_batch_events;" in aw_code
     assert "rb_ops.phsp_stream_batch_events = fit_plan_.phsp_stream_batch_events;" in aw_code
+    assert "rb_ops.write_memory_plan" in aw_code
+    assert "rb_ops.output_full_peak_bytes = &output_full_peak_bytes_;" in aw_code
     assert "writeResultWindowEvents" not in aw_code
     assert "phspStreamingBatchEvents" not in aw_code
     assert "cudaMemGetInfo" not in aw_code
@@ -331,7 +356,13 @@ def test_result_builder_and_write_chunks_come_from_plan():
     assert "fit_plan_, amp_offsets, layout.float_amps" in am_code
     assert "CTPWA_TRUTH_BATCH" not in am_code
     assert "cudaMemGetInfo" not in am_code
-    assert am_code.count("refreshMemoryLedger();") >= 4
+    assert am_code.count("refreshMemoryLedger();") >= 6
+    # 复审加固：Hessian ctx 从计划/冻结策略填分块与瞬态峰值；批扫描峰值上报。
+    assert "ctx.hessian_segment_chunk = fit_plan_.hessian_segment_chunk_events;" in am_code
+    assert "ctx.hessian_unified_chunk = fit_plan_.hessian_unified_chunk_events;" in am_code
+    assert "ctx.hessian_fast = fit_plan_.policy.hess_fast;" in am_code
+    assert "ctx.hessian_transient_peak = &hessian_transient_peak_bytes_;" in am_code
+    assert "ctx.workspace_peak_bytes = &local_peak;" in am_code
 
 
 def test_batch_integrals_takes_chunk_from_ctx_no_env_no_free_query():
@@ -349,11 +380,9 @@ def test_backend_query_and_peer_primitives_used_by_migrated_modules():
     """P2C.3：查询/peer 原语统一走 Backend；迁移模块无裸 cudaMemGetInfo/cudaMemcpyPeer。"""
     migrated = (
         "src/amplitude/AmpGen.cu",
-        "src/output/OutputWorkspace.cu",
         "src/fit/FullHessian.cu",
         "src/fit/ComputeHessian.cu",
         "src/fit/ComputeResults.cu",
-        "src/fit/PhspGram.cu",
         "src/fit/BatchIntegrals.cu",
         "include/device/BackendHelpers.h",
     )
@@ -379,40 +408,45 @@ def test_ledger_recording_and_verify_wired():
     assert 'ledgerRecordIfPresent(memory_ledger_, "gram"' in init_code
     assert 'ledgerRecordIfPresent(memory_ledger_, "gram_double"' in init_code
     assert "memory_ledger_.verify();" in init_code
-
-    # Refresh covers all measurable plan regions.
-    am_code = _squash(_code(SRC / "app" / "AnalysisMethods.cu"))
-    for region in (
-        "resident_a",
-        "gram",
-        "gram_double",
-        "theta",
-        "input_weights",
-        "sl_table_peak",
-        "sl_table_aux",
-        "sl_scratch_peak",
-        "runtime_cache",
-        "nll_workspace",
-        "hessian_workspace",
-        "output_workspace",
-        "batch_a",
+    # 复审加固：各路径峰值向量按 n_gpus 初始化；Gram 构建传计划 chunk + 峰值向量。
+    for member in (
+        "output_full_peak_bytes_.assign(",
+        "gram_workspace_peak_bytes_.assign(",
+        "hessian_transient_peak_bytes_.assign(",
+        "scan_workspace_peak_bytes_.assign(",
     ):
+        assert member in init_code, f"Initialize.cu 未初始化峰值向量 {member}"
+    assert "&gram_workspace_peak_bytes_" in init_code
+
+    # Refresh covers all 18 plan regions (fixed order in REGION_NAMES).
+    am_code = _squash(_code(SRC / "app" / "AnalysisMethods.cu"))
+    for region in REGION_NAMES:
         assert f'"{region}"' in am_code, f"refreshMemoryLedger 未记录 region {region!r}"
     assert "memory_ledger_.verify();" in am_code
-    # Unmeasurable transient budget regions stay unrecorded (documented).
-    am_raw = _read(SRC / "app" / "AnalysisMethods.cu")
-    assert "scan_workspace" in am_raw and "scan_runtime_cache" in am_raw
+    # 复审加固：write/Gram/Hessian/scan 峰值统一入账（不再有未记录瞬态 budget）。
+    assert "runtime_->fitScanRuntimeCacheBytesPerGpu()" in am_code
+    assert "output_full_peak_bytes_" in am_code
+    assert "gram_workspace_peak_bytes_" in am_code
+    assert "hessian_transient_peak_bytes_" in am_code
+    assert "scan_workspace_peak_bytes_" in am_code
     # Runtime actuals come from the fit runtime's report methods.
     for method in (
         "fitSlTablePeakBytesPerGpu",
         "fitCasAuxPeakBytesPerGpu",
         "fitSlScratchPeakBytesPerGpu",
         "fitAmpCalcCacheBytesPerGpu",
+        "fitScanRuntimeCacheBytesPerGpu",
     ):
         assert f"runtime_->{method}()" in am_code, f"ledger 未读取 {method}"
     assert "nll_ws_->totalBytesPerGpu()" in am_code
     assert "hess_ws_ ? hess_ws_->totalBytes()" in am_code
     assert "->bytes()" in am_code and "out_ws_" in am_code
+    # Hessian ctx chunk/fast/transient 接线 + computeFileBatchIntegralsAtTheta 峰值。
+    assert "ctx.hessian_segment_chunk = fit_plan_.hessian_segment_chunk_events;" in am_code
+    assert "ctx.hessian_unified_chunk = fit_plan_.hessian_unified_chunk_events;" in am_code
+    assert "ctx.hessian_fast = fit_plan_.policy.hess_fast;" in am_code
+    assert "ctx.hessian_transient_peak = &hessian_transient_peak_bytes_;" in am_code
+    assert "ctx.workspace_peak_bytes = &local_peak;" in am_code
 
     # Plan consumer uses plan fields only (no old layout formulas).
     apply_code = _squash(_code(INCLUDE / "app" / "ExecutionPlanApply.h"))
@@ -420,6 +454,26 @@ def test_ledger_recording_and_verify_wired():
         "resident_a_bytes",
         "gram_bytes",
         "gram_double_bytes",
+        "gram_workspace_bytes",
+        "gram_resident_workspace_bytes",
+        "gram_stream_workspace_bytes",
+        "output_full_bytes",
+        "output_result_final_bytes",
+        "output_result_partial_bytes",
+        "output_momenta_bytes",
+        "output_interf_total_bytes",
+        "output_interf_partial_bytes",
+        "output_interf_pairs_bytes",
+        "output_interf_upcast_bytes",
+        "output_misc_bytes",
+        "hessian_transient_bytes",
+        "hessian_segment_chunk_events",
+        "hessian_unified_chunk_events",
+        "scan_ampcalc_cache_bytes",
+        "scan_sl_peak_bytes",
+        "scan_sl_aux_bytes",
+        "scan_sl_scratch_bytes",
+        "scan_reduce_scratch_bytes",
         "batch_a_bytes",
         "plan.gram_device",
         "plan.phsp_freed",
@@ -435,6 +489,10 @@ def test_b3_device_manager_plan_precheck_no_total_memory_fallback():
     """B3：plan 预检在查询失败/未知时显式 FAIL，绝不回退 total_memory。"""
     hdr = _squash(_code(INCLUDE / "device" / "DeviceManager.cuh"))
     assert re.search(r"bool\s+free_memory_known\s*=\s*true;", hdr)
+    # 复审加固：SKIP 仅放行已知容量不足（capacity_known/skip_allowed + helper）。
+    assert "bool capacity_known = true;" in hdr
+    assert "bool skip_allowed = false;" in hdr
+    assert "bool capacity_skip_allowed(const DeviceManager::CapacityResult& result);" in hdr
     assert re.search(
         r"CapacityResult\s+checkCapacity\(\s*const\s+ctpwa::FitExecutionPlan&\s+plan", hdr
     )
@@ -447,6 +505,8 @@ def test_b3_device_manager_plan_precheck_no_total_memory_fallback():
     assert re.search(r"DeviceManager::CapacityResult\s+evaluate_plan_capacity\(", src)
     assert "(free memory query failed)" in src
     assert "free_memory_known" in src
+    assert "capacity_known" in src and "skip_allowed" in src
+    assert "capacity_skip_allowed" in src
     assert "plan.validate();" in src
     # No "unknown free → use total" fallback patterns remain.
     for pat in (
@@ -551,6 +611,23 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
 
     assert len(plan["perGpu"]) == n_gpus
     elem = _elem_bytes(plan)
+    cpx = int(ctpwa.build_info().get("complex_bytes", 16))
+    n_polar = plan["nPolar"]
+    n_amp = plan["nAmplitudes"]
+    n_theta = plan["nTheta"]
+    n_part = max(1, plan.get("nPartials", int(ana.getSLVectors().numel())))
+    npairs_max = n_part * (n_part - 1) // 2
+    upcast = _needs_upcast(plan)
+    nA2 = n_amp * n_amp * 16
+
+    # 冻结的策略 / chunk 镜像。
+    assert plan["policy"]["hessianSegmentChunkEvents"] == plan["hessianSegmentChunkEvents"]
+    assert plan["policy"]["hessianUnifiedChunkEvents"] == plan["hessianUnifiedChunkEvents"]
+    assert plan["policy"]["jit"] is False
+    assert plan["hessianSegmentChunkEvents"] > 0
+    assert plan["hessianUnifiedChunkEvents"] > 0
+    assert plan["nConfigParticles"] >= 4
+
     total = 0
     for g, gpu in enumerate(plan["perGpu"]):
         assert gpu["device"] == g
@@ -590,8 +667,91 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
         assert gpu["nBkg"] == (row[2] if len(row) > 2 else 0)
         expected_resident = sum(row[1:]) if plan["streaming"] else sum(row)
         assert gpu["nResident"] == expected_resident
+        # ---- output_full breakdown ----
+        n_phsp = gpu["nPhsp"]
+        n_total_g = sum(row)
+        assert gpu["outputParticles"] == plan["nConfigParticles"]
+        assert gpu["outputResultFinalBytes"] == n_phsp * 8
+        assert gpu["outputResultPartialBytes"] == n_phsp * n_part * 8
+        assert gpu["outputInterfTotalBytes"] == n_phsp * 8
+        assert gpu["outputInterfPartialBytes"] == n_phsp * n_part * 8
+        assert gpu["outputInterfPairsBytes"] == n_phsp * npairs_max * 8
+        assert gpu["outputInterfUpcastBytes"] == (
+            n_phsp * n_polar * n_amp * 16 if upcast else 0
+        )
+        assert gpu["outputMomentaBytes"] == n_total_g * plan["nConfigParticles"] * 32
+        assert gpu["outputMiscBytes"] == n_part * 8 + npairs_max * 4 + n_amp * 32 + 80
+        result_branch = (
+            gpu["outputResultFinalBytes"]
+            + gpu["outputResultPartialBytes"]
+            + gpu["outputMomentaBytes"]
+        )
+        interf_branch = (
+            gpu["outputInterfTotalBytes"]
+            + gpu["outputInterfPartialBytes"]
+            + gpu["outputInterfPairsBytes"]
+            + gpu["outputInterfUpcastBytes"]
+        )
+        assert gpu["outputFullBytes"] == (
+            max(result_branch, interf_branch) + gpu["outputMiscBytes"]
+        )
+        assert regs["output_full"]["bytes"] == gpu["outputFullBytes"]
+        # ---- gram_workspace envelope (resident & streaming) ----
+        chunk_r = min(plan["phspGramBatchEvents"], n_phsp)
+        resident_ws = (
+            chunk_r * n_polar * n_amp * 16
+            + nA2
+            + (2 * 256 * 8 if n_amp == 1 else 0)
+            + (nA2 if g == plan["gramDevice"] else 0)
+        )
+        assert gpu["gramResidentWorkspaceBytes"] == resident_ws
+        chunk_s = min(plan["phspStreamBatchEvents"], n_phsp)
+        batch_s = chunk_s * n_polar * n_amp * 16
+        stream_ws = (
+            (batch_s if upcast else 0)
+            + batch_s
+            + nA2
+            + batch_s
+            + nA2
+            + ((2 * nA2) if g == plan["gramDevice"] else 0)
+        )
+        assert gpu["gramStreamWorkspaceBytes"] == stream_ws
+        assert gpu["gramWorkspaceBytes"] == max(resident_ws, stream_ws)
+        assert regs["gram_workspace"]["bytes"] == gpu["gramWorkspaceBytes"]
+        # ---- hessian chunks / transient envelope ----
+        assert gpu["hessianSegmentChunkEvents"] == plan["hessianSegmentChunkEvents"]
+        assert gpu["hessianUnifiedChunkEvents"] == plan["hessianUnifiedChunkEvents"]
+        assert gpu["hessianTransientBytes"] == max(
+            gpu["hessianSegmentTransientBytes"], gpu["hessianUnifiedTransientBytes"]
+        )
+        assert regs["hessian_transient"]["bytes"] == gpu["hessianTransientBytes"]
+        # ---- scan breakdown ----
+        assert gpu["scanRuntimeCacheBytes"] == (
+            gpu["scanAmpcalcCacheBytes"]
+            + gpu["scanSlPeakBytes"]
+            + gpu["scanSlAuxBytes"]
+            + gpu["scanSlScratchBytes"]
+        )
+        exp_reduce = (
+            n_theta * 8 if (g == plan["primaryDevice"] and n_gpus > 1) else 0
+        )
+        assert gpu["scanReduceScratchBytes"] == exp_reduce
+        assert gpu["scanReduceScratchBytes"] <= gpu["scanAmpcalcCacheBytes"]
+        nb = plan["batchScanEvents"]
+        if nb > 0:
+            exp_scan_ws = (
+                nb * n_polar * cpx
+                + nb * n_polar * n_amp * cpx
+                + (nb * n_polar * n_amp * 16 if upcast else 0)
+                + nb * 8
+                + (n_theta * 8 if g == plan["primaryDevice"] and n_theta > 0 else 0)
+            )
+            assert gpu["scanWorkspaceBytes"] == exp_scan_ws
+            assert regs["scan_workspace"]["bytes"] == exp_scan_ws
+            assert gpu["scanRuntimeCacheBytes"] > 0
+            assert regs["scan_runtime_cache"]["bytes"] == gpu["scanRuntimeCacheBytes"]
         # batch_a covers both batch_scan and streaming chunks
-        pa = plan["nPolar"] * plan["nAmplitudes"]
+        pa = n_polar * n_amp
         scan_per_gpu = (
             max(1, (plan["batchScanEvents"] + n_gpus - 1) // n_gpus)
             if plan["batchScanEvents"] > 0
@@ -602,7 +762,7 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
             if (gpu["nPhsp"] > 0 and plan["phspStreamBatchEvents"] > 0)
             else 0
         )
-        assert gpu["batchABytes"] == max(scan_per_gpu, stream_gpu) * pa * elem
+        assert gpu["batchABytes"] == max(scan_per_gpu, stream_gpu, 1) * pa * elem
     assert plan["totalBytes"] == total
     # placed-only regions
     assert plan["perGpu"][plan["gramDevice"]]["gramBytes"] > 0
@@ -631,15 +791,14 @@ def _assert_plan_and_ledger(ana, plan, ledger, expect_streaming=None):
 
 
 def _expected_recorded_after_init(plan, g):
-    """Which regions are recorded right after initialize (per plan placement)."""
-    recorded = {name: True for name in REGION_NAMES}
-    recorded["scan_workspace"] = False
-    recorded["scan_runtime_cache"] = False
-    recorded["gram"] = g == plan["gramDevice"]
-    recorded["gram_double"] = g == plan["gramDevice"]
-    recorded["theta"] = g == plan["primaryDevice"]
-    recorded["hessian_workspace"] = g == plan["primaryDevice"]
-    return recorded
+    """Which regions are recorded right after initialize.
+
+    Phase 2C 复审加固（v2.1）：18 个 region 在 init 后全部有记录——未用路径记 0
+    （output_full / hessian_transient / scan_workspace / scan_runtime_cache，
+    非 primary 的 theta/hessian_workspace，非 gram_device 的 gram/gram_double），
+    仍由 MemoryLedger::verify 校验 0 <= budget；仅 resident_a 为 exact。
+    """
+    return {name: True for name in REGION_NAMES}
 
 
 @needs_internal
@@ -694,6 +853,9 @@ def test_plan_with_trans_and_constraints_fix(clean_plan_env, make_analysis, dev)
     plan_t = ana_t._fit_plan()
     _assert_plan_and_ledger(ana_t, plan_t, ana_t._memory_ledger(), expect_streaming=False)
     assert plan_t["earlySlRelease"] is False, "trans config must disable early SL release"
+    # v2.1 语义修正：keep_slamp 仅来自 CTPWA_KEEP_SLAMP（不随 program 静态早释放
+    # 属性置真）；trans 配置的 earlySlRelease=false 由 program 规则决定。
+    assert plan_t["policy"]["keepSlamp"] is False
     assert plan_t["nTheta"] == ana_t.getNFreeTheta()
     assert plan_t["nTheta"] > 0
     ana_t.release()
@@ -817,6 +979,13 @@ def test_plan_free_phsp_streaming_and_write(clean_plan_env, make_analysis, dev, 
         gd = plan["gramDevice"]
         assert rows[(gd, "gram")]["actual"] == plan["perGpu"][gd]["gramBytes"] > 0
         assert rows[(gd, "gram_double")]["actual"] == plan["perGpu"][gd]["gramDoubleBytes"] > 0
+        # 复审加固：流式 Gram 构建工作区入账；初始化期的流式 Gram 经
+        # evaluateBatchStorage 已建立唯一 scan context 与 chunk batch A。
+        assert rows[(gd, "gram_workspace")]["actual"] > 0
+        assert rows[(gd, "gram_workspace")]["actual"] <= rows[(gd, "gram_workspace")]["planned"]
+        assert rows[(gd, "scan_runtime_cache")]["actual"] > 0
+        assert rows[(gd, "scan_runtime_cache")]["actual"] <= rows[(gd, "scan_runtime_cache")]["planned"]
+        assert rows[(gd, "batch_a")]["actual"] > 0
         # streaming resident A only holds data+bkg (amp_offsets[1]==0)
         for g in range(plan["nGpus"]):
             assert plan["eventLayout"]["amp_offsets"][g][1] == 0
@@ -833,13 +1002,24 @@ def test_plan_free_phsp_streaming_and_write(clean_plan_env, make_analysis, dev, 
         assert rows[(gd, "gram_double")]["actual"] == plan["perGpu"][gd]["gramDoubleBytes"]
 
         # writeResult (streaming) — chunk A + streaming output chunk from plan.
-        # CTPWA_WR_NO_ERR / NO_INTEGRALS are call-time knobs; keep the test fast.
+        # CTPWA_WR_NO_ERR 是调用期开关（跳过误差块/二次 Hessian）；保留 integrals
+        # 开启以同时覆盖 BatchIntegrals 的 scan_workspace / 唯一 scan context 入账。
         clean_plan_env.setenv("CTPWA_WR_NO_ERR", "1")
-        clean_plan_env.setenv("CTPWA_WR_NO_INTEGRALS", "1")
         out = tmp_path / "free_phsp_write.root"
         ana.writeResult(p, str(out), 0)
         assert out.exists() and out.stat().st_size > 0
         rows = _row_map(ana._memory_ledger())
+        # 复审加固：全量写出缓冲 + 批扫描 workspace 峰值入账（verify 已通过）。
+        for g in range(plan["nGpus"]):
+            assert rows[(g, "output_full")]["recorded"] is True
+            assert 0 < rows[(g, "output_full")]["actual"] <= rows[(g, "output_full")]["planned"]
+            assert rows[(g, "scan_workspace")]["recorded"] is True
+            # WR_NO_ERR=1 跳过 MatrixErrors 扫描；free_phsp 无 phsp_truth，
+            # integrals 走 Gram 而非 BatchIntegrals → scan_workspace 可为 0
+            # （free_phsp 的 scan 峰值入账由 test_p2c_hardening 覆盖）。
+            assert rows[(g, "scan_workspace")]["actual"] <= rows[(g, "scan_workspace")]["planned"]
+            assert rows[(g, "scan_runtime_cache")]["recorded"] is True
+            assert 0 < rows[(g, "scan_runtime_cache")]["actual"] <= rows[(g, "scan_runtime_cache")]["planned"]
         n_partials = int(ana.getSLVectors().numel())
         assert n_partials >= 2
         for g in range(plan["nGpus"]):
@@ -862,6 +1042,9 @@ def test_plan_free_phsp_streaming_and_write(clean_plan_env, make_analysis, dev, 
         ana.writeInterfResult(p, str(interf), [[0, 1]])
         assert interf.exists() and interf.stat().st_size > 0
         rows = _row_map(ana._memory_ledger())
+        for g in range(plan["nGpus"]):
+            # streaming writeInterfResult 不分配全量缓冲；output_full 高水位保持。
+            assert rows[(g, "output_full")]["actual"] <= rows[(g, "output_full")]["planned"]
         for g in range(plan["nGpus"]):
             gpu = plan["perGpu"][g]
             chunk = min(plan["phspStreamBatchEvents"], gpu["nPhsp"])
@@ -910,6 +1093,11 @@ def test_ledger_refreshes_after_nll_hessian_write(clean_plan_env, make_analysis,
         hidx = (plan["primaryDevice"], "hessian_workspace")
         assert rows2[hidx]["actual"] > 0
         assert rows2[hidx]["actual"] <= rows2[hidx]["planned"]
+        # 复审加固：Hessian 调用期瞬态峰值（含 vv/segment/unified 等）入账。
+        tidx = (plan["primaryDevice"], "hessian_transient")
+        assert rows2[tidx]["recorded"] is True
+        assert rows2[tidx]["actual"] > 0
+        assert rows2[tidx]["actual"] <= rows2[tidx]["planned"]
 
         # --- writeResult (resident): output workspace actual from plan chunk ---
         clean_plan_env.setenv("CTPWA_WR_NO_ERR", "1")
@@ -920,6 +1108,8 @@ def test_ledger_refreshes_after_nll_hessian_write(clean_plan_env, make_analysis,
         n_partials = int(ana.getSLVectors().numel())
         for g in range(plan["nGpus"]):
             gpu = plan["perGpu"][g]
+            assert rows3[(g, "output_full")]["recorded"] is True
+            assert 0 < rows3[(g, "output_full")]["actual"] <= rows3[(g, "output_full")]["planned"]
             chunk = min(plan["writeResultBatchEvents"], gpu["nPhsp"])
             if chunk <= 0:
                 assert rows3[(g, "output_workspace")]["actual"] == 0
@@ -941,6 +1131,9 @@ def test_ledger_refreshes_after_nll_hessian_write(clean_plan_env, make_analysis,
         rows4 = _row_map(ana._memory_ledger())
         for g in range(plan["nGpus"]):
             gpu = plan["perGpu"][g]
+            # resident writeInterfResult 也分配全量结果缓冲：output_full 有记录且不超预算。
+            assert rows4[(g, "output_full")]["recorded"] is True
+            assert 0 < rows4[(g, "output_full")]["actual"] <= rows4[(g, "output_full")]["planned"]
             chunk = min(plan["writeResultBatchEvents"], gpu["nPhsp"]) if gpu["nPhsp"] > 0 else 0
             if chunk <= 0:
                 continue
@@ -990,6 +1183,47 @@ def test_env_chunk_overrides_reflected_in_plan_and_write(clean_plan_env, make_an
         # MatrixIntegrator skipped by WR_NO_INTEGRALS: batch A stays at init peak 0
         for g in range(plan["nGpus"]):
             assert rows[(g, "batch_a")]["actual"] == 0
+    finally:
+        ana.release()
+
+
+@needs_internal
+def test_hessian_chunk_env_overrides_reflected_in_plan_policy_and_ledger(
+    clean_plan_env, make_analysis, dev
+):
+    """CTPWA_HESS_CHUNK / CTPWA_UH_CHUNK 在构造期冻结进 policy/plan 并驱动 Hessian。
+
+    构造期设置 → plan/policy/每卡 chunk 字段一致，getHessian 按计划 chunk 执行且
+    hessian_transient 入账 verify；构造后再改 env 不改变 plan（冻结语义）。
+    """
+    clean_plan_env.setenv("CTPWA_HESS_CHUNK", "1234")
+    clean_plan_env.setenv("CTPWA_UH_CHUNK", "2345")
+    ana = make_analysis("eff2", reuse=False)
+    try:
+        plan = ana._fit_plan()
+        _assert_plan_and_ledger(ana, plan, ana._memory_ledger(), expect_streaming=False)
+        assert plan["hessianSegmentChunkEvents"] == 1234
+        assert plan["hessianUnifiedChunkEvents"] == 2345
+        assert plan["policy"]["hessianSegmentChunkEvents"] == 1234
+        assert plan["policy"]["hessianUnifiedChunkEvents"] == 2345
+        for gpu in plan["perGpu"]:
+            assert gpu["hessianSegmentChunkEvents"] == 1234
+            assert gpu["hessianUnifiedChunkEvents"] == 2345
+
+        p = make_params(ana, dev)
+        H = ana.getHessian(p)
+        assert tuple(H.shape) == (ana.getNParams(), ana.getNParams())
+        rows = _row_map(ana._memory_ledger())
+        tidx = (plan["primaryDevice"], "hessian_transient")
+        assert rows[tidx]["recorded"] is True
+        assert rows[tidx]["actual"] > 0
+        assert rows[tidx]["actual"] <= rows[tidx]["planned"]
+
+        # 构造后改 env 不得影响已冻结的 plan/policy。
+        clean_plan_env.setenv("CTPWA_HESS_CHUNK", "9999")
+        clean_plan_env.setenv("CTPWA_UH_CHUNK", "9999")
+        plan2 = ana._fit_plan()
+        assert plan2 == plan
     finally:
         ana.release()
 

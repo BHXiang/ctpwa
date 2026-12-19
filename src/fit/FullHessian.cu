@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <cstdio>
@@ -77,6 +78,23 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
         total = n2 + nt;
         auto dev = params.device();
         torch::Tensor hessian = torch::zeros({total, total}, torch::kFloat64).to(dev);
+
+        // Phase 2C 复审加固：Hessian chunk/瞬态峰值报告。
+        //   * 分块由 analysis 从 FitExecutionPlan/ExecutionPolicy 冻结值填入 ctx
+        //     （0 仅用于旧调用回退；执行路径不再读 env/查空闲显存）。
+        //   * peak_out 记录每 GPU 本次 getHessian 的瞬态峰值（max 累计），与
+        //     ExecutionPlan 的 hessian_transient 公式对齐（见下方各段注释）。
+        const int n_gpu_all = static_cast<int>((*ctx.d_all_amplitudes).size());
+        const int seg_chunk = ctx.hessian_segment_chunk;
+        const int unified_chunk = ctx.hessian_unified_chunk;
+        const bool hess_fast = ctx.hessian_fast;
+        std::vector<std::size_t>* const peak_out = ctx.hessian_transient_peak;
+        // coupling 模式：返回的是 hess_fit（变换后），hessian 是临时总 Hessian，
+        // 必须计入瞬态；非 coupling 模式 hessian 直接返回（属输出张量，不计瞬态）。
+        const std::size_t hessian_tmp_bytes =
+            is_coupling ? static_cast<std::size_t>(total) *
+                              static_cast<std::size_t>(total) * sizeof(double)
+                        : 0u;
 
         // 可选的分阶段诊断：CTPWA_HESS_CHECK=1 时在每个 Hessian 子阶段后同步
         // 所有设备，把异步 sticky error 收敛到实际出错阶段。默认关闭，不改变
@@ -168,23 +186,53 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 std::fflush(stdout);
             }
             int hess_sz = (2 * n_ext) * (2 * n_ext);
-            ctpwa::DevBuffer<double> hess_peer_buf(ctx.primary_dev, (size_t)hess_sz);
-            TORCH_CHECK(hess_peer_buf.data() != nullptr, "hess_peer_buf 分配失败");
+            const std::size_t hess_vv_bytes = (std::size_t)hess_sz * sizeof(double);
+            const std::size_t ext_vec_bytes =
+                (std::size_t)std::max(0, n_ext) * sizeof(ctComplex);
+            // 非 coupling：extended_vector 之外 setup 阶段的 free vector 也仍存活。
+            const std::size_t vec_extra_primary =
+                is_coupling ? 0u : (std::size_t)nv * sizeof(ctComplex);
+            // 多卡才需要 P2P 归并 scratch；单卡直接写 hess_ext（峰值更低，仍 ≤ 计划）。
+            ctpwa::DevBuffer<double> hess_peer_buf;
+            if (n_gpu_all > 1) {
+                hess_peer_buf.allocate(ctx.primary_dev, (size_t)hess_sz);
+                TORCH_CHECK(hess_peer_buf.data() != nullptr, "hess_peer_buf 分配失败");
+            }
             int totalDataEvents = 0;
+            // 峰值口径（与 ExecutionPlan hessian_transient 对齐）：
+            //   primary：hessian（coupling 临时总 Hessian）+ hess_ext + peer_buf
+            //            + 扩展向量 + segment 瞬态（= 2×vv_hess + hessian_output +
+            //            2*ext*16 + seg 工作区）；
+            //   remote ：hess_gpu 临时 + vec_gpu 副本 + segment 瞬态
+            //            （= 1×vv_hess + seg 工作区）。
+            // primary 直接累加到 hess_ext（跳过本卡临时 + add_peer，数值等价）。
+            const std::size_t vv_base_primary =
+                hessian_tmp_bytes + ext_vec_bytes + vec_extra_primary + hess_vv_bytes +
+                (n_gpu_all > 1 ? hess_peer_buf.bytes() : 0u);
+            const std::size_t vv_base_remote = ext_vec_bytes + hess_vv_bytes;
 
             // Multi-GPU: data + bkg Hessian contributions
-            for (size_t gpu = 0; gpu < (*ctx.d_all_amplitudes).size(); ++gpu) {
+            for (int gpu = 0; gpu < n_gpu_all; ++gpu) {
                 ctpwa::ensure_device(gpu);
                 torch::Tensor vec_gpu = extended_vector.to(ctpwa_dev(gpu));
                 const ctComplex* d_v_gpu = reinterpret_cast<const ctComplex*>(vec_gpu.data_ptr());
 
                 // 每卡的累加缓冲：用 DevBuffer 管所有权（构造函数分配在 gpu 上，
-                // 析构在**它自己的** gpu 上释放）。之前是裸 ctpwaCheckedMalloc +
-                // 循环末尾 cudaFree，中间任何一处提前 return 都会漏。
-                ctpwa::DevBuffer<double> hess_gpu_buf((int)gpu, (size_t)hess_sz);
-                TORCH_CHECK(hess_gpu_buf.data() != nullptr, "d_hess_gpu 分配失败");
-                double* d_hess_gpu = hess_gpu_buf.data();
-                cudaMemset(d_hess_gpu, 0, hess_sz * sizeof(double));
+                // 析构在**它自己的** gpu 上释放）。primary 直接写 hess_ext（已清零），
+                // 免去一份与 hess_ext 等大的临时缓冲（计划 vv_hess 按 primary 2 份计）。
+                ctpwa::DevBuffer<double> hess_gpu_buf;
+                double* d_hess_gpu = nullptr;
+                std::size_t base_live = 0;
+                if (gpu == ctx.primary_dev) {
+                    d_hess_gpu = d_hess_ext;
+                    base_live = vv_base_primary;
+                } else {
+                    hess_gpu_buf.allocate(gpu, (size_t)hess_sz);
+                    TORCH_CHECK(hess_gpu_buf.data() != nullptr, "d_hess_gpu 分配失败");
+                    d_hess_gpu = hess_gpu_buf.data();
+                    cudaMemset(d_hess_gpu, 0, (size_t)hess_sz * sizeof(double));
+                    base_live = vv_base_remote;
+                }
 
                 int nData = (*ctx.events)[gpu][1];
                 if (nData > 0) {
@@ -193,11 +241,12 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     ctpwa::hessianSegmentContrib(
                         (*ctx.d_all_amplitudes), (*ctx.events), (*ctx.amp_offsets),
                         (*ctx.data_weights), (*ctx.bkg_weights), ctx.float_amps,
-                        ctx.n_amplitudes, ctx.n_polar, (int)gpu, 1,
-                        d_v_gpu, d_hess_gpu, n_ext, ctpwa::hessianFastPathEnabled());
+                        ctx.n_amplitudes, ctx.n_polar, gpu, 1,
+                        d_v_gpu, d_hess_gpu, n_ext, hess_fast,
+                        seg_chunk, peak_out, base_live);
                     if (hprof) {
                         auto vvt1 = std::chrono::high_resolution_clock::now();
-                        printf("[PROF] H.vv-data(gpu%zu): %.2f ms (nData=%d)\n", gpu,
+                        printf("[PROF] H.vv-data(gpu%d): %.2f ms (nData=%d)\n", gpu,
                             std::chrono::duration<double, std::milli>(vvt1 - vvt0).count(), nData);
                         fflush(stdout);
                     }
@@ -209,19 +258,25 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     ctpwa::hessianSegmentContrib(
                         (*ctx.d_all_amplitudes), (*ctx.events), (*ctx.amp_offsets),
                         (*ctx.data_weights), (*ctx.bkg_weights), ctx.float_amps,
-                        ctx.n_amplitudes, ctx.n_polar, (int)gpu, 2,
-                        d_v_gpu, d_hess_gpu, n_ext, ctpwa::hessianFastPathEnabled());
+                        ctx.n_amplitudes, ctx.n_polar, gpu, 2,
+                        d_v_gpu, d_hess_gpu, n_ext, hess_fast,
+                        seg_chunk, peak_out, base_live);
                     if (hprof) {
                         auto vvt1 = std::chrono::high_resolution_clock::now();
-                        printf("[PROF] H.vv-bkg(gpu%zu): %.2f ms\n", gpu,
+                        printf("[PROF] H.vv-bkg(gpu%d): %.2f ms\n", gpu,
                             std::chrono::duration<double, std::milli>(vvt1 - vvt0).count());
                         fflush(stdout);
                     }
                 }
 
-                ctpwa::multi_gpu_add_peer<double>((int)gpu, d_hess_gpu,
-                    ctx.primary_dev, d_hess_ext, (size_t)hess_sz, 1.0, hess_peer_buf);
+                if (gpu != ctx.primary_dev) {
+                    ctpwa::multi_gpu_add_peer<double>(gpu, d_hess_gpu,
+                        ctx.primary_dev, d_hess_ext, (size_t)hess_sz, 1.0, hess_peer_buf);
+                }
             }
+            // vv 段结束：释放 P2P scratch，后续约束投影阶段 primary 上至多
+            // hess_ext + hess_reduced（≤ 2×vv_hess），不会超出计划上界。
+            hess_peer_buf.reset();
             ctpwa::ensure_device(ctx.primary_dev);
             hess_check("after_vv");
 
@@ -272,6 +327,11 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 cudaMemcpy(d_re, h_re.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
                 cudaMemcpy(d_im, h_im.data(), ncons*sizeof(double), cudaMemcpyHostToDevice);
                 torch::Tensor hess_reduced = torch::zeros({n2, n2}, torch::kDouble).to(dev);
+                // 约束投影阶段：hess_ext + hess_reduced 同时存活（peer scratch 已释放）。
+                ctpwa::reportTransientPeak(
+                    peak_out, ctx.primary_dev,
+                    hessian_tmp_bytes + ext_vec_bytes + vec_extra_primary +
+                        hess_vv_bytes + (std::size_t)n2 * (std::size_t)n2 * sizeof(double));
                 reduceHessianWithConstraints(d_hess_ext, hess_reduced.data_ptr<double>(), d_oids, d_eids, d_re, d_im, ncons, nv, n_ext);
                 hessian.slice(0, 0, n2).slice(1, 0, n2).copy_(hess_reduced);
             }
@@ -295,6 +355,19 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
 
             torch::Tensor extended_v = is_coupling ? vector : (*ctx.params).extendVector(vector, dev);
             int n_ext = extended_v.numel();
+            // 瞬态峰值基座（调用方已持有、与 UH 瞬态同时存活）：
+            //   primary: hessian（coupling 临时总 Hessian）+ extended_v + setup free
+            //            vector（非 coupling）+ 每卡 v_il；remote: 每卡 v_il。
+            //   db 权重按卡另加 (n_data+n_bkg)*8（仅 data+bkg 调用期间）。
+            const std::size_t v_il_bytes =
+                (std::size_t)std::max(0, n_ext) * 2 * sizeof(float);
+            const std::size_t ext_v_bytes =
+                (std::size_t)std::max(0, n_ext) * sizeof(ctComplex);
+            const std::size_t vec_extra_uh =
+                is_coupling ? 0u : (std::size_t)nv * sizeof(ctComplex);
+            const std::size_t uh_primary_base =
+                hessian_tmp_bytes + ext_v_bytes + vec_extra_uh + v_il_bytes;
+            const std::size_t uh_remote_base = v_il_bytes;
 
             // Build per-GPU interleaved v arrays (avoid cross-device access)
             std::vector<torch::Tensor> v_il_tensors;  // keep tensors alive
@@ -314,6 +387,18 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 vil.slice(0, 1, 2 * n_ext, 2).copy_(vi);
                 d_v_per_gpu[gpu] = const_cast<ctComplex*>(reinterpret_cast<const ctComplex*>(vil.data_ptr()));
                 v_il_tensors.push_back(vil);
+            }
+            // v_il 构建阶段瞬态（在 UH 调用之前）：每卡 v_gpu + vr + vi + vil
+            // 临时张量（primary 约 16*n_ext B，remote 约 32*n_ext B；计划
+            // uh_misc 的 ext*40 已覆盖）。report 计入以反映真实调用期峰值。
+            for (int g = 0; g < n_gpu; ++g) {
+                const std::size_t build_base =
+                    (g == primary_dev
+                         ? hessian_tmp_bytes + ext_v_bytes + vec_extra_uh
+                         : 0u) +
+                    (g == primary_dev ? 16u : 32u) *
+                        static_cast<std::size_t>(std::max(0, n_ext));
+                ctpwa::reportTransientPeak(peak_out, g, build_base);
             }
             ctpwa::ensure_device(primary_dev);
 
@@ -341,6 +426,7 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 std::vector<int> n_db_ev(n_gpu, 0), db_off(n_gpu, 0);
                 std::vector<double*> db_weights(n_gpu, nullptr);
                 std::vector<ctpwa::DevBuffer<double>> db_bufs(n_gpu);   // 所有权：每卡权重数组
+                std::vector<std::size_t> db_w_bytes(n_gpu, 0);
                 bool any_db = false;
                 for (int g = 0; g < n_gpu; ++g) {
                     const auto& ev = (*ctx.events)[g];
@@ -350,6 +436,8 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                     db_off[g] = ev.empty() ? 0 : ev[0];
                     if (n_db_ev[g] <= 0) continue;
                     any_db = true;
+                    db_w_bytes[g] =
+                        static_cast<std::size_t>(n_db_ev[g]) * sizeof(double);
 
                     std::vector<double> w(static_cast<size_t>(n_db_ev[g]), 1.0);
                     const double* src_data = (g < (int)(*ctx.data_weights).size()) ? (*ctx.data_weights)[g] : nullptr;
@@ -374,14 +462,32 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
 
                 if (any_db) {
                     auto uT0 = std::chrono::high_resolution_clock::now();
+                    std::vector<std::size_t> uh_peak(n_gpu, 0);
                     ctx.amp_calc->computeUnifiedHessian(ctx.primary_dev, n_db_ev, d_hess, P, db_off, 1.0,
                         d_v_per_gpu, (*ctx.d_all_amplitudes), ctx.n_amplitudes, db_weights,
-                        nullptr, nullptr, nullptr, d_mixed, nullptr, nullptr);
+                        nullptr, nullptr, nullptr, d_mixed, nullptr, nullptr,
+                        unified_chunk, &uh_peak);
+                    // 合并调用方基座 + UH 实际峰值（max 累计）：primary = 临时总
+                    // Hessian + 扩展向量 + v_il + db 权重 + UH 瞬态；remote 同理。
+                    for (int g = 0; g < n_gpu; ++g) {
+                        const std::size_t base =
+                            (g == primary_dev ? uh_primary_base : uh_remote_base) +
+                            db_w_bytes[g];
+                        const std::size_t up =
+                            g < (int)uh_peak.size() ? uh_peak[g] : 0u;
+                        ctpwa::reportTransientPeak(peak_out, g, base + up);
+                    }
                     if (hprof) {
                         auto uT1 = std::chrono::high_resolution_clock::now();
                         printf("[PROF] UH-call data+bkg: %.2f ms\n",
                             std::chrono::duration<double, std::milli>(uT1 - uT0).count());
                         fflush(stdout);
+                    }
+                } else {
+                    for (int g = 0; g < n_gpu; ++g) {
+                        ctpwa::reportTransientPeak(
+                            peak_out, g,
+                            g == primary_dev ? uh_primary_base : uh_remote_base);
                     }
                 }
                 ctpwa::ensure_device(primary_dev);
@@ -398,9 +504,18 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 std::vector<int> n_phsp_ev(n_gpu,0), phsp_off(n_gpu,0);
                 for (int g=0; g<n_gpu; ++g) { n_phsp_ev[g]=(*ctx.events)[g][0]; phsp_off[g]=0; }
                 auto uT0 = std::chrono::high_resolution_clock::now();
+                std::vector<std::size_t> uh_peak_phsp(n_gpu, 0);
                 ctx.amp_calc->computeUnifiedHessian(ctx.primary_dev, n_phsp_ev, d_hess, P, phsp_off, 0.0,
                     d_v_per_gpu, (*ctx.d_all_amplitudes), ctx.n_amplitudes, {},
-                    d_pI, d_pg, d_phA, d_mixed, d_phsp_mixed_sum, d_phsp_mixed_t3);
+                    d_pI, d_pg, d_phA, d_mixed, d_phsp_mixed_sum, d_phsp_mixed_t3,
+                    unified_chunk, &uh_peak_phsp);
+                for (int g = 0; g < n_gpu; ++g) {
+                    const std::size_t base =
+                        g == primary_dev ? uh_primary_base : uh_remote_base;
+                    const std::size_t up =
+                        g < (int)uh_peak_phsp.size() ? uh_peak_phsp[g] : 0u;
+                    ctpwa::reportTransientPeak(peak_out, g, base + up);
+                }
                 if (hprof) {
                     auto uT1 = std::chrono::high_resolution_clock::now();
                     printf("[PROF] UH-call phsp: %.2f ms\n",
@@ -481,6 +596,9 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
 
             // Copy theta-theta result
             torch::Tensor res_hess = torch::empty({P, P}, torch::TensorOptions().dtype(torch::kFloat64).device(dev));
+            ctpwa::reportTransientPeak(
+                peak_out, primary_dev,
+                uh_primary_base + (std::size_t)P * (std::size_t)P * sizeof(double));
             cudaMemcpy(res_hess.data_ptr(), d_hess, P*P*sizeof(double), cudaMemcpyDeviceToDevice);
             hessian.slice(0,n2,total).slice(1,n2,total).copy_(res_hess);
         }
@@ -498,6 +616,17 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             // transformExtendedHessian 立即消费；由显式 params 推导，不读写分析状态
             // θ/A/Gram（Parameters 接口属跨文件事项，2B 保持现状）。
             (*ctx.params).precomputeJacobian(params.data_ptr<double>());
+            // precomputeJacobian 在 Parameters 内新分配的持久 Jacobian 缓冲
+            // （d_jac_*/d_jac_p_*/d_v_*；跨 getHessian 复用，但本次调用新分配）。
+            std::size_t jac_step_len = 0;
+            {
+                const auto& cm_j = (*ctx.params).couplingMatrix();
+                for (const auto& v : cm_j.amp_step_params) jac_step_len += v.size();
+            }
+            const std::size_t jac_bytes =
+                (2 * (jac_step_len + (std::size_t)std::max(0, nv)) +
+                 2 * (std::size_t)std::max(0, ncf) +
+                 2 * (std::size_t)std::max(0, nv)) * sizeof(double);
 
             // ---- compute gradient g_v = ∂NLL/∂v in extended amplitude space ----
             // Uses the same computeFactorNLL as the NLL forward pass for data/bkg.
@@ -508,6 +637,37 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
             int primary_dev = ctx.primary_dev;
                 const auto& cm = (*ctx.params).couplingMatrix();
                 int na = cm.n_amps;
+                // 耦合梯度段瞬态峰值（含 hessian 临时总 Hessian）：
+                //   primary：hessian + setup vector + v_ext_tensor + d_v_p[primary]
+                //            + d_g_gpu + d_tmp(2*na*8)（+ bkg 权重若有）；
+                //   remote ：d_v_p[remote] + d_g_gpu（+ bkg 权重若有）。
+                // 该段不持有 vv hess 缓冲（hess_ext 已析构），故单独按段上报。
+                const std::size_t v_ext_bytes =
+                    static_cast<std::size_t>(std::max(0, na)) * sizeof(ctComplex);
+                const std::size_t vec_setup_bytes =
+                    static_cast<std::size_t>(std::max(0, nv)) * sizeof(ctComplex);
+                const std::size_t cpl_primary_peak =
+                    hessian_tmp_bytes + vec_setup_bytes + 3 * v_ext_bytes +
+                    static_cast<std::size_t>(std::max(0, 2 * na)) * sizeof(double) +
+                    jac_bytes;
+                const std::size_t cpl_remote_peak = 2 * v_ext_bytes;
+                for (int gpu = 0; gpu < n_gpu; ++gpu) {
+                    const int nBkg = ((*ctx.events)[gpu].size() > 2)
+                                         ? (*ctx.events)[gpu][2]
+                                         : 0;
+                    const bool has_bkg_w =
+                        gpu < (int)(*ctx.bkg_weights).size() &&
+                        (*ctx.bkg_weights)[gpu] != nullptr;
+                    const std::size_t w_bytes =
+                        has_bkg_w
+                            ? static_cast<std::size_t>(std::max(0, nBkg)) *
+                                  sizeof(double)
+                            : 0u;
+                    ctpwa::reportTransientPeak(
+                        peak_out, gpu,
+                        (gpu == primary_dev ? cpl_primary_peak : cpl_remote_peak) +
+                            w_bytes);
+                }
 
                 // Build extended vector v_ext
                 auto v_ext_tensor = torch::empty({na}, torch::TensorOptions().dtype(TORCH_COMPLEX).device(dev));

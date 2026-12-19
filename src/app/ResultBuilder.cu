@@ -4,6 +4,9 @@
 // 只依赖 AnalysisContext 与两个回调（OutputWorkspace、流式振幅重建），
 // 不直接写 ROOT 文件；ROOT 写出仍由 writeResult / RootResultWriter 完成。
 // P1.5 / INV-09：所需 app helper 来自 AppSupport.h，不再反向 include 上层编排头。
+// Phase 2C 复审加固：全量结果（final/partial）与四动量设备缓冲严格按
+// ResultBuilderOps::write_memory_plan（FitExecutionPlan output_* 字段）分配并
+// 校验布局；小缓冲按 WriteMemoryPlan.h 口径计入实测 output_full 高水位。
 #include <ResultBuilder.h>
 
 #include <AppSupport.h>       // convertToLorentzVectors / sanitizeROOTName 等 app helper
@@ -45,27 +48,16 @@ void maybeFailResultTestStage(const char* stage)
     }
 }
 
-// convertToLorentzVectors() 返回 cudaMalloc 的裸指针；这里用 RAII 接管：
-// 异常路径自动释放，并保留“直方图写完后先释放大缓冲”的显式 reset() 时机。
-struct DeviceMomentaList {
-    std::vector<LorentzVector*> ptrs;
-    DeviceMomentaList() = default;
-    ~DeviceMomentaList() { reset(); }
-    DeviceMomentaList(const DeviceMomentaList&) = delete;
-    DeviceMomentaList& operator=(const DeviceMomentaList&) = delete;
-    void reset() noexcept
-    {
-        for (std::size_t i = 0; i < ptrs.size(); ++i) {
-            if (ptrs[i] != nullptr) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(ptrs[i]);
-                ptrs[i] = nullptr;
-            }
-        }
-    }
-    std::size_t size() const { return ptrs.size(); }
-    LorentzVector* operator[](std::size_t i) const { return ptrs[i]; }
-};
+// Phase 2C 复审加固：计划字段 vs 实际写出布局不一致时的统一错误文本。
+std::string outputPlanMismatch(const char* who, std::size_t gpu,
+                               const char* what, std::size_t plan,
+                               std::size_t layout)
+{
+    return std::string(who) + ": output plan mismatch on gpu " +
+           std::to_string(gpu) + " for " + what + " (plan=" +
+           std::to_string(plan) + ", layout=" + std::to_string(layout) +
+           "); FitExecutionPlan output_* fields are stale or mismatched";
+}
 
 }  // namespace
 
@@ -113,30 +105,135 @@ FitResult buildFitResult(const AnalysisContext& ctx,
 {
     ctpwa::ensure_device(ctx.primary_dev);
 
+        const int target_dev = ctx.primary_dev;
+
+        int npartials = ctx.amplitudes->nSLvectors.size();
+        const std::size_t n_gpus = ctx.amplitudes->d_all_amplitudes.size();
+
+        // 四动量索引（写出直方图与 convertToLorentzVectors 共用）：config Particles
+        // 全量（含初态 Jpsi），即计划 output_momenta_bytes 的粒子索引空间。
+        std::map<std::string, int> particleToIndex;
+        for (int i = 0; i < (*ctx.particles).size(); ++i)
+        {
+            particleToIndex[(*ctx.particles)[i].name] = i;
+        }
+        const int n_particles = static_cast<int>(particleToIndex.size());
+
+        // ---- Phase 2C 复审加固：全量写出缓冲计划校验（先于任何设备分配，fail-fast）----
+        // 计划字节必须与真实布局一致；字段缺失/不一致显式抛 std::runtime_error，
+        // 不静默回退旧公式。每卡口径：
+        //   result_final   = n_phsp*8
+        //   result_partial = n_phsp*npartials*8
+        //   momenta        = (nPhsp+nData+nBkg)*n_config_particles*32
+        //   misc           = 实际小缓冲上界（见 WriteMemoryPlan.h）
+        if (ops.write_memory_plan.size() != n_gpus) {
+            throw std::runtime_error(
+                "buildFitResult: ops.write_memory_plan size (" +
+                std::to_string(ops.write_memory_plan.size()) + ") != n_gpus (" +
+                std::to_string(n_gpus) +
+                "); FitExecutionPlan output_full plan missing/mismatched");
+        }
+        const std::size_t result_misc_bytes =
+            ctpwa::writeResultObservedMiscBytes(has_waves, npartials,
+                                                ctx.amplitudes->n_amplitudes);
+        std::vector<std::size_t> momenta_bytes_per_gpu(n_gpus, 0);
+        for (std::size_t i = 0; i < n_gpus; ++i) {
+            const ctpwa::WriteMemoryPlan& wp = ops.write_memory_plan[i];
+            const std::size_t ne = (std::size_t)ctx.event_layout->events[i][0];
+            std::size_t n_total_events = 0;
+            for (int n : ctx.event_layout->events[i])
+                n_total_events += (std::size_t)n;
+            const std::size_t expect_final = ne * sizeof(double);
+            const std::size_t expect_partial =
+                ne * (std::size_t)npartials * sizeof(double);
+            const std::size_t expect_momenta = ctpwa::outputMomentaBytes(
+                n_total_events, (std::size_t)n_particles);
+            if (wp.output_result_final_bytes != expect_final)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "output_result_final_bytes",
+                    wp.output_result_final_bytes, expect_final));
+            if (wp.output_result_partial_bytes != expect_partial)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "output_result_partial_bytes",
+                    wp.output_result_partial_bytes, expect_partial));
+            if (wp.output_momenta_bytes != expect_momenta)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "output_momenta_bytes",
+                    wp.output_momenta_bytes, expect_momenta));
+            // 可选元数据交叉校验（AnalysisWrite 填 0 时跳过）。
+            if (wp.n_phsp != 0 && (std::size_t)wp.n_phsp != ne)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "n_phsp",
+                    (std::size_t)wp.n_phsp, ne));
+            if (wp.n_total_events != 0 &&
+                (std::size_t)wp.n_total_events != n_total_events)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "n_total_events",
+                    (std::size_t)wp.n_total_events, n_total_events));
+            if (wp.n_partials != 0 && wp.n_partials != npartials)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "n_partials",
+                    (std::size_t)wp.n_partials, (std::size_t)npartials));
+            if (wp.n_particles != 0 && wp.n_particles != n_particles)
+                throw std::runtime_error(outputPlanMismatch(
+                    "buildFitResult", i, "n_particles",
+                    (std::size_t)wp.n_particles, (std::size_t)n_particles));
+            if (result_misc_bytes > wp.output_misc_bytes) {
+                throw std::runtime_error(
+                    "buildFitResult: misc small-buffer bytes (" +
+                    std::to_string(result_misc_bytes) +
+                    ") exceed plan output_misc_bytes (" +
+                    std::to_string(wp.output_misc_bytes) + ") on gpu " +
+                    std::to_string(i));
+            }
+            if (wp.full_bytes != wp.expected_full_bytes()) {
+                throw std::runtime_error(
+                    "buildFitResult: output plan full_bytes (" +
+                    std::to_string(wp.full_bytes) + ") != max(result,interf)+misc (" +
+                    std::to_string(wp.expected_full_bytes()) + ") on gpu " +
+                    std::to_string(i));
+            }
+            momenta_bytes_per_gpu[i] = wp.output_momenta_bytes;
+        }
+
         // 将extended_vector分配到多个GPU
         std::vector<torch::Tensor> extended_vec_per_gpu;
         for (int i = 0; i < ctx.amplitudes->d_all_amplitudes.size(); ++i) {
             extended_vec_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
         }
 
-        const int target_dev = ctx.primary_dev;
-
-        int npartials = ctx.amplitudes->nSLvectors.size();
-        // 每个GPU在自己的设备上分配输出缓冲区
-        // 用 DevBuffer 持有所有权：计算期任何异常都会在栈展开时释放，不再依赖
-        // 每个正常出口的手工 cudaFree；显式 reset 时机保持在直方图写完之后。
-        const std::size_t n_gpus = ctx.amplitudes->d_all_amplitudes.size();
+        // 每个GPU在自己的设备上按计划字节分配输出缓冲区（DevBuffer 持有所有权：
+        // 计算期任何异常都会在栈展开时释放；显式 reset 时机保持在直方图写完之后）。
         std::vector<ctpwa::DevBuffer<double>> d_final_result_vec(n_gpus);
         std::vector<ctpwa::DevBuffer<double>> d_partial_result_vec(n_gpus);
         for (std::size_t i = 0; i < n_gpus; ++i) {
             ctpwa::ensure_device((int)i);
-            const std::size_t ne = (std::size_t)ctx.event_layout->events[i][0];
-            d_final_result_vec[i].allocate((int)i, ne);
-            d_partial_result_vec[i].allocate((int)i, ne * (std::size_t)npartials);
-            // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
-            // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
-            cudaMemset(d_partial_result_vec[i].data(), 0,
-                ne * (std::size_t)npartials * sizeof(double));
+            const ctpwa::WriteMemoryPlan& wp = ops.write_memory_plan[i];
+            // 计划字节 0（本卡无 phsp 事件）时不分配（避免 DevBuffer 的 1 元素占位
+            // 超出计划）；非零时按计划字节精确分配并核对。
+            if (wp.output_result_final_bytes > 0) {
+                d_final_result_vec[i].allocate(
+                    (int)i, wp.output_result_final_bytes / sizeof(double));
+                if (d_final_result_vec[i].bytes() != wp.output_result_final_bytes)
+                    throw std::runtime_error(outputPlanMismatch(
+                        "buildFitResult", i, "allocated output_result_final_bytes",
+                        wp.output_result_final_bytes,
+                        d_final_result_vec[i].bytes()));
+            }
+            if (wp.output_result_partial_bytes > 0) {
+                d_partial_result_vec[i].allocate(
+                    (int)i, wp.output_result_partial_bytes / sizeof(double));
+                if (d_partial_result_vec[i].bytes() !=
+                    wp.output_result_partial_bytes)
+                    throw std::runtime_error(outputPlanMismatch(
+                        "buildFitResult", i, "allocated output_result_partial_bytes",
+                        wp.output_result_partial_bytes,
+                        d_partial_result_vec[i].bytes()));
+                // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
+                // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
+                cudaMemset(d_partial_result_vec[i].data(), 0,
+                    wp.output_result_partial_bytes);
+            }
         }
         ctpwa::ensure_device(target_dev);
 
@@ -335,20 +432,22 @@ FitResult buildFitResult(const AnalysisContext& ctx,
 
             // 将单个GPU的结果累加到全局结果
             const int ne_gpu = ctx.event_layout->events[gpu][0];
-            std::vector<double> h_total_results_gpu((size_t)ne_gpu);
-            cudaMemcpy(h_total_results_gpu.data(), d_final_result_vec[gpu].data(),
-                       (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
-            // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
-            for (int e = 0; e < ne_gpu; ++e)
-                h_phsp_integral += h_total_results_gpu[(size_t)e];
+            if (ne_gpu > 0) {
+                std::vector<double> h_total_results_gpu((size_t)ne_gpu);
+                cudaMemcpy(h_total_results_gpu.data(), d_final_result_vec[gpu].data(),
+                           (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
+                // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
+                for (int e = 0; e < ne_gpu; ++e)
+                    h_phsp_integral += h_total_results_gpu[(size_t)e];
+                std::copy(h_total_results_gpu.begin(), h_total_results_gpu.end(),
+                          fit_result.total.begin() + ev_cumulative);
+                // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
+                for (int p = 0; p < npartials; ++p)
+                    cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
+                        d_partial_result_vec[gpu].data() + (size_t)p * ne_gpu,
+                        (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
+            }
             fit_result.phsp_integral = h_phsp_integral;
-            std::copy(h_total_results_gpu.begin(), h_total_results_gpu.end(),
-                      fit_result.total.begin() + ev_cumulative);
-            // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
-            for (int p = 0; p < npartials; ++p)
-                cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
-                    d_partial_result_vec[gpu].data() + (size_t)p * ne_gpu,
-                    (size_t)ne_gpu * sizeof(double), cudaMemcpyDeviceToHost);
             ev_cumulative += ne_gpu;
             // 本 GPU 的临时 DevBuffer 在循环迭代末尾析构释放（与原手工 cudaFree 同时机）。
 
@@ -405,18 +504,29 @@ FitResult buildFitResult(const AnalysisContext& ctx,
 
         auto plotconfig = ctx.config->getPlotConfigs();
 
-        // 四动量index
-        std::map<std::string, int> particleToIndex;
-        for (int i = 0; i < (*ctx.particles).size(); ++i)
-        {
-            particleToIndex[(*ctx.particles)[i].name] = i;
+        // convertToLorentzVectors 自第一个 cudaMalloc 起即把指针登记进返回的
+        // DeviceMomentaList（RAII）；helper 构造途中异常也会释放已分配指针。
+        // Phase 2C：按计划 output_momenta_bytes 分配并交叉校验（计划 =
+        // 全部样本事件 × config 粒子数 × 32B）；直方图写完后仍显式 reset。
+        DeviceMomentaList device_momenta_list =
+            convertToLorentzVectors((*ctx.Vp4_all), particleToIndex,
+                                    &momenta_bytes_per_gpu);
+        if (device_momenta_list.size() != n_gpus) {
+            throw std::runtime_error(
+                "buildFitResult: convertToLorentzVectors returned " +
+                std::to_string(device_momenta_list.size()) +
+                " devices, expected " + std::to_string(n_gpus));
         }
-
-        // convertToLorentzVectors 返回裸设备指针；DeviceMomentaList 接管所有权，
-        // 异常路径自动释放，并在直方图写完后显式 reset（与原释放时机一致）。
-        DeviceMomentaList device_momenta_list;
-        device_momenta_list.ptrs = convertToLorentzVectors((*ctx.Vp4_all), particleToIndex);
-        int n_particles = particleToIndex.size();
+        // Phase 2C：此刻全量写出缓冲同时存活（结果/partial/四动量 + 小缓冲），
+        // 上报本卡输出峰值（高水位 max）；analysis 在 refreshMemoryLedger 中记入
+        // ledger region output_full。
+        for (std::size_t i = 0; i < n_gpus; ++i) {
+            const ctpwa::WriteMemoryPlan& wp = ops.write_memory_plan[i];
+            const std::size_t observed_full =
+                wp.output_result_final_bytes + wp.output_result_partial_bytes +
+                wp.output_momenta_bytes + result_misc_bytes;
+            ctpwa::updateObservedPeak(ops.output_full_peak_bytes, i, observed_full);
+        }
 
         // 计算并保存data直方图
         // data_weights_ 为空/该 GPU 无权重时返回 nullptr，填充 kernel 按权重 1 处理。

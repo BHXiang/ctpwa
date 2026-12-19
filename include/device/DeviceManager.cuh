@@ -143,6 +143,15 @@ public:
         double available_bytes = 0.0;    // FAIL 时该 GPU 的可用显存
         // FAIL 时该 GPU 的估算明细（便于定位到底是 A、SL 表还是临时 buffer）
         std::vector<std::pair<std::string, double>> breakdown;
+        // Phase 2C 复审加固（v2.1）：B3 / CTPWA_SKIP_MEM_CHECK 语义。
+        //   * capacity_known=false：任何所需设备的容量未知（查询失败/free==0/
+        //     不可用/设备缺失/无设备）→ 即使设置 CTPWA_SKIP_MEM_CHECK 也不得跳过；
+        //   * skip_allowed=true：仅当容量**已知**且不足（overall==FAIL 且失败原因
+        //     为 need>free，free 来自成功查询且 >0）时允许 CTPWA_SKIP_MEM_CHECK
+        //     跳过预检；OK/WARN 时 skip_allowed=false（无需跳过，也不得把 skip
+        //     当作“继续执行”的许可去覆盖其它未知失败）。
+        bool capacity_known = true;
+        bool skip_allowed = false;
     };
 
     // 预检：给定的每-GPU 事件分布能否被设备集承载。
@@ -185,3 +194,8 @@ DeviceManager::CapacityResult evaluate_plan_capacity(
     const ctpwa::FitExecutionPlan& plan,
     const std::vector<DeviceInfo>& devices,
     double warn_fraction = 0.8);
+
+// Phase 2C 复审加固（v2.1）：CTPWA_SKIP_MEM_CHECK 的唯一放行判据。
+//   true  仅当 result.overall==FAIL 且 result.skip_allowed（已知容量不足）；
+//   false 当 OK/WARN、查询失败/free==0/不可用/缺设备（capacity_known=false）。
+bool capacity_skip_allowed(const DeviceManager::CapacityResult& result);

@@ -107,6 +107,35 @@ def test_write_result_does_not_leak(ana, dev, tmp_path):
                   warmup=1, reps=3)
 
 
+def test_write_result_helper_exception_frees_partial_momenta(dev, tmp_path,
+                                                            monkeypatch):
+    """G2B 复审残余：convertToLorentzVectors 构造途中异常不得泄漏已分配指针。
+
+    故障注入点位于 helper 内部、第一个 GPU 指针已登记（旧实现尚未交给调用方
+    RAII）之后；通过 CTPWA_TEST_FAIL_MOMENTA_HELPER=after_alloc 触发。若 helper
+    未在内部持有 RAII，抛异常时该设备指针会留在 AllocLedger 里（live_count +1）。
+    """
+    a = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
+    try:
+        params = make_params(a, dev)
+        out = tmp_path / "warm.root"
+        # 先完整走一遍以建立一次性缓存（OutputWorkspace 等），再清零台账。
+        a.writeResult(params, str(out), 0, [])
+        ctpwa.analysis._alloc_ledger(True)
+        assert _live() == 0
+        monkeypatch.setenv("CTPWA_TEST_FAIL_MOMENTA_HELPER", "after_alloc")
+        out2 = tmp_path / "fail.root"
+        with pytest.raises(RuntimeError, match="CTPWA_TEST_FAIL_MOMENTA_HELPER"):
+            a.writeResult(params, str(out2), 0, [])
+        _sync()
+        assert _live() == 0, (
+            "convertToLorentzVectors 构造途中异常后仍有存活设备分配（RAII 未覆盖 helper 内部）"
+        )
+    finally:
+        monkeypatch.delenv("CTPWA_TEST_FAIL_MOMENTA_HELPER", raising=False)
+        a.release()
+
+
 def test_write_interf_result_does_not_leak(ana, dev, tmp_path):
     """writeInterfResult resident path (raw device buffers -> DevBuffer RAII)."""
     a = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))

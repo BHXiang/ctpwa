@@ -1,5 +1,6 @@
 // src/PhspGram.cu — 见 include/PhspGram.h
 #include <PhspGram.h>
+#include <PhspChunk.h>
 
 #include <chrono>
 #include <cstdio>
@@ -12,6 +13,7 @@
 
 #include "Backend.h"        // CTPWA_KERNEL / CTPWA_LAUNCH
 #include "BackendHelpers.h"
+#include "DevBuffer.h"
 #include "DeviceGuard.h"
 #include "MixedPrecision.h"
 #include <MultiGpuStorage.h>
@@ -28,7 +30,7 @@
 // 为什么不用 CTPWA_TID 一线程算全部：nA=1 时只有 1 个工作项，30k 次乘加跑在
 // 单线程上要 4.8 ms；两段式把行按 256 路切开，快一个量级。
 // 为什么不用 blockIdx/shared mem：CPU 垫片没有 block 概念，只有扁平 tid。
-constexpr int kPhspGramThreads = 256;
+// 行切分数 kPhspGramThreads 定义在 PhspChunk.h（与峰值报告口径共享）。
 
 template <typename AmpT>
 CTPWA_KERNEL void phspGramPartKernel(const AmpT* __restrict__ A,
@@ -76,6 +78,63 @@ CTPWA_KERNEL void phspGramSumKernel(int nThreads, double* __restrict__ part_r,
     out[pair] = ctMake(sr, si);
 }
 
+namespace {
+
+// cuBLAS handle 的 RAII 所有者：异常/提前返回时也确保 destroy；create 失败显式抛错。
+struct GramCublasHandle {
+    cublasHandle_t handle = nullptr;
+
+    explicit GramCublasHandle(const char* what)
+    {
+        cublasStatus_t st = cublasCreate(&handle);
+        if (st != CUBLAS_STATUS_SUCCESS || handle == nullptr) {
+            handle = nullptr;
+            throw std::runtime_error(std::string("cublasCreate failed in ") + what +
+                                     " (status=" + std::to_string((int)st) + ")");
+        }
+    }
+
+    ~GramCublasHandle()
+    {
+        if (handle != nullptr) (void)cublasDestroy(handle);
+    }
+
+    GramCublasHandle(const GramCublasHandle&) = delete;
+    GramCublasHandle& operator=(const GramCublasHandle&) = delete;
+};
+
+inline void gramCheckCublas(cublasStatus_t st, const char* what)
+{
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(what) +
+                                 " failed (cublas status=" +
+                                 std::to_string((int)st) + ")");
+    }
+}
+
+inline void gramCheckCuda(cudaError_t e, const char* what)
+{
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(what) + " failed: " +
+                                 cudaGetErrorString(e));
+    }
+}
+
+// 分配 + 失败检查的 Gram 设备临时缓冲（RAII 所有者；失败显式抛错，不静默 nullptr）。
+template <class T>
+ctpwa::DevBuffer<T> allocGramTemp(int dev, std::size_t n_elems, const char* what)
+{
+    ctpwa::DevBuffer<T> buf(dev, n_elems);
+    if (!buf) {
+        throw std::runtime_error(std::string("Gram allocation failed: ") + what +
+                                 " (gpu=" + std::to_string(dev) + ", elems=" +
+                                 std::to_string(n_elems) + ")");
+    }
+    return buf;
+}
+
+}  // namespace
+
 
 namespace ctpwa {
 
@@ -84,177 +143,215 @@ void rebuildPhspGram(const std::vector<ctComplex*>& d_all_amplitudes,
                      const std::vector<double*>& phsp_weights,
                      bool float_amps, int n_amplitudes, int n_polar, int primary_dev,
                      ctComplex* d_matrix_io,
-                     std::function<int()> batch_events)
+                     std::function<int()> batch_events,
+                     std::vector<std::size_t>* workspace_peak_bytes_per_gpu)
 {
-            // 每次调用只恢复一次（不是逐批/逐事件操作），避免 reCalcAmp 后
-            // raw current device 停在最后一张卡；异常路径也同样恢复。
-            // 入口设备固定为 primary_dev；退出时还原（等价于原来的 makeScopeExit）
-            auto device_guard = makeScopeExit([primary_dev]() {
-                ctpwa::ensure_device(primary_dev);
-            });
-            // Pre-compute total phsp weight for correct global normalization
-            double W_total = 0.0;
-            for (size_t gpu = 0; gpu < d_all_amplitudes.size(); ++gpu) {
-                int nP = events[gpu][0];
-                if (nP == 0) continue;
-                if (gpu < phsp_weights.size() && phsp_weights[gpu] != nullptr) {
-                    ctpwa::ensure_device(gpu);
-                    thrust::device_ptr<double> dp(phsp_weights[gpu]);
-                    W_total += thrust::reduce(dp, dp + nP);
+    if (d_matrix_io == nullptr)
+        throw std::invalid_argument("rebuildPhspGram: d_matrix_io is null");
+    if (!batch_events)
+        throw std::invalid_argument(
+            "rebuildPhspGram: batch_events callback is required "
+            "(FitExecutionPlan::phsp_gram_batch_events)");
+    if (n_amplitudes <= 0 || n_polar <= 0)
+        throw std::invalid_argument(
+            "rebuildPhspGram: n_amplitudes/n_polar must be > 0");
+    const std::size_t n_gpus = d_all_amplitudes.size();
+    if (events.size() != n_gpus)
+        throw std::invalid_argument(
+            "rebuildPhspGram: events/d_all_amplitudes size mismatch");
+    if (n_gpus == 0 || primary_dev < 0 ||
+        static_cast<std::size_t>(primary_dev) >= n_gpus) {
+        throw std::invalid_argument(
+            "rebuildPhspGram: invalid n_gpus/primary_dev");
+    }
+    // 计划 chunk：唯一来源 = batch_events()（FitExecutionPlan::phsp_gram_batch_events）。
+    // Phase 2C 复审加固：删除按空闲显存收窄的旧逻辑；计划值必须 > 0，
+    // 运行期不再有第二套 chunk 决策。
+    const int kPhspBatch =
+        validatePhspGramChunkEvents(batch_events(), "rebuildPhspGram");
+    const bool pgprof = getenv("CTPWA_PROF") != nullptr;
+    if (pgprof)
+        std::printf("[PROF] phspGram chunk: %d events (plan)\n", kPhspBatch);
+
+    // 每次调用只恢复一次（不是逐批/逐事件操作），避免 reCalcAmp 后
+    // raw current device 停在最后一张卡；异常路径也同样恢复。
+    // 入口设备固定为 primary_dev；退出时还原（等价于原来的 makeScopeExit）
+    auto device_guard = makeScopeExit([primary_dev]() {
+        ctpwa::ensure_device(primary_dev);
+    });
+    // Pre-compute total phsp weight for correct global normalization
+    double W_total = 0.0;
+    for (std::size_t gpu = 0; gpu < n_gpus; ++gpu) {
+        const int nP = events[gpu].empty() ? 0 : events[gpu][0];
+        if (nP == 0) continue;
+        if (gpu < phsp_weights.size() && phsp_weights[gpu] != nullptr) {
+            ctpwa::ensure_device(static_cast<int>(gpu));
+            thrust::device_ptr<double> dp(phsp_weights[gpu]);
+            W_total += thrust::reduce(dp, dp + nP);
+        } else {
+            W_total += (double)nP;
+        }
+    }
+    if (W_total <= 0.0) W_total = 1.0;
+
+    ctpwa::ensure_device(primary_dev);
+    gramCheckCuda(cudaMemset(d_matrix_io, 0,
+                             (std::size_t)n_amplitudes * n_amplitudes *
+                                 sizeof(ctComplex)),
+                  "rebuildPhspGram cudaMemset");
+    // peer scratch 分配在 primary/gram 设备；工作区峰值计入该卡。
+    auto peer_scratch = allocGramTemp<ctComplex>(
+        primary_dev, (std::size_t)n_amplitudes * n_amplitudes,
+        "rebuildPhspGram peer scratch");
+    // 每卡工作区峰值（计划口径包络；见 include/fit/PhspChunk.h 注释）。
+    // 先记 peer scratch（常驻 primary/gram 设备）；再在逐块循环里按实际 nch 取 max。
+    std::vector<std::size_t> local_peak(n_gpus, 0u);
+    local_peak[static_cast<std::size_t>(primary_dev)] =
+        phspGramPeerScratchBytes(n_amplitudes, false);
+
+    // B̄ = Σ_ev,p (w/W)·A·A^H：分块构建（峰值 = 单块 scaled，而非整段 6.7GB 拷贝）。
+    // 与构造期流式模式同法：scalePhspAmpsKernel 的 evt 从 0 计 → 权重指针偏移 d_w+c0。
+    for (std::size_t gpu = 0; gpu < n_gpus; ++gpu) {
+        const int nPhsp = events[gpu].empty() ? 0 : events[gpu][0];
+        if (nPhsp == 0) continue;
+        if (d_all_amplitudes[gpu] == nullptr)
+            throw std::runtime_error(
+                "rebuildPhspGram: null resident amplitude pointer on GPU " +
+                std::to_string(gpu));
+        ctpwa::ensure_device(static_cast<int>(gpu));
+        const double* d_w = (gpu < phsp_weights.size()) ? phsp_weights[gpu] : nullptr;
+        GramCublasHandle cublas("rebuildPhspGram");
+        ctComplex alpha = ctMake(1.0f, 0.0f);
+        // CTPWA_PROF: 逐段计时（copy/scale/gemm），仅诊断不参与任何 chunk 决策。
+        double t_copy = 0, t_scale = 0, t_gemm = 0;
+        auto pgTick = [] { cudaDeviceSynchronize();
+                           return std::chrono::high_resolution_clock::now(); };
+        auto pgMs = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count(); };
+        for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
+            const int nch = std::min(kPhspBatch, nPhsp - c0);
+            const int nTot = nch * n_polar * n_amplitudes;
+            // 自建 Gram 路径（nA==1）不需要 scratch：权重直接在累加时乘，
+            // 省掉"拷一份 + 逐元素 scale"两遍搬运。hybrid 下 A 是 float2，
+            // 由模板 kernel 直接读 float2（不再先上转再 CGEMM）。
+            const bool hybrid_float_input = float_amps && !ctIsFloatComplex;
+            const bool fused_gram = (n_amplitudes == 1);
+            // 峰值报告：按实际块大小 nch 计算包络（与计划公式同口径；rebuild 的
+            // nA==1 融合路径按计划含 scaled 项，故报告 = 计划 budget，实际物理
+            // 分配 ≤ 该包络）。
+            const std::size_t chunk_peak = phspGramResidentPeakBytes(
+                nch, n_polar, n_amplitudes,
+                static_cast<int>(gpu) == primary_dev);
+            if (local_peak[gpu] < chunk_peak) local_peak[gpu] = chunk_peak;
+
+            ctpwa::DevBuffer<ctComplex> d_phsp_scaled;
+            auto pc0 = pgTick();
+            const ctComplex* d_amp_src = d_all_amplitudes[gpu] +
+                                         (std::size_t)c0 * n_polar * n_amplitudes;
+            if (!fused_gram) {
+                d_phsp_scaled = allocGramTemp<ctComplex>(
+                    static_cast<int>(gpu), (std::size_t)nTot,
+                    "rebuildPhspGram scaled batch");
+                // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
+                if (hybrid_float_input) {
+                    const float2* srcF =
+                        reinterpret_cast<const float2*>(d_all_amplitudes[gpu]) +
+                        (std::size_t)c0 * n_polar * n_amplitudes;
+                    CTPWA_LAUNCH(castF2ToDouble2Kernel, (nTot + 255) / 256, 256, 0,
+                                 srcF,
+                                 reinterpret_cast<cuDoubleComplex*>(
+                                     d_phsp_scaled.data()),
+                                 nTot);
                 } else {
-                    W_total += (double)nP;
+                    gramCheckCuda(
+                        cudaMemcpy(d_phsp_scaled.data(), d_amp_src,
+                                   (std::size_t)nTot * sizeof(ctComplex),
+                                   cudaMemcpyDeviceToDevice),
+                        "rebuildPhspGram cudaMemcpy(scaled)");
                 }
+                const int grid = (nTot + 255) / 256;
+                auto p0 = pgTick();
+                if (pgprof) { t_copy += pgMs(pc0, p0); }
+                CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0,
+                             d_phsp_scaled.data(), d_w ? d_w + c0 : nullptr,
+                             nch, n_polar, n_amplitudes, 1.0 / W_total, 0);
+                auto p1 = pgTick();
+                if (pgprof) { t_scale += pgMs(p0, p1); }
+            } else {
+                auto p0 = pgTick();
+                if (pgprof) { t_copy += pgMs(pc0, p0); }
             }
-            if (W_total <= 0.0) W_total = 1.0;
 
-            ctpwa::ensure_device(primary_dev);
-            cudaMemset(d_matrix_io, 0, n_amplitudes * n_amplitudes * sizeof(ctComplex));
-            ctpwa::DevBuffer<ctComplex> peer_scratch(
-                primary_dev, (std::size_t)n_amplitudes * n_amplitudes);
-            // B̄ = Σ_ev,p (w/W)·A·A^H：分块构建（峰值 = 单块 scaled，而非整段 6.7GB 拷贝）。
-            // 与构造期流式模式同法：scalePhspAmpsKernel 的 evt 从 0 计 → 权重指针偏移 d_w+c0。
-            for (size_t gpu = 0; gpu < d_all_amplitudes.size(); ++gpu) {
-                int nPhsp = events[gpu][0];
-                if (nPhsp == 0) continue;
-                ctpwa::ensure_device(gpu);
-                // 分块大小：调用方给的只是**上限**；实际再按当前空闲显存收窄，
-                // 保证"大统计量下不会因为一块太大而 OOM"（方案 §4.4 的窗口要求）。
-                int kPhspBatch = batch_events();
-                {
-                    size_t free_b = 0, tot_b = 0;
-                    // Phase 2C（P2C.3）：统一走后端查询原语。chunk 大小直接受
-                    // 空闲显存约束；查询失败显式报错，不以未知/总显存估算。
-                    if (!ctpwa::query_device_memory(static_cast<int>(gpu), &free_b,
-                                                    &tot_b)) {
-                        throw std::runtime_error(
-                            "rebuildPhspGram: query_device_memory failed on GPU " +
-                            std::to_string(gpu) +
-                            "（无法按空闲显存收窄 chunk；拒绝以未知/总显存估算）");
-                    }
-                    // 一块要两份：scratch（16B/元素）+ 可能的 float2 上转
-                    const long long per_ev =
-                        (long long)n_polar * n_amplitudes * (long long)sizeof(ctComplex) * 2;
-                    const int free_ev = phspGramChunkEvents(kPhspBatch, per_ev,
-                                                            (unsigned long long)free_b);
-                    if (free_ev != kPhspBatch) {
-                        if (getenv("CTPWA_PROF"))
-                            std::printf("[PROF] phspGram chunk: %d → %d events (free-mem bound)\n",
-                                        kPhspBatch, free_ev);
-                        kPhspBatch = free_ev;
-                    } else if (getenv("CTPWA_PROF")) {
-                        std::printf("[PROF] phspGram chunk: %d events (caller cap)\n", kPhspBatch);
-                    }
+            auto d_phsp_gpu = allocGramTemp<ctComplex>(
+                static_cast<int>(gpu),
+                (std::size_t)n_amplitudes * n_amplitudes,
+                "rebuildPhspGram batch matrix");
+            ctComplex beta = ctMake(0.0f, 0.0f);
+            auto p2 = pgTick();
+            // 小 nA 的 Gram 用自家 kernel：这套形状下 cuBLAS 的启发式会选到病态
+            // 实现（实测 nA=1,K=30000 的 cgemm 要 24.5 ms，而 K=300000 只要
+            // 0.035 ms）。自家内核按事件顺序累加，结果还可复现。
+            const int nPairGram = n_amplitudes * n_amplitudes;
+            // 只对 nA == 1 走自家内核：nA>1 时 trans 折叠后的布局与这里假设的
+            // 不一致（with_trans 的 Hessian 会差 1e-1 量级，已实测），
+            // 在弄清布局前不碰那条路径。
+            if (fused_gram) {
+                // 两段式部分和：part_r/part_i 各 nPair×kPhspGramThreads
+                const int nPart = nPairGram * kPhspGramThreads;
+                auto part_r = allocGramTemp<double>(
+                    static_cast<int>(gpu), (std::size_t)nPart,
+                    "rebuildPhspGram part_r");
+                auto part_i = allocGramTemp<double>(
+                    static_cast<int>(gpu), (std::size_t)nPart,
+                    "rebuildPhspGram part_i");
+                if (hybrid_float_input) {
+                    const float2* d_ampF =
+                        reinterpret_cast<const float2*>(d_all_amplitudes[gpu]) +
+                        (std::size_t)c0 * n_polar * n_amplitudes;
+                    CTPWA_LAUNCH(phspGramPartKernel<float2>, nPart, 1, 0,
+                                 d_ampF, nch * n_polar, n_amplitudes, n_polar,
+                                 d_w ? d_w + c0 : nullptr, 1.0 / W_total,
+                                 kPhspGramThreads, part_r.data(), part_i.data());
+                } else {
+                    CTPWA_LAUNCH(phspGramPartKernel<ctComplex>, nPart, 1, 0,
+                                 d_amp_src, nch * n_polar, n_amplitudes,
+                                 n_polar, d_w ? d_w + c0 : nullptr,
+                                 1.0 / W_total, kPhspGramThreads, part_r.data(),
+                                 part_i.data());
                 }
-                const double* d_w = (gpu < phsp_weights.size()) ? phsp_weights[gpu] : nullptr;
-                cublasHandle_t h;
-                cublasCreate(&h);
-                ctComplex alpha = ctMake(1.0f, 0.0f);
-                // CTPWA_PROF: 逐段计时（copy/scale/gemm/merge），确认 28ms 到底花在哪
-                const bool pgprof = getenv("CTPWA_PROF") != nullptr;
-                double t_copy = 0, t_scale = 0, t_gemm = 0, t_merge = 0;
-                auto pgTick = [] { cudaDeviceSynchronize();
-                                   return std::chrono::high_resolution_clock::now(); };
-                auto pgMs = [](auto a, auto b) {
-                    return std::chrono::duration<double, std::milli>(b - a).count(); };
-                for (int c0 = 0; c0 < nPhsp; c0 += kPhspBatch) {
-                    int nch = std::min(kPhspBatch, nPhsp - c0);
-                    int nTot = nch * n_polar * n_amplitudes;
-                    // 自建 Gram 路径（nA==1）不需要 scratch：权重直接在累加时乘，
-                    // 省掉"拷一份 + 逐元素 scale"两遍搬运。hybrid 下 A 是 float2，
-                    // 由模板 kernel 直接读 float2（不再先上转再 CGEMM）。
-                    const bool hybrid_float_input = float_amps && !ctIsFloatComplex;
-                    const bool fused_gram = (n_amplitudes == 1);
-                    ctComplex* d_phsp_scaled;
-                    auto pc0 = pgTick();
-                    const ctComplex* d_amp_src = d_all_amplitudes[gpu]
-                                               + (size_t)c0 * n_polar * n_amplitudes;
-                    if (!fused_gram) {
-                        ctpwaCheckedMalloc((void**)&d_phsp_scaled,
-                            (size_t)nTot * sizeof(ctComplex), "phsp Gram scaled batch");
-                        // phsp 段在 d_all_amplitudes[gpu] 基址，块起点 = c0 事件 × nPolar×nA
-                        if (hybrid_float_input) {
-                            const float2* srcF = reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
-                                + (size_t)c0 * n_polar * n_amplitudes;
-                            CTPWA_LAUNCH(castF2ToDouble2Kernel, (nTot + 255) / 256, 256, 0,
-                                srcF, reinterpret_cast<cuDoubleComplex*>(d_phsp_scaled), nTot);
-                        } else {
-                            cudaMemcpy(d_phsp_scaled, d_amp_src,
-                                nTot * sizeof(ctComplex), cudaMemcpyDeviceToDevice);
-                        }
-                        int grid = (nTot + 255) / 256;
-                        auto p0 = pgTick();
-                        if (pgprof) { t_copy += pgMs(pc0, p0); }
-                        CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0, d_phsp_scaled,
-                            d_w ? d_w + c0 : nullptr, nch, n_polar, n_amplitudes,
-                            1.0 / W_total, 0);
-                        auto p1 = pgTick();
-                        if (pgprof) { t_scale += pgMs(p0, p1); }
-                    } else {
-                        auto p0 = pgTick();
-                        if (pgprof) { t_copy += pgMs(pc0, p0); }
-                    }
-
-                    ctComplex* d_phsp_gpu;
-                    ctpwaCheckedMalloc((void**)&d_phsp_gpu,
-                        (size_t)n_amplitudes * n_amplitudes * sizeof(ctComplex),
-                        "phsp Gram batch matrix");
-                    ctComplex beta = ctMake(0.0f, 0.0f);
-                    auto p2 = pgTick();
-                    // 小 nA 的 Gram 用自家 kernel：这套形状下 cuBLAS 的启发式会选到病态
-                    // 实现（实测 nA=1,K=30000 的 cgemm 要 24.5 ms，而 K=300000 只要
-                    // 0.035 ms）。自家内核按事件顺序累加，结果还可复现。
-                    const int nPairGram = n_amplitudes * n_amplitudes;
-                    // 只对 nA == 1 走自家内核：nA>1 时 trans 折叠后的布局与这里假设的
-                    // 不一致（with_trans 的 Hessian 会差 1e-1 量级，已实测），
-                    // 在弄清布局前不碰那条路径。
-                    if (fused_gram) {
-                        // 两段式部分和：part_r/part_i 各 nPair×kPhspGramThreads
-                        const int nPart = nPairGram * kPhspGramThreads;
-                        ctpwa::DevBuffer<double> part_r((int)gpu, (size_t)nPart);
-                        ctpwa::DevBuffer<double> part_i((int)gpu, (size_t)nPart);
-                        if (hybrid_float_input) {
-                            const float2* d_ampF =
-                                reinterpret_cast<const float2*>(d_all_amplitudes[gpu])
-                                + (size_t)c0 * n_polar * n_amplitudes;
-                            CTPWA_LAUNCH(phspGramPartKernel<float2>, nPart, 1, 0,
-                                         d_ampF, nch * n_polar, n_amplitudes, n_polar,
-                                         d_w ? d_w + c0 : nullptr, 1.0 / W_total,
-                                         kPhspGramThreads, part_r.data(), part_i.data());
-                        } else {
-                            CTPWA_LAUNCH(phspGramPartKernel<ctComplex>, nPart, 1, 0,
-                                         d_amp_src, nch * n_polar, n_amplitudes, n_polar,
-                                         d_w ? d_w + c0 : nullptr, 1.0 / W_total,
-                                         kPhspGramThreads, part_r.data(), part_i.data());
-                        }
-                        CTPWA_LAUNCH(phspGramSumKernel, nPairGram, 1, 0,
-                                     kPhspGramThreads, part_r.data(), part_i.data(),
-                                     n_amplitudes, d_phsp_gpu);
-                    } else {
-                        CUBLAS_CGEMM(h, CUBLAS_OP_N, CUBLAS_OP_C, n_amplitudes, n_amplitudes,
-                            nch * n_polar, &alpha, d_phsp_scaled, n_amplitudes, d_phsp_scaled,
-                            n_amplitudes, &beta, d_phsp_gpu, n_amplitudes);
-                    }
-                    auto p3 = pgTick();
-                    if (!fused_gram) cudaFree(d_phsp_scaled);
-                    if (pgprof) { t_gemm += pgMs(p2, p3); }
-
-                    ctpwa::multi_gpu_add_peer<ctComplex>(
-                        (int)gpu, d_phsp_gpu, primary_dev, d_matrix_io,
-                        (std::size_t)n_amplitudes * n_amplitudes,
-                        ctMake(1.0f, 0.0f), peer_scratch);
-                    cudaFree(d_phsp_gpu);
-                }
-                cublasDestroy(h);
-                if (pgprof) {
-                    std::printf("[PROF] phspGram gpu%zu: copy %.2f, scale %.2f, gemm %.2f ms (nPhsp=%d)\n",
-                                gpu, t_copy, t_scale, t_gemm, nPhsp);
-                    std::fflush(stdout);
-                }
+                CTPWA_LAUNCH(phspGramSumKernel, nPairGram, 1, 0,
+                             kPhspGramThreads, part_r.data(), part_i.data(),
+                             n_amplitudes, d_phsp_gpu.data());
+            } else {
+                gramCheckCublas(
+                    CUBLAS_CGEMM(cublas.handle, CUBLAS_OP_N, CUBLAS_OP_C,
+                                 n_amplitudes, n_amplitudes, nch * n_polar,
+                                 &alpha, d_phsp_scaled.data(), n_amplitudes,
+                                 d_phsp_scaled.data(), n_amplitudes, &beta,
+                                 d_phsp_gpu.data(), n_amplitudes),
+                    "rebuildPhspGram CGEMM");
             }
-            // 多卡循环会把 current device 留在最后一张卡；调用方（reCalcAmp/
-            // writeResult/getHessian）随后用 torch 默认 device 建张量，必须回来。
-            ctpwa::ensure_device(primary_dev);
-    
+            auto p3 = pgTick();
+            // 与旧实现保持释放时机一致：scaled 在跨卡累加前释放（RAII 析构兜底）。
+            if (!fused_gram) d_phsp_scaled.reset();
+            if (pgprof) { t_gemm += pgMs(p2, p3); }
+
+            ctpwa::multi_gpu_add_peer<ctComplex>(
+                static_cast<int>(gpu), d_phsp_gpu.data(), primary_dev,
+                d_matrix_io, (std::size_t)n_amplitudes * n_amplitudes,
+                ctMake(1.0f, 0.0f), peer_scratch);
+            // d_phsp_gpu 由 RAII 在块末释放（与旧显式释放时机一致）。
+        }
+        if (pgprof) {
+            std::printf("[PROF] phspGram gpu%zu: copy %.2f, scale %.2f, gemm %.2f ms (nPhsp=%d)\n",
+                        gpu, t_copy, t_scale, t_gemm, nPhsp);
+            std::fflush(stdout);
+        }
+    }
+    // 多卡循环会把 current device 留在最后一张卡；调用方（reCalcAmp/
+    // writeResult/getHessian）随后用 torch 默认 device 建张量，必须回来。
+    ctpwa::ensure_device(primary_dev);
+    mergePhspGramWorkspacePeak(workspace_peak_bytes_per_gpu, local_peak);
 }
 
 torch::Tensor phspMatrixFromGram(const PhspGramInputs& in,

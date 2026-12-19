@@ -12,8 +12,11 @@
 // 这里改成按"够用就复用、不够才扩"的 workspace：批大小在一轮内恒定，所以实际只会
 // 分配一次；异常路径由析构兜底。
 //
-// 尺寸预算：批大小本身由 writeResult 按**当前空闲显存**决定（见 windowEvents()），
-// 本类只负责缓冲生命周期。
+// 尺寸预算（Phase 2C 起）：批大小唯一来源 = FitExecutionPlan 的
+// write_result_batch_events / phsp_stream_batch_events（由 analysis 注入
+// ResultBuilderOps / 直接读取）；本类只负责缓冲生命周期与峰值/明细报告
+// （breakdown()/peakBytes() 供 ledger region output_workspace 对账），不再参与
+// 任何 chunk 决策，也不查询空闲显存。
 #pragma once
 
 #include <DevBuffer.h>
@@ -95,13 +98,17 @@ private:
     DevBuffer<double> chunk_i_;
 };
 
-// 一次写出批次的窗口大小（事件数）。
+// 一次写出批次的窗口大小（事件数）——**legacy/deprecated 兼容 helper**。
 //
-// 判据（与 doc/multigpu-analysis-refactor-plan.md §4.4 一致）：
-//   * 预算 = min(静态上限, 空闲显存 / 4) —— 留 3/4 给常驻表与 kernel 临时；
-//   * 每事件字节 = nPolar × nAmp × 8（上转后的 double 振幅）；
-//   * 下限 2000 事件（太小会让 kernel 启动开销占主导）。
-// 返回值的来源（静态上限 / 空闲显存 / 环境变量覆盖）在 CTPWA_PROF 下打印。
+// Phase 2C 后 analysis 的写出 chunk 唯一来源是 FitExecutionPlan
+// （write_result_batch_events / phsp_stream_batch_events）；本函数不再被任何
+// 运行期路径调用，也不再查询空闲显存，只保留静态预算→事件数算术与
+// CTPWA_WR_BATCH 覆盖供旧单元测试/兼容诊断使用：
+//   * CTPWA_WR_BATCH>0 优先；
+//   * 否则 cap = min(100000, static_cap_bytes / per_ev)，per_ev = per_ev_bytes
+//     + npartials*8 + 8，下限 2000 事件；
+//   * dev 参数仅为签名兼容保留（不再参与任何计算/查询）。
+// 结果来源在 CTPWA_PROF 下打印（纯诊断）。
 int writeResultWindowEvents(int dev, long long per_ev_bytes, int npartials,
                             long long static_cap_bytes = 200LL * 1024 * 1024);
 
