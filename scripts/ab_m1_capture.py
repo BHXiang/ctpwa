@@ -320,7 +320,12 @@ def capture_one_static(ctpwa, name, tmpdir):
     cfg = resolve_config(name)
     rec = {"name": name, "config": cfg}
     # capture_fds 返回 fn 的返回值，即构造出的 DecayInfo（构造期告警一并捕获）
-    d, streams, err = capture_fds(lambda: ctpwa.decayinfo(cfg), tmpdir=tmpdir)
+    # 向后兼容：公共 API 精简后为 ctpwa.decayinfo；旧构建（clean-parent b901672）
+    # 仍只有 ctpwa.DecayInfo。A/B 用同一脚本同时驱动 parent/head，两种名字都接受。
+    decayinfo_cls = getattr(ctpwa, "decayinfo", None)
+    if decayinfo_cls is None:
+        decayinfo_cls = getattr(ctpwa, "DecayInfo")
+    d, streams, err = capture_fds(lambda: decayinfo_cls(cfg), tmpdir=tmpdir)
     if err is not None or d is None:
         rec["construct"] = {"ok": False, "error": err or "DecayInfo() returned None",
                             "stdout": _trunc(streams.get(1, "")),
