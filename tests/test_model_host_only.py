@@ -116,8 +116,8 @@ def _indexed_section(out: str, title_prefix: str):
 def test_decay_info_is_host_only_with_missing_data(tmp_path, capfd):
     """声明了不存在 data/phsp/bkg 的 config：DecayInfo 仍可构造、查询、打印。"""
     cfg = _variant_config(tmp_path, missing_keys=("data", "phsp", "bkg"))
-    ref = ctpwa.DecayInfo(str(SIMPLE))
-    info = ctpwa.DecayInfo(str(cfg))
+    ref = ctpwa.decayinfo(str(SIMPLE))
+    info = ctpwa.decayinfo(str(cfg))
 
     assert info.isValid(), f"DecayInfo 不应因 Data 文件缺失而失效: {info.errors()}"
     assert list(info.errors()) == [], f"合法静态模型不应有 errors: {info.errors()}"
@@ -180,7 +180,7 @@ def test_decay_info_is_host_only_with_missing_data(tmp_path, capfd):
 def test_analysis_fails_fast_when_declared_data_missing(tmp_path, missing_key):
     """声明了缺失数据文件时：DecayInfo 仍有效，analysis 运行期显式失败（不挂起）。"""
     cfg = _variant_config(tmp_path, missing_keys=(missing_key,))
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), f"DecayInfo 不应检查 Data 文件是否存在: {info.errors()}"
     assert list(info.errors()) == []
 
@@ -202,7 +202,7 @@ def test_analysis_fails_fast_when_declared_data_missing(tmp_path, missing_key):
 
 def test_print_default_freeparams_semantics(capfd):
     """simple.yml：默认 print()/printParamNames() 保持 FREEPARAMS 语义。"""
-    info = ctpwa.DecayInfo(str(SIMPLE))
+    info = ctpwa.decayinfo(str(SIMPLE))
     assert info.isValid(), info.errors()
     assert info.paramNames() == ["Jpsi→eta+phi1680_phi1680→Kp+Km"]
     assert info.resonanceParamNames() == ["phi1680_mass", "phi1680_width"]
@@ -253,7 +253,7 @@ def test_print_default_freeparams_semantics(capfd):
 def test_print_corrected_theta_bindings(capfd):
     """fix_var/var_equal/trans 修正后的 theta 列表必须反映在打印输出里（非旧错误列表）。"""
     # var_equal: r2_mass 共享 r1_mass（ghost 无独立槽）。
-    eq = ctpwa.DecayInfo(str(CONFIGS_DIR / "constraints_equal.yml"))
+    eq = ctpwa.decayinfo(str(CONFIGS_DIR / "constraints_equal.yml"))
     assert eq.isValid(), eq.errors()
     assert eq.resonanceParamNames() == ["r1_mass", "r1_width", "r2_width"]
 
@@ -276,14 +276,14 @@ def test_print_corrected_theta_bindings(capfd):
     assert [n for _, n in theta_items] == eq.resonanceParamNames()
 
     # fix_var: r1_mass 固定，不出现在 theta 段。
-    fix = ctpwa.DecayInfo(str(CONFIGS_DIR / "constraints_fix.yml"))
+    fix = ctpwa.decayinfo(str(CONFIGS_DIR / "constraints_fix.yml"))
     out_fix = _capture_stdout(capfd, lambda: fix.printParamNames())
     _, rows_fix = _parse_param_print(out_fix)
     assert [r[2] for r in rows_fix if r[1] == "theta"] == ["r1_width", "r2_mass", "r2_width"]
     assert "r1_mass" not in out_fix
 
     # trans: with_trans 的 K1_1410 只出现一次（不再重复两次）。
-    trans = ctpwa.DecayInfo(str(CONFIGS_DIR / "with_trans.yml"))
+    trans = ctpwa.decayinfo(str(CONFIGS_DIR / "with_trans.yml"))
     assert trans.isValid(), trans.errors()
     out_trans = _capture_stdout(capfd, lambda: trans.printParamNames())
     header_t, rows_t = _parse_param_print(out_trans)

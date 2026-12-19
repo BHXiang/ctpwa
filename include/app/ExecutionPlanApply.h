@@ -10,7 +10,7 @@
 //     ExecutionPlan.cu（splitEventsAcrossGpus / makeRuntimeEventLayout / 计划字段）；
 //   * 实际分配与计划不一致时显式抛 std::runtime_error（不静默、不“差不多就行”）；
 //   * 另提供 MemoryLedger 记录辅助与 `_fit_plan()` / `_memory_ledger()` 诊断用
-//     pybind11 dict 转换（仅内部诊断；不进入稳定公共窄接口）。
+//     pybind11 dict 转换（仅内部诊断；不进入内部稳定窄接口）。
 //
 // 本头为 header-only（不新增 TU，避免改 setup.py 构建清单）。
 #pragma once

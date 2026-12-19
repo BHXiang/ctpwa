@@ -756,14 +756,14 @@ public:
         }
     }
 
-    // Phase 2C 内部诊断（不进入稳定公共窄接口；main.cu 绑定为 _fit_plan /
+    // Phase 2C 内部诊断（不进入公共 API；main.cu 绑定为 _fit_plan /
     // _memory_ledger）：本 analysis 的 Fit/Resident 执行计划与内存账本。
     // plan 由 buildFitExecutionPlan 唯一派生；ledger 按 (region, device) 对账实际
     // 分配。release() 后 plan 清空、ledger 行清空。
     const ctpwa::FitExecutionPlan& fitPlan() const { return fit_plan_; }
     const ctpwa::MemoryLedger& memoryLedger() const { return memory_ledger_; }
     // Phase 2C 复审加固：各路径实际工作区峰值的只读诊断（每卡字节；不进入
-    // 稳定公共窄接口；与 ledger region output_full / gram_workspace /
+    // 公共 API；与 ledger region output_full / gram_workspace /
     // hessian_transient / scan_workspace 一一对应）。
     const std::vector<std::size_t>& outputFullPeakBytes() const
     {

@@ -443,7 +443,7 @@ def capture_one(ctpwa, name: str, fast: bool, vspace: bool, note: str, *, timing
         raise FileNotFoundError(f"missing config: {cfg}")
 
     t0 = time.perf_counter()
-    di = _quiet(lambda: ctpwa.DecayInfo(str(cfg)))
+    di = _quiet(lambda: ctpwa.decayinfo(str(cfg)))
     t_di = time.perf_counter() - t0
     di_sum = _di_summary(di)
 

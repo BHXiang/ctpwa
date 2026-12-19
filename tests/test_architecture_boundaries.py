@@ -244,40 +244,42 @@ def test_decay_info_public_header_uses_opaque_immutable_pimpl():
 
 
 def test_public_model_api_surface():
-    """公共静态模型只有 DecayInfo；计划/绑定类型可见，内部 Plan/ModelPlan 不导出。"""
-    assert hasattr(ctpwa, "DecayInfo")
-    Spec = getattr(ctpwa, "ParameterizationSpec", None)
-    assert Spec is not None, "ctpwa.ParameterizationSpec 未暴露"
+    """公共静态模型只有小写 `decayinfo`；计划/绑定类型仅在 `_internal`，内部 Plan/ModelPlan 不导出。"""
+    assert hasattr(ctpwa, "decayinfo")
+    assert not hasattr(ctpwa, "DecayInfo"), "CamelCase 旧名不应是公共 API"
+    Spec = getattr(ctpwa._internal, "ParameterizationSpec", None)
+    assert Spec is not None, "ctpwa._internal.ParameterizationSpec 未暴露"
     assert Spec.FREEPARAMS != Spec.VSPACE
     for cls_name in ("ParameterPlan", "CouplingMap", "ThetaBindings", "ThetaSlot", "Profile"):
-        assert hasattr(ctpwa, cls_name), f"ctpwa.{cls_name} 未暴露（M1 合同）"
-    assert not hasattr(ctpwa, "ModelPlan"), "内部实现名 ModelPlan 不得成为公共类型"
-    assert not hasattr(ctpwa, "Plan"), "内部 PImpl 类型 Plan 不得成为公共类型"
+        assert hasattr(ctpwa._internal, cls_name), f"ctpwa._internal.{cls_name} 未暴露（内部合同）"
+        assert not hasattr(ctpwa, cls_name), f"{cls_name} 不应是顶层公共 API"
+    assert not hasattr(ctpwa._internal, "ModelPlan"), "内部实现名 ModelPlan 不得成为公共类型"
+    assert not hasattr(ctpwa._internal, "Plan"), "内部 PImpl 类型 Plan 不得成为公共类型"
 
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / "simple.yml"))
     assert info.isValid(), info.errors()
     for attr in ("errors", "isValid", "profile", "parameterPlan",
                  "paramNames", "resonanceParamNames", "nFreeParams"):
-        assert callable(getattr(info, attr, None)), f"DecayInfo 缺少 API {attr}"
+        assert callable(getattr(info, attr, None)), f"decayinfo 缺少 API {attr}"
 
     for mode in (0, 1):
         plan = info.parameterPlan(mode)
-        assert isinstance(plan, ctpwa.ParameterPlan)
-        assert isinstance(plan.coupling, ctpwa.CouplingMap)
-        assert isinstance(plan.theta, ctpwa.ThetaBindings)
-        assert isinstance(plan.profile, ctpwa.Profile)
+        assert isinstance(plan, ctpwa._internal.ParameterPlan)
+        assert isinstance(plan.coupling, ctpwa._internal.CouplingMap)
+        assert isinstance(plan.theta, ctpwa._internal.ThetaBindings)
+        assert isinstance(plan.profile, ctpwa._internal.Profile)
         for slot in plan.theta.slots:
-            assert isinstance(slot, ctpwa.ThetaSlot)
+            assert isinstance(slot, ctpwa._internal.ThetaSlot)
 
 
 def test_analysis_get_decay_info_exposes_same_static_model():
     """analysis 新增 getDecayInfo()：返回共享不可变模型的 DecayInfo，计划与 analysis 一致。"""
     cfg = str(CONFIGS_DIR / "simple.yml")
-    standalone = ctpwa.DecayInfo(cfg)
+    standalone = ctpwa.decayinfo(cfg)
     ana = ctpwa.analysis(cfg, 0)
     try:
         gi = ana.getDecayInfo()
-        assert isinstance(gi, ctpwa.DecayInfo), "getDecayInfo() 应返回 DecayInfo"
+        assert isinstance(gi, ctpwa.decayinfo), "getDecayInfo() 应返回 DecayInfo"
         assert gi.isValid(), f"analysis 的 DecayInfo 应有效: {gi.errors()}"
         # 共享同一静态模型：与独立构造的 DecayInfo 逐项一致。
         assert gi.exactchains() == standalone.exactchains()

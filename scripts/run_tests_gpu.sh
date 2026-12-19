@@ -39,7 +39,7 @@ export PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 export CTPWA_DEVICE=cuda CTPWA_QUIET=1 OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 cd tests
 
-python3 -c "import ctpwa; assert ctpwa.backend()=='cuda', ctpwa.FALLBACK_REASON" || {
+python3 -c "import ctpwa; assert ctpwa.backend()=='cuda', ctpwa._internal.FALLBACK_REASON" || {
     echo "❌ 后端不是 cuda（回退原因见上）"; exit 2; }
 echo "✅ backend=cuda"
 

@@ -283,6 +283,19 @@ void bind_objective(pybind11::module_& m)
              pybind11::arg("sigma"), pybind11::arg("name") = "",
              "addGaussianConstraint(indices, mean, sigma, name=''): "
              "追加高斯约束项 0.5*sum((p[idx]-mean)/sigma)^2。")
+        .def("addQuadraticPenalty",
+             [](Objective& o, pybind11::object indices, pybind11::object center,
+                pybind11::object weight, const std::string& name) {
+                 auto term = std::make_shared<QuadraticPenaltyTerm>(
+                     parse_indices(indices), parse_doubles(center, "center"),
+                     parse_doubles(weight, "weight"));
+                 if (name.empty()) o.addTerm(std::move(term));
+                 else o.addTerm(std::move(term), name);
+             },
+             pybind11::arg("indices"), pybind11::arg("center"),
+             pybind11::arg("weight") = 1.0, pybind11::arg("name") = "",
+             "addQuadraticPenalty(indices, center, weight=1.0, name=''): "
+             "追加二次惩罚项 0.5*sum_i weight_i*(p[idx_i]-center_i)^2。")
         .def("removeTerm",
              [](Objective& o, const std::string& name) { o.removeTerm(name); },
              pybind11::arg("name"),

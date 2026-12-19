@@ -69,9 +69,9 @@ def main(out_path, device=None, force_double=False):
     # 设备由当前选中的后端决定（torch.cuda.is_available() 只说明"有没有卡"，
     # 不说明本进程实际用哪个后端）。
     if device is None:
-        device = "cuda" if ctpwa.BACKEND == "cuda" else "cpu"
+        device = "cuda" if ctpwa._internal.BACKEND == "cuda" else "cpu"
     print("[dump] module=%s backend=%s device=%s"
-          % (ctpwa.__file__, ctpwa.BACKEND, device))
+          % (ctpwa.__file__, ctpwa._internal.BACKEND, device))
 
     data = {}
     for name in NAMES:

@@ -43,11 +43,11 @@ def _backend() -> str:
 def _spec(**overrides):
     kw = dict(backend=_backend(), device=0, precision="auto", batch_size=0, n_gpus=1)
     kw.update(overrides)
-    return ctpwa.RuntimeSpec(**kw)
+    return ctpwa._internal.RuntimeSpec(**kw)
 
 
-def _info(name: str) -> ctpwa.DecayInfo:
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / name))
+def _info(name: str) -> ctpwa.decayinfo:
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / name))
     assert info.isValid(), f"{name}: {info.errors()}"
     return info
 
@@ -137,7 +137,7 @@ def _assert_workspace_layout(p: dict, ctx: str) -> None:
 def test_last_plan_before_any_evaluation_is_zero_event_plan():
     info = _info("simple.yml")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     ev = builder.makeEvaluator(_spec())
 
     lp = ev.lastPlan
@@ -179,7 +179,7 @@ def test_amplitude_derivatives_var_equal_ghost_mapping():
     ghost = plan.theta.varEqualGhosts[0]
     assert (ghost.memberBlock, ghost.ownerSlot) == (1, 0)
 
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     rt = builder.makeRuntime(_spec())
     mom = _momenta(6)
     params = _params(plan, seed=7, theta_shift=0.05)
@@ -213,7 +213,7 @@ def test_amplitude_derivatives_var_equal_ghost_mapping():
 def test_empty_batch_semantics_and_validation():
     info = _info("constraints_equal.yml")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     ev = builder.makeEvaluator(_spec())
     params = _params(plan, seed=9)
 
@@ -257,7 +257,7 @@ def test_empty_batch_semantics_and_validation():
 def test_cross_batch_reuse_matches_fresh_evaluator_var_equal():
     info = _info("constraints_equal.yml")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     spec = _spec()
     p = _params(plan, seed=11, theta_shift=0.07)
 
@@ -286,7 +286,7 @@ def test_cross_batch_reuse_matches_fresh_evaluator_var_equal():
 def test_batch_size_cap_with_empty_batch_and_recovery():
     info = _info("simple.yml")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     ev = builder.makeEvaluator(_spec(batch_size=4))
     params = _params(plan, seed=13, theta_shift=0.03)
 
@@ -314,7 +314,7 @@ def test_zero_theta_workspace_is_vector_region_only():
     info = _info("free_phsp.yml")
     plan = info.parameterPlan(0)
     assert plan.nTheta() == 0, "free_phsp 预期无自由 theta（n_theta=0）"
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     assert builder.nTheta == 0 and builder.nAmplitudes == 2
     ev = builder.makeEvaluator(_spec())
     params = _params(plan, seed=31)

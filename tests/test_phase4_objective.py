@@ -234,7 +234,7 @@ def test_objective_value_is_differentiable(make_analysis, dev, config_key):
 
 
 def test_objective_module_constructor_and_vspace(dev):
-    """ctpwa.Objective(analysis, ...) 构造与 fit_mode=VSPACE 基线一致。"""
+    """ctpwa._internal.Objective(analysis, ...) 构造与 fit_mode=VSPACE 基线一致。"""
     import ctpwa
 
     ana = ctpwa.analysis(str(CONFIGS_DIR / "simple.yml"), 1)  # VSPACE
@@ -243,7 +243,7 @@ def test_objective_module_constructor_and_vspace(dev):
     nll_ref, grad_ref = _ad_grad(ana, p)
     hess_ref = ana.getHessian(p)
 
-    obj = ctpwa.Objective(ana)
+    obj = ctpwa._internal.Objective(ana)
     assert obj.nParams == n and obj.nModelParams == n
     assert obj.nNuisanceParams == 0 and bool(obj.hasNll) is True
     assert list(obj.termNames) == ["nll"]
@@ -253,13 +253,13 @@ def test_objective_module_constructor_and_vspace(dev):
     _assert_close(obj.gradient(p), grad_ref, "VSPACE Objective gradient")
     _assert_close(obj.hessian(p), hess_ref, "VSPACE Objective Hessian")
 
-    obj_nuis = ctpwa.Objective(ana, ["nuis"], False)
+    obj_nuis = ctpwa._internal.Objective(ana, ["nuis"], False)
     assert obj_nuis.nParams == n + 1 and obj_nuis.nNuisanceParams == 1
     assert obj_nuis.hasNll is False and list(obj_nuis.termNames) == []
     assert obj_nuis.paramNames[-1] == "nuis"
     assert len(obj_nuis.paramNames) == n + 1
 
-    obj_nll_nuis = ctpwa.Objective(ana, nuisance_names=["nuis"], include_nll=True)
+    obj_nll_nuis = ctpwa._internal.Objective(ana, nuisance_names=["nuis"], include_nll=True)
     assert obj_nll_nuis.hasNll is True and list(obj_nll_nuis.termNames) == ["nll"]
     assert obj_nll_nuis.paramNames[-1] == "nuis"
 
@@ -318,9 +318,9 @@ def test_objective_param_names_multi_coupling_order_and_coordinates(
     assert obj.paramNames[i_re] == f"Re({raw[1]})"
     assert obj.paramNames[i_im] == f"Im({raw[1]})"
     assert obj.paramNames[i_th] == raw[nv]
-    obj.addTerm(ctpwa.GaussianConstraintTerm([i_re], 0.25, 2.0), "g_re")
-    obj.addTerm(ctpwa.QuadraticPenaltyTerm([i_im], -0.5, 3.0), "q_im")
-    obj.addTerm(ctpwa.QuadraticPenaltyTerm([i_th], 0.75, 5.0), "q_th")
+    obj.addTerm(ctpwa._internal.GaussianConstraintTerm([i_re], 0.25, 2.0), "g_re")
+    obj.addTerm(ctpwa._internal.QuadraticPenaltyTerm([i_im], -0.5, 3.0), "q_im")
+    obj.addTerm(ctpwa._internal.QuadraticPenaltyTerm([i_th], 0.75, 5.0), "q_th")
 
     p = torch.zeros(n, dtype=torch.float64, device=dev)
     for k in range(n):
@@ -367,7 +367,7 @@ def test_objective_keep_alive_analysis_lifetime(dev):
 
     同时覆盖两条 Python 入口：
       * analysis.getObjective()  → main.cu 绑定 keep_alive<0, 1>()（Objective 持有 self/analysis）
-      * ctpwa.Objective(analysis) → ObjectiveBindings.cu 手工 __init__ 的 keep_alive<1, 2>()
+      * ctpwa._internal.Objective(analysis) → ObjectiveBindings.cu 手工 __init__ 的 keep_alive<1, 2>()
     并验证全部 Objective 释放后 analysis 可正常回收（无 keep_alive 环泄漏）。
     """
     ctpwa = __import__("ctpwa")
@@ -378,7 +378,7 @@ def test_objective_keep_alive_analysis_lifetime(dev):
     rc0 = sys.getrefcount(ana)
     obj_get = ana.getObjective()
     rc1 = sys.getrefcount(ana)
-    obj_ctor = ctpwa.Objective(ana)
+    obj_ctor = ctpwa._internal.Objective(ana)
     rc2 = sys.getrefcount(ana)
     # 先断言 keep_alive 已生效，再 del ana；若未生效则在此清晰失败而非悬空求值。
     assert rc1 >= rc0 + 1, (
@@ -386,7 +386,7 @@ def test_objective_keep_alive_analysis_lifetime(dev):
         f"refcount {rc0} -> {rc1}"
     )
     assert rc2 >= rc0 + 2, (
-        "ctpwa.Objective(ana) 必须通过 keep_alive<1,2> 持有 analysis: "
+        "ctpwa._internal.Objective(ana) 必须通过 keep_alive<1,2> 持有 analysis: "
         f"refcount {rc0} -> {rc2}"
     )
 
@@ -453,7 +453,7 @@ def test_synthetic_terms_only_and_replacement(make_analysis, dev):
     c_t = torch.tensor(center, dtype=torch.float64, device=dev)
     w_t = torch.tensor(weight, dtype=torch.float64, device=dev)
 
-    quad = __import__("ctpwa").QuadraticPenaltyTerm(idx, center, weight)
+    quad = __import__("ctpwa")._internal.QuadraticPenaltyTerm(idx, center, weight)
     assert quad.name == "quadratic"
     assert list(quad.indices) == idx
     assert list(quad.center) == [pytest.approx(c) for c in center]
@@ -491,14 +491,14 @@ def test_synthetic_terms_only_and_replacement(make_analysis, dev):
     _assert_close(pr.grad, q_grad_expected(), "quad value.backward")
 
     # 标量广播：center/weight 标量
-    q1 = __import__("ctpwa").QuadraticPenaltyTerm([1], 0.75, 4.0)
+    q1 = __import__("ctpwa")._internal.QuadraticPenaltyTerm([1], 0.75, 4.0)
     assert list(q1.center) == [pytest.approx(0.75)]
     assert list(q1.weight) == [pytest.approx(4.0)]
     obj.addTerm(q1)
     assert list(obj.termNames) == ["quad", "quadratic"]
 
     # 高斯约束项：等价 weight = 1/sigma^2
-    gauss = __import__("ctpwa").GaussianConstraintTerm([2], 0.1, 0.25)
+    gauss = __import__("ctpwa")._internal.GaussianConstraintTerm([2], 0.1, 0.25)
     assert gauss.name == "gaussian"
     assert list(gauss.mean) == [pytest.approx(0.1)]
     assert list(gauss.sigma) == [pytest.approx(0.25)]
@@ -526,7 +526,7 @@ def test_synthetic_terms_only_and_replacement(make_analysis, dev):
 
     # 显式重名报错；默认名自动去重
     with pytest.raises(RuntimeError, match="duplicate term name"):
-        obj.addTerm(__import__("ctpwa").QuadraticPenaltyTerm([0], 0.0, 1.0), "quad")
+        obj.addTerm(__import__("ctpwa")._internal.QuadraticPenaltyTerm([0], 0.0, 1.0), "quad")
 
     obj.clearTerms()
     assert list(obj.termNames) == [] and obj.hasNll is False
@@ -540,7 +540,7 @@ def test_synthetic_terms_only_and_replacement(make_analysis, dev):
     assert obj_rm.hasNll is False and list(obj_rm.termNames) == []
     with pytest.raises(RuntimeError, match="no likelihood terms"):
         obj_rm.value(p)
-    obj_rm.addTerm(__import__("ctpwa").QuadraticPenaltyTerm([0], 0.5, 2.0), "q")
+    obj_rm.addTerm(__import__("ctpwa")._internal.QuadraticPenaltyTerm([0], 0.5, 2.0), "q")
     _assert_close(obj_rm.value(p), 0.5 * 2.0 * (p[0] - 0.5) ** 2, "after removing nll term")
 
     # addGaussianConstraint 便捷入口 + 默认名去重
@@ -555,14 +555,14 @@ def test_synthetic_terms_only_and_replacement(make_analysis, dev):
 
     # 非法构造/非法下标
     with pytest.raises((ValueError, RuntimeError)):
-        __import__("ctpwa").GaussianConstraintTerm([0], 0.0, 0.0)
+        __import__("ctpwa")._internal.GaussianConstraintTerm([0], 0.0, 0.0)
     with pytest.raises((ValueError, RuntimeError)):
-        __import__("ctpwa").GaussianConstraintTerm([0], 0.0, -1.0)
+        __import__("ctpwa")._internal.GaussianConstraintTerm([0], 0.0, -1.0)
     with pytest.raises((ValueError, RuntimeError)):
-        __import__("ctpwa").QuadraticPenaltyTerm([-1], 0.0, 1.0)
+        __import__("ctpwa")._internal.QuadraticPenaltyTerm([-1], 0.0, 1.0)
 
     obj_bad_idx = ana.getObjective(include_nll=False)
-    obj_bad_idx.addTerm(__import__("ctpwa").QuadraticPenaltyTerm([n], 0.0, 1.0))
+    obj_bad_idx.addTerm(__import__("ctpwa")._internal.QuadraticPenaltyTerm([n], 0.0, 1.0))
     with pytest.raises((RuntimeError, IndexError), match="out of range"):
         obj_bad_idx.value(p)
 
@@ -598,8 +598,8 @@ def test_objective_gradient_matches_fd(make_analysis, dev):
     p0 = make_params(ana, dev)
 
     obj = ana.getObjective()
-    obj.addTerm(ctpwa.GaussianConstraintTerm([0], 0.5, 2.0), "c0")
-    obj.addTerm(ctpwa.QuadraticPenaltyTerm([1], -0.25, 1.5), "c1")
+    obj.addTerm(ctpwa._internal.GaussianConstraintTerm([0], 0.5, 2.0), "c0")
+    obj.addTerm(ctpwa._internal.QuadraticPenaltyTerm([1], -0.25, 1.5), "c1")
     g = obj.gradient(p0)
 
     # 合成项解析梯度（与 NLL 无关）：
@@ -701,7 +701,7 @@ def test_objective_nuisance_layout_and_constraints(make_analysis, dev):
     # nuisance 高斯约束项：解析加到 nuisance 行/列
     mean = [0.1, -0.2]
     sigma = [0.5, 2.0]
-    obj.addTerm(ctpwa.GaussianConstraintTerm([n_model, n_model + 1], mean, sigma), "prior")
+    obj.addTerm(ctpwa._internal.GaussianConstraintTerm([n_model, n_model + 1], mean, sigma), "prior")
     assert list(obj.termNames) == ["nll", "prior"]
 
     def prior_parts(x):
@@ -829,7 +829,7 @@ def test_mixed_objective_does_not_change_analysis_or_plan(make_analysis, dev):
     idx = [0, 2]
     center = [0.5, -0.2]
     sigma = [2.0, 0.5]
-    obj.addTerm(ctpwa.GaussianConstraintTerm(idx, center, sigma), "g")
+    obj.addTerm(ctpwa._internal.GaussianConstraintTerm(idx, center, sigma), "g")
 
     idx_t = torch.tensor(idx, dtype=torch.long, device=dev)
     d = p[idx_t] - torch.tensor(center, dtype=torch.float64, device=dev)
@@ -855,7 +855,7 @@ def test_mixed_objective_does_not_change_analysis_or_plan(make_analysis, dev):
     # 显式 replacement：删掉 NLL（clearTerms）后只剩合成项，Objective 可独立工作
     obj.clearTerms()
     assert list(obj.termNames) == [] and obj.hasNll is False
-    obj.addTerm(ctpwa.QuadraticPenaltyTerm([0], 0.5, 2.0), "q")
+    obj.addTerm(ctpwa._internal.QuadraticPenaltyTerm([0], 0.5, 2.0), "q")
     _assert_close(obj.value(p), 0.5 * 2.0 * (p[0] - 0.5) ** 2, "replaced objective value")
     assert _plan_snapshot(ana) == plan_before
 
@@ -967,17 +967,61 @@ def test_objective_layering_static():
         assert not bad, f"{rel} 不应直接依赖 {bad}"
 
     # ∂A/∂θ 仍由 AmplitudeRuntime 提供（内部/不稳定测试 API）；Objective 不暴露它，
-    # 公共窄接口 AmpEvaluator 也不暴露它。
+    # 公共窄接口 AmpEvaluator 也不暴露它。公共顶层不再暴露 Objective/terms 类，
+    # 统一在 ctpwa._internal；用户经 analysis.getObjective() 拿到目标对象。
     import ctpwa
 
-    assert hasattr(ctpwa, "Objective")
-    assert hasattr(ctpwa, "AmplitudeRuntime")
-    assert hasattr(ctpwa, "AmpEvaluator")
-    assert hasattr(ctpwa.AmplitudeRuntime, "amplitudeDerivatives")
-    assert not hasattr(ctpwa.AmpEvaluator, "amplitudeDerivatives")
+    for public_only in ("Objective", "LikelihoodTerm", "GaussianConstraintTerm",
+                        "QuadraticPenaltyTerm", "ObjectiveEvaluation",
+                        "AmplitudeRuntime", "AmpEvaluator"):
+        assert not hasattr(ctpwa, public_only), (
+            f"{public_only} 不应是顶层公共 API（请用 ctpwa._internal.{public_only}）"
+        )
+        assert hasattr(ctpwa._internal, public_only)
+    assert hasattr(ctpwa.analysis, "getObjective")
+    assert hasattr(ctpwa._internal.AmplitudeRuntime, "amplitudeDerivatives")
+    assert not hasattr(ctpwa._internal.AmpEvaluator, "amplitudeDerivatives")
     for name in (
         "amplitudeDerivatives",
         "computeResonanceGradient",
         "getAmplitudeDerivatives",
     ):
-        assert not hasattr(ctpwa.Objective, name), f"Objective 不应暴露 {name}"
+        assert not hasattr(ctpwa._internal.Objective, name), f"Objective 不应暴露 {name}"
+
+
+def test_public_objective_via_analysis_only(make_analysis, dev):
+    """公共 API：只经 analysis.getObjective() 使用目标；合成项用便捷方法，
+    不需要顶层 Objective/term 类。"""
+    import ctpwa
+
+    ana = make_analysis("simple")
+    n = ana.getNParams()
+    obj = ana.getObjective(include_nll=False)
+    assert list(obj.termNames) == []
+    obj.addGaussianConstraint([0], 0.25, 2.0, "g0")
+    obj.addQuadraticPenalty([1], -0.5, 3.0, "q1")
+    assert list(obj.termNames) == ["g0", "q1"]
+    p = torch.zeros(n, dtype=torch.float64, device=dev)
+    p[0] = 0.8
+    p[1] = 0.2
+    p.requires_grad_(True)
+    _assert_close(val := obj.value(p),
+                  0.5 * ((0.8 - 0.25) / 2.0) ** 2 + 0.5 * 3.0 * (0.2 + 0.5) ** 2,
+                  "public objective value")
+    assert val.requires_grad
+    g = obj.gradient(p)
+    exp_g = torch.zeros(n, dtype=torch.float64, device=dev)
+    exp_g[0] = (0.8 - 0.25) / 4.0
+    exp_g[1] = 3.0 * (0.2 + 0.5)
+    _assert_close(g, exp_g, "public objective gradient")
+    H = obj.hessian(p)
+    exp_H = torch.zeros((n, n), dtype=torch.float64, device=dev)
+    exp_H[0, 0] = 1.0 / 4.0
+    exp_H[1, 1] = 3.0
+    _assert_close(H, exp_H, "public objective hessian")
+    # 默认含 NLL 项仍经 public 入口可用
+    obj_nll = ana.getObjective()
+    assert obj_nll.hasNll is True and list(obj_nll.termNames) == ["nll"]
+    p0 = make_params(ana, dev)
+    _assert_close(obj_nll.value(p0), ana.getNLL(p0), "public default objective value",
+                  atol=_tol(1e-10, 1e-6))

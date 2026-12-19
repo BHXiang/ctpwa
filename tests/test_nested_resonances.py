@@ -51,7 +51,7 @@ def nested_ana(tmp_path_factory):
     cfg_path.write_text(cfg_text, encoding="utf-8")
 
     # PhaseSpaceGenerator 只解析 Particles / Data.order / DecayChains，不读 data 文件
-    gen = ctpwa.PhaseSpaceGenerator(str(cfg_path))
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(cfg_path))
     gen.write(gen.generate(300, seed=11), str(d / "data.dat"))
     gen.write(gen.generate(3000, seed=12), str(d / "phsp.dat"))
     return ctpwa.analysis(str(cfg_path))

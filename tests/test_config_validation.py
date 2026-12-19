@@ -104,7 +104,7 @@ def _assert_invalid(
 ):
     """断言配置无效：DecayInfo 可查询 isValid()==False + errors()；可选断言 analysis 抛错。"""
     path = _write(tmp_path, text, name)
-    info = ctpwa.DecayInfo(str(path))
+    info = ctpwa.decayinfo(str(path))
     assert not info.isValid(), f"配置应无效，但 DecayInfo.isValid()=True; errors={info.errors()}"
     errs = list(info.errors())
     assert errs, "无效配置必须通过 DecayInfo.errors() 暴露诊断信息"
@@ -136,7 +136,7 @@ Data:
   phsp: [ROOT, "{tmp_path / 'missing_phsp.root'}", TTree, Kp, Km, eta]
 """
     path = _write(tmp_path, _config(data=data))
-    dinfo = ctpwa.DecayInfo(str(path))
+    dinfo = ctpwa.decayinfo(str(path))
     assert dinfo.isValid(), dinfo.errors()
     assert list(dinfo.errors()) == []
     assert dinfo.nAmplitudes() > 0
@@ -156,12 +156,12 @@ Data:
 """
     path = _write(tmp_path, minimal)
 
-    gen = ctpwa.PhaseSpaceGenerator(str(path), "X")
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(path), "X")
     assert list(gen.finalStates()) == ["K1", "K2"]
     ev = gen.generate(20, seed=3)
     assert tuple(ev.shape) == (20, 2, 4)
 
-    info = ctpwa.DecayInfo(str(path))
+    info = ctpwa.decayinfo(str(path))
     assert not info.isValid()
     errs = list(info.errors())
     joined = "\n".join(errs).lower()
@@ -184,18 +184,18 @@ Particles:
   Kp: {J: 0, P: -1, mass: 0.4937}
   Km: {J: 0, P: -1, mass: 0.4937}
 """
-    info = ctpwa.DecayInfo(str(_write(tmp_path, _config(particles=particles))))
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(particles=particles))))
     assert info.isValid(), info.errors()
 
 
 def test_external_resonance_fragment_is_not_standalone_config():
     """resonance_simple.yml 是外部共振态片段（无 Particles/Data/Chains），
     不要求它能单独作为完整 config 使用；simple_ext.yml 通过它正常解析。"""
-    frag = ctpwa.DecayInfo(str(CONFIGS_DIR / "resonance_simple.yml"))
+    frag = ctpwa.decayinfo(str(CONFIGS_DIR / "resonance_simple.yml"))
     assert not frag.isValid()
     assert any("Particles" in e for e in frag.errors())
 
-    ext = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple_ext.yml"))
+    ext = ctpwa.decayinfo(str(CONFIGS_DIR / "simple_ext.yml"))
     assert ext.isValid(), ext.errors()
     assert ext.nAmplitudes() > 0
 
@@ -216,7 +216,7 @@ def test_existing_configs_compat_scan():
 
     rejected = []
     for f in files:
-        info = ctpwa.DecayInfo(str(f))
+        info = ctpwa.decayinfo(str(f))
         if not info.isValid():
             rejected.append((str(f), list(info.errors())))
     assert not rejected, f"严格校验误伤现有 config: {rejected}"
@@ -224,7 +224,7 @@ def test_existing_configs_compat_scan():
 
 def test_custom_p33_is_structurally_valid_but_rejected_by_model_limit():
     """custom_p33.yml 是模型上限负例：应有模型构建错误，而不是 ConfigParser 解析错误。"""
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "custom_p33.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / "custom_p33.yml"))
     assert not info.isValid()
     joined = "\n".join(info.errors()).lower()
     assert "at most 32 free params" in joined
@@ -238,7 +238,7 @@ def test_custom_p33_is_structurally_valid_but_rejected_by_model_limit():
 
 def test_missing_config_file_fails(tmp_path):
     path = tmp_path / "does_not_exist.yml"
-    info = ctpwa.DecayInfo(str(path))
+    info = ctpwa.decayinfo(str(path))
     assert not info.isValid()
     joined = "\n".join(info.errors()).lower()
     assert "load config file" in joined
@@ -423,7 +423,7 @@ def test_invalid_precision_fails(tmp_path):
 
 @pytest.mark.parametrize("prec", ["auto", "hybrid", "float", "double"])
 def test_valid_precision_values_accepted(tmp_path, prec):
-    info = ctpwa.DecayInfo(str(_write(tmp_path, _config(precision=f"precision: {prec}\n"))))
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(precision=f"precision: {prec}\n"))))
     assert info.isValid(), info.errors()
 
 
@@ -485,7 +485,7 @@ Resonances:
 """,
         encoding="utf-8",
     )
-    info = ctpwa.DecayInfo(
+    info = ctpwa.decayinfo(
         str(_write(tmp_path, _config(resonances="Resonances: res_table.yml\n")))
     )
     assert info.isValid(), info.errors()
@@ -517,7 +517,7 @@ def test_external_chains_filter_missing_or_empty_fails(tmp_path, fname, content,
 
 def test_external_chains_filter_valid_and_no_match(tmp_path):
     (tmp_path / "filter.txt").write_text("chain1\n", encoding="utf-8")
-    info = ctpwa.DecayInfo(
+    info = ctpwa.decayinfo(
         str(_write(tmp_path, _config(constraints="Constraints:\n  chains: filter.txt\n")))
     )
     assert info.isValid(), info.errors()
@@ -557,7 +557,7 @@ def test_external_chains_exact_valid_and_no_match(tmp_path):
     (tmp_path / "exact.txt").write_text(
         "# generated\n[Jpsi->eta+phi1680, phi1680->Kp+Km]\n", encoding="utf-8"
     )
-    info = ctpwa.DecayInfo(
+    info = ctpwa.decayinfo(
         str(_write(tmp_path, _config(constraints="Constraints:\n  chains_exact: exact.txt\n")))
     )
     assert info.isValid(), info.errors()
@@ -795,7 +795,7 @@ Resonances:
     parameters: [2.0, 0.15]
     free: [0, 1]
 """
-    info = ctpwa.DecayInfo(
+    info = ctpwa.decayinfo(
         str(_write(tmp_path, _config(chains=chains, resonances=resonances)))
     )
     assert info.isValid(), info.errors()
@@ -882,7 +882,7 @@ Plot:
       range: [[0.0, 20.0], [0.0, 20.0]]
       display: ["M2", "M2"]
 """
-    info = ctpwa.DecayInfo(str(_write(tmp_path, _config(plot=legacy_plot))))
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(plot=legacy_plot))))
     assert info.isValid(), info.errors()
 
 

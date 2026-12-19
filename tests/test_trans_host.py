@@ -32,7 +32,7 @@ def test_shipped_trans_counts_host():
     """已发布 config 的折叠数（与 tests/test_structure.py 的 GPU 版一致）。"""
     expect = {"no_trans": 6, "with_trans": 4, "with_deep_trans": 4}
     for name, want in expect.items():
-        info = ctpwa.DecayInfo(str(CONFIGS / f"{name}.yml"))
+        info = ctpwa.decayinfo(str(CONFIGS / f"{name}.yml"))
         assert info.isValid()
         assert info.nFreeParams() == want, (
             f"{name}: 期望 {want} 个自由耦合, 实际 {info.nFreeParams()}"
@@ -45,10 +45,10 @@ def test_multi_trans_folds_all_charge_channels():
     未加约束: 3 电荷道 × 2 个 R 共振组合 = 6 个链耦合;
     加约束后: 只剩 rho0 的 2 个组合（rhop/rhom 折进去, 比值 -1 / +1）。
     """
-    none = ctpwa.DecayInfo(str(CONFIGS / "trans_multi_none.yml"))
+    none = ctpwa.decayinfo(str(CONFIGS / "trans_multi_none.yml"))
     assert len(_chain_param_names(none)) == 6, _chain_param_names(none)
 
-    multi = ctpwa.DecayInfo(str(CONFIGS / "trans_multi.yml"))
+    multi = ctpwa.decayinfo(str(CONFIGS / "trans_multi.yml"))
     chains = _chain_param_names(multi)
     assert len(chains) == 2, chains
     # 留下的必须是基准道 rho0 的链（rho_a）
@@ -63,7 +63,7 @@ def test_multi_trans_folds_all_charge_channels():
 
 def test_pairwise_two_name_ratio_still_works():
     """两名字 + 单比值的旧写法（with_trans 用 -1）保持生效。"""
-    info = ctpwa.DecayInfo(str(CONFIGS / "with_trans.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS / "with_trans.yml"))
     chains = _chain_param_names(info)
     # R_Keta 实例 1 折进实例 0: 只留 K1_1410/K1_1680 各一条 + R_KK 两条
     assert len(chains) == 4, chains
@@ -82,7 +82,7 @@ def _patched_multi(tmp_path, new_trans):
     assert MULTI_TRANS_BLOCK in text
     cfg = tmp_path / "trans_patch.yml"
     cfg.write_text(text.replace(MULTI_TRANS_BLOCK, new_trans))
-    return ctpwa.DecayInfo(str(cfg))
+    return ctpwa.decayinfo(str(cfg))
 
 
 def test_transitive_constraints_chain_fold(tmp_path):
@@ -118,8 +118,8 @@ def test_chain_fragment_names_with_step_params():
     三条电荷道。无约束 6 chain + 12 step = 18;约束 [R_rho0,R_rhop,R_rhom]
     把三条并成一条 → 2 chain + 4 step = 6。
     """
-    none = ctpwa.DecayInfo(str(CONFIGS / "trans_multi_step_none.yml"))
-    multi = ctpwa.DecayInfo(str(CONFIGS / "trans_multi_step.yml"))
+    none = ctpwa.decayinfo(str(CONFIGS / "trans_multi_step_none.yml"))
+    multi = ctpwa.decayinfo(str(CONFIGS / "trans_multi_step.yml"))
     n_none, n_multi = [_chain_param_names(i) for i in (none, multi)]
     step_none = none.nFreeParams() - len(n_none)
     step_multi = multi.nFreeParams() - len(n_multi)
@@ -184,6 +184,6 @@ def test_one_mass_optional_and_any_value(tmp_path, one_params):
     """ONE 的占位质量可省略, 写任意值都能解析（不再强制 1 个参数）。"""
     cfg = tmp_path / "one.yml"
     cfg.write_text(ONE_TEMPLATE.format(one_params=one_params))
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid()
     assert info.nAmplitudes() > 0

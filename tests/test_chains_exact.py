@@ -21,7 +21,7 @@ def test_chain_exact_preserves_trans_grouping(tmp_path):
     6 个自由参数会退化成 18 个。
     """
     base_path = CONFIGS / "trans_multi_step.yml"
-    base = ctpwa.DecayInfo(str(base_path))
+    base = ctpwa.decayinfo(str(base_path))
     chains = base.exactchains()
     assert chains, "trans_multi_step 应能列出完整链串"
 
@@ -38,7 +38,7 @@ def test_chain_exact_preserves_trans_grouping(tmp_path):
         encoding="utf-8",
     )
 
-    filtered = ctpwa.DecayInfo(str(cfg))
+    filtered = ctpwa.decayinfo(str(cfg))
     assert filtered.nAmplitudes() == base.nAmplitudes()
     assert filtered.nFreeParams() == base.nFreeParams()
     assert filtered.paramNames() == base.paramNames()
@@ -110,7 +110,7 @@ def test_chain_exact_subset_no_cartesian_product(tmp_path):
     cfg = tmp_path / "cross.yml"
     cfg.write_text(_CROSS_PRODUCT_CONFIG, encoding="utf-8")
 
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     got = info.exactchains()
     assert len(info.chains()) == 2
     assert len(got) == 2

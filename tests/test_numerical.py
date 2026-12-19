@@ -260,7 +260,7 @@ def _max_mult_factors(config_path) -> int:
     import re
     import ctpwa
     lsr = re.compile(r"_LS\([^)]*\)")
-    di = ctpwa.DecayInfo(str(config_path))
+    di = ctpwa.decayinfo(str(config_path))
     step_names = {p for p in di.paramNames() if lsr.search(p)}
 
     def steps_of(amp):

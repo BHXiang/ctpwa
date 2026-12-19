@@ -62,15 +62,15 @@ def _requested_spec(**overrides):
     kw = dict(backend=_runtime_backend(), device=0, precision="auto",
               batch_size=0, n_gpus=1)
     kw.update(overrides)
-    return ctpwa.RuntimeSpec(**kw)
+    return ctpwa._internal.RuntimeSpec(**kw)
 
 
-_INFO_CACHE: dict[str, ctpwa.DecayInfo] = {}
+_INFO_CACHE: dict[str, ctpwa.decayinfo] = {}
 
 
-def _decay_info(case: str) -> ctpwa.DecayInfo:
+def _decay_info(case: str) -> ctpwa.decayinfo:
     if case not in _INFO_CACHE:
-        info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES[case]))
+        info = ctpwa.decayinfo(str(CONFIGS_DIR / CASE_FILES[case]))
         assert info.isValid(), f"{case}: DecayInfo 无效: {info.errors()}"
         _INFO_CACHE[case] = info
     return _INFO_CACHE[case]
@@ -178,19 +178,19 @@ def _assert_workspace_layout(p: dict, ctx: str) -> None:
     assert p["intensityBytesPerGpu"] == [p["nEvents"] * 8]
 
 
-def _build_evaluator_only(cfg: Path, spec) -> ctpwa.AmpEvaluator:
+def _build_evaluator_only(cfg: Path, spec) -> ctpwa._internal.AmpEvaluator:
     """返回 owning AmpEvaluator；局部 DecayInfo/RuntimeBuilder 在返回时销毁。"""
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), info.errors()
-    builder = ctpwa.RuntimeBuilder(info, 0)
+    builder = ctpwa._internal.RuntimeBuilder(info, 0)
     return builder.makeEvaluator(spec)
 
 
-def _build_runtime_only(cfg: Path, spec) -> ctpwa.AmplitudeRuntime:
+def _build_runtime_only(cfg: Path, spec) -> ctpwa._internal.AmplitudeRuntime:
     """返回独立 AmplitudeRuntime；局部 DecayInfo/RuntimeBuilder 在返回时销毁。"""
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), info.errors()
-    builder = ctpwa.RuntimeBuilder(info, 0)
+    builder = ctpwa._internal.RuntimeBuilder(info, 0)
     return builder.makeRuntime(spec)
 
 
@@ -201,7 +201,7 @@ def _build_runtime_only(cfg: Path, spec) -> ctpwa.AmplitudeRuntime:
 def test_two_evaluators_from_same_builder_are_independent():
     info = _decay_info("constraints_fix")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     spec = _requested_spec()
     assert list(builder.finalStateOrder) == FINAL_STATE_ORDER
 
@@ -275,7 +275,7 @@ def test_two_evaluators_from_same_builder_are_independent():
 def test_two_amplitude_runtime_instances_interleaved():
     info = _decay_info("constraints_fix")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     spec = _requested_spec()
 
     p_a = _make_params(plan, seed=211, theta_shift=-0.08, v0=0.9 - 0.15j)
@@ -345,8 +345,8 @@ def test_two_independent_builders_and_models_do_not_share():
     info_c = _decay_info("constraints_fix")
     plan_s = info_s.parameterPlan(0)
     plan_c = info_c.parameterPlan(0)
-    builder_s = ctpwa.RuntimeBuilder(info_s, plan_s)
-    builder_c = ctpwa.RuntimeBuilder(info_c, plan_c)
+    builder_s = ctpwa._internal.RuntimeBuilder(info_s, plan_s)
+    builder_c = ctpwa._internal.RuntimeBuilder(info_c, plan_c)
     assert builder_s is not builder_c
     assert builder_s.nAmplitudes == 1 and builder_c.nAmplitudes == 2
     assert builder_s.programSummary["nBlocks"] == 1
@@ -405,7 +405,7 @@ def test_two_independent_builders_and_models_do_not_share():
 def test_destroying_one_evaluator_keeps_other_usable():
     info = _decay_info("simple")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     spec = _requested_spec()
 
     p_a = _make_params(plan, seed=401, theta_shift=0.05)
@@ -484,7 +484,7 @@ def test_evaluator_and_runtime_survive_builder_and_decay_info_destruction():
     _assert_same(I_rt2, I_ev2, precision, "standalone after second batch")
 
     # 绝对参考：新建 evaluator 的一次性结果。
-    ref = ctpwa.RuntimeBuilder(info_ref, plan).makeEvaluator(spec).intensity(mom, p_a)
+    ref = ctpwa._internal.RuntimeBuilder(info_ref, plan).makeEvaluator(spec).intensity(mom, p_a)
     _assert_same(I_ev, ref, precision, "standalone evaluator vs fresh reference")
 
 
@@ -495,7 +495,7 @@ def test_evaluator_and_runtime_survive_builder_and_decay_info_destruction():
 def test_batch_plan_isolation_across_batch_sizes():
     info = _decay_info("constraints_fix")
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     spec = _requested_spec()
 
     p = _make_params(plan, seed=601, theta_shift=0.06, v0=0.95 - 0.15j)

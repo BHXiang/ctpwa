@@ -6,8 +6,8 @@
 //   * AmplitudeRuntime 拥有本消费者的设备缓冲、batch offsets、振幅输出与求导 workspace；
 //     不可拷贝、不与其他消费者共享；workspace 布局/字节全部来自 BatchExecutionPlan
 //     （workspace_layouts_per_gpu），不在 runtime 另算一套布局公式；
-//   * AmpEvaluator 是稳定公共 move-only owning facade（PImpl，unique_ptr 独占一个
-//     AmplitudeRuntime）；稳定公共窄接口是 AmpEvaluator::intensity；workspace 不暴露；
+//   * AmpEvaluator 是内部稳定 move-only owning facade（PImpl，unique_ptr 独占一个
+//     AmplitudeRuntime）；内部稳定窄接口是 AmpEvaluator::intensity；workspace 不暴露；
 //   * AmplitudeRuntime 是**内部/不稳定测试 API（非稳定公共接口）**（保留供 M2 2C
 //     fit/ToyMC 内部接线与 G2A/M2 测试；接口可能随 M2 2C 及后续调整），另提供内部
 //     拟合接口 evaluateAmplitudes/amplitudeDerivatives/ampCalc()（C++ 内部使用；
@@ -60,7 +60,7 @@ struct ResidentMomentaBatchView {
     const std::vector<std::vector<int>>* amp_offsets = nullptr;
 };
 
-// 内部/不稳定测试 API（非稳定公共接口）：稳定公共窄接口是 AmpEvaluator::intensity。
+// 内部/不稳定测试 API（非稳定公共接口）：内部稳定窄接口是 AmpEvaluator::intensity。
 // AmplitudeRuntime 保留用于 M2 2C 内部接线（fit/ToyMC）与 G2A/M2 测试；接口、字段
 // 与行为可能随 M2 2C 及后续演进调整，外部代码不应依赖。
 class AmplitudeRuntime {
@@ -71,7 +71,7 @@ public:
     AmplitudeRuntime(AmplitudeRuntime&&) = delete;
     AmplitudeRuntime& operator=(AmplitudeRuntime&&) = delete;
 
-    // 内部/不稳定测试 API（非稳定公共接口；稳定公共窄接口是 AmpEvaluator::intensity）：
+    // 内部/不稳定测试 API（非稳定公共接口；内部稳定窄接口是 AmpEvaluator::intensity）：
     // 一批四动量 + 统一参数 [2*nVector + nTheta]（CPU float64）→ 逐事件强度
     // （CPU float64 [N]）。不写任何外部/全局状态。
     // Phase 2C v2.2：fit runtime 若 N > batch_api_max_events（计划冻结点），自动按该
@@ -79,14 +79,14 @@ public:
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
 
-    // 内部拟合接口（内部/不稳定测试 API；稳定公共窄接口是 AmpEvaluator::intensity）：
+    // 内部拟合接口（内部/不稳定测试 API；内部稳定窄接口是 AmpEvaluator::intensity）：
     // 计算并保留本 batch 的 A 表（写入本 runtime 自己的 workspace）。
     // Phase 2C v2.2：fit runtime 分块语义同 intensity（顺序执行各 chunk；lastPlan /
     // amp_ptrs 为最后一块；任一块异常则 reset 后重抛）；非 fit runtime 不分块。
     void evaluateAmplitudes(const MomentaBatch& momenta,
                             const std::vector<double>& params);
     // 内部/不稳定测试 API：触发 ∂A/∂θ 计算并返回各 block 的布局描述；数值留在
-    // runtime 内部（稳定公共窄接口是 AmpEvaluator::intensity）。
+    // runtime 内部（内部稳定窄接口是 AmpEvaluator::intensity）。
     std::vector<AmplitudeDerivativeBlock> amplitudeDerivatives(
         const MomentaBatch& momenta, const std::vector<double>& params);
 
@@ -207,7 +207,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// 稳定公共 move-only owning facade（稳定公共窄接口 AmpEvaluator::intensity）：
+// 内部稳定 move-only owning facade（内部稳定窄接口 AmpEvaluator::intensity）：
 // 一个 evaluator 独占一个 AmplitudeRuntime；workspace 不暴露。
 class AmpEvaluator {
 public:
@@ -248,7 +248,7 @@ public:
     explicit RuntimeBuilder(const DecayInfo& info);
 
     // **内部/不稳定测试 API（非稳定公共接口）**：创建独立 AmplitudeRuntime（每次调用
-    // 新实例、不共享可变状态）；稳定公共窄接口是 AmpEvaluator::intensity，可能随
+    // 新实例、不共享可变状态）；内部稳定窄接口是 AmpEvaluator::intensity，可能随
     // M2 2C 及后续调整。新代码请用 makeEvaluator。
     std::unique_ptr<AmplitudeRuntime> makeRuntime(
         const RuntimeSpec& spec = RuntimeSpec{}) const;

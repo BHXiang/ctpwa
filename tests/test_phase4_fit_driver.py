@@ -179,7 +179,7 @@ def _build_quadratic_objective(ana, dev):
     weights = [2.0 if i < 2 * nc else 5.0 for i in free_idx]
     obj = ana.getObjective(include_nll=False)
     obj.addTerm(
-        ctpwa.QuadraticPenaltyTerm(
+        ctpwa._internal.QuadraticPenaltyTerm(
             free_idx, target[free_idx].detach().cpu().tolist(), weights
         ),
         "quad",
@@ -282,7 +282,7 @@ def test_fit_driver_mixed_nll_plus_constraints(make_analysis, dev, fitmod):
 
     obj = ana.getObjective()
     obj.addTerm(
-        ctpwa.GaussianConstraintTerm([0, 2], [0.5, 1.6], [2.0, 0.5]), "prior"
+        ctpwa._internal.GaussianConstraintTerm([0, 2], [0.5, 1.6], [2.0, 0.5]), "prior"
     )
     assert list(obj.termNames) == ["nll", "prior"]
 

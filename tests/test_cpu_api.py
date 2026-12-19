@@ -17,43 +17,87 @@ CPU = torch.device("cpu")
 
 
 # ---------------------------------------------------------------- 公开 API
-def test_facade_forwards_every_backend_symbol():
-    """门面必须把选中后端的**全部**公开名字转发出来。
+PUBLIC_API = {
+    "decayinfo": "class",
+    "devicemanager": "class",
+    "analysis": "class",
+    "toymc": "class",
+    "backend": "function",
+    "build_info": "function",
+}
 
-    为什么不能只校验几个固定名字：0.3.15 的门面只转发了 4 个
-    （analysis / PhaseSpaceGenerator / backend / build_info），把
-    DecayInfo / ChainView / DeviceManager 漏掉了。而当时的 CPU 测试恰好一个都
-    没用到（tests/test_structure.py、test_trans_host.py 等 6 个文件在用），
-    全量测试又因为需要 GPU 没跑 → 缺陷直接发到了 PyPI。
+#: 这些历史/内部名字**不得**再出现在顶层公共命名空间；统一在 `ctpwa._internal`。
+INTERNAL_NOT_PUBLIC = (
+    "DecayInfo", "DeviceManager", "ToyMC",
+    "RuntimeBuilder", "RuntimeSpec", "AmpEvaluator", "AmplitudeRuntime",
+    "ParameterizationSpec", "ParameterPlan", "CouplingMap",
+    "PhaseSpaceGenerator", "PhaseSpaceSource", "GenbodPhaseSpaceSource",
+    "TGenPhaseSpaceSource", "PhaseSpaceBatch",
+    "Objective", "LikelihoodTerm", "GaussianConstraintTerm",
+    "QuadraticPenaltyTerm", "ObjectiveEvaluation", "writeMC",
+)
 
-    这里直接与后端模块的 dir() 对齐，以后新增绑定也不会再"忘了转发"。
+
+def test_public_facade_is_minimal_and_internal_namespace_forwards_backend():
+    """顶层公共 API 只有 4 个小写类 + backend/build_info；其余在 `_internal`。
+
+    历史教训（0.3.15→0.3.16）是“漏转发”；现在公共门面刻意保持精简：
+      * `__all__` 精确等于 6 个公共名字；
+      * 4 个公共类均为小写（decayinfo/devicemanager/analysis/toymc）；
+      * 旧 CamelCase/调试类型不再出现在顶层；
+      * 后端模块的全部非下划线符号仍通过 `ctpwa._internal` 可访问（测试/高级用途）。
     """
     import importlib
+    import inspect
 
-    impl = importlib.import_module(f"ctpwa._{ctpwa.BACKEND}")
-    missing = [n for n in dir(impl)
-               if not n.startswith("_") and not hasattr(ctpwa, n)]
-    assert not missing, f"门面漏转发: {missing}"
+    assert set(ctpwa.__all__) == set(PUBLIC_API), (
+        f"ctpwa.__all__ 应精确为公共 API {sorted(PUBLIC_API)}，实际 {ctpwa.__all__}"
+    )
+    for name, kind in PUBLIC_API.items():
+        assert hasattr(ctpwa, name), f"ctpwa.{name} 缺失"
+        obj = getattr(ctpwa, name)
+        if kind == "class":
+            assert inspect.isclass(obj), f"ctpwa.{name} 应为类"
+        else:
+            assert callable(obj), f"ctpwa.{name} 应为可调用"
+        assert name == name.lower(), f"公共名字应小写: {name}"
 
-    not_in_all = [n for n in dir(impl)
-                  if not n.startswith("_") and n not in ctpwa.__all__]
-    assert not not_in_all, f"__all__ 缺: {not_in_all}"
+    for old in INTERNAL_NOT_PUBLIC:
+        assert not hasattr(ctpwa, old), (
+            f"{old} 不应再是顶层公共 API（请用 ctpwa._internal.{old}）"
+        )
+
+    impl = importlib.import_module(f"ctpwa._{ctpwa.backend()}")
+    missing = [
+        n for n in dir(impl)
+        if not n.startswith("_") and not hasattr(ctpwa._internal, n)
+    ]
+    assert not missing, f"_internal 未转发后端符号: {missing}"
+    # 内部命名空间保留旧 CamelCase 别名，方便旧测试/调试代码指向同一 pybind 类型。
+    assert ctpwa._internal.DecayInfo is ctpwa.decayinfo
+    assert ctpwa._internal.DeviceManager is ctpwa.devicemanager
+    assert ctpwa._internal.ToyMC is ctpwa.toymc
 
 
 def test_documented_api_present():
-    """文档/示例里出现过的名字，必须能在顶层直接访问。"""
-    for name in ("analysis", "PhaseSpaceGenerator", "DecayInfo", "ChainView",
-                 "DeviceManager", "backend", "build_info"):
+    """README/示例中的公共名字必须可直接访问；内部 API 通过 `_internal`。"""
+    for name in ("analysis", "decayinfo", "devicemanager", "toymc",
+                 "backend", "build_info"):
         assert hasattr(ctpwa, name), f"ctpwa.{name} 缺失"
+    for name in ("PhaseSpaceGenerator", "RuntimeBuilder", "Objective",
+                 "TGenPhaseSpaceSource"):
+        assert hasattr(ctpwa._internal, name), f"ctpwa._internal.{name} 缺失"
+    # 文档中仍保留的 diagnostics 子模块
+    __import__("ctpwa.diagnostics")
 
 
 def test_decay_info_usable():
-    """DecayInfo 不只是"有这个名字"，要真的能构造。"""
+    """decayinfo 不只是"有这个名字"，要真的能构造。"""
     ana = ctpwa.analysis(str(CONFIGS_DIR / "simple.yml"))
     info = ana.getDecayInfo() if hasattr(ana, "getDecayInfo") else None
     if info is None:
         pytest.skip("analysis 未暴露 getDecayInfo")
-    assert isinstance(info, ctpwa.DecayInfo)
+    assert isinstance(info, ctpwa.decayinfo)
 
 
 # ---------------------------------------------------------------- 构建标识
@@ -127,7 +171,7 @@ def test_precision_float_accepted_as_double(make_analysis):
 # ---------------------------------------------------------------- 相空间产生
 def test_phase_space_generator_cpu():
     """DIYMC 相空间产生本来就是 CPU 的，CPU 构建下必须照常可用。"""
-    gen = ctpwa.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
     ev = gen.generate(1000)
     assert ev.shape[0] == 1000
     assert ev.dtype == torch.float64

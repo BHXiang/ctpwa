@@ -251,7 +251,7 @@ def main():
     order = load_data_order(args.config)
     pmass = load_particle_masses(args.config)
 
-    gen = ctpwa.PhaseSpaceGenerator(args.config, args.mother)
+    gen = ctpwa._internal.PhaseSpaceGenerator(args.config, args.mother)
     if args.mother_mass is not None:
         gen.setMotherMass(float(args.mother_mass))
     finals = list(gen.finalStates())

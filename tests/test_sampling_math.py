@@ -168,7 +168,7 @@ def test_get_intensity_two_wave_parallelogram(constraints_ana, dev):
 # 2) PhaseSpaceGenerator: flat + weighted GENBOD samples
 # ---------------------------------------------------------------------------
 def test_phase_space_generator_flat_and_weighted_semantics():
-    gen = ctpwa.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
     assert gen.mother() == "Jpsi" and gen.motherMass() == pytest.approx(3.0969)
     assert list(gen.finalStates()) == ["Kp", "Km", "eta"]
     masses = [0.4937, 0.4937, 0.5478]
@@ -340,7 +340,7 @@ def test_base_weight_times_intensity_semantics_stub():
     # Link to the real generator: weighted GENBOD samples carry a non-trivial
     # base-weight-like weight (<= weightMax, non-constant), which the current
     # flat-candidate generateMC(weighted) does NOT preserve (base_weight == 1).
-    gen = ctpwa.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(CONFIGS_DIR / "simple.yml"))
     _, genbod_w = gen.generateWeighted(1000, seed=7)
     assert (genbod_w > 0).all()
     assert float(genbod_w.min()) < 0.5 * float(genbod_w.max()), (

@@ -30,7 +30,7 @@ GEN_DIR = TESTS_DIR / "outputs" / "gen"
 
 def _is_double_so():
     import ctpwa
-    return ctpwa.DeviceManager().compiledPrecision() == "double"
+    return ctpwa.devicemanager().compiledPrecision() == "double"
 
 
 pytestmark = pytest.mark.skipif(

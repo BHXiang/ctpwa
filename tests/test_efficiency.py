@@ -258,7 +258,7 @@ def test_truth_weights_root_matches_dat(tmp_path, monkeypatch):
     批大小压到 700 → 2000 事例分 3 批，顺带回归 ROOT 路径的 offset 分批读取。
     """
     monkeypatch.setenv("CTPWA_TRUTH_BATCH", "700")
-    gen = ctpwa.PhaseSpaceGenerator(str(_CONFIGS / "eff2.yml"))
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(_CONFIGS / "eff2.yml"))
     ev, w = gen.generateWeighted(2000, seed=7)
 
     root = tmp_path / "truth.root"

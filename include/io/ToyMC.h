@@ -102,6 +102,15 @@ public:
           std::shared_ptr<PhaseSpaceSource> source = nullptr,
           uint64_t seed = 0,
           pybind11::object spec = pybind11::none());
+    // 公共简化入口：source_kind 字符串选择内建相空间来源（隐藏 PhaseSpaceSource 类）：
+    //   "genbod"（默认平坦 GENBOD）、"genbod-weighted"（GENBOD proposal 权重作
+    //   base_weights）、"tgen"（ROOT TGenPhaseSpace，≤18 末态）。
+    // 其余构造参数语义同上；未知 source_kind 显式抛 std::invalid_argument。
+    ToyMC(pybind11::object decay_or_config,
+          pybind11::object plan,
+          const std::string& source_kind,
+          uint64_t seed = 0,
+          pybind11::object spec = pybind11::none());
 
     ~ToyMC();
     ToyMC(ToyMC&&) noexcept;

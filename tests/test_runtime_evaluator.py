@@ -118,15 +118,15 @@ def _requested_spec(**overrides):
     kw = dict(backend=_runtime_backend(), device=0, precision="auto",
               batch_size=0, n_gpus=1)
     kw.update(overrides)
-    return ctpwa.RuntimeSpec(**kw)
+    return ctpwa._internal.RuntimeSpec(**kw)
 
 
-_INFO_CACHE: dict[str, ctpwa.DecayInfo] = {}
+_INFO_CACHE: dict[str, ctpwa.decayinfo] = {}
 
 
-def _decay_info(case: str) -> ctpwa.DecayInfo:
+def _decay_info(case: str) -> ctpwa.decayinfo:
     if case not in _INFO_CACHE:
-        info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES[case]))
+        info = ctpwa.decayinfo(str(CONFIGS_DIR / CASE_FILES[case]))
         assert info.isValid(), f"{case}: DecayInfo 无效: {info.errors()}"
         assert info.errors() == [], f"{case}: errors() 非空: {info.errors()}"
         _INFO_CACHE[case] = info
@@ -331,7 +331,7 @@ def runtime_env():
         if key not in cache:
             info = _decay_info(case)
             plan = info.parameterPlan(int(mode))
-            builder = ctpwa.RuntimeBuilder(info, plan)
+            builder = ctpwa._internal.RuntimeBuilder(info, plan)
             ev = builder.makeEvaluator(_requested_spec())
             cache[key] = (info, plan, builder, ev)
         return cache[key]
@@ -346,7 +346,7 @@ def runtime_env():
 # ---------------------------------------------------------------------------
 
 def test_runtime_spec_defaults_and_attribute_aliases():
-    s = ctpwa.RuntimeSpec()
+    s = ctpwa._internal.RuntimeSpec()
     assert s.backend == "auto"
     assert s.precision == "auto"
     assert s.device == 0
@@ -360,14 +360,14 @@ def test_runtime_spec_defaults_and_attribute_aliases():
     assert s.hasEventLayout is False
 
     # 位置参数顺序 = (backend, device, precision, batch_size, n_gpus)
-    s_pos = ctpwa.RuntimeSpec("cpu", 0, "double", 32, 1)
+    s_pos = ctpwa._internal.RuntimeSpec("cpu", 0, "double", 32, 1)
     assert s_pos.backend == "cpu"
     assert s_pos.precision == "double"
     assert s_pos.device == 0
     assert s_pos.batch_size == 32 and s_pos.batchSize == 32
     assert s_pos.n_gpus == 1 and s_pos.nGpus == 1
 
-    s_kw = ctpwa.RuntimeSpec(backend="cuda", device=0, precision="hybrid",
+    s_kw = ctpwa._internal.RuntimeSpec(backend="cuda", device=0, precision="hybrid",
                              batch_size=64, n_gpus=1)
     assert s_kw.backend == "cuda"
     assert s_kw.precision == "hybrid"
@@ -401,7 +401,7 @@ def test_runtime_spec_defaults_and_attribute_aliases():
 )
 def test_runtime_spec_rejects_invalid_strings(kw):
     with pytest.raises(ValueError):
-        ctpwa.RuntimeSpec(**kw)
+        ctpwa._internal.RuntimeSpec(**kw)
 
 
 @pytest.mark.parametrize(
@@ -422,7 +422,7 @@ def test_runtime_spec_rejects_invalid_strings(kw):
 )
 def test_runtime_spec_rejects_invalid_types(kw):
     with pytest.raises(TypeError):
-        ctpwa.RuntimeSpec(**kw)
+        ctpwa._internal.RuntimeSpec(**kw)
 
 
 @pytest.mark.parametrize(
@@ -436,7 +436,7 @@ def test_runtime_spec_rejects_invalid_types(kw):
 )
 def test_runtime_spec_rejects_invalid_resource_values(kw):
     with pytest.raises(ValueError):
-        ctpwa.RuntimeSpec(**kw)
+        ctpwa._internal.RuntimeSpec(**kw)
 
 
 # ---------------------------------------------------------------------------
@@ -458,7 +458,7 @@ def test_runtime_builds_and_evaluates_without_data_files(tmp_path):
     for p in missing.values():
         assert not p.exists(), f"测试前提失败：{p} 不应存在"
 
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), f"缺数据文件不应使静态模型无效: {info.errors()}"
     assert info.errors() == []
 
@@ -477,15 +477,15 @@ def test_runtime_builds_and_evaluates_without_data_files(tmp_path):
     spec_forms = [
         (None, plan0),
         (0, plan0),
-        (ctpwa.ParameterizationSpec.FREEPARAMS, plan0),
+        (ctpwa._internal.ParameterizationSpec.FREEPARAMS, plan0),
         (plan0, plan0),
         (1, plan1),
-        (ctpwa.ParameterizationSpec.VSPACE, plan1),
+        (ctpwa._internal.ParameterizationSpec.VSPACE, plan1),
         (plan1, plan1),
     ]
     for plan_arg, plan in spec_forms:
-        builder = (ctpwa.RuntimeBuilder(info) if plan_arg is None
-                   else ctpwa.RuntimeBuilder(info, plan_arg))
+        builder = (ctpwa._internal.RuntimeBuilder(info) if plan_arg is None
+                   else ctpwa._internal.RuntimeBuilder(info, plan_arg))
         assert list(builder.finalStateOrder) == FINAL_STATE_ORDER
         assert builder.nVector == plan.nVector()
         assert builder.nTheta == plan.nTheta()
@@ -496,7 +496,7 @@ def test_runtime_builds_and_evaluates_without_data_files(tmp_path):
         assert float(out.max()) > 0.0, "generic coupling 应产生正强度"
 
     # 输入形式：嵌套 list 与 CPU float64 Tensor 等价。
-    builder = ctpwa.RuntimeBuilder(info, plan0)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan0)
     ev = builder.makeEvaluator(_requested_spec())
     out_tensor = ev.intensity(mom[:4], params)
     out_list = ev.intensity(mom[:4].tolist(), params.tolist())
@@ -516,7 +516,7 @@ def test_runtime_builds_and_evaluates_without_data_files(tmp_path):
 
 def test_runtime_spec_resolution_matches_build_backend():
     info = _decay_info("simple")
-    builder = ctpwa.RuntimeBuilder(info)
+    builder = ctpwa._internal.RuntimeBuilder(info)
 
     # 默认（无参 / None）自动匹配当前构建后端。
     for ev in (builder.makeEvaluator(), builder.makeEvaluator(None)):
@@ -530,7 +530,7 @@ def test_runtime_spec_resolution_matches_build_backend():
         assert res["floatAmps"] is (res["precision"] != "double")
         assert res["dFFloat"] is (res["precision"] == "float")
         spec = ev.spec
-        assert isinstance(spec, ctpwa.RuntimeSpec)
+        assert isinstance(spec, ctpwa._internal.RuntimeSpec)
         assert (spec.backend, spec.precision, spec.device, spec.n_gpus,
                 spec.batch_size, spec.batchMode) == ("auto", "auto", 0, 1, 0, True)
 
@@ -545,7 +545,7 @@ def test_runtime_spec_resolution_matches_build_backend():
 @pytest.mark.parametrize("precision", ["auto", "hybrid", "double", "float"])
 def test_runtime_spec_precision_resolution(precision):
     info = _decay_info("simple")
-    builder = ctpwa.RuntimeBuilder(info)
+    builder = ctpwa._internal.RuntimeBuilder(info)
     spec = _requested_spec(precision=precision)
     expected = _expected_precision_resolution(precision)
 
@@ -582,7 +582,7 @@ def test_runtime_spec_precision_resolution(precision):
 
 def test_runtime_spec_rejects_unsupported_combinations():
     info = _decay_info("simple")
-    builder = ctpwa.RuntimeBuilder(info)
+    builder = ctpwa._internal.RuntimeBuilder(info)
     cur = _runtime_backend()
     bad_cases = [
         ("backend_mismatch", dict(backend="cuda" if cur == "cpu" else "cpu")),
@@ -592,7 +592,7 @@ def test_runtime_spec_rejects_unsupported_combinations():
         ("device=2", dict(device=2)),
     ]
     for label, kw in bad_cases:
-        spec = ctpwa.RuntimeSpec(
+        spec = ctpwa._internal.RuntimeSpec(
             backend=kw.get("backend", cur),
             device=kw.get("device", 0),
             precision="auto",
@@ -622,7 +622,7 @@ def test_runtime_spec_rejects_unsupported_combinations():
 def test_runtime_builder_program_summary_matches_plan(case, mode):
     info = _decay_info(case)
     plan = info.parameterPlan(mode)
-    builder = ctpwa.RuntimeBuilder(info, mode)
+    builder = ctpwa._internal.RuntimeBuilder(info, mode)
     summ = builder.programSummary
     assert isinstance(summ, dict)
     assert set(summ) == _SUMMARY_KEYS, f"programSummary 键集合异常: {sorted(summ)}"
@@ -646,7 +646,7 @@ def test_runtime_builder_program_summary_matches_plan(case, mode):
 
 def test_runtime_builder_accepts_all_plan_argument_forms():
     info = _decay_info("with_trans")
-    Spec = ctpwa.ParameterizationSpec
+    Spec = ctpwa._internal.ParameterizationSpec
     forms = {
         0: [None, 0, Spec.FREEPARAMS, info.parameterPlan(0)],
         1: [1, Spec.VSPACE, info.parameterPlan(1)],
@@ -656,8 +656,8 @@ def test_runtime_builder_accepts_all_plan_argument_forms():
         plan = info.parameterPlan(mode)
         mode_summaries = []
         for arg in args:
-            builder = (ctpwa.RuntimeBuilder(info) if arg is None
-                       else ctpwa.RuntimeBuilder(info, arg))
+            builder = (ctpwa._internal.RuntimeBuilder(info) if arg is None
+                       else ctpwa._internal.RuntimeBuilder(info, arg))
             assert builder.nVector == plan.nVector()
             assert builder.nTheta == plan.nTheta()
             mode_summaries.append(builder.programSummary)
@@ -682,12 +682,12 @@ def test_runtime_builder_accepts_all_plan_argument_forms():
 
     # 非法 plan 参数：非法 int → ValueError；非法类型 → TypeError。
     with pytest.raises(ValueError):
-        ctpwa.RuntimeBuilder(info, 2)
+        ctpwa._internal.RuntimeBuilder(info, 2)
     with pytest.raises(ValueError):
-        ctpwa.RuntimeBuilder(info, -1)
+        ctpwa._internal.RuntimeBuilder(info, -1)
     for bad in (1.5, "VSPACE", [0], {"spec": 0}):
         with pytest.raises(TypeError):
-            ctpwa.RuntimeBuilder(info, bad)
+            ctpwa._internal.RuntimeBuilder(info, bad)
 
 
 # ---------------------------------------------------------------------------
@@ -804,7 +804,7 @@ def test_last_plan_reflects_actual_batch(runtime_env):
         assert p["precision"] == res["precision"]
         assert p["resolved"] == res
         ps = p["spec"]
-        assert isinstance(ps, ctpwa.RuntimeSpec)
+        assert isinstance(ps, ctpwa._internal.RuntimeSpec)
         assert (ps.backend, ps.precision, ps.device, ps.n_gpus, ps.batch_size) == (
             req.backend, req.precision, req.device, req.n_gpus, req.batch_size
         )
@@ -946,7 +946,7 @@ def test_amplitude_runtime_internal_interface(case, runtime_env):
     )
     covered: set[int] = set()
     for b in blocks:
-        assert isinstance(b, ctpwa.AmplitudeDerivativeBlock)
+        assert isinstance(b, ctpwa._internal.AmplitudeDerivativeBlock)
         assert isinstance(b.blockIndex, int)
         assert isinstance(b.site, int) and 0 <= b.site < builder.nAmplitudes
         assert isinstance(b.nSl, int) and b.nSl >= 1
@@ -985,17 +985,17 @@ def test_amplitude_runtime_internal_interface(case, runtime_env):
 # 8) AmpEvaluator owning / move-only / 窄接口 / 输入校验
 # ---------------------------------------------------------------------------
 
-def _build_evaluator_from_temporary_info(cfg: Path, spec) -> ctpwa.AmpEvaluator:
+def _build_evaluator_from_temporary_info(cfg: Path, spec) -> ctpwa._internal.AmpEvaluator:
     """临时 DecayInfo/RuntimeBuilder 构造后立即销毁，只返回 evaluator。"""
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), info.errors()
-    builder = ctpwa.RuntimeBuilder(info, 0)
+    builder = ctpwa._internal.RuntimeBuilder(info, 0)
     return builder.makeEvaluator(spec)
 
 
 def test_amp_evaluator_is_move_only_owning_narrow_facade():
     info = _decay_info("simple")
-    builder = ctpwa.RuntimeBuilder(info)
+    builder = ctpwa._internal.RuntimeBuilder(info)
 
     # 工厂返回对象可用；构造它的临时 builder/DecayInfo 销毁后仍可用（owning facade）。
     ev = _build_evaluator_from_temporary_info(CONFIGS_DIR / CASE_FILES["simple"],
@@ -1014,9 +1014,9 @@ def test_amp_evaluator_is_move_only_owning_narrow_facade():
 
     # 只能由 RuntimeBuilder 工厂构建的 owning 对象，不能从 Python 默认构造空壳。
     with pytest.raises(TypeError):
-        ctpwa.AmpEvaluator()
+        ctpwa._internal.AmpEvaluator()
     with pytest.raises(TypeError):
-        ctpwa.AmplitudeRuntime()
+        ctpwa._internal.AmplitudeRuntime()
 
     # 公共窄接口：只允许强度求值与只读元信息；无 workspace/runtime/ampCalc 访问器，
     # 也没有 .program 暴露（program 只以只读摘要 programSummary 呈现）。

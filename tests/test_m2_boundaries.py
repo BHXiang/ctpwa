@@ -412,6 +412,9 @@ def test_public_namespace_does_not_export_state_or_result_types():
         assert not hasattr(ctpwa, name), (
             f"ctpwa public namespace must not export internal state/result type {name}"
         )
+        assert not hasattr(ctpwa._internal, name), (
+            f"ctpwa._internal must not bind internal state/result type {name}"
+        )
     exported = set(getattr(ctpwa, "__all__", []))
     leaked = sorted(exported & set(STATE_RESULT_TYPES))
     assert not leaked, f"ctpwa.__all__ leaks internal state/result types: {leaked}"

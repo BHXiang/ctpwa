@@ -20,7 +20,7 @@
 - runtime 源码实际消费 BatchExecutionPlan 的字节/偏移/workspace 布局字段，且不存在
   第二套 workspace 布局公式或 `std::max` 兜底（G2A P2A.1/INV-05）；
 - AmplitudeRuntime/makeRuntime 在 Python docstring 中定位为内部/不稳定测试 API，
-  稳定公共窄接口是 AmpEvaluator.intensity。
+  内部稳定窄接口是 AmpEvaluator.intensity。
 
 行为测试（不构造 analysis、不读 data）：RuntimeBuilder 非单例、两次构造/两组 runtime
 结果一致；同一 DecayInfo 被多 runtime 共享且保持不可变；Python 只暴露公共窄接口，
@@ -876,56 +876,63 @@ def test_runtime_headers_and_sources_have_no_singleton_or_global_registry():
 
 
 # ---------------------------------------------------------------------------
-# 5) Python 公共 API 面：只暴露窄接口与内部测试接口，不导出内部实现类型
+# 5) Python 公共 API 面：顶层只保留 4 个公共类；运行期/调试接口统一在 _internal
 # ---------------------------------------------------------------------------
 
 def test_python_runtime_api_surface_is_narrow():
-    for name in ("RuntimeSpec", "RuntimeBuilder", "AmpEvaluator",
-                 "AmplitudeRuntime", "AmplitudeDerivativeBlock",
-                 "ParameterizationSpec", "DecayInfo", "ParameterPlan"):
+    # 公共顶层只保留 4 个小写类（+ backend/build_info）；运行期内部类型统一在 _internal。
+    for name in ("decayinfo", "devicemanager", "analysis", "toymc"):
         assert hasattr(ctpwa, name), f"ctpwa 缺少公共类型 {name}"
-    # AmpProgram / AmpCalc / 设备缓冲 / 状态快照不属于公共 Python API。
+    for old in ("RuntimeSpec", "RuntimeBuilder", "AmpEvaluator",
+                "AmplitudeRuntime", "AmplitudeDerivativeBlock",
+                "ParameterizationSpec", "DecayInfo", "ParameterPlan"):
+        assert not hasattr(ctpwa, old), f"{old} 不应是顶层公共 API（请用 ctpwa._internal.{old}）"
+        assert hasattr(ctpwa._internal, old), f"ctpwa._internal 缺少内部测试类型 {old}"
+    # AmpProgram / AmpCalc / 设备缓冲 / 状态快照既不是公共 API，也不应被绑定。
     for internal in ("AmpProgram", "AmpCalc", "DevBuffer", "MultiGpuStorage",
                      "FitSnapshot", "ExecutionBackend"):
         assert not hasattr(ctpwa, internal), f"内部实现类型 {internal} 不应暴露为公共 API"
+        assert not hasattr(ctpwa._internal, internal), (
+            f"内部实现类型 {internal} 不应被 pybind 绑定"
+        )
     # RuntimeBuilder 无单例类属性/方法。
-    rb_public = {n for n in dir(ctpwa.RuntimeBuilder) if not n.startswith("_")}
+    rb_public = {n for n in dir(ctpwa._internal.RuntimeBuilder) if not n.startswith("_")}
     leaked = [n for n in rb_public if re.search(r"instance|singleton|global", n, flags=re.I)]
     assert not leaked, f"RuntimeBuilder 暴露单例式入口: {leaked}"
     # AmpEvaluator 是窄 facade；AmplitudeRuntime 仅供内部隔离测试。
-    ev_public = {n for n in dir(ctpwa.AmpEvaluator) if not n.startswith("_")}
+    ev_public = {n for n in dir(ctpwa._internal.AmpEvaluator) if not n.startswith("_")}
     assert "intensity" in ev_public
     assert "evaluateAmplitudes" not in ev_public
     assert "amplitudeDerivatives" not in ev_public
 
 
 def test_internal_runtime_api_is_marked_unstable_in_python_docs():
-    """AmplitudeRuntime/makeRuntime 是内部/不稳定测试 API；稳定公共窄接口是 AmpEvaluator.intensity。"""
-    rt_doc = ctpwa.AmplitudeRuntime.__doc__ or ""
+    """AmplitudeRuntime/makeRuntime 是内部/不稳定测试 API；内部稳定窄接口是 AmpEvaluator.intensity。"""
+    rt_doc = ctpwa._internal.AmplitudeRuntime.__doc__ or ""
     assert "内部" in rt_doc and "不稳定" in rt_doc, (
         "AmplitudeRuntime 类 docstring 未标注“内部/不稳定测试 API”"
     )
     assert "AmpEvaluator.intensity" in rt_doc, (
-        "AmplitudeRuntime docstring 未指向稳定公共窄接口 AmpEvaluator.intensity"
+        "AmplitudeRuntime docstring 未指向内部稳定窄接口 AmpEvaluator.intensity"
     )
     for name in ("intensity", "evaluateAmplitudes", "amplitudeDerivatives"):
-        doc = getattr(ctpwa.AmplitudeRuntime, name).__doc__ or ""
+        doc = getattr(ctpwa._internal.AmplitudeRuntime, name).__doc__ or ""
         assert "内部" in doc and "不稳定" in doc, (
             f"AmplitudeRuntime.{name} docstring 未标注内部/不稳定测试 API"
         )
         assert "AmpEvaluator.intensity" in doc, (
             f"AmplitudeRuntime.{name} docstring 未指向 AmpEvaluator.intensity"
         )
-    mk_doc = ctpwa.RuntimeBuilder.makeRuntime.__doc__ or ""
+    mk_doc = ctpwa._internal.RuntimeBuilder.makeRuntime.__doc__ or ""
     assert "内部" in mk_doc and "不稳定" in mk_doc, (
         "RuntimeBuilder.makeRuntime docstring 未标注内部/不稳定测试 API"
     )
     assert "AmpEvaluator.intensity" in mk_doc, (
         "RuntimeBuilder.makeRuntime docstring 未指向 AmpEvaluator.intensity"
     )
-    ev_doc = ctpwa.AmpEvaluator.intensity.__doc__ or ""
-    assert "稳定公共窄接口" in ev_doc, (
-        "AmpEvaluator.intensity docstring 未标明稳定公共窄接口"
+    ev_doc = ctpwa._internal.AmpEvaluator.intensity.__doc__ or ""
+    assert "内部稳定窄接口" in ev_doc, (
+        "AmpEvaluator.intensity docstring 未标明内部稳定窄接口"
     )
 
 
@@ -941,7 +948,7 @@ def _runtime_backend() -> str:
 
 
 def _requested_spec():
-    return ctpwa.RuntimeSpec(backend=_runtime_backend(), device=0, precision="auto",
+    return ctpwa._internal.RuntimeSpec(backend=_runtime_backend(), device=0, precision="auto",
                              batch_size=0, n_gpus=1)
 
 
@@ -981,13 +988,13 @@ def _assert_same(got: torch.Tensor, ref: torch.Tensor, precision: str, ctx: str)
 
 
 def test_runtime_builder_is_not_a_singleton_and_instances_are_independent():
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
     assert info.isValid(), info.errors()
     plan = info.parameterPlan(0)
     spec = _requested_spec()
 
-    b1 = ctpwa.RuntimeBuilder(info)
-    b2 = ctpwa.RuntimeBuilder(info)
+    b1 = ctpwa._internal.RuntimeBuilder(info)
+    b2 = ctpwa._internal.RuntimeBuilder(info)
     assert b1 is not b2, "RuntimeBuilder 每次构造应为独立对象（非单例）"
     assert b1.programSummary == b2.programSummary, "同一模型的 program 内容应一致"
 
@@ -1009,7 +1016,7 @@ def test_runtime_builder_is_not_a_singleton_and_instances_are_independent():
         _assert_same(got, I1, precision, f"independent builder/runtime {ctx}")
 
     # 后建实例/后建 builder 不得改变既有实例结果（无全局缓存污染）。
-    b3 = ctpwa.RuntimeBuilder(info)
+    b3 = ctpwa._internal.RuntimeBuilder(info)
     _ = b3.makeEvaluator(spec).intensity(mom, params)
     I1_again = ev1.intensity(mom, params)
     _assert_same(I1_again, I1, precision, "ev1 after later builder/evaluator creation")
@@ -1018,7 +1025,7 @@ def test_runtime_builder_is_not_a_singleton_and_instances_are_independent():
 
 def test_decay_info_shared_by_multiple_runtimes_is_immutable():
     cfg = str(CONFIGS_DIR / CASE_FILES["simple"])
-    info = ctpwa.DecayInfo(cfg)
+    info = ctpwa.decayinfo(cfg)
     assert info.isValid(), info.errors()
     plan0 = info.parameterPlan(0)
     plan1 = info.parameterPlan(1)
@@ -1063,8 +1070,8 @@ def test_decay_info_shared_by_multiple_runtimes_is_immutable():
 
     # 同一 DecayInfo 构造不同参数计划的两个 runtime（FREEPARAMS / VSPACE），共享静态模型。
     spec = _requested_spec()
-    b_fp = ctpwa.RuntimeBuilder(info, 0)
-    b_vs = ctpwa.RuntimeBuilder(info, 1)
+    b_fp = ctpwa._internal.RuntimeBuilder(info, 0)
+    b_vs = ctpwa._internal.RuntimeBuilder(info, 1)
     assert b_fp.programSummary["paramNames"] == snap["plan0_paramNames"]
     assert b_vs.programSummary["paramNames"] == snap["plan1_paramNames"]
     assert b_fp.programSummary["nAmplitudes"] == b_vs.programSummary["nAmplitudes"]
@@ -1194,28 +1201,28 @@ def test_runtime_consumes_precomputed_sl_and_perm_topology():
 #    DeviceManager free_memory_known（B3 行为面）
 # ---------------------------------------------------------------------------
 def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / CASE_FILES["simple"]))
     assert info.isValid(), info.errors()
     plan = info.parameterPlan(0)
-    builder = ctpwa.RuntimeBuilder(info)
+    builder = ctpwa._internal.RuntimeBuilder(info)
 
     # 默认/兼容属性
-    s0 = ctpwa.RuntimeSpec()
+    s0 = ctpwa._internal.RuntimeSpec()
     assert s0.mode == "batch" and s0.streaming is False
     assert s0.hasEventLayout is False and s0.batchMode is True
-    assert ctpwa.RuntimeSpec("cpu", 0, "double", 32, 1).mode == "batch"
+    assert ctpwa._internal.RuntimeSpec("cpu", 0, "double", 32, 1).mode == "batch"
 
     # mode/streaming/batchMode 语义（batchMode 只读 = mode != fit_resident）
-    s_fit = ctpwa.RuntimeSpec(backend=_runtime_backend(), mode="fit_resident",
+    s_fit = ctpwa._internal.RuntimeSpec(backend=_runtime_backend(), mode="fit_resident",
                               n_gpus=2, device=1, streaming=True)
     assert s_fit.mode == "fit_resident" and s_fit.streaming is True
     assert s_fit.batchMode is False and s_fit.hasEventLayout is False
-    s_toy = ctpwa.RuntimeSpec(backend=_runtime_backend(), mode="toymc",
+    s_toy = ctpwa._internal.RuntimeSpec(backend=_runtime_backend(), mode="toymc",
                               streaming=True)
     assert s_toy.mode == "toymc" and s_toy.streaming is True
     assert s_toy.batchMode is True
     with pytest.raises(ValueError):
-        ctpwa.RuntimeSpec(mode="bogus")
+        ctpwa._internal.RuntimeSpec(mode="bogus")
 
     # 运行时属性只读
     for attr, value in (("mode", "batch"), ("streaming", False),
@@ -1247,22 +1254,22 @@ def test_runtime_spec_modes_toymc_plan_and_fitresident_guard():
     # FitResident 需 C++ 内部 makeFitRuntime(plan)；普通 makeRuntime/makeEvaluator 显式拒绝
     for maker in (builder.makeRuntime, builder.makeEvaluator):
         with pytest.raises(RuntimeError):
-            maker(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+            maker(ctpwa._internal.RuntimeSpec(backend=_runtime_backend(),
                                     mode="fit_resident", n_gpus=1, device=0))
         with pytest.raises(RuntimeError):
-            maker(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+            maker(ctpwa._internal.RuntimeSpec(backend=_runtime_backend(),
                                     mode="fit_resident", n_gpus=2, device=1))
     # Batch/ToyMC 仍限单设备
     with pytest.raises(RuntimeError):
-        builder.makeRuntime(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+        builder.makeRuntime(ctpwa._internal.RuntimeSpec(backend=_runtime_backend(),
                                               mode="toymc", n_gpus=2))
     with pytest.raises(RuntimeError):
-        builder.makeRuntime(ctpwa.RuntimeSpec(backend=_runtime_backend(),
+        builder.makeRuntime(ctpwa._internal.RuntimeSpec(backend=_runtime_backend(),
                                               mode="batch", device=1))
 
 
 def test_device_manager_free_memory_known_and_capacity_b3():
-    dm = ctpwa.DeviceManager()
+    dm = ctpwa.devicemanager()
     dm.detect()
     assert dm.numDevices() >= 1
     for i in range(dm.numDevices()):

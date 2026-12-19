@@ -18,7 +18,7 @@ import ctpwa
 
 def _print_chains(config_name, capfd):
     """DecayInfo 展开并捕获 print 输出。"""
-    dinfo = ctpwa.DecayInfo(f"configs/{config_name}.yml")
+    dinfo = ctpwa.decayinfo(f"configs/{config_name}.yml")
     dinfo.print()
     ctypes.CDLL(None).fflush(None)
     return capfd.readouterr().out

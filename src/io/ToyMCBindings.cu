@@ -320,14 +320,31 @@ void bind_toymc(pybind11::module_& m)
                    "' weightMax=" + std::to_string(s.weightMax()) + ">";
         });
 
-    // ---- ToyMC（独立 orchestration，owning AmpEvaluator） ----
-    pybind11::class_<ctpwa::ToyMC>(m, "ToyMC",
+    // ---- toymc（独立 orchestration，owning AmpEvaluator；公共 4 类之一） ----
+    pybind11::class_<ctpwa::ToyMC>(m, "toymc",
             "独立 ToyMC：从 DecayInfo + ParameterPlan 构建自己的 AmpEvaluator"
             "（独占 runtime）；不构造 analysis、不读 data/phsp/bkg、不建 Gram。"
             "source 的 final_state_order 必须与 evaluator 一致；params 必须匹配所持 "
             "plan 的 2*nVector+nTheta（FREEPARAMS/VSPACE 复用参数时显式使用同一 plan）。"
             "RNG/seed：generate(seed=k) 重置 source+接受拒绝 RNG；seed=None 继续当前 "
             "source 状态并使用自增 continuation seed。")
+        // 公共简化入口：source 用字符串选择内建来源（无需接触 PhaseSpaceSource 类）。
+        // 放在前面：不传 source 时走默认 GENBOD flat；传 "tgen"/"genbod-weighted" 等走此重载；
+        // 传 PhaseSpaceSource 对象时回落到下面的对象重载（高级/内部用法）。
+        .def(pybind11::init<pybind11::object, pybind11::object,
+                const std::string&, uint64_t, pybind11::object>(),
+            pybind11::arg("decay_or_config"),
+            pybind11::arg("plan") = pybind11::none(),
+            pybind11::arg("source") = "genbod",
+            pybind11::arg("seed") = 0,
+            pybind11::arg("spec") = pybind11::none(),
+            "toymc(decay_or_config, plan=None, source='genbod', seed=0, spec=None)\n"
+            "  decay_or_config: decayinfo 或 config path\n"
+            "  plan: None(FREEPARAMS) | int fit_mode(0/1) | 内部 ParameterizationSpec/"
+            "ParameterPlan\n"
+            "  source: 'genbod'(默认平坦 GENBOD) | 'genbod-weighted' | 'tgen'(ROOT "
+            "TGenPhaseSpace，≤18 末态)；也可传内部 PhaseSpaceSource 对象\n"
+            "  spec: None | dict | 内部 RuntimeSpec（默认 mode='toymc'，单设备）")
         .def(pybind11::init<pybind11::object, pybind11::object,
                 std::shared_ptr<ctpwa::PhaseSpaceSource>, uint64_t,
                 pybind11::object>(),
@@ -337,11 +354,11 @@ void bind_toymc(pybind11::module_& m)
                 std::shared_ptr<ctpwa::PhaseSpaceSource>(),
             pybind11::arg("seed") = 0,
             pybind11::arg("spec") = pybind11::none(),
-            "ToyMC(decay_or_config, plan=None, source=None, seed=0, spec=None)\n"
-            "  decay_or_config: DecayInfo 或 config path\n"
-            "  plan: None(FREEPARAMS) | int fit_mode(0/1) | ParameterizationSpec | "
+            "toymc(decay_or_config, plan=None, source=None, seed=0, spec=None)\n"
+            "  decay_or_config: decayinfo 或 config path\n"
+            "  plan: None(FREEPARAMS) | int fit_mode(0/1) | 内部 ParameterizationSpec/"
             "ParameterPlan\n"
-            "  source: PhaseSpaceSource（None → 默认 GenbodPhaseSpaceSource flat, seed）\n"
+            "  source: 内部 PhaseSpaceSource 对象（None → 默认 GENBOD flat, seed）\n"
             "  spec: None | dict | RuntimeSpec（默认 mode='toymc'，单设备）")
         .def("intensity",
             [](ctpwa::ToyMC& t, pybind11::object momenta,
@@ -406,7 +423,7 @@ void bind_toymc(pybind11::module_& m)
         .def_property_readonly("source", &ctpwa::ToyMC::source)
         .def_property_readonly("lastSeed", &ctpwa::ToyMC::lastSeed)
         .def("__repr__", [](const ctpwa::ToyMC& t) {
-            return std::string("<ToyMC parameterization='") +
+            return std::string("<toymc parameterization='") +
                    t.parameterization() + "' nParams=" +
                    std::to_string(t.nParams()) + " source='" +
                    t.sourceName() + "' frame='" + t.frame() + "'>";

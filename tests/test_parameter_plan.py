@@ -4,7 +4,7 @@
 §5 Phase 1 (G1) / §7.3，以及 doc/architecture-m1-notes.md §1.2/§1.3。
 
 覆盖：
-- `ctpwa.ParameterizationSpec`（FREEPARAMS/VSPACE）与
+- `ctpwa._internal.ParameterizationSpec`（FREEPARAMS/VSPACE）与
   `DecayInfo.parameterPlan(spec)`（None / int / enum）的选择与不可变契约；
 - 默认兼容：`DecayInfo.paramNames()` 只返回 FREEPARAMS 耦合名；
   `resonanceParamNames()` 返回修正后的 free theta 名；
@@ -261,7 +261,7 @@ def _broadcast_tuple(b):
 def _write_chains_exact_config(directory: Path) -> Path:
     """生成 `chains_exact + trans` 配置（复用 trans_multi_step 的全部完整链串）。"""
     base_path = CONFIGS_DIR / "trans_multi_step.yml"
-    base = ctpwa.DecayInfo(str(base_path))
+    base = ctpwa.decayinfo(str(base_path))
     assert base.isValid(), f"trans_multi_step.yml 应有效: {base.errors()}"
     chains = base.exactchains()
     assert chains, "trans_multi_step 应能列出完整链串"
@@ -575,13 +575,13 @@ def _assert_profile(case: str, info, plan, ana=None) -> None:
 # ---------------------------------------------------------------------------
 
 def test_parameterization_spec_enum_and_defaults():
-    """ctpwa.ParameterizationSpec 存在；parameterPlan 默认/None/int/enum 语义一致。"""
-    Spec = getattr(ctpwa, "ParameterizationSpec", None)
-    assert Spec is not None, "ctpwa.ParameterizationSpec 未暴露（M1 合同）"
+    """ctpwa._internal.ParameterizationSpec 存在；parameterPlan 默认/None/int/enum 语义一致。"""
+    Spec = getattr(ctpwa._internal, "ParameterizationSpec", None)
+    assert Spec is not None, "ctpwa._internal.ParameterizationSpec 未暴露（M1 合同）"
     assert hasattr(Spec, "FREEPARAMS") and hasattr(Spec, "VSPACE")
     assert Spec.FREEPARAMS != Spec.VSPACE
 
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / "simple.yml"))
     assert info.isValid(), info.errors()
 
     p_default = info.parameterPlan()
@@ -611,8 +611,8 @@ def test_parameterization_spec_enum_and_defaults():
 
 def test_parameter_plan_is_immutable_and_consistent():
     """ParameterPlan 返回只读派生计划；字段自洽且返回副本不可反向修改计划。"""
-    Spec = ctpwa.ParameterizationSpec
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "with_trans.yml"))
+    Spec = ctpwa._internal.ParameterizationSpec
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / "with_trans.yml"))
     assert info.isValid(), info.errors()
 
     for mode, enum_val in ((0, Spec.FREEPARAMS), (1, Spec.VSPACE)):
@@ -661,8 +661,8 @@ def test_parameter_plan_is_immutable_and_consistent():
 @pytest.mark.parametrize("case", PARAM_PLAN_CONFIGS)
 def test_decay_info_paramNames_default_compat(case):
     """默认兼容：paramNames() 仅耦合名；resonanceParamNames() 为修正后的 free theta 名。"""
-    Spec = ctpwa.ParameterizationSpec
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{case}.yml"))
+    Spec = ctpwa._internal.ParameterizationSpec
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / f"{case}.yml"))
     assert info.isValid(), f"{case}: {info.errors()}"
     fp = info.parameterPlan()
     vp = info.parameterPlan(1)
@@ -688,7 +688,7 @@ def test_decay_info_paramNames_default_compat(case):
 @pytest.mark.parametrize("case", PARAM_PLAN_CONFIGS)
 def test_theta_bindings_expected_structure(case):
     """ThetaBindings 的槽顺序/block/res/param/init/bounds 与 config 语义严格一致。"""
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{case}.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / f"{case}.yml"))
     assert info.isValid(), f"{case}: {info.errors()}"
     for mode in (0, 1):
         plan = info.parameterPlan(mode)
@@ -698,7 +698,7 @@ def test_theta_bindings_expected_structure(case):
 @pytest.mark.parametrize("case", PARAM_PLAN_CONFIGS)
 def test_profile_expected_counts(case):
     """Profile 静态计数（chain×JP / wave 级）与 config 结构 golden 一致。"""
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{case}.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / f"{case}.yml"))
     assert info.isValid(), f"{case}: {info.errors()}"
     for mode in (0, 1):
         plan = info.parameterPlan(mode)
@@ -708,7 +708,7 @@ def test_profile_expected_counts(case):
 @pytest.mark.parametrize("case", list(EXPECTED_FREEPARAMS_COUPLING))
 def test_coupling_map_expected_freeparams_mapping(case, config_cases):
     """无 step 参数的配置：CouplingMap 的 chain/ratio/step 元数据独立 golden。"""
-    info = ctpwa.DecayInfo(config_cases[case])
+    info = ctpwa.decayinfo(config_cases[case])
     assert info.isValid(), f"{case}: {info.errors()}"
     plan = info.parameterPlan(0)
     c = plan.coupling
@@ -736,7 +736,7 @@ def test_explicit_free_range_bounds_from_example_config():
     example = TESTS_DIR.parent / "example" / "config.yml"
     if not example.exists():
         pytest.skip("example/config.yml 不在当前 checkout")
-    info = ctpwa.DecayInfo(str(example))
+    info = ctpwa.decayinfo(str(example))
     assert info.isValid(), f"example/config.yml 应有效: {info.errors()}"
     plan = info.parameterPlan(0)
     slots = {s.name: s for s in plan.theta.slots}
@@ -772,7 +772,7 @@ def test_example_config_r_keta_chain_and_k1_1410():
     example = TESTS_DIR.parent / "example" / "config.yml"
     if not example.exists():
         pytest.skip("example/config.yml 不在当前 checkout")
-    info = ctpwa.DecayInfo(str(example))
+    info = ctpwa.decayinfo(str(example))
     assert info.isValid(), f"example/config.yml 应有效: {info.errors()}"
 
     # 链：R_Keta_0 / R_Keta_1 均存在，中间态为 1^- 的 K1_1410。
@@ -824,8 +824,8 @@ def test_example_config_r_keta_chain_and_k1_1410():
 
 def test_fit_level_gauss_constr_not_in_parameter_plan():
     """gauss_constr 等统计罚项属于拟合层，不进入 DecayInfo/ParameterPlan（INV-08）。"""
-    base = ctpwa.DecayInfo(str(CONFIGS_DIR / "constraints.yml"))
-    gauss = ctpwa.DecayInfo(str(CONFIGS_DIR / "constraints_gauss.yml"))
+    base = ctpwa.decayinfo(str(CONFIGS_DIR / "constraints.yml"))
+    gauss = ctpwa.decayinfo(str(CONFIGS_DIR / "constraints_gauss.yml"))
     assert base.isValid() and gauss.isValid()
     bp = base.parameterPlan(0)
     gp = gauss.parameterPlan(0)
@@ -848,9 +848,9 @@ def test_fit_level_gauss_constr_not_in_parameter_plan():
 @pytest.mark.parametrize("case", ALL_CASES)
 def test_plan_matches_analysis(case, config_cases):
     """对每个配置分别构建 mode 0/1 的真实 analysis，逐项对照 ParameterPlan。"""
-    Spec = ctpwa.ParameterizationSpec
+    Spec = ctpwa._internal.ParameterizationSpec
     cfg = config_cases[case]
-    info = ctpwa.DecayInfo(cfg)
+    info = ctpwa.decayinfo(cfg)
     assert info.isValid(), f"[{case}] DecayInfo 无效: {info.errors()}"
     plans = {0: info.parameterPlan(0), 1: info.parameterPlan(1)}
 
@@ -895,7 +895,7 @@ def test_plan_matches_analysis(case, config_cases):
 
             # ---- analysis 共享的 DecayInfo 与 plan 一致 ----
             gi = ana.getDecayInfo()
-            assert isinstance(gi, ctpwa.DecayInfo), f"{label}: getDecayInfo 返回类型错误"
+            assert isinstance(gi, ctpwa.decayinfo), f"{label}: getDecayInfo 返回类型错误"
             assert gi.isValid()
             assert gi.parameterPlan(mode).paramNames() == plan.paramNames(), (
                 f"{label}: ana.getDecayInfo().parameterPlan(mode) 与独立 DecayInfo 不一致"
@@ -911,9 +911,9 @@ def test_plan_matches_analysis(case, config_cases):
 def test_vspace_does_not_reexpand_physical_model(case, config_cases):
     """VSPACE 只改 coupling mapping/param names；物理模型/theta/profile 与 FREEPARAMS 相同。"""
     cfg = config_cases[case]
-    info = ctpwa.DecayInfo(cfg)
+    info = ctpwa.decayinfo(cfg)
     assert info.isValid(), f"[{case}] {info.errors()}"
-    fresh = ctpwa.DecayInfo(cfg)  # 独立构造的模型视图应完全相同
+    fresh = ctpwa.decayinfo(cfg)  # 独立构造的模型视图应完全相同
     fp = info.parameterPlan(0)
     vp = info.parameterPlan(1)
 
@@ -977,7 +977,7 @@ def test_vspace_does_not_reexpand_physical_model(case, config_cases):
 def test_vspace_param_names_match_old_owner_semantics(config_cases):
     """VSPACE 名对齐旧 getParamNames(mode=1) 的 owner 语义：不含 ratio!=1 折叠链名。"""
     # with_trans: R_Keta_1 折叠进 R_Keta_0（ratio=-1），参数名应是 Kp 链而非 Km 链。
-    info = ctpwa.DecayInfo(config_cases["with_trans"])
+    info = ctpwa.decayinfo(config_cases["with_trans"])
     vp_names = list(info.parameterPlan(1).couplingParamNames())
     assert len(vp_names) == 4
     assert sum(n.startswith("Jpsi→Kp+K1_") for n in vp_names) == 2, vp_names
@@ -988,7 +988,7 @@ def test_vspace_param_names_match_old_owner_semantics(config_cases):
 
     # trans_multi: [rho0, rhop, rhom]:[-1, 1]，rhop 为 ratio=-1 折叠链，rho_b 链名保留 pip+rho_b。
     for key in ("trans_multi", "trans_multi_step"):
-        info = ctpwa.DecayInfo(config_cases[key])
+        info = ctpwa.decayinfo(config_cases[key])
         vp_names = list(info.parameterPlan(1).couplingParamNames())
         assert vp_names, f"{key}: VSPACE 参数名为空"
         assert any("pip+rho_b" in n for n in vp_names), f"{key}: 缺少 rhom(+1) 链名: {vp_names}"
@@ -999,8 +999,8 @@ def test_vspace_param_names_match_old_owner_semantics(config_cases):
 
 def test_chains_exact_and_trans_plan_equals_base(config_cases):
     """chains_exact + trans：参数计划（耦合映射/名字/theta）与未过滤配置逐项一致。"""
-    base = ctpwa.DecayInfo(config_cases["trans_multi_step"])
-    filt = ctpwa.DecayInfo(config_cases["chains_exact_trans"])
+    base = ctpwa.decayinfo(config_cases["trans_multi_step"])
+    filt = ctpwa.decayinfo(config_cases["chains_exact_trans"])
     assert base.isValid() and filt.isValid()
     # 物理链串与振幅数不变；profile 的 chain 级计数除外（chains_exact 复制实例后
     # nChains/slcombsPerJp 变为 6 项，见 EXPECTED_PROFILE）。
@@ -1058,7 +1058,7 @@ def _custom_config(tmp_path: Path, free_line: str) -> Path:
 def test_custom_free_semantics_unified(tmp_path, free_line, expected):
     """Custom 的 free 语义与内置模型统一；plan 与真实 analysis slots 一致。"""
     cfg = _custom_config(tmp_path, free_line)
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), f"Custom 配置应有效: {info.errors()}"
 
     exp_names = [row[0] for row in expected]
@@ -1114,7 +1114,7 @@ def test_custom_free_semantics_unified(tmp_path, free_line, expected):
 def test_analysis_default_mode_equivalence_and_vspace():
     """analysis(config) 与 analysis(config, 0) 等价；analysis(config,1) 对应 plan(VSPACE)。"""
     cfg = str(CONFIGS_DIR / "simple.yml")
-    info = ctpwa.DecayInfo(cfg)
+    info = ctpwa.decayinfo(cfg)
     plan0 = info.parameterPlan(0)
     plan1 = info.parameterPlan(1)
     det = [complex(1.0, 0.0)] + [complex(0.35, -0.12) for _ in range(plan0.nVector() - 1)]

@@ -290,7 +290,7 @@ def _assert_analysis_golden(ana, want, path: str):
 
 
 def _live_cross_checks(ana, name: str):
-    di = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{name}.yml"))
+    di = ctpwa.decayinfo(str(CONFIGS_DIR / f"{name}.yml"))
     n_vec = ana.getNVector()
     theta_names = ana.getParamNames()[n_vec:]
     blocks = ana.getFreeBlockInfo()
@@ -374,7 +374,7 @@ def _write_minimal_trans_config(tmp_path: Path):
 
     cfg_no_ce = tmp_path / "mini_trans_no_ce.yml"
     cfg_no_ce.write_text(render(""), encoding="utf-8")
-    di0 = ctpwa.DecayInfo(str(cfg_no_ce))
+    di0 = ctpwa.decayinfo(str(cfg_no_ce))
     chains = list(di0.exactchains())
     assert len(chains) == 2, f"minimal trans config should have 2 exact chains, got {chains}"
     (tmp_path / "chains.inp").write_text("\n".join(chains) + "\n", encoding="utf-8")
@@ -480,7 +480,7 @@ def test_golden_schema_and_explicit_config_coverage():
 def test_decay_info_golden_all_configs(name):
     cfg = CONFIGS_DIR / f"{name}.yml"
     assert cfg.exists(), f"golden references missing config {cfg}"
-    di = ctpwa.DecayInfo(str(cfg))
+    di = ctpwa.decayinfo(str(cfg))
     want = GOLDEN["configs"][name]["fit_modes"]["0"]["decay_info"]
     got_base = _live_decay_info_base(di)
     want_base = {
@@ -583,7 +583,7 @@ def test_vspace_golden_and_physical_model_invariance(name, make_fast_analysis):
 def test_b2_decayinfo_theta_matches_ampcalc_slots(name, make_fast_analysis):
     """DecayInfo theta names must equal the actual AmpCalc free theta slots."""
     ana = make_fast_analysis(name)
-    di = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{name}.yml"))
+    di = ctpwa.decayinfo(str(CONFIGS_DIR / f"{name}.yml"))
     nv = ana.getNVector()
     theta_ref = ana.getParamNames()[nv:]
     assert list(di.resonanceParamNames()) == theta_ref, (
@@ -614,7 +614,7 @@ def test_custom_free_declarations_follow_uniform_free_semantics(tmp_path):
     for label, (text, expected_theta) in variants.items():
         cfg = tmp_path / f"custom_{label}.yml"
         cfg.write_text(text, encoding="utf-8")
-        di = ctpwa.DecayInfo(str(cfg))
+        di = ctpwa.decayinfo(str(cfg))
         ana = ctpwa.analysis(str(cfg))
         try:
             assert list(di.resonanceParamNames()) == expected_theta, (
@@ -664,7 +664,7 @@ def test_constraints_slots_and_bounds_baseline(make_fast_analysis):
     }
     for name, theta_expected in expected.items():
         ana = make_fast_analysis(name)
-        di = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{name}.yml"))
+        di = ctpwa.decayinfo(str(CONFIGS_DIR / f"{name}.yml"))
         nv = ana.getNVector()
         theta = ana.getParamNames()[nv:]
         assert theta == theta_expected, f"{name}: theta slots {theta} != {theta_expected}"
@@ -696,8 +696,8 @@ def test_constraints_slots_and_bounds_baseline(make_fast_analysis):
 def test_chains_exact_with_trans_preserves_parameter_plan(tmp_path):
     """chains_exact + trans folding: slots, coupling map and amplitudes stay aligned."""
     cfg, cfg_no_ce, chains = _write_minimal_trans_config(tmp_path)
-    di_no_ce = ctpwa.DecayInfo(str(cfg_no_ce))
-    di = ctpwa.DecayInfo(str(cfg))
+    di_no_ce = ctpwa.decayinfo(str(cfg_no_ce))
+    di = ctpwa.decayinfo(str(cfg))
     assert di.isValid() and di_no_ce.isValid()
     assert len(chains) == 2
     assert list(di.exactchains()) == chains

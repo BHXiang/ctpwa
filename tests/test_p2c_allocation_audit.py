@@ -485,13 +485,13 @@ def test_runtime_context_construction_failure_releases_ampcalc(monkeypatch):
     `CTPWA_TEST_FAIL_RUNTIME_CTX` 是只用于故障注入的测试钩子（在 block 注册与
     var_equal 应用之后、最终校验之前抛异常）；正常路径不设置该变量。
     """
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / "simple.yml"))
 
     monkeypatch.setenv("CTPWA_TEST_FAIL_RUNTIME_CTX", "after_blocks")
     _ledger(True)
     try:
         with pytest.raises(RuntimeError, match="injected construction failure"):
-            ctpwa.RuntimeBuilder(info).makeEvaluator()
+            ctpwa._internal.RuntimeBuilder(info).makeEvaluator()
         failed = _ledger()
         assert failed["peak_live_bytes"] > 0, (
             "故障注入应发生在已分配设备缓冲之后（否则未覆盖构造异常释放路径）"
@@ -506,7 +506,7 @@ def test_runtime_context_construction_failure_releases_ampcalc(monkeypatch):
     # 正常构造路径不受 guard/hook 影响：可创建 evaluator、求值，并正常释放。
     _ledger(True)
     try:
-        ev = ctpwa.RuntimeBuilder(info).makeEvaluator()
+        ev = ctpwa._internal.RuntimeBuilder(info).makeEvaluator()
         p = torch.zeros(ev.nVector() * 2 + ev.nTheta(), dtype=torch.float64)
         p[0] = 1.0
         mom = torch.zeros((2, 3, 4), dtype=torch.float64)

@@ -32,9 +32,9 @@ import ctpwa
 TESTS_DIR = Path(__file__).resolve().parent
 CONFIGS_DIR = TESTS_DIR / "configs"
 
-if not hasattr(ctpwa, "RuntimeBuilder"):
+if not hasattr(ctpwa._internal, "RuntimeBuilder"):
     pytest.skip(
-        "M2/2A RuntimeBuilder Python 绑定尚未构建（需 lead 重建 ctpwa 扩展）",
+        "M2/2A RuntimeBuilder 内部绑定尚未构建（需 lead 重建 ctpwa 扩展）",
         allow_module_level=True,
     )
 
@@ -174,7 +174,7 @@ def _check_builder(builder, info, plan, order, n_polar, n_polar_total, ctx):
 @pytest.mark.parametrize("case", PROGRAM_CASES)
 def test_program_summary_matches_model_and_plan(case):
     path = CONFIGS_DIR / f"{case}.yml"
-    info = ctpwa.DecayInfo(str(path))
+    info = ctpwa.decayinfo(str(path))
     assert info.isValid(), f"{case}: DecayInfo 无效: {info.errors()}"
     order, n_polar, n_polar_total = _config_meta(path)
 
@@ -185,9 +185,9 @@ def test_program_summary_matches_model_and_plan(case):
     assert plan_fp.profile.nBlocks == plan_vs.profile.nBlocks, case
     assert plan_fp.profile.nAmplitudes == plan_vs.profile.nAmplitudes, case
 
-    b_fp = ctpwa.RuntimeBuilder(info, plan_fp)
+    b_fp = ctpwa._internal.RuntimeBuilder(info, plan_fp)
     _check_builder(b_fp, info, plan_fp, order, n_polar, n_polar_total, f"{case}/FREEPARAMS")
-    b_vs = ctpwa.RuntimeBuilder(info, plan_vs)
+    b_vs = ctpwa._internal.RuntimeBuilder(info, plan_vs)
     _check_builder(b_vs, info, plan_vs, order, n_polar, n_polar_total, f"{case}/VSPACE")
 
     # VSPACE 物理结构不变；仅耦合映射/参数名/参数个数可按计划不同（nVector 可不同）。
@@ -198,24 +198,24 @@ def test_program_summary_matches_model_and_plan(case):
     assert _profile_dict(b_fp.profile) == _profile_dict(b_vs.profile), case
 
     # 同一 DecayInfo 两次构造 builder：内容一致、对象独立（非单例）。
-    b_fp2 = ctpwa.RuntimeBuilder(info)
+    b_fp2 = ctpwa._internal.RuntimeBuilder(info)
     assert b_fp2 is not b_fp, "RuntimeBuilder 每次构造应为独立对象"
     assert b_fp2.programSummary == s_fp, f"{case}: 两次 builder 摘要应一致"
 
 
 @pytest.mark.parametrize("case", ["simple", "constraints_equal", "with_trans", "custom"])
 def test_plan_argument_forms_are_equivalent(case):
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / f"{case}.yml"))
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / f"{case}.yml"))
     path = CONFIGS_DIR / f"{case}.yml"
     order, n_polar, n_polar_total = _config_meta(path)
     plan_fp = info.parameterPlan(0)
     plan_vs = info.parameterPlan(1)
 
     forms_fp = [
-        ("None", ctpwa.RuntimeBuilder(info)),
-        ("int0", ctpwa.RuntimeBuilder(info, 0)),
-        ("spec", ctpwa.RuntimeBuilder(info, ctpwa.ParameterizationSpec.FREEPARAMS)),
-        ("plan", ctpwa.RuntimeBuilder(info, plan_fp)),
+        ("None", ctpwa._internal.RuntimeBuilder(info)),
+        ("int0", ctpwa._internal.RuntimeBuilder(info, 0)),
+        ("spec", ctpwa._internal.RuntimeBuilder(info, ctpwa._internal.ParameterizationSpec.FREEPARAMS)),
+        ("plan", ctpwa._internal.RuntimeBuilder(info, plan_fp)),
     ]
     ref = forms_fp[0][1].programSummary
     for name, builder in forms_fp:
@@ -224,9 +224,9 @@ def test_plan_argument_forms_are_equivalent(case):
         assert builder.programSummary == ref, f"{case}: plan form {name} 与 None 不一致"
 
     forms_vs = [
-        ("int1", ctpwa.RuntimeBuilder(info, 1)),
-        ("spec", ctpwa.RuntimeBuilder(info, ctpwa.ParameterizationSpec.VSPACE)),
-        ("plan", ctpwa.RuntimeBuilder(info, plan_vs)),
+        ("int1", ctpwa._internal.RuntimeBuilder(info, 1)),
+        ("spec", ctpwa._internal.RuntimeBuilder(info, ctpwa._internal.ParameterizationSpec.VSPACE)),
+        ("plan", ctpwa._internal.RuntimeBuilder(info, plan_vs)),
     ]
     ref_vs = forms_vs[0][1].programSummary
     for name, builder in forms_vs:
@@ -249,11 +249,11 @@ def test_program_builds_without_data_files(tmp_path):
     for p in missing.values():
         assert not p.exists()
 
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid() and info.errors() == []
     plan = info.parameterPlan(0)
     order, n_polar, n_polar_total = _config_meta(cfg)
-    builder = ctpwa.RuntimeBuilder(info, plan)
+    builder = ctpwa._internal.RuntimeBuilder(info, plan)
     _check_builder(builder, info, plan, order, n_polar, n_polar_total, "no-data")
     # 程序自包含：builder.build 之后的 summary 不依赖 info 生命周期（Python 侧销毁引用后仍可读）。
     summary = builder.programSummary
@@ -263,18 +263,18 @@ def test_program_builds_without_data_files(tmp_path):
 
 def test_invalid_model_and_foreign_plan_are_rejected(tmp_path):
     # 1) 无效 config（文件不存在）→ DecayInfo 无效；RuntimeBuilder 显式失败。
-    bad_info = ctpwa.DecayInfo(str(tmp_path / "does_not_exist_config.yml"))
+    bad_info = ctpwa.decayinfo(str(tmp_path / "does_not_exist_config.yml"))
     assert not bad_info.isValid()
     with pytest.raises(RuntimeError):
-        ctpwa.RuntimeBuilder(bad_info)
+        ctpwa._internal.RuntimeBuilder(bad_info)
 
     # 2) 外来 plan（来自不同模型）→ 显式 RuntimeError（不生成半可用程序）。
-    simple = ctpwa.DecayInfo(str(CONFIGS_DIR / "simple.yml"))
-    other = ctpwa.DecayInfo(str(CONFIGS_DIR / "constraints_fix.yml"))
+    simple = ctpwa.decayinfo(str(CONFIGS_DIR / "simple.yml"))
+    other = ctpwa.decayinfo(str(CONFIGS_DIR / "constraints_fix.yml"))
     assert simple.isValid() and other.isValid()
     foreign_plan = simple.parameterPlan(0)
     with pytest.raises(RuntimeError):
-        ctpwa.RuntimeBuilder(other, foreign_plan)
+        ctpwa._internal.RuntimeBuilder(other, foreign_plan)
 
 
 def test_missing_data_order_is_rejected_as_missing_metadata(tmp_path):
@@ -302,10 +302,10 @@ Resonances:
 """
     cfg = tmp_path / "model_without_data_order.yml"
     cfg.write_text(text, encoding="utf-8")
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid(), f"无 Data 段的模型仍应是有效 DecayInfo: {info.errors()}"
     with pytest.raises(RuntimeError, match="Data.order"):
-        ctpwa.RuntimeBuilder(info)
+        ctpwa._internal.RuntimeBuilder(info)
 
 
 def test_ampprogram_consumes_chaininfo_without_reexpansion():

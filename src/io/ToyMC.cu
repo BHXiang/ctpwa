@@ -18,11 +18,13 @@
 #include <PhaseSpace.cuh>
 #include <PhaseSpaceSource.h>
 #include <RejectionSampler.h>
+#include <TGenPhaseSpaceSource.h>
 #include <runtime/Runtime.h>
 
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -472,6 +474,50 @@ ToyMC::ToyMC(pybind11::object decay_or_config, pybind11::object plan,
 
     ParameterPlan parameter_plan = parsePlanObject(info, plan);
     RuntimeSpec runtime_spec = parseToyMCSpecObject(spec);
+    initialize(info, parameter_plan, std::move(source), runtime_spec, seed);
+}
+
+// 公共简化入口：由 source_kind 字符串构造内建来源（PhaseSpaceSource 细节不暴露在
+// 公共 API；高级用户仍可显式传入 _internal.PhaseSpaceSource 对象）。
+ToyMC::ToyMC(pybind11::object decay_or_config, pybind11::object plan,
+    const std::string& source_kind, uint64_t seed, pybind11::object spec)
+{
+    impl_ = std::make_unique<Impl>();
+
+    DecayInfo info = [&]() -> DecayInfo {
+        if (pybind11::isinstance<DecayInfo>(decay_or_config))
+            return decay_or_config.cast<DecayInfo>();
+        if (pybind11::isinstance<pybind11::str>(decay_or_config))
+            return DecayInfo(decay_or_config.cast<std::string>());
+        throw pybind11::type_error(
+            "toymc: decay_or_config must be a decayinfo or config path string");
+    }();
+    if (!info.isValid()) {
+        std::string msg = "toymc: invalid DecayInfo config";
+        for (const auto& e : info.errors()) msg += "\n  - " + e;
+        throw std::runtime_error(msg);
+    }
+
+    ParameterPlan parameter_plan = parsePlanObject(info, plan);
+    RuntimeSpec runtime_spec = parseToyMCSpecObject(spec);
+
+    std::string kind = source_kind;
+    std::transform(kind.begin(), kind.end(), kind.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::shared_ptr<PhaseSpaceSource> source;
+    if (kind.empty() || kind == "genbod" || kind == "genbod-flat" || kind == "flat") {
+        source = std::make_shared<GenbodPhaseSpaceSource>(info, "", seed, false);
+    } else if (kind == "genbod-weighted" || kind == "genbod_weighted" ||
+               kind == "weighted") {
+        source = std::make_shared<GenbodPhaseSpaceSource>(info, "", seed, true);
+    } else if (kind == "tgen" || kind == "tgenphasespace" ||
+               kind == "tgen-phase-space") {
+        source = std::make_shared<TGenPhaseSpaceSource>(info, "", seed);
+    } else {
+        throw std::invalid_argument(
+            "toymc: unknown source '" + source_kind +
+            "' (supported: 'genbod', 'genbod-weighted', 'tgen')");
+    }
     initialize(info, parameter_plan, std::move(source), runtime_spec, seed);
 }
 

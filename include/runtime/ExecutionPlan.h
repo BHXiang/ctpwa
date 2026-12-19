@@ -146,7 +146,7 @@ struct WorkspaceLayout {
 };
 
 // 一次 batch 求值的执行计划：所有字节数/偏移由这里派生，runtime 实际分配使用它。
-// 本结构是内部计划层（非稳定公共接口；稳定公共窄接口是 AmpEvaluator.intensity），
+// 本结构是内部计划层（非稳定公共接口；内部稳定窄接口是 AmpEvaluator.intensity），
 // 字段可能随 M2 后续演进调整。
 struct BatchExecutionPlan {
     RuntimeSpec spec;

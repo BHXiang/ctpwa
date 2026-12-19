@@ -19,7 +19,7 @@ M_ETA = 0.5478
 
 
 def _gen(config="simple.yml", mother=""):
-    return ctpwa.PhaseSpaceGenerator(str(CONFIGS_DIR / config), mother)
+    return ctpwa._internal.PhaseSpaceGenerator(str(CONFIGS_DIR / config), mother)
 
 
 def test_metadata():
@@ -74,7 +74,7 @@ Data:
   order: [{', '.join(names)}]
 """
     )
-    gen = ctpwa.PhaseSpaceGenerator(str(cfg), "X")
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(cfg), "X")
     ev = gen.generate(2000, seed=13)
     assert ev.shape == (2000, n_final, 4)
 
@@ -126,7 +126,7 @@ Data:
   order: [K1, K2]
 """
     )
-    gen = ctpwa.PhaseSpaceGenerator(str(cfg), "X")
+    gen = ctpwa._internal.PhaseSpaceGenerator(str(cfg), "X")
     ev, w = gen.generateWeighted(100, seed=3)
     assert ev.shape == (100, 2, 4)
     assert torch.allclose(w, torch.ones_like(w), atol=0, rtol=0)
@@ -240,7 +240,7 @@ Data:
 """
     )
     with pytest.raises(RuntimeError, match="below the final-state threshold"):
-        ctpwa.PhaseSpaceGenerator(str(cfg), "X")
+        ctpwa._internal.PhaseSpaceGenerator(str(cfg), "X")
 
 
 def test_mother_in_final_states_error(tmp_path):
@@ -255,4 +255,4 @@ Data:
 """
     )
     with pytest.raises(RuntimeError, match="appears in Data.order"):
-        ctpwa.PhaseSpaceGenerator(str(cfg), "X")
+        ctpwa._internal.PhaseSpaceGenerator(str(cfg), "X")

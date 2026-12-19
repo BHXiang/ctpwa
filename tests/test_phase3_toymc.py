@@ -61,7 +61,7 @@ def _requested_spec(**overrides):
     kw = dict(backend=_runtime_backend(), device=0, precision="auto",
               batch_size=0, n_gpus=1, mode="toymc")
     kw.update(overrides)
-    return ctpwa.RuntimeSpec(**kw)
+    return ctpwa._internal.RuntimeSpec(**kw)
 
 
 def _spec_dict(**overrides):
@@ -71,8 +71,8 @@ def _spec_dict(**overrides):
     return kw
 
 
-def _decay_info(name: str) -> ctpwa.DecayInfo:
-    info = ctpwa.DecayInfo(str(CONFIGS_DIR / name))
+def _decay_info(name: str) -> ctpwa.decayinfo:
+    info = ctpwa.decayinfo(str(CONFIGS_DIR / name))
     assert info.isValid(), f"{name}: DecayInfo 无效: {info.errors()}"
     assert info.errors() == [], f"{name}: errors() 非空: {info.errors()}"
     return info
@@ -148,7 +148,7 @@ def _assert_hist_close(a: np.ndarray, b: np.ndarray, ctx: str,
     )
 
 
-def _toy_params(info: ctpwa.DecayInfo, mode: int = 0, *, seed: int = 7,
+def _toy_params(info: ctpwa.decayinfo, mode: int = 0, *, seed: int = 7,
                 theta_shift: float = 0.0) -> torch.Tensor:
     return _make_params(info.parameterPlan(mode), seed=seed, theta_shift=theta_shift)
 
@@ -180,14 +180,18 @@ def analysis_env():
 # 1) 绑定与静态边界
 # ---------------------------------------------------------------------------
 def test_phase3_public_bindings_exist():
-    for name in ("PhaseSpaceBatch", "PhaseSpaceSource", "GenbodPhaseSpaceSource",
-                 "TGenPhaseSpaceSource", "ToyMC"):
-        assert hasattr(ctpwa, name), f"ctpwa.{name} 缺失"
-    assert callable(getattr(ctpwa, "writeMC", None)), "模块级 ctpwa.writeMC 缺失"
+    # 公共 API 只保留小写 `toymc`；来源/批次/旧生成器属于内部实现（_internal）。
+    assert hasattr(ctpwa, "toymc"), "ctpwa.toymc 缺失"
+    for old in ("ToyMC", "PhaseSpaceBatch", "PhaseSpaceSource",
+                "GenbodPhaseSpaceSource", "TGenPhaseSpaceSource",
+                "PhaseSpaceGenerator", "writeMC"):
+        assert not hasattr(ctpwa, old), f"{old} 不应是顶层公共 API"
+        assert hasattr(ctpwa._internal, old), f"ctpwa._internal.{old} 缺失"
     # 兼容 API 仍在（方法，不被模块级 writeMC 覆盖）
     assert callable(getattr(ctpwa.analysis, "generateMC", None))
     assert callable(getattr(ctpwa.analysis, "writeMC", None))
-    assert callable(getattr(ctpwa, "PhaseSpaceGenerator", None))
+    assert callable(getattr(ctpwa._internal, "writeMC", None))
+    assert callable(getattr(ctpwa._internal, "PhaseSpaceGenerator", None))
 
 
 def test_phase3_io_does_not_depend_on_analysis_or_data_reader():
@@ -256,14 +260,14 @@ def test_phase3_metadata_validation_wiring_static():
 # ---------------------------------------------------------------------------
 def test_toymc_works_without_analysis_or_data_files(tmp_path):
     cfg = _missing_data_config(tmp_path, "simple.yml")
-    info = ctpwa.DecayInfo(str(cfg))
+    info = ctpwa.decayinfo(str(cfg))
     assert info.isValid() and info.errors() == []
     # 反证：该 config 无法初始化 analysis（数据文件不存在）。
     with pytest.raises(RuntimeError):
         ctpwa.analysis(str(cfg), 0)
 
     plan = info.parameterPlan(0)
-    tmc = ctpwa.ToyMC(str(cfg))
+    tmc = ctpwa.toymc(str(cfg))
     assert tmc.nVector == plan.nVector()
     assert tmc.nTheta == plan.nTheta()
     assert tmc.nParams == plan.nParams()
@@ -293,7 +297,7 @@ def test_toymc_works_without_analysis_or_data_files(tmp_path):
     I = tmc.intensity(ev, params)
     assert I.shape == (40,) and I.dtype == torch.float64 and I.device.type == "cpu"
     assert torch.isfinite(I).all() and (I >= -1e-12).all() and I.max() > 0
-    ev_rt = ctpwa.RuntimeBuilder(info, plan).makeEvaluator(_requested_spec())
+    ev_rt = ctpwa._internal.RuntimeBuilder(info, plan).makeEvaluator(_requested_spec())
     I_rt = ev_rt.intensity(ev, params)
     torch.testing.assert_close(I, I_rt, rtol=_INT_RTOL, atol=_INT_ATOL)
     torch.testing.assert_close(I, tmc.intensity(ev, params), rtol=_STRICT_RTOL, atol=_STRICT_ATOL)
@@ -302,13 +306,13 @@ def test_toymc_works_without_analysis_or_data_files(tmp_path):
     dat1 = tmp_path / "tmc.dat"
     dat2 = tmp_path / "mc_module.dat"
     tmc.write(ev, str(dat1))
-    ctpwa.writeMC(str(cfg), ev, str(dat2))
+    ctpwa._internal.writeMC(str(cfg), ev, str(dat2))
     raw = np.loadtxt(dat1).reshape(-1, 3, 4)
     np.testing.assert_allclose(raw, ev.numpy(), atol=1e-15, rtol=0)
     assert dat1.read_text() == dat2.read_text()
 
     dat3 = tmp_path / "mc_info.dat"
-    ctpwa.writeMC(info, ev, str(dat3))
+    ctpwa._internal.writeMC(info, ev, str(dat3))
     assert dat1.read_text() == dat3.read_text()
 
     uproot = pytest.importorskip("uproot")
@@ -336,10 +340,10 @@ def test_toymc_works_without_analysis_or_data_files(tmp_path):
 # ---------------------------------------------------------------------------
 def test_genbod_source_batch_contract_and_stateful_rng():
     cfg = str(CONFIGS_DIR / "simple.yml")
-    pg = ctpwa.PhaseSpaceGenerator(cfg)
+    pg = ctpwa._internal.PhaseSpaceGenerator(cfg)
 
     # flat：与 legacy PhaseSpaceGenerator.generate 逐事件一致
-    src = ctpwa.GenbodPhaseSpaceSource(cfg, seed=7)
+    src = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=7)
     assert src.name == "genbod" and not src.weightedProposal
     assert list(src.finalStateOrder) == FINAL_STATE_ORDER
     assert src.frame == "mother_rest" and src.nFinal == 3
@@ -369,7 +373,7 @@ def test_genbod_source_batch_contract_and_stateful_rng():
     assert b0.momenta.shape == (0, 3, 4) and b0.trials == 0
 
     # weighted_proposal：base_weights = GENBOD 权重（保留、非恒定、≤weightMax）
-    wsrc = ctpwa.GenbodPhaseSpaceSource(cfg, seed=123, weighted_proposal=True)
+    wsrc = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=123, weighted_proposal=True)
     assert wsrc.name == "genbod-weighted" and wsrc.weightedProposal
     wb = wsrc.next(1000)
     legacy_ev, legacy_w = pg.generateWeighted(1000, seed=123)
@@ -388,14 +392,14 @@ def test_genbod_source_batch_contract_and_stateful_rng():
 # ---------------------------------------------------------------------------
 def test_tgen_source_weights_repro_and_grandom_restore():
     cfg = str(CONFIGS_DIR / "simple.yml")
-    tsrc = ctpwa.TGenPhaseSpaceSource(cfg, seed=123)
+    tsrc = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=123)
     assert tsrc.name == "tgenphasespace"
     assert list(tsrc.finalStateOrder) == FINAL_STATE_ORDER
     assert tsrc.frame == "mother_rest" and tsrc.nFinal == 3
     assert tsrc.mother == "Jpsi" and abs(tsrc.motherMass - 3.0969) < 1e-12
     # ROOT TGenPhaseSpace GetWtMax（与内建 GENBOD weightMax 同值）
     assert abs(tsrc.weightMax - 0.6393028545698538) < 1e-9
-    assert abs(tsrc.weightMax - ctpwa.GenbodPhaseSpaceSource(cfg).weightMax) < 1e-9
+    assert abs(tsrc.weightMax - ctpwa._internal.GenbodPhaseSpaceSource(cfg).weightMax) < 1e-9
 
     b = tsrc.next(2000)
     assert b.momenta.shape == (2000, 3, 4) and b.momenta.dtype == torch.float64
@@ -413,7 +417,7 @@ def test_tgen_source_weights_repro_and_grandom_restore():
     assert tsrc.gRandomRestoreCount == 1
 
     # 同 seed 可复现（新实例 + setSeed 重置）
-    tsrc2 = ctpwa.TGenPhaseSpaceSource(cfg, seed=123)
+    tsrc2 = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=123)
     b2 = tsrc2.next(2000)
     assert torch.equal(b.momenta, b2.momenta)
     assert torch.equal(b.base_weights, b2.base_weights)
@@ -438,14 +442,14 @@ def test_tgen_source_weights_repro_and_grandom_restore():
     assert tsrc.lastGRandomRestored is True
 
     # 不同 seed 不同；seed=0 映射到固定非零种子（TRandom3::SetSeed(0) 非确定）
-    tsrc_a = ctpwa.TGenPhaseSpaceSource(cfg, seed=0)
-    tsrc_b = ctpwa.TGenPhaseSpaceSource(cfg, seed=0)
+    tsrc_a = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=0)
+    tsrc_b = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=0)
     ba, bb = tsrc_a.next(50), tsrc_b.next(50)
     assert torch.equal(ba.momenta, bb.momenta)
     assert torch.equal(ba.base_weights, bb.base_weights)
-    bc = ctpwa.TGenPhaseSpaceSource(cfg, seed=1).next(50)
+    bc = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=1).next(50)
     assert not torch.equal(ba.momenta, bc.momenta)
-    bc2 = ctpwa.TGenPhaseSpaceSource(cfg, seed=124).next(50)
+    bc2 = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=124).next(50)
     assert not torch.equal(b.momenta[:50], bc2.momenta)
 
     # 空批次：不 swap gRandom，也不改变调用方状态
@@ -473,9 +477,9 @@ Data:
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="18"):
-        ctpwa.TGenPhaseSpaceSource(str(cfg), "X")
+        ctpwa._internal.TGenPhaseSpaceSource(str(cfg), "X")
     # 内建 GENBOD 无 18 体上限（两套生成器能力差异显式可观察）
-    gen = ctpwa.GenbodPhaseSpaceSource(str(cfg), "X", seed=1)
+    gen = ctpwa._internal.GenbodPhaseSpaceSource(str(cfg), "X", seed=1)
     assert gen.nFinal == n_final
     assert gen.nFinal == 19 and gen.finalStateOrder == names
     assert gen.weightMax > 0.0 and np.isfinite(gen.weightMax)
@@ -493,9 +497,9 @@ def test_weighted_mode_weights_equal_base_weight_times_intensity():
     n = 800
 
     # GENBOD weighted_proposal：weights == base_weights * intensity（精确）
-    gsrc = ctpwa.GenbodPhaseSpaceSource(cfg, seed=77, weighted_proposal=True)
+    gsrc = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=77, weighted_proposal=True)
     gb = gsrc.next(n)
-    tmc_g = ctpwa.ToyMC(info, source=gsrc)
+    tmc_g = ctpwa.toymc(info, source=gsrc)
     res_g = tmc_g.generate(n, params, seed=77, mode="weighted", batch=n)
     assert torch.equal(res_g["events"], gb.momenta)
     I_g = tmc_g.intensity(res_g["events"], params)
@@ -512,9 +516,9 @@ def test_weighted_mode_weights_equal_base_weight_times_intensity():
     assert float((res_g["weights"] - I_g).abs().max()) > 1e-3 * float(I_g.max())
 
     # TGenPhaseSpace：weights == base_weights(Generate) * intensity（精确）
-    tsrc = ctpwa.TGenPhaseSpaceSource(cfg, seed=88)
+    tsrc = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=88)
     tb = tsrc.next(n)
-    tmc_t = ctpwa.ToyMC(info, source=tsrc)
+    tmc_t = ctpwa.toymc(info, source=tsrc)
     res_t = tmc_t.generate(n, params, seed=88, mode="weighted", batch=n)
     assert torch.equal(res_t["events"], tb.momenta)
     I_t = tmc_t.intensity(res_t["events"], params)
@@ -526,7 +530,7 @@ def test_weighted_mode_weights_equal_base_weight_times_intensity():
     assert float((res_t["weights"] - I_t).abs().max()) > 1e-3 * float(I_t.max())
 
     # 平权来源（默认 GENBOD flat）：weights == intensity（base_weights 空 ⇒ 全 1）
-    tmc_f = ctpwa.ToyMC(info)
+    tmc_f = ctpwa.toymc(info)
     res_f = tmc_f.generate(n, params, seed=55, mode="weighted", batch=n)
     I_f = tmc_f.intensity(res_f["events"], params)
     torch.testing.assert_close(res_f["weights"], I_f, rtol=_STRICT_RTOL, atol=_STRICT_ATOL)
@@ -539,12 +543,12 @@ def test_tgen_vs_genbod_weight_and_distribution_consistency():
     info = _decay_info("constraints.yml")
     cfg = str(CONFIGS_DIR / "constraints.yml")
     params = _toy_params(info, 0, seed=13, theta_shift=0.12)
-    tmc_f = ctpwa.ToyMC(info)
+    tmc_f = ctpwa.toymc(info)
 
     # (a) proposal 权重分布：TGen base_weights vs GENBOD weighted_proposal base_weights
     n_w = 12000
-    tsrc = ctpwa.TGenPhaseSpaceSource(cfg, seed=201)
-    gsrc = ctpwa.GenbodPhaseSpaceSource(cfg, seed=202, weighted_proposal=True)
+    tsrc = ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=201)
+    gsrc = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=202, weighted_proposal=True)
     tb = tsrc.next(n_w)
     gb = gsrc.next(n_w)
     assert tb.base_weights.numel() == n_w and gb.base_weights.numel() == n_w
@@ -562,7 +566,7 @@ def test_tgen_vs_genbod_weight_and_distribution_consistency():
     # proposal 分布与平坦 dPhi 明显不同（max|Δhist| ~0.06）。
     xt0 = _m2_pair(tb.momenta, 0, 1)
     xg0 = _m2_pair(gb.momenta, 0, 1)
-    xf0 = _m2_pair(ctpwa.GenbodPhaseSpaceSource(cfg, seed=203).next(n_w).momenta, 0, 1)
+    xf0 = _m2_pair(ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=203).next(n_w).momenta, 0, 1)
     lo0 = min(xt0.min(), xg0.min(), xf0.min())
     hi0 = max(xt0.max(), xg0.max(), xf0.max())
     h_t_unw = _norm_hist(xt0, None, lo0, hi0, bins=12)
@@ -580,11 +584,11 @@ def test_tgen_vs_genbod_weight_and_distribution_consistency():
 
     # (b) 同强度下加权分布：TGen weighted vs GENBOD weighted vs flat 平坦加权参考
     n_ev = 6000
-    res_t = ctpwa.ToyMC(info, source=tsrc).generate(
+    res_t = ctpwa.toymc(info, source=tsrc).generate(
         n_ev, params, seed=301, mode="weighted", batch=n_ev)
-    res_g = ctpwa.ToyMC(info, source=gsrc).generate(
+    res_g = ctpwa.toymc(info, source=gsrc).generate(
         n_ev, params, seed=302, mode="weighted", batch=n_ev)
-    flat_b = ctpwa.GenbodPhaseSpaceSource(cfg, seed=303).next(n_ev)
+    flat_b = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=303).next(n_ev)
     I_flat = tmc_f.intensity(flat_b.momenta, params)
 
     x_t = _m2_pair(res_t["events"], 0, 1)
@@ -603,7 +607,7 @@ def test_tgen_vs_genbod_weight_and_distribution_consistency():
     # C++ 1-D 玩具（test_rejection_sampler）共同保证；这里做统计分布一致性。
 
     # (c) unweighted：TGen 候选上的接受概率 ∝ base_weight*I/Imax；结果分布与参考一致
-    tmc_tgen2 = ctpwa.ToyMC(info, source=ctpwa.TGenPhaseSpaceSource(cfg, seed=404))
+    tmc_tgen2 = ctpwa.toymc(info, source=ctpwa._internal.TGenPhaseSpaceSource(cfg, seed=404))
     n_ar = 2500
     res_u = tmc_tgen2.generate(n_ar, params, seed=405, mode="unweighted",
                                batch=30000)
@@ -620,7 +624,7 @@ def test_genbod_flat_unweighted_vs_weighted_distribution():
     """内建 flat 候选上的 unweighted AR 分布应与 I 加权分布一致（控制组）。"""
     info = _decay_info("simple.yml")
     params = _toy_params(info, 0, seed=17, theta_shift=0.08)
-    tmc = ctpwa.ToyMC(info)
+    tmc = ctpwa.toymc(info)
     ar = tmc.generate(3000, params, seed=71, mode="unweighted", batch=40000)
     wt = tmc.generate(6000, params, seed=72, mode="weighted", batch=6000)
     x_ar = _m2_pair(ar["events"], 0, 1)
@@ -640,7 +644,7 @@ def test_toymc_parameterization_matches_runtime_and_analysis(mode, analysis_env)
     ev = _load_momenta(64)
     params = _make_params(plan, seed=9, theta_shift=0.07)
 
-    tmc = ctpwa.ToyMC(info, plan=mode, spec=_spec_dict())
+    tmc = ctpwa.toymc(info, plan=mode, spec=_spec_dict())
     assert tmc.parameterization == ("FREEPARAMS" if mode == 0 else "VSPACE")
     assert tmc.nVector == plan.nVector() and tmc.nTheta == plan.nTheta()
     assert tmc.nParams == plan.nParams() and tmc.nParams == ana.getNParams()
@@ -650,7 +654,7 @@ def test_toymc_parameterization_matches_runtime_and_analysis(mode, analysis_env)
 
     I_tmc = tmc.intensity(ev, params)
     # 与 RuntimeBuilder/AmpEvaluator 一致
-    rt_ev = ctpwa.RuntimeBuilder(info, plan).makeEvaluator(_requested_spec())
+    rt_ev = ctpwa._internal.RuntimeBuilder(info, plan).makeEvaluator(_requested_spec())
     I_rt = rt_ev.intensity(ev, params)
     torch.testing.assert_close(I_tmc, I_rt, rtol=_INT_RTOL, atol=_INT_ATOL)
     # 与 analysis.getIntensity（同一 plan/params）一致
@@ -663,14 +667,14 @@ def test_toymc_parameterization_matches_runtime_and_analysis(mode, analysis_env)
     # 参数计划形式等价：int / ParameterizationSpec / ParameterPlan / None
     spec_forms = [
         (mode, tmc.parameterization),
-        (ctpwa.ParameterizationSpec.VSPACE if mode == 1
-         else ctpwa.ParameterizationSpec.FREEPARAMS, tmc.parameterization),
+        (ctpwa._internal.ParameterizationSpec.VSPACE if mode == 1
+         else ctpwa._internal.ParameterizationSpec.FREEPARAMS, tmc.parameterization),
         (plan, tmc.parameterization),
     ]
     if mode == 0:
         spec_forms.append((None, "FREEPARAMS"))
     for plan_arg, expected_name in spec_forms:
-        t = ctpwa.ToyMC(info, plan=plan_arg)
+        t = ctpwa.toymc(info, plan=plan_arg)
         assert t.parameterization == expected_name
         assert t.nParams == plan.nParams()
         torch.testing.assert_close(t.intensity(ev, params), I_tmc,
@@ -705,8 +709,8 @@ def test_toymc_vspace_and_freeparams_same_physics_counts():
     p1 = info.parameterPlan(1)
     assert p0.nTheta() == p1.nTheta() and p0.profile.nAmplitudes == p1.profile.nAmplitudes
     assert p0.couplingParamNames() != p1.couplingParamNames(), "测试前提：FREEPARAMS/VSPACE 名称应不同"
-    t0 = ctpwa.ToyMC(info, plan=ctpwa.ParameterizationSpec.FREEPARAMS)
-    t1 = ctpwa.ToyMC(info, plan=ctpwa.ParameterizationSpec.VSPACE)
+    t0 = ctpwa.toymc(info, plan=ctpwa._internal.ParameterizationSpec.FREEPARAMS)
+    t1 = ctpwa.toymc(info, plan=ctpwa._internal.ParameterizationSpec.VSPACE)
     assert t0.nParams == p0.nParams() and t1.nParams == p1.nParams()
     assert t0.paramNames == p0.paramNames() and t1.paramNames == p1.paramNames()
     ev = _load_momenta(32)
@@ -725,10 +729,10 @@ def test_toymc_source_order_mismatch_raises():
     with tempfile.TemporaryDirectory() as d:
         cfg = Path(d) / "swapped.yml"
         cfg.write_text(swapped, encoding="utf-8")
-        src = ctpwa.GenbodPhaseSpaceSource(str(cfg))
+        src = ctpwa._internal.GenbodPhaseSpaceSource(str(cfg))
         assert list(src.finalStateOrder) == ["eta", "Kp", "Km"]
         with pytest.raises(RuntimeError, match="final_state_order"):
-            ctpwa.ToyMC(info, source=src)
+            ctpwa.toymc(info, source=src)
 
 
 # ---------------------------------------------------------------------------
@@ -737,7 +741,7 @@ def test_toymc_source_order_mismatch_raises():
 def test_toymc_seed_reset_and_continuation_semantics():
     info = _decay_info("simple.yml")
     params = _toy_params(info, 0, seed=21)
-    tmc = ctpwa.ToyMC(info, seed=10)
+    tmc = ctpwa.toymc(info, seed=10)
     n = 80
 
     a = tmc.generate(n, params, seed=11, mode="unweighted", batch=500)
@@ -784,7 +788,7 @@ def test_analysis_generate_mc_matches_independent_toymc(case, analysis_env):
     ana, info, plan = analysis_env(f"{case}.yml", 0)
     params_cpu = _make_params(plan, seed=6, theta_shift=0.06)
     params_dev = params_cpu.to(_analysis_device())
-    tmc = ctpwa.ToyMC(info)  # FREEPARAMS 默认 plan
+    tmc = ctpwa.toymc(info)  # FREEPARAMS 默认 plan
 
     # unweighted：跨多个 source batch；同一 seed/plan/batch 下应与兼容包装一致
     n, batch = 90, 400
@@ -856,7 +860,7 @@ def test_write_mc_outputs_compatible_with_old_analysis_write(tmp_path, analysis_
     params_dev = params_cpu.to(_analysis_device())
     res = ana.generateMC(30, params_dev, seed=9, mode="unweighted", batch=1000)
     ev = res["events"]
-    tmc = ctpwa.ToyMC(info)
+    tmc = ctpwa.toymc(info)
     cfg = str(CONFIGS_DIR / "simple.yml")
 
     # DAT：三种入口内容一致
@@ -866,8 +870,8 @@ def test_write_mc_outputs_compatible_with_old_analysis_write(tmp_path, analysis_
     p_row = tmp_path / "row.dat"
     ana.writeMC(ev, str(p_ana))
     tmc.write(ev, str(p_tmc))
-    ctpwa.writeMC(cfg, ev, str(p_mod))
-    ctpwa.writeMC(info, ev, str(p_row))
+    ctpwa._internal.writeMC(cfg, ev, str(p_mod))
+    ctpwa._internal.writeMC(info, ev, str(p_row))
     raws = []
     for p in (p_ana, p_tmc, p_mod, p_row):
         raw = np.loadtxt(p).reshape(-1, 3, 4)
@@ -889,7 +893,7 @@ def test_write_mc_outputs_compatible_with_old_analysis_write(tmp_path, analysis_
     pmodr = tmp_path / "root_mod.root"
     ana.writeMC(ev, str(prior), w)
     tmc.write(ev, str(proot), w)
-    ctpwa.writeMC(cfg, ev, str(pmodr), w)
+    ctpwa._internal.writeMC(cfg, ev, str(pmodr), w)
     ref = None
     for p in (prior, proot, pmodr):
         with uproot.open(str(p)) as f:
@@ -932,7 +936,7 @@ def test_toymc_constructor_forms_and_generate_options(tmp_path):
     params = _make_params(plan, seed=14)
 
     # 来源可由 DecayInfo 或 config path 构造，同 seed 逐事件一致
-    for src_cls in (ctpwa.GenbodPhaseSpaceSource, ctpwa.TGenPhaseSpaceSource):
+    for src_cls in (ctpwa._internal.GenbodPhaseSpaceSource, ctpwa._internal.TGenPhaseSpaceSource):
         a = src_cls(info, seed=5)
         b = src_cls(cfg, seed=5)
         ba, bb = a.next(25), b.next(25)
@@ -941,28 +945,48 @@ def test_toymc_constructor_forms_and_generate_options(tmp_path):
         assert a.weightMax == pytest.approx(b.weightMax, rel=1e-15)
 
     # ToyMC 构造：DecayInfo、config path、spec=RuntimeSpec、plan=None 等价
-    t_cfg = ctpwa.ToyMC(cfg)
-    t_info = ctpwa.ToyMC(info)
-    t_spec = ctpwa.ToyMC(info, spec=ctpwa.RuntimeSpec(
+    t_cfg = ctpwa.toymc(cfg)
+    t_info = ctpwa.toymc(info)
+    t_spec = ctpwa.toymc(info, spec=ctpwa._internal.RuntimeSpec(
         backend=_runtime_backend(), device=0, precision="auto",
         batch_size=0, n_gpus=1, mode="toymc"))
-    t_none = ctpwa.ToyMC(info, plan=None)
+    t_none = ctpwa.toymc(info, plan=None)
     assert t_cfg.spec.mode == t_info.spec.mode == t_spec.spec.mode == "toymc"
     assert t_none.parameterization == "FREEPARAMS"
-    ev = ctpwa.GenbodPhaseSpaceSource(cfg, seed=2).next(16).momenta
+    ev = ctpwa._internal.GenbodPhaseSpaceSource(cfg, seed=2).next(16).momenta
     I_ref = t_cfg.intensity(ev, params)
     for t in (t_info, t_spec, t_none):
         assert t.nParams == plan.nParams() == 4
         torch.testing.assert_close(t.intensity(ev, params), I_ref,
                                    rtol=_STRICT_RTOL, atol=_STRICT_ATOL)
 
+    # 公共简化入口：source 字符串选择内建来源（不必接触 _internal 类型）
+    t_genbod = ctpwa.toymc(info, source="genbod")
+    assert t_genbod.sourceName == "genbod"
+    t_gw = ctpwa.toymc(info, source="genbod-weighted")
+    assert t_gw.sourceName == "genbod-weighted"
+    r_gw = t_gw.generate(12, params, seed=9, mode="weighted", batch=12)
+    assert r_gw["stats"]["base_weights"] is True
+    assert r_gw["stats"]["generator"] == "genbod-weighted"
+    t_tgen = ctpwa.toymc(info, source="tgen")
+    assert t_tgen.sourceName == "tgenphasespace"
+    r_tgen = t_tgen.generate(10, params, seed=9, mode="weighted", batch=10)
+    assert r_tgen["stats"]["base_weights"] is True
+    assert r_tgen["stats"]["generator"] == "tgenphasespace"
+    for bad_source in ("nope", "root"):
+        with pytest.raises(ValueError, match="unknown source"):
+            ctpwa.toymc(info, source=bad_source)
+    # 内部 source 对象仍可显式注入（高级用法）
+    t_obj = ctpwa.toymc(info, source=ctpwa._internal.GenbodPhaseSpaceSource(info, seed=3, weighted_proposal=True))
+    assert t_obj.sourceName == "genbod-weighted"
+
     # 显式 plan 来自另一 config（物理 profile/参数不一致）时构造期显式报错
     other_plan = _decay_info("constraints.yml").parameterPlan(0)
     with pytest.raises(RuntimeError):
-        ctpwa.ToyMC(info, plan=other_plan)
+        ctpwa.toymc(info, plan=other_plan)
 
     # max_trials 截断与 max_weight 自适应抬高（binding 参数透传）
-    t = ctpwa.ToyMC(info)
+    t = ctpwa.toymc(info)
     res = t.generate(1000, params, seed=3, mode="unweighted", batch=50,
                      max_trials=60)
     assert res["stats"]["truncated"] is True
@@ -979,7 +1003,7 @@ def test_toymc_constructor_forms_and_generate_options(tmp_path):
 
     # writeMC 关键字参数名与任务合同一致（decay_info_or_config）
     out = tmp_path / "mc_kw.dat"
-    ctpwa.writeMC(decay_info_or_config=cfg, events=res2["events"], filename=str(out))
+    ctpwa._internal.writeMC(decay_info_or_config=cfg, events=res2["events"], filename=str(out))
     raw = np.loadtxt(out).reshape(-1, 3, 4)
     np.testing.assert_allclose(raw, res2["events"].numpy(), atol=1e-15, rtol=0)
 
@@ -987,7 +1011,7 @@ def test_toymc_constructor_forms_and_generate_options(tmp_path):
 def test_toymc_intensity_input_forms_and_params_device():
     """intensity 接受 CPU momenta tensor / 嵌套 list；params 接受 CPU 或后端设备张量。"""
     info = _decay_info("simple.yml")
-    tmc = ctpwa.ToyMC(info)
+    tmc = ctpwa.toymc(info)
     plan = info.parameterPlan(0)
     params = _make_params(plan, seed=12)
     ev = _load_momenta(12)
