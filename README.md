@@ -227,12 +227,13 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 
 ## 公共 Python 接口
 
-顶层公共 API 刻意保持精简，只有 **4 个小写类** 加 2 个查询函数：
+顶层公共 API 刻意保持精简，只有 **4 个小写类** 加 2 个查询函数（`ctpwa.__all__ ==
+["decayinfo", "dev", "analysis", "toymc", "backend", "build_info"]`）：
 
 | 接口 | 用途 |
 |---|---|
 | `ctpwa.decayinfo(config)` | 解析配置、静态模型视图与参数计划（不读数据文件） |
-| `ctpwa.devicemanager()` | 设备探测、精度/显存查询与容量估算 |
+| `ctpwa.dev()` | 设备探测、精度/显存查询与容量估算 |
 | `ctpwa.analysis(config, fit_mode=0)` | 读取配置并初始化振幅、数据和设备缓冲区；拟合/结果/兼容 MC 入口 |
 | `ctpwa.toymc(decayinfo_or_config, ...)` | 独立 ToyMC：不构造 `analysis`、不读数据文件；`source="genbod"\|"genbod-weighted"\|"tgen"` |
 | `ctpwa.backend()` / `ctpwa.build_info()` | 当前后端（`cuda`/`cpu`）与构建信息 |
@@ -257,9 +258,12 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 > `QuadraticPenaltyTerm`/`GaussianConstraintTerm` 等旧调试/实现类型不再出现在顶层，
 > 统一放在 `ctpwa._internal`（下划线命名空间，**非公共 API**，可能随重构调整；
 > 仅测试/高级/调试用途）。`ctpwa.__all__` 精确为上述 6 个公共名字；`_internal` 转发后端
-> 全部非下划线符号，并保留旧 `DecayInfo`/`DeviceManager`/`ToyMC` 别名（指向同一类型）与
-> `BACKEND`/`FALLBACK_REASON`。历史 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC` 已更名为
-> 小写公共名 `decayinfo`/`devicemanager`/`toymc`。`ctpwa.diagnostics` 仍是独立子模块。
+> 全部非下划线符号，并保留旧 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC` 别名（指向
+> 同一类型）与 `BACKEND`/`FALLBACK_REASON`。历史 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC`
+> 已更名为小写公共名 `decayinfo`/`dev`/`toymc`；设备管理器公共名在 `2026-12-19` 晚期曾为
+> `ctpwa.devicemanager`，`2026-12-20` 起进一步更名为 **`ctpwa.dev`**（旧顶层
+> `ctpwa.devicemanager` 已移除，仅 `_internal.devicemanager` 保留别名）。`ctpwa.diagnostics`
+> 仍是独立子模块。
 
 ## 大样本与精度
 

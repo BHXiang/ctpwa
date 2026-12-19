@@ -217,18 +217,18 @@
 > 6 skipped 则 863/16/1）；**golden 4 配置 CHECK OK、fingerprint 7/7 一致 0 坏点、CPU A/B PASS
 > （42.6 s）**。详见 [Phase 3/4 notes §10](doc/architecture-m2-phase3-4-notes.md)。
 >
-> **公共 Python API 精简（2026-12-19 晚；用户要求）**：**顶层公共 API 收敛为 4 个小写类 +
-> 2 个必要函数**：`ctpwa.decayinfo`、`ctpwa.devicemanager`、`ctpwa.analysis`、`ctpwa.toymc` +
-> `ctpwa.backend()`/`ctpwa.build_info()`；`ctpwa.__all__` 精确为
-> `["decayinfo","devicemanager","analysis","toymc","backend","build_info"]`。其余实现/测试/
+> **公共 Python API 精简（2026-12-19 晚；用户要求；2026-12-20 `devicemanager`→`dev` 更名）**：
+> **顶层公共 API 收敛为 4 个小写类 + 2 个必要函数**：`ctpwa.decayinfo`、`ctpwa.dev`、
+> `ctpwa.analysis`、`ctpwa.toymc` + `ctpwa.backend()`/`ctpwa.build_info()`；`ctpwa.__all__`
+> 精确为 `["decayinfo","dev","analysis","toymc","backend","build_info"]`。其余实现/测试/
 > 调试类型（`RuntimeBuilder`/`RuntimeSpec`/`AmpEvaluator`/`AmplitudeRuntime`/
 > `ParameterizationSpec`/`ParameterPlan`/`CouplingMap`/`ThetaBindings`/`ThetaSlot`/`Profile`/
 > `PhaseSpaceGenerator`/`PhaseSpaceSource`/`GenbodPhaseSpaceSource`/`TGenPhaseSpaceSource`/
 > `PhaseSpaceBatch`/`Objective`/`LikelihoodTerm`/`QuadraticPenaltyTerm`/`GaussianConstraintTerm`/
 > `ObjectiveEvaluation`/`writeMC`/`ChainView`/`AmplitudeDerivativeBlock`/`BACKEND`/
 > `FALLBACK_REASON`）全部移入 `ctpwa._internal`（下划线命名空间、**非公共 API**，仅测试/高级/
-> 调试；转发后端全部非下划线符号并保留 `DecayInfo`/`DeviceManager`/`ToyMC` CamelCase 别名指向
-> 同一 pybind 类型）。pybind 类名已注册为小写 `decayinfo`/`devicemanager`/`toymc`（`analysis`
+> 调试；转发后端全部非下划线符号并保留 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC`
+> 别名指向同一 pybind 类型）。pybind 类名已注册为小写 `decayinfo`/`dev`/`toymc`（`analysis`
 > 不变）；`ctpwa.diagnostics` 子模块保留。`toymc` 公共入口
 > `toymc(decay_or_config, plan=None, source="genbod", seed=0, spec=None)`：`source` 接受
 > `"genbod"`（默认平坦 GENBOD）、`"genbod-weighted"`（GENBOD proposal 权重作 base_weights）、
@@ -237,25 +237,40 @@
 > 传 `ctpwa._internal.PhaseSpaceSource` 对象。`Objective` 不再顶层暴露：公共用户经
 > `analysis.getObjective()` 使用，并新增便捷 `addQuadraticPenalty(indices, center, weight=1.0,
 > name="")`（与 `addGaussianConstraint` 一样无需 term 类）；`Objective`/term 类仅 `_internal`
-> 供测试/高级。`example/fit.py` 改用 `ctpwa.devicemanager()`，`example/gen_phsp_mc.py` 改用
+> 供测试/高级。`example/fit.py` 改用 `ctpwa.dev()`，`example/gen_phsp_mc.py` 改用
 > `ctpwa._internal.PhaseSpaceGenerator`；`tests/scripts` 已迁移，公共面由 `test_cpu_api`（断言
 > `__all__` 精确 6 名、旧名不在顶层）、`test_architecture_boundaries`/`test_runtime_boundaries`/
 > `test_m2_boundaries`/`test_phase3_toymc`/`test_phase4_objective` 守护；`scripts/run_tests_gpu.sh`
 > 用 `_internal.FALLBACK_REASON`，`tests/cpu_backend/dump_results.py` 用 `_internal.BACKEND`。
-> **破坏性变更**：旧顶层 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC`/`PhaseSpaceGenerator`/
-> `Objective`/`RuntimeBuilder` 等已移除（迁移表见 `CHANGELOG.md` 顶部条目与 §3.6）；历史归档的
-> “公共 API”描述以 §3.6 为准，历史数字与签收边界不变。**代码/测试提交 `f16697d`**
-> （`refactor(api): simplify public facade to decayinfo/devicemanager/analysis/toymc`；43 files，
-> +650/-406；移除误入的备份二进制）+ `3df118b`（`fix(ab): keep ab_m1_capture compatible with
-> pre-simplification parent`；仅 A/B 脚本动态解析 `decayinfo`/`DecayInfo`）、文档提交紧随
-> `f16697d` + `3df118b`。**最终门禁已回填**：CPU `_cpu.so` 20:22（`api_cpu_build3.log` RC=0）、
-> CUDA `_cuda.so` 20:25（`api_cuda_build1.log` RC=0；27,709,232 B）；**最终 CPU 干净全量
-> `api_cpu_full_final.log` → 890 passed / 0 failed / 63 skipped / 1 xfailed，734.00 s（12:13），
-> `API_CPU_FULL_RC=0`**（`api_cpu_full2.log` 787.32 s 同结果旁证；`api_cpu_full1.log` 废弃）；
-> **C++ host RC=0**（`api_cpp_host.log`）；**GPU 13 批唯一汇总 864 passed / 10 skipped /
-> 1 xfailed**（新批 48/307.40 s；+CPU-only audit 6 skipped → 864/16/1）；**golden 4 配置
-> CHECK OK、fingerprint 7/7 一致 0 坏点、CPU A/B PASS（48.0 s；首跑 `api_ab.log` 失败由
-> `3df118b` 修复）**。**G3/G4（及既有 Gate）正式签收待维护者。**
+> **破坏性变更**：旧顶层 `ctpwa.DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC`/
+> `PhaseSpaceGenerator`/`Objective`/`RuntimeBuilder` 等已移除（迁移表见 `CHANGELOG.md` 顶部条目
+> 与 §3.6）；历史归档的“公共 API”描述以 §3.6 为准，历史数字与签收边界不变。**更名历史
+> （2026-12-20 凌晨；用户要求）**：`f16697d` 初始公共简化时设备管理器公共名为
+> `ctpwa.devicemanager`；随后 **`43da714`**（`refactor(api): rename public devicemanager to
+> dev`；8 files，+26/-24）进一步更名 **`ctpwa.dev`**（`__all__` 更新；旧顶层
+> `ctpwa.devicemanager` 移除；`_internal` 同时保留 `DeviceManager` 与 `devicemanager` 别名）。
+> **代码/测试提交**：`f16697d`（`refactor(api): simplify public facade to
+> decayinfo/devicemanager/analysis/toymc`——f16697d 原文提交标题，当时公共名含 `devicemanager`；
+> 43 files，+650/-406；移除误入的备份二进制）+ `3df118b`（`fix(ab): keep ab_m1_capture compatible
+> with pre-simplification parent`；仅 A/B 脚本动态解析 `decayinfo`/`DecayInfo`）+ `43da714`
+> （更名）；文档提交紧随 `43da714`（上轮文档 `6ca7bc4` 为 f16697d 时代归档）。
+> **f16697d 时代最终门禁（历史）**：CPU `_cpu.so` 20:22（`api_cpu_build3.log` RC=0）、CUDA
+> `_cuda.so` 20:25（`api_cuda_build1.log` RC=0；27,709,232 B）；`api_cpu_full_final.log` →
+> 890 passed / 0 failed / 63 skipped / 1 xfailed，734.00 s，`API_CPU_FULL_RC=0`；C++ host RC=0；
+> GPU 13 批 864 passed / 10 skipped / 1 xfailed（新批 48/307.40 s）；golden 4 配置 CHECK OK、
+> fingerprint 7/7 一致 0 坏点、CPU A/B PASS（48.0 s；首跑 `api_ab.log` 失败由 `3df118b` 修复）。
+> **43da714 更名轮已回填**：CPU `_cpu.so` 00:36（`dev_cpu_build2.log` RC=0；**6,841,928 B**；
+> `git_revision=43da714-dirty`、`build_time=2026-12-19T16:36:25Z`）；CUDA `_cuda.so` 00:37
+> （`dev_cuda_build1.log` RC=0；**27,704,824 B**；`build_time=2026-12-19T16:36:56Z`）；CPU 定向
+> `dev_test1.log` **103 passed / 9 skipped / 110.86 s**（`test_cpu_api` 9 pass+1 skip、
+> `test_runtime_boundaries`、`test_phase3_toymc`、`test_phase4_objective`、`test_structure`、
+> `test_precision`；收集 954）；**CPU 最终全量 `build/dev_cpu_full_final.log` → 890 passed /
+> 0 failed / 63 skipped / 1 xfailed in 785.25 s（13:05），`DEV_CPU_FULL_RC=0`**；**GPU 13 批
+> 唯一汇总 864 passed / 10 skipped / 1 xfailed**（新批 `dev_gpu_p34_batch.log` **48 passed/
+> 303.37 s**；+audit 6 skipped → 864/16/1；part1/2/3 见 §3.6/notes §11.6）；**golden 4 配置
+> CHECK OK、fingerprint 7/7 一致 0 坏点（hess ≤3.347e-10）、CPU A/B PASS 48.5 s**；**C++ host
+> 改名轮未重跑**（沿用 `api_cpp_host.log` RC=0）；文档提交紧随 `43da714`。
+> **G3/G4（及既有 Gate）正式签收待维护者。**
 > **G1 状态**：**阻断项已关闭、验收条件已具备**（M1 底座修复/hotfix 前历史）——纯 host
 > 模型层/测试、clean-parent 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
 > 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
@@ -419,13 +434,15 @@ Resource/Workspace 模块化，而是把后续工作收敛到三条主线：
 16. TGenPhaseSpace/ROOT RNG：`PhaseSpaceSource` 自有 RNG 状态持续推进；接管 `gRandom` 时
     必须保存/恢复调用方状态，不能每批重设同一 seed。第一版 `PhaseSpaceSource` 与采样器明确
     非线程安全。
-17. **公共 Python API 精简（2026-12-19 晚，用户要求）**：顶层公共只保留 4 个小写类
-    `ctpwa.decayinfo`/`devicemanager`/`analysis`/`toymc` 与 `backend()`/`build_info()`
-    （`__all__` 精确 6 名）；其余实现/测试/调试类型统一放 `ctpwa._internal`（下划线、非公共
-    API，保留 `DecayInfo`/`DeviceManager`/`ToyMC` CamelCase 别名）；`toymc` 用
-    `source="genbod"|"genbod-weighted"|"tgen"` 字符串（对象重载仅 `_internal` 高级用法）；
-    `Objective` 不再顶层暴露，公共经 `analysis.getObjective()` + `addGaussianConstraint`/
-    `addQuadraticPenalty` 使用。理由：顶层接口曾被历史 debug/实现类型淹没，需保持公共面小且
+17. **公共 Python API 精简（2026-12-19 晚，用户要求；2026-12-20 设备管理器更名 `dev`）**：
+    顶层公共只保留 4 个小写类 `ctpwa.decayinfo`/`dev`/`analysis`/`toymc` 与 `backend()`/
+    `build_info()`（`__all__` 精确 6 名）；其余实现/测试/调试类型统一放 `ctpwa._internal`
+    （下划线、非公共 API，保留 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC` 别名；C++
+    `DeviceManager` 类型名不变）；`toymc` 用 `source="genbod"|"genbod-weighted"|"tgen"` 字符串
+    （对象重载仅 `_internal` 高级用法）；`Objective` 不再顶层暴露，公共经
+    `analysis.getObjective()` + `addGaussianConstraint`/`addQuadraticPenalty` 使用。**更名历史**：
+    `f16697d` 初始公共名为 `devicemanager`，`43da714` 进一步更名 `dev`（旧顶层
+    `ctpwa.devicemanager` 移除）。理由：顶层接口曾被历史 debug/实现类型淹没，需保持公共面小且
     稳定；内部/调试类型不承诺兼容。历史归档的“公共 API”描述以 §3.6 为补充，不改写历史数字。
 
 ---
@@ -776,8 +793,9 @@ public:
 
 `DecayInfo`（C++ 静态模型类型；Python 公共名为 `ctpwa.decayinfo`，内部别名
 `ctpwa._internal.DecayInfo`）是唯一静态模型/配置解析权威；`ConfigParser` 保持内部。
-**Python 顶层公共入口仅 4 个小写类 + 2 个函数**（详见 §3.6）：`decayinfo`/`devicemanager`/
-`analysis`/`toymc` + `backend()`/`build_info()`。各入口都允许 `config path` 便捷构造，但内部
+**Python 顶层公共入口仅 4 个小写类 + 2 个函数**（详见 §3.6）：`decayinfo`/`dev`/`analysis`/
+`toymc` + `backend()`/`build_info()`（设备管理器 2026-12-20 起为 `dev`，此前短期为
+`devicemanager`）。各入口都允许 `config path` 便捷构造，但内部
 必须委托 `DecayInfo`/`decayinfo`，不各自实现第二套配置解析或模型展开：
 
 ```text
@@ -808,17 +826,23 @@ toy = ctpwa.toymc(ana.getDecayInfo(), plan=ana.getFitMode(), source="genbod")
   `ParameterizationSpec/ParameterPlan`（Python 经 `ctpwa._internal` 用于高级/测试，
   `decayinfo.parameterPlan(mode)` 返回计划对象）；`analysis` 与 `toymc` 不共享可变 runtime。
 
-### 3.6 公共 Python API 精简（2026-12-19 晚）
+### 3.6 公共 Python API 精简（2026-12-19 晚；2026-12-20 `devicemanager`→`dev` 更名）
 
 用户要求 main/顶层接口简化：公共面只保留 4 个小写类与 2 个必要函数；历史 debug/实现类型
 全部移入 `ctpwa._internal`（**非公共 API**，仅测试/高级/调试；可能随重构调整）。
+**更名历史（2026-12-20 凌晨；用户要求）**：`f16697d` 初始公共简化时设备管理器名为
+`ctpwa.devicemanager`；`43da714`（`refactor(api): rename public devicemanager to dev`；8 files，
++26/-24）进一步更名 **`ctpwa.dev`**——pybind 类名 `"dev"`；`ctpwa.__all__` 现为
+`["decayinfo","dev","analysis","toymc","backend","build_info"]`；旧顶层 `ctpwa.devicemanager`
+移除；`ctpwa._internal` 同时保留 `DeviceManager` 与 `devicemanager` 两个别名（均指向
+`ctpwa.dev`）；C++ `DeviceManager` 类型与 `src/device/DeviceManager.*` 名称不变。
 
 **公共面（`ctpwa.__all__` 精确 6 名）**：
 
 | 公共名字 | 用途 |
 |---|---|
 | `ctpwa.decayinfo(config)` | 静态模型/配置解析/参数视图（不读 data/phsp/bkg） |
-| `ctpwa.devicemanager()` | 设备探测、精度/显存查询与容量估算 |
+| `ctpwa.dev()`（2026-12-20 前短期为 `devicemanager()`） | 设备探测、精度/显存查询与容量估算 |
 | `ctpwa.analysis(config, fit_mode=0)` | 分析组合根：数据/NLL/Hessian/输出/兼容 MC；`getObjective()` 返回目标 |
 | `ctpwa.toymc(decay_or_config, plan=None, source="genbod", seed=0, spec=None)` | 独立 ToyMC；`source` 选内建来源 |
 | `ctpwa.backend()` / `ctpwa.build_info()` | 当前后端与构建信息 |
@@ -846,18 +870,21 @@ toy = ctpwa.toymc(ana.getDecayInfo(), plan=ana.getFitMode(), source="genbod")
 `ctpwa._internal.Objective` 等仅供测试/高级；C++ `AnalysisModelBackend` 仍非 owning，
 Python `getObjective` 的 `keep_alive` 语义不变（目标对象持住 analysis）。
 
-**`ctpwa._internal` 命名空间**：转发选中后端模块的全部非下划线符号；并保留旧 CamelCase 别名
-`DecayInfo`/`DeviceManager`/`ToyMC`（与公共小写类指向同一 pybind 类型）以及
+**`ctpwa._internal` 命名空间**：转发选中后端模块的全部非下划线符号；并保留 `DecayInfo`/
+`DeviceManager`/`devicemanager`/`ToyMC` 别名（`DecayInfo is decayinfo`、`DeviceManager is dev`、
+`devicemanager is dev`、`ToyMC is toymc`，与公共小写类指向同一 pybind 类型）以及
 `BACKEND`/`FALLBACK_REASON`。仅测试/高级/调试使用，**非公共 API**；不在 README 公共用法中
 承诺兼容。`test_cpu_api.test_public_facade_is_minimal_and_internal_namespace_forwards_backend`
-断言 `__all__` 精确 6 名、4 类均为小写、旧名不在顶层、`_internal` 转发完整。
+断言 `__all__` 精确 6 名、4 类均为小写、`devicemanager`/`DeviceManager` 等旧名不在顶层、
+`_internal` 转发完整且两个设备别名均指向 `ctpwa.dev`。
 
 **迁移表（破坏性变更）**：
 
 | 旧顶层用法 | 新公共用法 | 内部/高级替代 |
 |---|---|---|
 | `ctpwa.DecayInfo(cfg)` | `ctpwa.decayinfo(cfg)` | `ctpwa._internal.DecayInfo`（别名） |
-| `ctpwa.DeviceManager()` | `ctpwa.devicemanager()` | `ctpwa._internal.DeviceManager`（别名） |
+| `ctpwa.DeviceManager()` | `ctpwa.dev()` | `ctpwa._internal.DeviceManager`（别名） |
+| `ctpwa.devicemanager()`（f16697d–6ca7bc4 期间公共名） | `ctpwa.dev()` | `ctpwa._internal.devicemanager`（别名） |
 | `ctpwa.ToyMC(info, ...)` | `ctpwa.toymc(info, ...)` | `ctpwa._internal.ToyMC`（别名） |
 | `ctpwa.ToyMC(info, source=ctpwa.TGenPhaseSpaceSource(...))` | `ctpwa.toymc(info, source="tgen")` | `ctpwa._internal.TGenPhaseSpaceSource` |
 | `ctpwa.ToyMC(info, source=ctpwa.GenbodPhaseSpaceSource(..., weighted_proposal=True))` | `ctpwa.toymc(info, source="genbod-weighted")` | `ctpwa._internal.GenbodPhaseSpaceSource` |
@@ -868,36 +895,56 @@ Python `getObjective` 的 `keep_alive` 语义不变（目标对象持住 analysi
 | `ctpwa.writeMC`（模块级） | `toy.write(...)` 或 `analysis.writeMC(...)` | `ctpwa._internal.writeMC` |
 | `ctpwa.BACKEND` / `ctpwa.FALLBACK_REASON` | `ctpwa.backend()` / `ctpwa.build_info()` | `ctpwa._internal.BACKEND` / `_internal.FALLBACK_REASON` |
 
-**证据与残余（最终）**：`test_cpu_api` 10 tests（含 `__all__` 精确 6 名/旧名不在顶层/`_internal`
-转发与别名）；`test_phase3_toymc` 20 tests（公共面 `toymc`、`source` 字符串/未知来源负例、
-对象重载仅 `_internal`）；`test_phase4_objective` 17 tests（新增
+**证据与残余（f16697d 时代最终 + 43da714 更名轮）**：`test_cpu_api` 10 tests（含 `__all__`
+精确 6 名/旧名不在顶层/`_internal` 转发与别名）；`test_phase3_toymc` 20 tests（公共面 `toymc`、
+`source` 字符串/未知来源负例、对象重载仅 `_internal`）；`test_phase4_objective` 17 tests（新增
 `test_public_objective_via_analysis_only`：`getObjective` + `addGaussianConstraint`/
 `addQuadraticPenalty` 的 value/grad/Hessian）；`test_runtime_boundaries`/
 `test_architecture_boundaries`/`test_m2_boundaries` 更新公共面与内部类型断言；`example/fit.py`
-用 `ctpwa.devicemanager()`、`example/gen_phsp_mc.py` 用 `_internal.PhaseSpaceGenerator`；
+用 `ctpwa.dev()`、`example/gen_phsp_mc.py` 用 `_internal.PhaseSpaceGenerator`；
 `scripts/run_tests_gpu.sh`/`dump_results.py` 改用 `_internal` 常量；`scripts/ab_m1_capture.py`
-动态解析 `decayinfo`/`DecayInfo`（`3df118b`）。**最终证据**：代码/测试提交 `f16697d`（43 files，
-+650/-406）+ `3df118b`、文档提交紧随；CPU `_cpu.so` 20:22（`api_cpu_build3.log` RC=0；
-`git_revision=f16697d-dirty`、`build_time=2026-12-19T12:22:06Z`）；CUDA `_cuda.so` 20:25
-（`api_cuda_build1.log` RC=0；**27,709,232 B**；`build_time=2026-12-19T12:22:57Z`）；**最终 CPU
-干净全量 `api_cpu_full_final.log` → 890/0/63/1，734.00 s，`API_CPU_FULL_RC=0`**（`api_cpu_full2.log`
-787.32 s 同结果旁证；旧 889 + 新 public objective test；`api_cpu_full1.log` 中途废弃）；定向
-`api_test3.log` **79 passed/1 skipped/104.52 s**；
-C++ host `api_cpp_host.log` **RC=0**（ALL PASSED、rejection_sampler、fit_workspace 142、
-model_host 11975/0、execution plan、phsp_chunk/result_writer/event_counts/output_window/
-decay_desc/perm_topology）；GPU 13 批 **864/10/1**（新批 `api_gpu_p34_batch.log` **48 passed/
-307.40 s**；part1/2/3 详见 Phase 3/4 notes §11.6）；golden `api_gpu_evidence.log` **CHECK OK:
+动态解析 `decayinfo`/`DecayInfo`（`3df118b`）。**f16697d 时代最终证据（历史）**：代码/测试提交
+`f16697d`（43 files，+650/-406）+ `3df118b`、文档 `6ca7bc4`；CPU `_cpu.so` 20:22
+（`api_cpu_build3.log` RC=0；`git_revision=f16697d-dirty`、`build_time=2026-12-19T12:22:06Z`）；
+CUDA `_cuda.so` 20:25（`api_cuda_build1.log` RC=0；**27,709,232 B**；`build_time=2026-12-19T12:22:57Z`）；
+**CPU 干净全量 `api_cpu_full_final.log` → 890/0/63/1，734.00 s，`API_CPU_FULL_RC=0`**（`api_cpu_full2.log`
+787.32 s 同结果旁证；`api_cpu_full1.log` 中途废弃）；定向 `api_test3.log` **79 passed/1 skipped/
+104.52 s**；C++ host `api_cpp_host.log` **RC=0**；GPU 13 批 **864/10/1**（新批
+`api_gpu_p34_batch.log` **48 passed/307.40 s**）；golden `api_gpu_evidence.log` **CHECK OK:
 4 configs match**；fingerprint `api_gpu_fp.json` vs `rev_gpu_fp.json` **7/7 一致 0 坏点**
 （nll ≤4.547e-13、grad ≤4.547e-12、hess ≤2.692e-10）；CPU A/B `api_ab2.log` **overall PASS
-（expected differences only，unexpected none，48.0 s）**——首跑 `api_ab.log` 因 head 新 capture
-脚本用 `ctpwa.decayinfo` 驱动旧 parent `.so` 失败，已由 `3df118b` 修复；tracked
-`tests/baselines/ab_m1/` 已恢复旧基线。
+（48.0 s；首跑 `api_ab.log` 失败由 `3df118b` 修复）**；tracked `tests/baselines/ab_m1/` 已恢复
+旧基线。**43da714 更名轮（2026-12-20 凌晨）**：代码/测试提交 `43da714`
+（`refactor(api): rename public devicemanager to dev`；8 files，+26/-24）；pybind 类名 `"dev"`；
+`__all__` 更新；`devicemanager`/`DeviceManager` 不在顶层、`_internal.DeviceManager` 与
+`_internal.devicemanager` 均指向 `ctpwa.dev`（`test_cpu_api` 断言）；`example/fit.py`、
+`tests/test_structure.py`、`test_precision.py`、`test_runtime_boundaries.py`、
+`tests/baselines/benchmark_baseline.py` 改用 `ctpwa.dev()`。**更名轮已回填**：CPU `_cpu.so` 00:36
+（`dev_cpu_build2.log` RC=0；**6,841,928 B**；`git_revision=43da714-dirty`、
+`build_time=2026-12-19T16:36:25Z`）；CUDA `_cuda.so` 00:37（`dev_cuda_build1.log` RC=0；
+**27,704,824 B**；`build_time=2026-12-19T16:36:56Z`）；定向 `dev_test1.log` **103 passed/
+9 skipped/110.86 s**（`test_cpu_api` 9 pass+1 skip、runtime_boundaries、phase3、phase4_objective、
+structure、precision；收集 954）。**CPU 最终全量（提交后 build，干净无并发）
+`dev_cpu_full_final.log` → 890 passed / 0 failed / 63 skipped / 1 xfailed in 785.25 s（13:05），
+`DEV_CPU_FULL_RC=0`**；**GPU 13 批（CUDA 00:37，RTX 5060）唯一汇总 = 864 passed / 10 skipped /
+1 xfailed**（12 旧批 816 + 新批 `dev_gpu_p34_batch.log` **48 passed in 303.37 s** = Phase3 20 +
+Phase4 17+11；`test_p2c_allocation_audit.py` 6 skipped 另计 → 864/16/1；`dev_gpu_part1.log`
+M1 基线/状态 92+1skip 111.04 s、Phase2C 33 146.92 s、M2 运行期 135 273.37 s、M2 状态/写结果
+58 285.06 s；`dev_gpu_part2.log` 数值核心 48+1xfail 79.55 s、精度档 12+2skip 47.65 s、份额/
+矩阵/写出 45+3skip 236.44 s、模型/约束 38 57.28 s、插值/嵌套 5 28.29 s、phsp/干涉 22 170.48 s；
+`dev_gpu_part3.log` 端到端/其它 99+4skip 171.43 s、M1 模型/计划 229 286.10 s）；golden
+`dev_gpu_evidence.log` **CHECK OK: 4 configs match**（golden_rc=0）；fingerprint `dev_gpu_fp.json`
+vs `api_gpu_fp.json` **7/7 一致 0 坏点**（nll ≤4.547e-13、grad ≤4.547e-12、hess ≤3.347e-10；
+cmp_rc=0）；CPU A/B `dev_ab.log` **overall PASS（expected differences only，unexpected none，
+48.5 s）**；tracked `tests/baselines/ab_m1/` 已恢复旧基线；**C++ host 改名轮未重跑**（仅改 pybind
+注册名/测试/示例，未改 C++ 逻辑），沿用上一轮 `api_cpp_host.log` RC=0；文档提交紧随 `43da714`；
+`__version__` 仍 `0.3.30`（未 bump）。
 C++/Python docstring 已同步：
 `Runtime.h`/`ExecutionPlan.h`/`ExecutionPlanApply.h`/`main.cu` 把 `AmpEvaluator`/
 `AmpEvaluator.intensity` 改为“内部稳定窄接口/内部稳定 move-only owning facade”，
 `include/app/Analysis.h` 诊断注释改为“不进入公共 API”（`test_runtime_boundaries` 断言同步）。
-**版本号**：本轮不 bump（仍 `0.3.30`）；破坏性变更记入 CHANGELOG 迁移表，发布时按既有流程
-bump。**残余**：`_internal` 非公共、可能随重构调整；C++ 侧类名/接口不变。
+**版本号**：仍 `0.3.30`（未 bump；发布时按既有流程）；**残余**：`_internal` 非公共、可能随重构
+调整；C++ 侧 `DeviceManager` 类名/接口不变。
 
 ---
 
@@ -1661,16 +1708,22 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > 复审修复已实现并完成最终门禁归档（提交 `458fa2c`）；正式签收待维护者，本计划不代签**；不写成“G3/G4
 > 已签收”或“Phase 3/4 全部完成”。
 >
-> **公共 Python API 精简（2026-12-19 晚；用户要求；详见 §3.6 与 `CHANGELOG.md` 顶部条目）**：
-> 顶层公共收敛为 4 个小写类 `ctpwa.decayinfo`/`devicemanager`/`analysis`/`toymc` +
-> `backend()`/`build_info()`（`__all__` 精确 6 名）；`Objective`/term 类与 `RuntimeBuilder`/
-> `AmpEvaluator`/`PhaseSpaceSource` 等内部/调试类型全部移入 `ctpwa._internal`（非公共）；`toymc`
-> 来源用 `source="genbod"|"genbod-weighted"|"tgen"`；公共目标经 `analysis.getObjective()` +
-> `addGaussianConstraint`/`addQuadraticPenalty`。**代码/测试提交 `f16697d`**（43 files，
-> +650/-406）+ **`3df118b`**（A/B 脚本兼容旧 parent）、文档提交紧随；CPU/CUDA 构建、最终 CPU
-> 全量（`api_cpu_full_final.log` 890/0/63/1，734.00 s）、C++ host RC=0、GPU 13 批（864/10/1；
-> 新批 48/307.40 s）、golden/fingerprint/A-B 已回填（§3.6/CHANGELOG）；G3/G4（及既有 Gate）
-> 签收边界不变。
+> **公共 Python API 精简（2026-12-19 晚；用户要求；2026-12-20 `devicemanager`→`dev` 更名；详见
+> §3.6 与 `CHANGELOG.md` 顶部条目）**：顶层公共收敛为 4 个小写类 `ctpwa.decayinfo`/`dev`/
+> `analysis`/`toymc` + `backend()`/`build_info()`（`__all__` 精确 6 名）；`Objective`/term 类与
+> `RuntimeBuilder`/`AmpEvaluator`/`PhaseSpaceSource` 等内部/调试类型全部移入
+> `ctpwa._internal`（非公共；保留 `DeviceManager`/`devicemanager` 等别名）；`toymc` 来源用
+> `source="genbod"|"genbod-weighted"|"tgen"`；公共目标经 `analysis.getObjective()` +
+> `addGaussianConstraint`/`addQuadraticPenalty`。**代码/测试提交**：`f16697d`（标题原文含
+> `devicemanager`；43 files，+650/-406）+ `3df118b`（A/B 脚本兼容旧 parent）+ **`43da714`**
+> （`refactor(api): rename public devicemanager to dev`；8 files，+26/-24），文档提交紧随
+> `43da714`（上轮文档 `6ca7bc4`）。**f16697d 时代最终门禁（历史）**：CPU/CUDA 构建、CPU 全量
+> `api_cpu_full_final.log` 890/0/63/1（734.00 s）、C++ host RC=0、GPU 13 批（864/10/1；新批
+> 48/307.40 s）、golden/fingerprint/A-B 已回填（§3.6/CHANGELOG）；**43da714 更名轮已回填**：CPU
+> 最终全量 `dev_cpu_full_final.log` 890/0/63/1（785.25 s，`DEV_CPU_FULL_RC=0`）、GPU 13 批
+> 864/10/1（新批 48/303.37 s；+audit 6 skipped → 864/16/1）、golden 4 配置 CHECK OK、fingerprint
+> 7/7 一致 0 坏点（hess ≤3.347e-10）、CPU A/B PASS（48.5 s）、C++ host 改名轮未重跑（沿用
+> `api_cpp_host.log` RC=0）；G3/G4（及既有 Gate）签收边界不变。
 
 ---
 
@@ -1761,8 +1814,11 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > "tgen"`）；`GenbodPhaseSpaceSource`/`TGenPhaseSpaceSource`/`PhaseSpaceSource`/`PhaseSpaceBatch`/
 > `writeMC` 与 `PhaseSpaceGenerator` 仅在 `ctpwa._internal`（非公共）；`test_phase3_toymc` 20
 > tests 含公共面与来源字符串用例；CPU 定向 79 passed/1 skipped（含 phase3 20）、最终 CPU 全量
-> `api_cpu_full_final.log` 890/0/63/1（734.00 s）；代码提交 `f16697d` + `3df118b`；GPU 新批
-> 48 passed/307.40 s、golden/fingerprint/A-B 已回填。
+> `api_cpu_full_final.log` 890/0/63/1（734.00 s）；代码提交 `f16697d` + `3df118b` + `43da714`
+> （设备管理器更名 `dev`）；GPU 新批 48 passed/307.40 s、golden/fingerprint/A-B 已回填；
+> **43da714 更名轮已回填**：CPU 全量 `dev_cpu_full_final.log` 890/0/63/1（785.25 s）、GPU 13 批
+> 864/10/1（新批 48/303.37 s）、golden/fingerprint/A-B 通过、C++ host 未重跑（沿用
+> `api_cpp_host.log` RC=0）。
 > **G3 正式签收待维护者**。详见
 > [doc/architecture-m2-phase3-4-notes.md](doc/architecture-m2-phase3-4-notes.md)。
 
@@ -1823,8 +1879,10 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > `QuadraticPenaltyTerm`/`GaussianConstraintTerm`/`ObjectiveEvaluation` 仅在 `ctpwa._internal`
 > （非公共）；`test_phase4_objective` 17 tests（新增 `test_public_objective_via_analysis_only`）；
 > CPU 定向 79 passed/1 skipped（含 phase4 objective 17）、最终 CPU 全量 `api_cpu_full_final.log`
-> 890/0/63/1（734.00 s）；代码提交 `f16697d` + `3df118b`；GPU 新批 48 passed/307.40 s、
-> golden/fingerprint/A-B 已回填。
+> 890/0/63/1（734.00 s）；代码提交 `f16697d` + `3df118b` + `43da714`（设备管理器更名 `dev`）；
+> GPU 新批 48 passed/307.40 s、golden/fingerprint/A-B 已回填；**43da714 更名轮已回填**：CPU 全量
+> `dev_cpu_full_final.log` 890/0/63/1（785.25 s）、GPU 13 批 864/10/1（新批 48/303.37 s）、
+> golden/fingerprint/A-B 通过、C++ host 未重跑（沿用 `api_cpp_host.log` RC=0）。
 
 1. `Objective`/`LikelihoodTerm` 抽取；
 2. 通用拟合目标接口；
@@ -2038,19 +2096,30 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - [ ] **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；本计划不代签；不写成“G2C 已签收”
       或“Phase 2 全部完成”。
 
-### 公共 Python API 精简检查单（2026-12-19 晚；用户要求；详见 §3.6）
+### 公共 Python API 精简检查单（2026-12-19 晚；2026-12-20 `devicemanager`→`dev` 更名；详见 §3.6）
 
-> 状态：`[x]` = 实现/证据已确认；`[ ]` = 正式签收待维护者。本轮**代码/测试提交 `f16697d`**
-> （43 files，+650/-406）+ `3df118b`、文档提交紧随；**最终门禁已回填**（CPU/CUDA 构建、最终 CPU
-> 全量 `api_cpu_full_final.log` 890/0/63/1/734.00 s、C++ host RC=0、GPU 13 批 864/10/1、golden 4
-> 配置 CHECK OK、fingerprint 7/7 一致、CPU A/B PASS 48.0 s）；不改写既有 G0–G4 签收边界。
+> 状态：`[x]` = 实现/证据已确认；`[ ]` = 正式签收待维护者。
+> **f16697d 时代**：代码/测试提交 `f16697d`（43 files，+650/-406）+ `3df118b`、文档 `6ca7bc4`；
+> 最终门禁已回填（CPU/CUDA 构建、CPU 全量 890/0/63/1/734.00 s、C++ host RC=0、GPU 13 批
+> 864/10/1、golden 4 配置 CHECK OK、fingerprint 7/7 一致、CPU A/B PASS 48.0 s）。
+> **更名轮（2026-12-20）**：代码/测试提交 `43da714`（8 files，+26/-24）；CPU/CUDA 构建/定向、
+> CPU 最终全量 `dev_cpu_full_final.log` 890/0/63/1/785.25 s（`DEV_CPU_FULL_RC=0`）、GPU 13 批
+> 864/10/1（新批 48/303.37 s；+audit → 864/16/1）、golden 4 配置 CHECK OK、fingerprint 7/7 一致
+> 0 坏点（hess ≤3.347e-10）、CPU A/B PASS 48.5 s 均已回填；C++ host 改名轮未重跑（沿用
+> `api_cpp_host.log` RC=0）；不改写既有 G0–G4 签收边界。
 
-- [x] 公共顶层仅 4 个小写类 + 2 个函数；`ctpwa.__all__ == ["decayinfo","devicemanager",
-      "analysis","toymc","backend","build_info"]`（`test_cpu_api` 断言精确 6 名、4 类均为小写、
-      旧名不在顶层）；
-- [x] pybind 类名注册为小写 `decayinfo`/`devicemanager`/`toymc`（`analysis` 不变）；`_internal`
-      转发后端全部非下划线符号 + CamelCase 别名 `DecayInfo`/`DeviceManager`/`ToyMC` 指向同一
-      类型 + `BACKEND`/`FALLBACK_REASON`；`ctpwa.diagnostics` 子模块保留；
+- [x] 公共顶层仅 4 个小写类 + 2 个函数；`ctpwa.__all__ == ["decayinfo","dev","analysis",
+      "toymc","backend","build_info"]`（`test_cpu_api` 断言精确 6 名、4 类均为小写、`devicemanager`/
+      `DeviceManager` 等旧名不在顶层）；
+- [x] pybind 类名注册为小写 `decayinfo`/`dev`/`toymc`（`analysis` 不变）；`_internal` 转发后端
+      全部非下划线符号 + 别名 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC` 指向同一类型
+      （`DeviceManager is dev`、`devicemanager is dev`）+ `BACKEND`/`FALLBACK_REASON`；
+      `ctpwa.diagnostics` 子模块保留；
+- [x] **设备管理器更名（2026-12-20；`43da714`）**：`ctpwa.devicemanager` → **`ctpwa.dev`**；
+      旧顶层 `devicemanager` 移除；C++ `DeviceManager` 类型/`src/device/DeviceManager.*` 与
+      `_internal.DeviceManager`/`_internal.devicemanager` 别名保留；`example/fit.py`/
+      `benchmark_baseline.py`/`test_structure`/`test_precision`/`test_runtime_boundaries`/
+      `test_cpu_api` 已迁移；
 - [x] `toymc` 公共简化入口：`source="genbod"`（默认）|`"genbod-weighted"`|`"tgen"`（大小写
       不敏感/兼容别名；未知来源显式 `ValueError`）；`ctpwa._internal.TGenPhaseSpaceSource` 等
       对象重载仍可高级使用；`toymc(info, source="tgen")` 内部构造 TGen source；
@@ -2062,7 +2131,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       `AmpProgram`/`AmpCalc`/`DevBuffer`/`MultiGpuStorage`/`FitSnapshot`/`ExecutionBackend`
       不绑定）、`test_phase3_toymc`（20；公共面 + source 字符串 + 对象重载）、
       `test_phase4_objective`（17；`test_public_objective_via_analysis_only`）等；
-- [x] 示例/脚本迁移：`example/fit.py` → `ctpwa.devicemanager()`；`example/gen_phsp_mc.py` →
+- [x] 示例/脚本迁移：`example/fit.py` → `ctpwa.dev()`；`example/gen_phsp_mc.py` →
       `_internal.PhaseSpaceGenerator`；`scripts/run_tests_gpu.sh` → `_internal.FALLBACK_REASON`；
       `tests/cpu_backend/dump_results.py` → `_internal.BACKEND`；`example/README.md` 同步；
 - [x] **CPU 构建/全量（已回填）**：`api_cpu_build3.log` RC=0（`_cpu.so` 20:22；`git_revision=
@@ -2079,6 +2148,20 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       fingerprint `api_gpu_fp.json` **7/7 一致 0 坏点**（nll ≤4.547e-13、grad ≤4.547e-12、
       hess ≤2.692e-10）；CPU A/B `api_ab2.log` **overall PASS（48.0 s；首跑 `api_ab.log` 失败由
       `3df118b` 修复）**；docs commit 紧随 `f16697d` + `3df118b`；
+- [x] **更名轮 CPU/CUDA 构建与定向（已回填）**：CPU `_cpu.so` 00:36（`dev_cpu_build2.log` RC=0；
+      **6,841,928 B**；`git_revision=43da714-dirty`、`build_time=2026-12-19T16:36:25Z`）；
+      CUDA `_cuda.so` 00:37（`dev_cuda_build1.log` RC=0；**27,704,824 B**；
+      `build_time=2026-12-19T16:36:56Z`）；定向 `dev_test1.log` **103 passed / 9 skipped /
+      110.86 s**（test_cpu_api 9 pass+1 skip、runtime_boundaries、phase3、phase4_objective、
+      structure、precision；收集 954）；
+- [x] **更名轮其余门禁（已回填）**：CPU 最终全量 `dev_cpu_full_final.log` → **890 passed /
+      0 failed / 63 skipped / 1 xfailed，785.25 s（13:05），`DEV_CPU_FULL_RC=0`**；GPU 13 批唯一
+      **864 passed / 10 skipped / 1 xfailed**（新批 `dev_gpu_p34_batch.log` **48 passed/303.37 s**；
+      +audit 6 skipped → 864/16/1；`dev_gpu_part1/2/3.log`）；golden `dev_gpu_evidence.log`
+      **CHECK OK: 4 configs match**；fingerprint `dev_gpu_fp.json` vs `api_gpu_fp.json` **7/7 一致
+      0 坏点**（nll ≤4.547e-13、grad ≤4.547e-12、hess ≤3.347e-10）；CPU A/B `dev_ab.log`
+      **overall PASS（48.5 s）**；**C++ host 改名轮未重跑**（沿用 `api_cpp_host.log` RC=0）；
+      文档 commit 紧随 `43da714`；
 - [ ] **残余/签收**：`_internal` 非公共/可能随重构调整；`Runtime.h`/`ExecutionPlan.h`/
       `ExecutionPlanApply.h`/`main.cu` 已把 AmpEvaluator/AmplitudeRuntime 窄接口措辞改为“内部
       稳定窄接口”，`include/app/Analysis.h` 诊断注释改为“不进入公共 API”（`test_runtime_boundaries`

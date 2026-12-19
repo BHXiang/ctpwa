@@ -1,12 +1,13 @@
 # M2 Phase 2B 设计侦察：EventData / AnalysisState / FitSnapshot 最小迁移路径
 
-> **公共 Python API 已精简（2026-12-19 晚）**：本文档为历史归档；文中涉及的 Python 类名/调试接口
-> （如 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC`/`RuntimeBuilder`/`AmpEvaluator`/`AmplitudeRuntime`/
+> **公共 Python API 已精简（2026-12-19 晚；2026-12-20 设备管理器更名）**：本文档为历史归档；文中涉及的 Python 类名/调试接口
+> （如 `ctpwa.DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC`/`RuntimeBuilder`/`AmpEvaluator`/`AmplitudeRuntime`/
 > `PhaseSpaceGenerator`/`Objective`/`PhaseSpaceSource` 等）现均位于 `ctpwa._internal`（下划线
-> 命名空间、**非公共 API**，仅测试/高级/调试；保留 `DecayInfo`/`DeviceManager`/`ToyMC` 别名）；
-> 顶层公共仅 4 个小写类 `ctpwa.decayinfo`/`devicemanager`/`analysis`/`toymc` +
-> `ctpwa.backend()`/`ctpwa.build_info()`。历史数字、结论与签收边界不变；详见 `CHANGELOG.md`
-> 顶部条目、`ARCHITECTURE_REFACTOR_PLAN.md` §3.6 与 `doc/architecture-m2-phase3-4-notes.md` §11。
+> 命名空间、**非公共 API**，仅测试/高级/调试；保留 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC` 别名）；
+> 顶层公共仅 4 个小写类 `ctpwa.decayinfo`/`dev`/`analysis`/`toymc` +
+> `ctpwa.backend()`/`ctpwa.build_info()`（设备管理器 2026-12-19 晚期曾名 `devicemanager`，2026-12-20 更名 `dev`；
+> 旧顶层 `devicemanager` 已移除）。历史数字、结论与签收边界不变；详见 `CHANGELOG.md` 顶部条目、
+> `ARCHITECTURE_REFACTOR_PLAN.md` §3.6 与 `doc/architecture-m2-phase3-4-notes.md` §11。
 
 > 角色：m2-design（只读侦察，不改生产代码/测试）
 > 日期：2026-12-17

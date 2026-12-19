@@ -81,10 +81,12 @@ python -u fit.py --optimizer reparam --amp-max 1000 --amp-lambda 1e-3  # 可选�
     Hessian** 的耦合块（θ 边际化）；流式 `phsp` 的 Gram 归一化修正。
   具体安装版本用 `python -c "import ctpwa; print(ctpwa.__version__)"` 查看；`≥ 0.3.27` 另附带
   双卡内存预检、大 n Hessian、大模型 SL 峰值与 BWR `q0=0` 的稳定性修复，推荐使用。
-  - **公共 Python API 精简（2026-12-19 晚）**：顶层公共仅 `ctpwa.decayinfo`/`devicemanager`/
-    `analysis`/`toymc` + `ctpwa.backend()`/`ctpwa.build_info()`；`BACKEND`/`FALLBACK_REASON`、
-    `PhaseSpaceGenerator`、`Objective` 及 term 类等移入 `ctpwa._internal`（非公共，测试/高级/
-    调试）。本仓库 `fit.py` 已改用 `ctpwa.devicemanager()`、`gen_phsp_mc.py` 已改用
+  - **公共 Python API 精简（2026-12-19 晚；2026-12-20 设备管理器更名）**：顶层公共仅
+    `ctpwa.decayinfo`/`dev`/`analysis`/`toymc` + `ctpwa.backend()`/`ctpwa.build_info()`
+    （设备管理器 `ctpwa.devicemanager` 已更名为 `ctpwa.dev`；`_internal` 保留
+    `DeviceManager`/`devicemanager` 别名）；`BACKEND`/`FALLBACK_REASON`、`PhaseSpaceGenerator`、
+    `Objective` 及 term 类等移入 `ctpwa._internal`（非公共，测试/高级/调试）。本仓库 `fit.py`
+    已改用 `ctpwa.dev()`、`gen_phsp_mc.py` 已改用
     `ctpwa._internal.PhaseSpaceGenerator`；详见仓库根 `README.md` 与 `CHANGELOG.md` 顶部条目。
 - **从源码编译**：`setup.py` 与上游一致（`-std=c++17` + 可选的 `CTPWA_GLIBCXX_ASSERTIONS=1`）。
   ⚠ 若用 torch ≥ 2.13 编译，其 C++ 头文件需要 C++20——此时需**在本机编译目录**临时把三处
@@ -581,7 +583,7 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
   非 `cuda` 时额外 `log.warning`，方便在 `.log` 里一眼看出是否跑错后端。
 - **dtype**：`getFitFractions`/`getEfficiency` 的 C++ 入口要求 vector 的复数 dtype 与
   `.so` 编译精度一致，`fit.py` 按 `build_info()['complex_bytes']`（16→complex128 /
-  8→complex64）选，探测不到再用 `devicemanager().compiledPrecision()` / params 精度兜底。
+  8→complex64）选，探测不到再用 `dev().compiledPrecision()` / params 精度兜底。
 - ⚠ 仓库根有上游自带的 `ctpwa/` 门面**源码**目录（没有 `.so`），在 `python -m pytest` /
   `python -c`（cwd 进 `sys.path`）时会**遮蔽**已安装的 wheel → 报“没有可用的 ctpwa 后端”。
   跑在各自作业目录不受影响。
