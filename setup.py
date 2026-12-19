@@ -223,6 +223,10 @@ SOURCES_CORE = [
     "src/runtime/Runtime.cu",       # M2/2A：AmplitudeRuntime/AmpEvaluator/RuntimeBuilder
     "src/io/RejectionSampler.cu",
     "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
+    "src/io/PhaseSpaceSource.cu",   # Phase 3：PhaseSpaceSource/PhaseSpaceBatch（GENBOD）
+    "src/io/TGenPhaseSpaceSource.cu",  # Phase 3：ROOT TGenPhaseSpace 适配器
+    "src/io/EventWriter.cu",         # Phase 3：事件写出（仅依赖末态顺序）
+    "src/io/ToyMCBindings.cu",       # Phase 3：独立 ToyMC/PhaseSpaceSource Python 绑定
     "src/io/IntensityEvaluator.cu",
     "src/io/PhaseSpace.cu",
     "src/config/Info.cu",
@@ -244,12 +248,15 @@ SOURCES_CORE = [
     "src/fit/HessianContrib.cu", # P4：单段 Hessian 贡献
     "src/fit/CouplingHessian.cu", # P4：耦合方向 Hessian
     "src/fit/FullHessian.cu",    # P4：统一 Hessian（685 行）
+    "src/fit/Objective.cu",      # Phase 4：Objective/LikelihoodTerm（value/grad/Hessian）
     "src/output/OutputWorkspace.cu",
     "src/output/RootResultWriter.cu",
     "src/app/AnalysisWrite.cu",   # P4：writeResult / writeInterfResult（1836 行）
     "src/app/ResultBuilder.cu",   # P4：writeResult 的结果构建/直方图填充
     "src/app/Initialize.cu",     # P4：initialize / initializeDecayChains / getIntensity
     "src/app/AnalysisMethods.cu", # P4：剩余成员实现（装配层）
+    "src/app/AnalysisObjective.cu", # Phase 4：analysis 的 ModelObjectiveBackend 适配器
+    "src/app/ObjectiveBindings.cu", # Phase 4：Objective/LikelihoodTerm Python 绑定
     "src/app/EventData.cu",      # M2/2B：不可变数据侧状态（权重/四动量/布局/Σw）
     "src/app/AnalysisState.cu",  # M2/2B：θ/A/Gram 两级同步与 FitSnapshot
 ]

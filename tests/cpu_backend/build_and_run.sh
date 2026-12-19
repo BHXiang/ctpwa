@@ -215,6 +215,10 @@ if [[ -n "${ROOT_INC}" ]]; then
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
     -DCTPWA_DOUBLE_COMPLEX \
     -I"${ROOT}/include" -I"${ROOT}/include/io" \
+    -I"${ROOT}/include/config" -I"${ROOT}/include/model" \
+    -I"${ROOT}/include/amplitude" -I"${ROOT}/include/device" \
+    -I"${ROOT}/include/runtime" -I"${ROOT}/include/cpu_shims" \
+    -I"${PREFIX}/include" \
     ${TORCH_INC} ${PY_INC} \
     -x c++ "${ROOT}/src/io/RejectionSampler.cu" -x none \
     "${ROOT}/tests/cpu_backend/test_rejection_sampler.cpp" \

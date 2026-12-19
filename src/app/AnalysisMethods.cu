@@ -788,7 +788,9 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
 }
 
 // ============================================================================
-// DIYMC 兼容包装（getIntensity 在 Initialize.cu；这里只做 ToyMC 编排）
+// DIYMC 兼容包装（getIntensity 在 Initialize.cu；Phase 3：编排下沉到
+// ctpwa::generateMC，内部走 GenbodPhaseSpaceSource + RejectionSampler，与本 analysis
+// 的 intensity 回调；与独立 ToyMC 在同一 plan/seed/batch/source 下共用同一编排）
 // ============================================================================
 
 pybind11::dict analysis::generateMC(int64_t n, torch::Tensor params,
@@ -802,6 +804,15 @@ pybind11::dict analysis::generateMC(int64_t n, torch::Tensor params,
         tc.intensity = [this, &params](const torch::Tensor& ev) {
             return getIntensity(ev, params);
         };
+        // Phase 3：把本 analysis 冻结的 plan 元信息传入兼容编排，供 stats 与独立
+        // ToyMC 对齐（plan 本身仍由 getIntensity/ParameterPlan 唯一决定）。
+        {
+            const auto& plan =
+                decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
+            tc.plan_spec_name = ctpwa::parameterizationSpecName(plan.spec);
+            tc.n_vector = plan.nVector();
+            tc.n_theta = plan.nTheta();
+        }
         pybind11::dict result = ctpwa::generateMC(tc, n, params, seed, mode, batch,
                                                   max_weight, max_trials);
         // Phase 2C v2.2：generateMC 内部经 getIntensity 懒建 batch API 上下文；

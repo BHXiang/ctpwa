@@ -59,6 +59,7 @@ BATCHES=(
   "M1 基线/状态:test_sampling_math.py test_static_model_baseline.py"
   "M2 运行期:test_runtime_evaluator.py test_runtime_isolation.py test_runtime_boundaries.py test_runtime_core.py test_runtime_program.py"
   "M2 状态/写结果:test_state_interleaving.py test_fit_state_purity.py test_m2_state_protocol.py test_m2_write_interf.py test_m2_boundaries.py test_device_leak.py"
+  "Phase 3/4 ToyMC/Objective:test_phase3_toymc.py test_phase4_objective.py test_phase4_fit_driver.py"
 )
 
 fails=0

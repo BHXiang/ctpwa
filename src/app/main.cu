@@ -36,6 +36,8 @@
 #include <CustomExpr.cuh>
 #include <Resonance.cuh>
 #include <runtime/Runtime.h>
+#include <ObjectiveBindings.h>
+#include <ToyMCBindings.h>
 
 #include <cstddef>
 #include <cstring>
@@ -977,6 +979,14 @@ static void bind_ctpwa(pybind11::module_& m)
              "interference_gen_err（参数误差, 省一次 Hessian 计算）")
         .def("getHessian", &analysis::getHessian, pybind11::arg("params"),
              "Full Hessian (2n+P)×(2n+P). params: [real(v), imag(v), theta] float64")
+        // Phase 4 / G4：统一拟合目标接口（默认含 NLL 项；nuisance 只属于 Objective
+        // 参数布局，不进入 DecayInfo/ParameterPlan）。兼容 API getNLL/getHessian 保留。
+        .def("getObjective", &analysis_get_objective,
+             pybind11::arg("nuisance_names") = std::vector<std::string>{},
+             pybind11::arg("include_nll") = true,
+             "getObjective(nuisance_names=[], include_nll=True): 返回统一拟合目标 "
+             "Objective（value/gradient/hessian）；默认含 NLL 项；nuisance_names "
+             "只扩展 Objective 参数布局，不修改静态模型/参数计划。")
         // [deprecated · 保留到兼容性 PR F4] 逐事例干涉树；与 writeResult 的
         // saved_weight 撞名，后续合并进 writeResult(..., pairs=...)。重构期间保留
         // 功能并走统一 state 协议；删除另开兼容性 PR。
@@ -1149,6 +1159,12 @@ static void bind_ctpwa(pybind11::module_& m)
         .def("reCalcAmp", &analysis::reCalcAmp)
         .def("getFreeResParams", &analysis::getFreeResParams)
         .def("isValid", &analysis::isValid);
+
+    // Phase 3 / G3：独立 ToyMC / PhaseSpaceSource / TGenPhaseSpace / EventWriter 绑定。
+    // 必须在 DecayInfo/ParameterPlan/RuntimeSpec/analysis 等既有类型之后注册。
+    bind_toymc(m);
+    // Phase 4 / G4：LikelihoodTerm / Objective / 合成项绑定（analysis 类型已注册）。
+    ctpwa::bind_objective(m);
 }
 
 // ---------------------------------------------------------------------------

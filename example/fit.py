@@ -825,9 +825,131 @@ def _reparam_unpack(
 
 
 # ============================================================
+# 统一拟合目标（Objective / LikelihoodTerm）兼容层（Phase 4 / G4）
+# ============================================================
+def _objective_attr(obj, name, default=None):
+    """读取统一 Objective 的只读属性（兼容 property 或零参方法两种写法）。"""
+    if not hasattr(obj, name):
+        if default is not None:
+            return default
+        raise AttributeError(f"objective 缺少只读属性 {name!r}")
+    value = getattr(obj, name)
+    if callable(value) and not isinstance(value, torch.Tensor):
+        value = value()
+    return value
+
+
+def _objective_as_scalar(value, params, what="value"):
+    """把 objective 返回值规整为 float64 标量张量（保留可微 torch 图）。"""
+    if not isinstance(value, torch.Tensor):
+        value = torch.as_tensor(value, dtype=torch.float64, device=params.device)
+    elif value.dtype != torch.float64 or value.device != params.device:
+        value = value.to(device=params.device, dtype=torch.float64)
+    if value.numel() != 1:
+        raise RuntimeError(
+            f"objective.{what} 必须返回标量 (numel=1)，实际 shape={tuple(value.shape)}"
+        )
+    return value.reshape(())
+
+
+def _objective_as_vector(value, params, what="gradient"):
+    if not isinstance(value, torch.Tensor):
+        value = torch.as_tensor(value, dtype=torch.float64, device=params.device)
+    elif value.dtype != torch.float64 or value.device != params.device:
+        value = value.to(device=params.device, dtype=torch.float64)
+    if value.dim() != 1 or value.shape[0] != params.numel():
+        raise RuntimeError(
+            f"objective.{what} 必须返回形状 [{params.numel()}]，"
+            f"实际 shape={tuple(value.shape)}"
+        )
+    return value.detach().clone()
+
+
+def _objective_as_matrix(value, params, what="hessian"):
+    n = params.numel()
+    if not isinstance(value, torch.Tensor):
+        value = torch.as_tensor(value, dtype=torch.float64, device=params.device)
+    elif value.dtype != torch.float64 or value.device != params.device:
+        value = value.to(device=params.device, dtype=torch.float64)
+    if value.dim() != 2 or tuple(value.shape) != (n, n):
+        raise RuntimeError(
+            f"objective.{what} 必须返回形状 [{n}, {n}]，"
+            f"实际 shape={tuple(value.shape)}"
+        )
+    return value.detach()
+
+
+def _legacy_n_params(ana) -> int:
+    getter = getattr(ana, "getNParams", None)
+    if callable(getter):
+        return int(getter())
+    n_vec = int(ana.getNVector())
+    if hasattr(ana, "getNFreeTheta"):
+        n_theta = int(ana.getNFreeTheta())
+    elif hasattr(ana, "getFreeResParams"):
+        n_theta = int(ana.getFreeResParams().shape[1])
+    else:
+        n_theta = 0
+    return 2 * n_vec + n_theta
+
+
+class _LegacyAnalysisObjective:
+    """旧 analysis / 测试桩的 Objective 兼容适配器。
+
+    只用于没有 ``getObjective`` 的旧对象（例如 tests/test_reparam.py 的 stub）。
+    新代码路径一律经统一 Objective 接口；本类仅把旧的 getNLL/getHessian 包成
+    value/gradient/hessian，不涉及模型/求值层重建。
+    """
+
+    def __init__(self, ana):
+        self._ana = ana
+        self.nModelParams = _legacy_n_params(ana)
+        self.nParams = self.nModelParams
+        self.nNuisanceParams = 0
+        self.nuisanceNames = []
+        self.hasNll = True
+        try:
+            self.paramNames = list(ana.getParamNames())
+        except Exception:
+            self.paramNames = []
+        self.nVector = int(ana.getNVector()) if hasattr(ana, "getNVector") else None
+        self.nTheta = (
+            int(ana.getNFreeTheta()) if hasattr(ana, "getNFreeTheta") else None
+        )
+
+    def value(self, params):
+        return self._ana.getNLL(params)
+
+    def gradient(self, params):
+        p = params.detach().clone().requires_grad_(True)
+        nll = self._ana.getNLL(p)
+        return torch.autograd.grad(nll, p)[0].detach()
+
+    def hessian(self, params):
+        return self._ana.getHessian(params)
+
+    def valueAndGrad(self, params):
+        return self.value(params), self.gradient(params)
+
+    def evaluate(self, params, need_hessian=True):
+        out = {"value": self.value(params), "gradient": self.gradient(params)}
+        if need_hessian:
+            out["hessian"] = self.hessian(params)
+        return out
+
+
+# ============================================================
 # 优化器
 # ============================================================
 class UnifiedPWAOptimizer:
+    """PWA 拟合器：目标求值/梯度/Hessian 只经统一 Objective 接口。
+
+    ``self.analysis`` 仅用于非目标查询（份额/效率/参数名/写结果等）；拟合目标
+    value/gradient/hessian 全部走 ``self.objective``（默认 ``analysis.getObjective()``，
+    也可通过构造参数 ``objective=`` 注入合成/自定义 Objective）。
+    nuisance/profile 参数拟合留待 F1；当前构造时要求 ``nNuisanceParams() == 0``。
+    """
+
     def __init__(
         self,
         ana,
@@ -840,6 +962,7 @@ class UnifiedPWAOptimizer:
         amp_lambda=None,
         err_mode=None,
         err_tau=None,
+        objective=None,
     ):
         self.analysis = ana
         self.params_names = params_names
@@ -852,6 +975,9 @@ class UnifiedPWAOptimizer:
         self.n_res_free = free_res_info.shape[1]
         self.n_params = 2 * self.n_coupling_free + self.n_res_free
         self.has_free_res = self.n_res_free > 0
+        # 拟合目标统一经 Objective/LikelihoodTerm 接口：
+        # 显式 objective= 优先；否则 analysis.getObjective()；旧对象退回兼容适配器。
+        self.objective = self._resolve_objective(ana, objective, self.n_params)
         # 保存 free_res_info 供 generate_initial_params 使用
         self._free_res_info = free_res_info
         # 耦合幅度上界（防 LBFGS 放飞，实测随机初值放开共振态参数时
@@ -963,6 +1089,71 @@ class UnifiedPWAOptimizer:
             self._upper = free_res_info[2].to(dtype=torch.float64, device=self.device)
 
     # --------------------------------------------------------
+    # 统一 Objective 接口（Phase 4 / G4）
+    # --------------------------------------------------------
+    @staticmethod
+    def _resolve_objective(ana, objective, expected_n_params):
+        """解析并校验拟合目标：默认 analysis.getObjective()，支持 objective= 注入。"""
+        if objective is None:
+            getter = getattr(ana, "getObjective", None)
+            if callable(getter):
+                objective = getter()
+            else:
+                # 旧 analysis / 测试桩兼容：仅调用旧 getNLL/getHessian。
+                objective = _LegacyAnalysisObjective(ana)
+        for meth in ("value", "gradient", "hessian"):
+            if not callable(getattr(objective, meth, None)):
+                raise TypeError(
+                    f"UnifiedPWAOptimizer: objective 必须实现统一接口 {meth}(params)"
+                    f"（当前 {type(objective).__name__} 缺少 {meth}）"
+                )
+        n_params = int(_objective_attr(objective, "nParams"))
+        n_nuisance = int(_objective_attr(objective, "nNuisanceParams", 0))
+        if n_nuisance != 0:
+            raise ValueError(
+                "UnifiedPWAOptimizer: 传入的 Objective 带有 nuisance/profile 参数 "
+                f"(nNuisanceParams={n_nuisance})；fit.py 当前只支持 nNuisanceParams==0 "
+                "的统一目标。nuisance/profile 拟合留待后续 feature track F1；"
+                "请构造不带 nuisance_names 的 Objective（例如 analysis.getObjective()）。"
+            )
+        if n_params != int(expected_n_params):
+            raise ValueError(
+                f"UnifiedPWAOptimizer: objective.nParams={n_params} 与模型参数数 "
+                f"{expected_n_params} 不一致"
+            )
+        return objective
+
+    def _objective_value(self, params):
+        """经统一 Objective 求标量目标值（保留可微图）。"""
+        return _objective_as_scalar(self.objective.value(params), params, "value")
+
+    def _objective_value_grad(self, params):
+        """经统一 Objective 求 value + 梯度。
+
+        优先 value + autograd（保持闭包/LBFGS 所需 torch 图，且 NLL 只需一次前向
+        反向）；若 value 不可微/与参数图断开，则退回 objective.gradient(params)。
+        返回的梯度为 detach 后的新张量。
+        """
+        p = (
+            params
+            if params.requires_grad
+            else params.detach().clone().requires_grad_(True)
+        )
+        nll = _objective_as_scalar(self.objective.value(p), p, "value")
+        grad = None
+        if nll.requires_grad:
+            grad = torch.autograd.grad(
+                nll, p, retain_graph=False, allow_unused=True
+            )[0]
+        if grad is None:
+            grad = self.objective.gradient(p)
+        return nll, _objective_as_vector(grad, p, "gradient")
+
+    def _objective_hessian(self, params):
+        """经统一 Objective 求 Hessian [n_params, n_params]。"""
+        return _objective_as_matrix(self.objective.hessian(params), params, "hessian")
+
+    # --------------------------------------------------------
     def generate_initial_params(self, seed=42):
         """生成统一参数向量（实现见模块级 `_generate_initial_params`）。
 
@@ -1007,8 +1198,7 @@ class UnifiedPWAOptimizer:
                         params.data[start:], self._lower, self._upper
                     )
 
-        nll = self.analysis.getNLL(params)
-        grad = torch.autograd.grad(nll, params, retain_graph=False)[0]
+        nll, grad = self._objective_value_grad(params)
 
         # 固定参数的梯度清零
         with torch.no_grad():
@@ -1154,7 +1344,7 @@ class UnifiedPWAOptimizer:
                     dtype=params.dtype,
                     device=params.device,
                 )
-                nll = self.analysis.getNLL(p)
+                nll = self._objective_value(p)
                 loss = nll
                 if self.amp_lambda > 0:
                     # S2: 幅度罚项只进优化 loss（参考波 idx0 不计），报告仍用真实 NLL
@@ -1248,13 +1438,12 @@ class UnifiedPWAOptimizer:
         # nll_history[-1] 可能是 strong-Wolfe 最后一次被拒绝的试探点（实测 niter=1
         # 时会偏）；梯度还用于判“贴边参数是否真被边界钉住”（活跃集）。
         q_eval = final_params.clone().requires_grad_(True)
-        nll_final_t = self.analysis.getNLL(q_eval)
-        grad_final = torch.autograd.grad(nll_final_t, q_eval)[0].detach()
+        nll_final_t, grad_final = self._objective_value_grad(q_eval)
         final_nll = float(nll_final_t.item())
 
         # Hessian
         hessian_start = time.time()
-        hessian_full = self.analysis.getHessian(final_params)
+        hessian_full = self._objective_hessian(final_params)
         # print("hessian矩阵：", hessian_full)
         hessian_time = time.time() - hessian_start
         # 播种缓存: 同一最佳点后续要 Hessian（正定性/误差/分支比）直接复用
@@ -1387,8 +1576,8 @@ class UnifiedPWAOptimizer:
         def fg(p):
             n_evals[0] += 1
             q = p.detach().clone().requires_grad_(True)
-            n = self.analysis.getNLL(q)
-            return n.item(), torch.autograd.grad(n, q, retain_graph=False)[0].detach()
+            n, g = self._objective_value_grad(q)
+            return n.item(), g
 
         def pg_of(p, g):
             return p - torch.clamp(p - g, lo, hi)
@@ -1414,7 +1603,7 @@ class UnifiedPWAOptimizer:
                 break
             pg_inf = pg[free].abs().max().item()
 
-            H = self.analysis.getHessian(x)[free][:, free].double()
+            H = self._objective_hessian(x)[free][:, free].double()
             n_hess[0] += 1
             gf = g[free].double()
             ev_all, Q_all = torch.linalg.eigh(H)
@@ -1560,7 +1749,7 @@ class UnifiedPWAOptimizer:
         free = mask & (~act)
         pg = pg_of(x, g)
         pg_inf = pg[free].abs().max().item() if bool(free.any()) else 0.0
-        H_final = self.analysis.getHessian(x)
+        H_final = self._objective_hessian(x)
         n_hess[0] += 1
         # 归因统计（供 fit.py 汇总/日志读取；不改变行为）
         self._polish_stats = {
@@ -1607,7 +1796,7 @@ class UnifiedPWAOptimizer:
             and torch.equal(self._hess_cache[0], params)
         ):
             return self._hess_cache[1]
-        h = self.analysis.getHessian(params)
+        h = self._objective_hessian(params)
         self._hess_cache = (params.clone(), h)
         return h
 
@@ -1636,8 +1825,8 @@ class UnifiedPWAOptimizer:
             hessian_full = self._get_hessian_cached(params)
         if grad is None or nll is None:
             q = params.detach().clone().requires_grad_(True)
-            nll_t = self.analysis.getNLL(q)
-            grad = torch.autograd.grad(nll_t, q)[0].detach()
+            nll_t, grad_t = self._objective_value_grad(q)
+            grad = grad_t
             nll = float(nll_t.item())
         lo, hi = self.bounds(params)
         fixed = torch.zeros(self.n_params, dtype=torch.bool, device=self.device)
@@ -2080,7 +2269,7 @@ class UnifiedPWAOptimizer:
         if k == 0:
             return {
                 "final_params": p0.clone(),
-                "final_nll": float(self.analysis.getNLL(p0).item()),
+                "final_nll": float(self._objective_value(p0).item()),
                 "iterations": 0,
                 "k": 0,
                 "nll_history": [],
@@ -2100,7 +2289,7 @@ class UnifiedPWAOptimizer:
         def closure():
             opt.zero_grad()
             p = p0 + E @ y
-            nll = self.analysis.getNLL(p)
+            nll = self._objective_value(p)
             loss = nll
             if lam_pen and lam_pen > 0 and nc > 1:
                 re_c = p[1:nc]
@@ -2113,7 +2302,7 @@ class UnifiedPWAOptimizer:
         opt.step(closure)
         with torch.no_grad():
             p_new = (p0 + E @ y).detach()
-            nll_new = float(self.analysis.getNLL(p_new).item())
+            nll_new = float(self._objective_value(p_new).item())
         if verbose:
             print(
                 f"[reduce] 降维重拟合: k={k} 实维 (≈{k / 2:.1f} 复参数), "
@@ -2200,7 +2389,7 @@ class UnifiedPWAOptimizer:
         margin = self.bound_margin if margin is None else float(margin)
         p = params_phys.detach()
         q = p.clone().requires_grad_(True)
-        g = torch.autograd.grad(self.analysis.getNLL(q), q)[0].detach()
+        _, g = self._objective_value_grad(q)
         flag = []
         if self.has_free_res:
             s = 2 * self.n_coupling_free
@@ -4005,8 +4194,8 @@ def main():
         print(f"[--ff-only] 载入最佳参数: {best_path}（不重新拟合、不 polish）")
         print(f"[--ff-only] 输出目录: {write_dir}")
         with torch.no_grad():
-            _nll_ff = float(optimizer.analysis.getNLL(ff_params).item())
-        _hess_ff = optimizer.analysis.getHessian(ff_params)
+            _nll_ff = float(optimizer._objective_value(ff_params).item())
+        _hess_ff = optimizer._objective_hessian(ff_params)
         optimizer._hess_cache = (ff_params.clone(), _hess_ff)
         _err_ff = optimizer._errors_from_hessian(_hess_ff, ff_params)
         best_res = {
