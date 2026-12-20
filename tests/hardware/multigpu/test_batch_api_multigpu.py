@@ -136,7 +136,7 @@ def test_batch_api_chunking_equivalence_and_generate_mc(record_mgpu):
 
         # 账本：batch_api_cache 只在 device 0 非零，actual>0 且 <= 计划。
         rows, ledger = ledger_rows(ana)
-        assert int(ledger["verified"]) is True
+        assert ledger["verified"] is True
         assert len(ledger["rows"]) == 19 * n_gpus, (
             f"memory ledger rows={len(ledger['rows'])} != 19*nGpus={19 * n_gpus} | {ctx}"
         )
