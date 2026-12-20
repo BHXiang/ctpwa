@@ -1188,21 +1188,47 @@ def test_batch_api_lazy_build_and_ledger(clean_plan_env):
 
 @needs_internal
 def test_batch_api_chunking_equivalence_and_generate_mc(clean_plan_env):
-    """fit runtime batch API 按 cap=10000 分块：N=20000 与逐段调用逐事件一致；generateMC 正常。"""
+    """fit runtime batch API 按 cap=max_g(batch_a_events_gpu) 分块：N=20000 与逐段调用一致。
+
+    cap 依赖卡数：单卡 eff2 为 10000；多卡事件按卡切分后 cap 会变小（2 卡 = 5000）。
+    断言 cap 与计划同口径，且 N=20000 确实跨块；generateMC 仍正常。
+    """
     ana = ctpwa.analysis(str(CONFIGS_DIR / "eff2.yml"))
     try:
         plan = ana._fit_plan()
+        n_gpus = plan["nGpus"]
+        # cap = max_g(batch_a_events_gpu)（ExecutionPlan 同口径）：
+        #   max(ceil(batchScanEvents/n_gpus), 每卡 streaming chunk, 1)
+        nb = plan["batchScanEvents"]
+        scan_per_gpu = max(1, (nb + n_gpus - 1) // n_gpus) if nb > 0 else 0
+        stream_events = [
+            min(plan["phspStreamBatchEvents"], row[0])
+            if (row[0] > 0 and plan["phspStreamBatchEvents"] > 0)
+            else 0
+            for row in plan["eventLayout"]["events"]
+        ]
+        expected_cap = max([scan_per_gpu, 1, *stream_events])
         cap = plan["batchApiMaxEvents"]
-        assert cap == 10000, f"eff2 batch API cap 应为 10000（got {cap}）"
+        assert cap == expected_cap, (
+            f"eff2 batch API cap 应 = max_g(batch_a_events_gpu)={expected_cap}"
+            f"（got {cap}, nGpus={n_gpus}）"
+        )
+        if n_gpus == 1:
+            assert cap == 10000, f"单卡 eff2 batch API cap 应为 10000（got {cap}）"
+        assert 0 < cap < 20000, f"20000 事件应跨块（cap={cap}）"
         p = _params(ana)
         ev = _phsp_events(20000)
         rtol = 1e-10 if not IS_CUDA else 1e-5
         atol = 1e-12 if not IS_CUDA else 1e-7
 
+        def _split(x):
+            return torch.cat(
+                [ana.getIntensity(x[i:i + cap], p)
+                 for i in range(0, len(x), cap)]
+            )
+
         full = ana.getIntensity(ev, p)
-        split = torch.cat(
-            [ana.getIntensity(ev[:cap], p), ana.getIntensity(ev[cap:], p)]
-        )
+        split = _split(ev)
         assert full.shape == split.shape == (20000,)
         assert torch.isfinite(full).all() and torch.isfinite(split).all()
         assert torch.allclose(full, split, rtol=rtol, atol=atol), (
@@ -1210,13 +1236,16 @@ def test_batch_api_chunking_equivalence_and_generate_mc(clean_plan_env):
             f"max_abs={(full - split).abs().max().item()}"
         )
 
-        # 非整倍尾块：15000 = 10000 + 5000。
-        ev15 = ev[:15000]
-        full15 = ana.getIntensity(ev15, p)
-        split15 = torch.cat(
-            [ana.getIntensity(ev15[:cap], p), ana.getIntensity(ev15[cap:], p)]
+        # 非整倍尾块：cap + cap//2（单卡 15000 = 10000 + 5000；2 卡 7500 = 5000 + 2500）。
+        n_tail = min(len(ev), cap + max(1, cap // 2))
+        ev_tail = ev[:n_tail]
+        full_tail = ana.getIntensity(ev_tail, p)
+        split_tail = _split(ev_tail)
+        assert full_tail.shape == split_tail.shape == (n_tail,)
+        assert torch.allclose(full_tail, split_tail, rtol=rtol, atol=atol), (
+            "getIntensity 尾块（非整倍 cap）分块结果与逐段调用不一致："
+            f"n_tail={n_tail}, max_abs={(full_tail - split_tail).abs().max().item()}"
         )
-        assert torch.allclose(full15, split15, rtol=rtol, atol=atol)
 
         # generateMC 仍正常（小 n/batch；内部经 getIntensity 懒建/分块）。
         res = ana.generateMC(20, p, seed=123, mode="unweighted", batch=2000)
