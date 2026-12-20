@@ -1,6 +1,6 @@
 # CTPWA pytest 测试体系设计与开发指南（三层方案）
 
-> 状态：**设计稿 v2（2026-12-20，已采纳独立评审意见；评审要点见文末“v2 修订记录”）**。本文只做设计与盘点，**尚未改动任何测试/脚本**。
+> 状态：**设计稿 v3（2026-12-20；v2 已采纳独立评审意见，v3 补“多 GPU 最小增量集与快速定位”§7.4）**。本文只做设计与盘点，**尚未改动任何测试/脚本**。
 > 盘点基线：`refactor/model-runtime-m1` @ `542baa0`（含 2×A100 多卡验证归档）。
 > 涉及范围：`tests/` 下 73 个 `test_*.py`、954 个 pytest 用例；C++ host 测试、golden/fingerprint/A-B/benchmark 工具、集群作业脚本作为外围门禁一并定位，但不改变其用途。
 > 相关文档：[ARCHITECTURE_REFACTOR_PLAN.md](../ARCHITECTURE_REFACTOR_PLAN.md) §7（门禁策略）、[architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md)（验证证据）、[free-param-test-plan.md](free-param-test-plan.md)（历史性能实验分层，**不是**本文的测试分层）。
@@ -24,7 +24,9 @@
 7. 现状里已发现三个应在迁移前修掉的问题：① `JOBS=5 bash scripts/run_tests_parallel.sh` 时 `test_static_model_baseline.py` 有 2 例失败（单独跑 86 passed/1 skipped/35 s 通过），说明该文件存在并行/负载敏感或共享状态问题；② `scripts/run_tests_gpu.sh` 的 13 个手工批次漏了 `test_forward_ad.py`（GPU 数值相关），且新增文件不会自动进入门禁——marker 化后应自动解决；③ `run_tests_parallel.sh` 用 `--tb=no` 且失败后立即删日志、`run_tests_gpu.sh` 只打印末尾 20 行——**失败现场没有保留**，需改为保留失败/超时日志与完整命令/环境。
 8. **迁移与新覆盖分两条轨道**：**Track A** 只做 markers/support/paths、文件归属、helper、运行入口、失败产物，不新增物理断言（用 invariant 覆盖清单证明迁移前后等价）；**Track B** 独立补 4 体、chains_exact、trans×FF、非均匀效率、数据相关 Objective 约束及 L1 smokes/性能 smoke。先做 3–5 个文件的迁移试点，再铺开，避免把“搬迁错误”和“新场景失败”混在一起。
 
-**待确认决策**见 §10（D2/D3/D5 已按评审意见修改）；确认后按 §9.3 分阶段实施（Track A + Track B，总约 1 周，可并行）。
+9. **多 GPU 不进日常全量，只做“卡数增量”小集合**：本机单卡已覆盖绝大多数功能，多卡只需验证 GPU-count invariance 与 nGpus>1 特有路径（事件切分/空分片/offsets、跨卡 reduce/peer/scratch、主设备/恢复、plan/ledger、batch cap、streaming Gram/write）。常规多 GPU 门禁 = `multigpu_parity.py` + `multigpu_results.py` + `tests/hardware/multigpu/` 约 8–12 个 pytest 用例（目标 ≤15–20 min）；全量 2 卡 pytest（2×A100 实测 1:37:27）留 nightly/merge。定位流程见 §7.4：先分阶段（NLL→grad→Hessian→强度→派生→写出→设备/状态），再按特征/边界/每卡布局 bisect，最后下探 per-GPU reduce/peer/scratch。
+
+**待确认决策**见 §10（D2/D3/D5/D9 已按评审与多卡要求补充）；确认后按 §9.3 分阶段实施（Track A + Track B，总约 1 周，可并行）。
 
 ---
 
@@ -185,13 +187,14 @@
 > CPU 运行：`-m "not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data"`；
 > 单卡 CUDA 运行：`-m "not cpu_only and not multigpu and not hardware and not large_mem and not native_float and not real_data"`。
 > 不再使用 `-m gpu` 正选。GPU 门禁必须比较：后端相关收集清单、实际执行清单、skip 清单及原因。
+> `multigpu` 用例在 <2 卡时自动 skip；单卡环境应把它报告为 **NOT_EVALUATED / 未验证**，不能把 skip 当作通过；双卡门禁要求 `-m multigpu` 的 skip 数为 0（见 §7.4）。
 
 ### 3.3 三层之外（保留为外围门禁）
 
 - **`tests/contracts/`**：静态源码/include/架构/公共 API 面/文档合同；<10 s，跑 CI/合同门禁，不再混在重测试里。
 - **C++ host 测试**：`tests/cpu_backend/`（`build_and_run.sh`）、`scripts/run_state_tests.sh`；继续独立编译/运行。
 - **golden / fingerprint / A-B / benchmark 工具**：`scripts/capture_static_model_baseline.py`、`scripts/ab_fingerprint.py`、`scripts/ab_m1_parent_vs_head.py`、`tests/baselines/`、`scripts/bench_fitloop.py`、`tests/baselines/benchmark_baseline.py`、`scripts/cluster/perf_probe.py`；L2/L3 只调用已验证的 golden 数据，不把 A/B/fingerprint 改成日常 pytest。
-- **集群/硬件门禁**：`scripts/run_tests_gpu.sh`、`scripts/run_tests_float.sh`、`scripts/cluster/job_validate_all.sh`、`multigpu_parity.py`、`multigpu_results.py`、`test_memory_monitor.py`（40GB）、`test_p2c_allocation_audit.py` 的**重审计部分**（快速 CPU alloc 计数/live bytes/异常释放仍在 L2/PR）、CUDA alloc-ledger 专项、真实数据/大规模 benchmark。
+- **集群/硬件门禁**：`scripts/run_tests_gpu.sh`、`scripts/run_tests_multigpu.sh`（新增：双卡常规门禁）、`scripts/run_tests_float.sh`、`scripts/cluster/job_validate_all.sh`、`multigpu_parity.py`、`multigpu_results.py`、`tests/hardware/multigpu/`（见 §7.4）、`test_memory_monitor.py`（40GB）、`test_p2c_allocation_audit.py` 的**重审计部分**（快速 CPU alloc 计数/live bytes/异常释放仍在 L2/PR）、CUDA alloc-ledger 专项、真实数据/大规模 benchmark。
 
 ### 3.4 旧 L0/L1/L2 的处置
 
@@ -211,6 +214,7 @@ tests/
   debug/                      # L1：按子系统若干小文件
   functional/                 # L2：按功能域
   scenarios/                  # L3：按过程域
+  hardware/                   # 硬件专项（默认不跑）：multigpu/、40GB/、audit/、float/、real_data/
   contracts/                  # 三层之外：静态/架构/文档/构建合同
   configs/ data/ golden/ baselines/ cpu_backend/ ...  # 资产与非 pytest 工具保持原处
 ```
@@ -451,7 +455,7 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 | `scenarios/test_precision_special.py` | BWR 二阶特化、Flatte Hessian、native float、float/hybrid/double 深层 | `hessian_bwr_spec`、`forward_ad` Flatte、`native_float`、`precision` | 需 GPU/float 构建；标 `cuda_required`/`native_float`/`slow` |
 | `scenarios/test_theta_io.py` | θ→FF/真值/ROOT、`reCalcAmp` 状态、read_interference 示例 | `theta_propagation`、`read_interference_example`、部分 `m2_write_interf` | uproot/ROOT；减少重复 analysis 构造 |
 | `scenarios/test_real_data.py` | real-data smoke/benchmark | `endtoend` 真实数据部分 | 集群真实数据子集；默认 skip，标 `real_data` |
-| `hardware/`（非默认） | `test_memory_monitor.py`（40GB）、CUDA alloc-ledger 专项、`test_multigpu.py`（3 个双卡用例 + parity/results 脚本入口）、native float/real-data job、ncu/nsys/profiler | 对应旧文件/脚本 | 标 `hardware`/`large_mem`/`multigpu`/`native_float`/`real_data`；不进 L1–L3 默认；集群门禁/专项构建运行并记录证据；**快速 CPU alloc 审计/故障注入已上移 L2/PR** |
+| `hardware/`（非默认） | `hardware/multigpu/`（§7.4 最小增量集）、`test_memory_monitor.py`（40GB）、CUDA alloc-ledger 专项、native float/real-data job、ncu/nsys/profiler | 对应旧文件/脚本 | 标 `hardware`/`large_mem`/`multigpu`/`native_float`/`real_data`；不进 L1–L3 默认；集群门禁/专项构建运行并记录证据；**快速 CPU alloc 审计/故障注入已上移 L2/PR** |
 
 ### 7.3 L3 规模与预算
 
@@ -459,6 +463,90 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 - 可按过程选择：`pytest tests/scenarios -k "4body or trans" -q`、`pytest tests/scenarios -m "not slow and not statistical"`；
 - 快速分配/故障注入（CPU AllocLedger 计数/live bytes、坏 Hessian/空样本/release 幂等）不放在这里，归 L2/PR（见 §6.2.3）；此处只放大 aux/尾批/多上下文/CUDA alloc ledger/40GB/多卡；
 - 一次 L3 失败应能定位到“哪个过程/配置/状态”；重统计与 40GB 项必须显式 opt-in，不计入“L3 全绿”的默认范围（在门禁输出中单独列）。
+
+### 7.4 多 GPU 测试：最小增量集与快速定位
+
+#### 7.4.1 原则：单卡是基线，多卡只测“卡数相关增量”
+
+本机单卡上 L1/L2/L3 已经把物理/数学/API 覆盖清楚；多卡测试**不再重复验证同一套物理**，只验证两类东西：
+
+1. **GPU-count invariance**：同一配置、同一组 CPU 生成的参数、同一数据，在 N 卡与 1 卡上的结果一致（NLL/梯度/Hessian/强度/fit fraction/效率/ROOT 输出）；
+2. **只在 nGpus>1 出现的路径**：事件切分/每卡 offset/空分片（`N < nGpus`）、跨卡 reduce/peer transfer/scratch、每卡 buffer 放置、主设备与 `reCalcAmp`/顺序 analysis 的设备恢复、`ExecutionPlan`/ledger 的 nGpus 分支、`batchApiMaxEvents` 分块、streaming Gram、多卡 `writeResult` 的 weights/truth 分批。
+
+参考 oracle 优先用**独立子进程 `CUDA_VISIBLE_DEVICES=0` 现算同一份输入**（避免 auto-tune/进程级缓存/参数 RNG 差异；`multigpu_parity.py`/`multigpu_results.py` 已是这种模式），必要时才存 golden。阈值沿用现有：hybrid 下 NLL `1e-8`、grad `2e-7`（`multigpu_parity` 参数），double 可更紧；1 卡与 N 卡的偏差应远小于任何漏项/重复计数错误。
+
+**不要做**：
+- 把全量 954 个用例在 2 卡上跑当作日常门禁（2×A100 实测 1:37:27，留 nightly/merge/改 nGpus 核心代码时）；
+- 为每个模型/配置写多卡版物理断言（单卡已覆盖）；
+- 让 `multigpu` 用例在单卡上“skip 后算全绿”（必须显示 `NOT_EVALUATED`/未验证）。
+
+#### 7.4.2 常规多 GPU 门禁组成（目标 ≤15–20 min）
+
+| 项 | 内容 | 目的/覆盖 |
+|---|---|---|
+| `scripts/cluster/multigpu_parity.py` | 1 卡 vs N 卡 NLL + 全梯度；默认 `static_nodes`/`with_trans`/`ident4`（可按需加 `simple`/`eff2`） | 事件切分、静态因子表、trans 广播、σ 置换、跨卡归约 |
+| `scripts/cluster/multigpu_results.py` | 1 卡 vs N 卡的加权 rec/gen 矩阵/误差、`free_phsp_weighted`、`small_truth`、`auto_hessian` | Gram/流式/truth 分批/内部 Hessian/`reCalcAmp`/失败后 NLL |
+| `hardware/multigpu/test_event_split.py`（新） | `N ∈ {1, gpus-1, gpus, gpus+1, 2*gpus±1}`、奇数/空分片；检查 `getNDevices()`、每卡 event counts/offsets、每卡 `getPhspTensor(g)`/`getDataTensor(g)` 拼接、前缀一致、1-vs-N NLL/grad | 事件切分/空 GPU/offset/打包边界（`multigpu_parity` 默认配置不含所有边界） |
+| `hardware/multigpu/test_batch_api_multigpu.py` | 迁移 `test_p2c_hardening::test_batch_api_chunking_equivalence_and_generate_mc`（cap=max_g(batch_a_events_gpu)、跨块/尾块、generateMC） | 上次 2 卡唯一失败点（`e67e767`）的回归 |
+| `hardware/multigpu/test_write_restore.py` | 迁移 `test_write_result_robustness` 的 3 个双卡用例：`test_truth_batch_smaller_than_gpu_count`、`test_recalc_amp_restores_primary_device`、`test_sequential_analyses_restore_primary_device` | 空分片 truth、主设备恢复、顺序 analysis |
+| `hardware/multigpu/test_derived_multigpu.py`（新/拆） | `getFitFractions`/`getEfficiency`、`writeResult` 的 rec/gen 矩阵/权重 1-vs-N（与 `multigpu_results` 分工：脚本做全场景，pytest 检查接口/ROOT/错误路径；只保留 2–3 例避免重复） | 派生量/写出路径 |
+| `hardware/multigpu/test_state_multigpu.py`（新/拆） | 2 个 analysis 在 2 卡交替 NLL/Hessian/write/getIntensity，状态/设备不串；`release` 释放所有卡 | 每卡 workspace/snapshot/设备状态 |
+| `hardware/multigpu/test_objective_toymc_multigpu.py`（可选） | Objective NLL/grad/Hessian 1-vs-N；`generateMC` 在 2 卡的权重/事件一致 | Objective/ToyMC 的多卡路径（若支持） |
+
+合计约 **8–12 个 pytest 用例 + 2 个跨进程脚本**；均为 `hardware` + `multigpu` marker，不进 L1–L3 默认。若 `multigpu_results` 已覆盖某派生量，则 pytest 只保留接口/边界/错误路径，避免重复。
+
+#### 7.4.3 运行矩阵与报告
+
+| 环境 | 跑什么 | 报告/判据 |
+|---|---|---|
+| 本机单卡 | L1/L2 + 单卡 L3；`hardware/multigpu` 自动 skip；parity/results 自动 skip | `multigpu: NOT_EVALUATED`（不算通过）；仅说明单卡覆盖 |
+| 双卡常规门禁（专用/集群） | 先单卡 L1/L2 通过；再 `multigpu_parity` + `multigpu_results` + `pytest tests/hardware/multigpu` | 要求 `-m multigpu` **skip=0**，比较收集/执行/skip 清单；目标 ≤15–20 min |
+| 双卡 nightly / merge / 改 nGpus 核心路径 | 全量 pytest（含所有 `nGpus` 参数化的 plan/ledger/write/state 用例）+ parity/results + golden/fingerprint | 2×A100 参考 1:37:27；失败可回到常规小集合定位 |
+| 3+ 卡 | `multigpu_parity/results` 以 N=3 + `hardware/multigpu` + plan/ledger 检查 | 可选专项；验证不是只对 2 卡硬编码 |
+
+- 脚本：新增 `scripts/run_tests_multigpu.sh`（或在 `run_tests_gpu.sh` 增加 `--multigpu`），在 `device_count>=2` 时自动跑上述常规组合；单卡时打印 `NOT_EVALUATED` 并离开（不报“通过”）；失败保留完整日志/每卡上下文；`job_validate_all.sh` 仍可跑全量 2 卡作为 nightly/发布。
+- 单卡 GPU 门禁（`run_tests_gpu.sh`）继续跑 L1/L2 单卡，不因多卡门禁而变慢；多卡门禁是独立 profile。
+
+#### 7.4.4 多卡 bug 如何快速定位
+
+**先保证“好定位”的设计**：
+
+- 多卡用例/脚本统一记录：backend/build_info、设备名与索引、`nGpus`、`nVec/nTheta`、每卡 `nPhsp/nData/nBkg` 与 `events/amp offsets`、`_fit_plan()` 的 `perGpu` 摘要、参数来源/seed、当前阶段/量名；失败写 `build/pytest-artifacts/`。
+- `multigpu_parity.py` 已打印每配置 NLL rel、grad max|Δ|/rel 与 worst index；`multigpu_results.py` 打印每场景 diff。可扩展 `--json`/`--verbose` 与 `--configs`/`--scenarios` 子集；`tests/support/multigpu.py` 提供 `single_gpu_reference()`（子进程）、`per_gpu_layout(ana)`、`assert_1vsN` 公共 helper。
+- 建议新增轻量 `scripts/cluster/multigpu_triage.py`：按“最小配置 1-vs-2 → parity → results → pytest 小集合”顺序自动跑并在第一个失败阶段停下，打印阶段、配置、delta 与每卡布局；支持 `--configs`/`--scenarios`/`--case`。
+
+**定位阶梯（从快到慢）**：
+
+1. **先排除单卡问题**：单卡 GPU/CPU 门禁是否全绿？单卡也错则不属于多卡定位，按 L1/L2 处理。
+2. **最小配置 1 卡 vs 2 卡**：`python3 scripts/cluster/multigpu_parity.py --configs simple eff2`（NLL → 全梯度）。先看 NLL 标量：若 NLL 已差，问题在事件切分/权重/规约；NLL 对而梯度差，问题在梯度分块/归约/参数布局。
+3. **分段推进**：parity 通过后跑 `multigpu_results.py --scenarios eff2_weighted auto_hessian small_truth free_phsp_weighted`（或逐个），再跑 `pytest tests/hardware/multigpu -k <case>`。NLL/grad 对但 Hessian/FF/写出错 → 直接锁定对应派生路径。
+4. **边界扫描**：`N=1, gpus-1, gpus, gpus+1, 2*gpus±1`、奇数事件、空分片；检查 `getNDevices()`、每卡事件数/`events_offsets`、`getPhspTensor(g)`/`getDataTensor(g)` 拼接是否等于单卡；`batchApiMaxEvents` 与 `eventLayout`；空分片/尾块常暴露 offset/plan 问题。
+5. **按特征 bisect**：只换一个特征（`trans`/`identical`/`static_nodes`/自由 θ/Streaming/`phsp_weights`/float 档/写出/Objective/ToyMC），看失败是否跟随特征；对应用例和代码域见下表。
+6. **下探每卡部分量**：检查每卡事件切分和每卡 A/Gram/导数 buffer 的布局与归约；利用 `_fit_plan()`/`_memory_ledger()`、`getPhspTensor(g)`、C++ host 的 `multi_gpu_add_peer`/reduce 测试与 debug launch record；必要时用 `CUDA_LAUNCH_BLOCKING=1` 定位异步错误、`compute-sanitizer` 查越界、`ncu/nsys` 核验真实 launch。
+7. **最小复现并固化**：`pytest tests/hardware/multigpu/... -k <case> --tb=long -s`；脚本用 `--configs <one>`/`--scenarios <one>`；把失败配置/边界/特征补成回归用例（如 `e67e767` 的 batch cap）。
+
+**症状 → 首查 → 可能位置**：
+
+| 现象 | 首查 | 可能位置 |
+|---|---|---|
+| NLL 标量就不一致 | 每卡事件/权重切分、`events_offsets`、空分片；`multigpu_parity --configs simple` | 事件切分、`ComputeNLL` 跨卡归约、data/phsp/bkg 权重 |
+| NLL 对、全梯度不一致 | 梯度最大绝对差（max abs Δ）的 index；是否只 v/θ 或特定 SL | `d_static/d_prop6/d_dF` 每卡行、梯度 reduce/peer、参数布局 |
+| NLL/grad 对、Hessian 不一致 | `multigpu_results --scenarios auto_hessian`；θθ/vθ 块 | `FullHessian`/`CouplingHessian` 每卡归约/scratch/主卡布局 |
+| 强度/`getIntensity` 不一致 | 小 N 边界、batch cap、每卡拼接 | batch API 打包、主卡放置、`batchApiMaxEvents` |
+| fit fraction/效率/误差矩阵不一致 | `multigpu_results` 的 weighted/error 场景、μ/truth 分批 | `BatchIntegrals`/`PhspGram`/`MatrixErrors`/输出 workspace |
+| `writeResult`/ROOT/权重不一致或崩溃 | 空 truth、`truth_batch<nGpus`、streaming chunk、saved_weight | `AnalysisWrite`/`OutputWorkspace`/每卡 snapshot/truth 切分 |
+| `reCalcAmp`/顺序 analysis/设备报错 | `test_recalc_amp_restores_primary_device`、`test_sequential_analyses_restore_primary_device` | 主设备恢复、`RuntimeContext`/device guard、多卡 workspace 归属 |
+| 只在 `N<nGpus`/空分片/尾块失败 | `test_event_split.py`、`eventLayout`/cap | offsets/空 GPU 循环、Gram/batch 尾块、plan |
+| 只在 streaming/weights 失败 | `free_phsp_weighted`、`phsp_weights` 场景 | `PhspGram`/streaming chunk/权重切分 |
+| 只在 hybrid/float 档失败 | precision 对比、upcast 路径 | hybrid 上转/每卡归约精度 |
+| 只在 trans/identical/static 失败 | 对应 config 1-vs-N | trans 广播/σ 置换/静态因子表每卡副本 |
+| OOM 或账本/计划对不上 | `_fit_plan`/`perGpu` regions vs `nvidia-smi`/AllocLedger | 每卡 scratch/peer/输出预算低估、重复驻留 |
+| 2 卡过、3 卡失败 | 每卡循环/placement 是否写死 2 | per-GPU loops、plan/ledger、primary/peer 逻辑 |
+| 非法访问/崩溃 | `compute-sanitizer`、`CUDA_LAUNCH_BLOCKING=1`、launch record | peer/scratch 越界、kernel launch 形状、空分片索引 |
+
+**已有实例**：
+- `e67e767`：单卡全过、2 卡 `test_batch_api_chunking_equivalence_and_generate_mc` 失败；parity/results 均通过 → 首查即指向 batch API：`nGpus=2` 时 eff2 每卡 5000，`batchApiMaxEvents=5000`（不是单卡 10000）；测试假设修正并回归。
+- 双卡才跑的 3 个用例分别对应：空分片 truth（`N<nGpus`）、`reCalcAmp` 主设备恢复、顺序 analysis 设备恢复；它们已在 2×A100 全量中实际通过，应作为 `hardware/multigpu` 常驻回归。
 
 ---
 
@@ -522,7 +610,7 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 | `test_runtime_isolation.py` | 6 | 26s | **L2** → `functional/test_runtime_isolation.py`；跨 batch 与 core 合并；实例隔离与 state 去重；helper 共享 |
 | `test_sampling_math.py` | 6 | 7s | **L2 + L3** → `functional/test_sampling_math.py` + `scenarios/test_toymc_process.py`；core 二次型/生成器 L2；20k 统计 L3；删未实现 stub 或改真测试 |
 | `test_static_model_baseline.py` | 87 | 41s | **L2 + L3** → `functional/test_static_model_baseline.py` + `scenarios/test_model_baseline_slow.py`；schema/DecayInfo 快 golden L2；analysis/VSPACE/slow L3；capture 脚本保留；修并行不安全 |
-| `test_write_result_robustness.py` | 8 | 15s | **L2 + L3/hardware** → `functional/test_write_robustness.py` + `hardware/test_multigpu.py`；CPU 错误恢复/故障注入留 PR；3 个双卡用例移 GPU 多卡 job；YAML replace 加断言 |
+| `test_write_result_robustness.py` | 8 | 15s | **L2 + hardware/multigpu** → `functional/test_write_robustness.py` + `hardware/multigpu/test_write_restore.py`；CPU 错误恢复/故障注入留 PR；3 个双卡用例进 §7.4 常规多卡门禁；YAML replace 加断言 |
 
 ### L3 主导/含 L3 入口（18 个来源文件）
 
@@ -555,7 +643,7 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 | `test_fit_state_purity.py` | 5 | 5s | **contracts + L3** → `contracts/test_fit_purity.py` + `scenarios/test_state_lifecycle.py`；4 静态移 contracts；1 动态并入 state lifecycle |
 | `test_m2_boundaries.py` | 19 | 8s | **contracts + L2** → `contracts/test_architecture.py` + `functional/test_public_api_contract.py`；16 静态 → contracts；3 live API 检查留 L2；去重 |
 | `test_p2c_execution_plan.py` | 16 | 22s | **contracts + L3** → `contracts/` + `scenarios/test_plan_ledger.py`；8 静态 → contracts；8 行为/账本 L3；共用 plan/ledger helper |
-| `test_p2c_hardening.py` | 17 | 39s | **contracts + L3** → `contracts/` + `scenarios/test_plan_ledger.py`；5 静态 → contracts；12 行为 L3；与 execution_plan 去重 |
+| `test_p2c_hardening.py` | 17 | 39s | **contracts + L3 + hardware/multigpu** → `contracts/` + `scenarios/test_plan_ledger.py` + `hardware/multigpu/test_batch_api_multigpu.py`；5 静态 → contracts；12 行为 L3；batch API 分块用例（2 卡 cap=5000 回归）进 §7.4；与 execution_plan 去重 |
 | `test_pure_host_model.py` | 28 | 2s | **contracts/build** → `contracts/test_host_model_boundaries.py` + `tests/cpu_backend/`；静态/C++ 编译/ldd 交 contracts 与 C++ host gate；pytest 留薄 API 检查 |
 | `test_runtime_boundaries.py` | 33 | 9s | **contracts + L2** → `contracts/test_runtime_boundaries.py` + `functional/test_runtime_api.py`；27 静态 → contracts；6 行为/API 窄面 L2 |
 
@@ -622,7 +710,9 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 | **functional CUDA**（含 perf） | `CTPWA_DEVICE=cuda pytest tests/functional -m "not cpu_only and not multigpu and not hardware and not large_mem and not native_float and not real_data and not slow" -q`（按文件/进程隔离） | **≤15–20 min** | GPU 门禁/PR |
 | **scenarios CPU** | `pytest tests/scenarios -m "not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data and not slow" -q` | **≤20–25 min** | 合并前/nightly |
 | **scenarios CUDA** | `CTPWA_DEVICE=cuda pytest tests/scenarios -m "not cpu_only and not multigpu and not hardware and not large_mem and not native_float and not real_data and not slow" -q`（分批/进程隔离） | 30–45 min | nightly/发布前 |
-| Hardware/performance | `pytest tests/hardware -m "large_mem or multigpu or hardware or audit" -q`；`multigpu_parity.py`；`multigpu_results.py`；`run_tests_float.sh`；真实数据 job；ncu/nsys | 按硬件 | 集群/nightly/发布 |
+| **多卡常规** | `scripts/run_tests_multigpu.sh`（新增）：`multigpu_parity.py` + `multigpu_results.py` + `pytest tests/hardware/multigpu -m "multigpu and not slow" -q`；单卡时报告 `NOT_EVALUATED` | **≤15–20 min**（2 卡） | 双卡 runner/nightly/改多卡路径/发布 |
+| 多卡全量（nightly） | `pytest` 全量（含 nGpus 参数化用例）+ parity/results + golden/fp | 2×A100 参考 1:37:27 | nightly/merge |
+| Hardware/performance | `pytest tests/hardware -m "large_mem or hardware or audit" -q`；`run_tests_float.sh`；真实数据 job；ncu/nsys | 按硬件 | 集群/nightly/发布 |
 | Full/release | `scripts/run_tests.sh`、`scripts/run_tests_gpu.sh`、golden `--check`、A/B、fingerprint | 全量 | 发布/维护者 |
 
 - **脚本迁移**：
@@ -631,7 +721,8 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
   - `run_tests.sh`：保留发布全量入口；可加 `--profile debug-core|debug-extended|functional|scenarios|contracts|full`，默认行为在迁移完成前保持全量。
   - `run_tests_float.sh`：不变（重编 float `.so` 后跑 special 用例），改 marker 选择。
   - `job_validate_all.sh`：全量 pytest 仍保留；资源已修（16 CPU/50GB、`MAX_JOBS=8`）；marker 后显式输出 skip/NOT_EVALUATED 清单与后端收集对比；`debug_tests.sh` 推荐 `tests/debug`/`-m debug_core` 用法。
-- **Skip / NOT_EVALUATED 预算**：每次 GPU 门禁记录 skipped 数/原因与 `NOT_EVALUATED` 数；`-m cuda_required` 收集数与预期清单对比；`test_toymc_state` 等“仅 CPU”用例补 GPU 版或明确列为已知缺口；多卡/40GB/native float/real data/CUDA alloc ledger 在对应门禁必须实际运行并归档证据。
+  - `run_tests_multigpu.sh`（新增）：检测 `device_count>=2`；依次跑 parity/results 与 `tests/hardware/multigpu`；单卡打印 `NOT_EVALUATED` 返回非“通过”语义并在汇总中单列；失败保留每卡上下文/日志；`run_tests_gpu.sh` 保持单卡 L1/L2 门禁，不自动变慢（可由 CI 在双卡节点额外调用）。
+- **Skip / NOT_EVALUATED 预算**：每次 GPU 门禁记录 skipped 数/原因与 `NOT_EVALUATED` 数；`-m cuda_required` 收集数与预期清单对比；`test_toymc_state` 等“仅 CPU”用例补 GPU 版或明确列为已知缺口；多卡/40GB/native float/real data/CUDA alloc ledger 在对应门禁必须实际运行并归档证据；双卡常规门禁要求 `-m multigpu` 的 skip 数为 0 且收集/执行/跳过清单一致。
 - **golden 边界**：捕获工具（`capture_static_model_baseline.py`）仍不放进 pytest；**golden 验证仍是 pytest 的正常部分**——快速 schema/DecayInfo golden 进 L2，analysis/VSPACE/slow golden 进 L3/nightly，完整 A/B/fingerprint/benchmark 留工具/发布门禁。
 
 
@@ -652,8 +743,8 @@ L2 目标约 20–25 个文件；CPU ≤8–10 min、CUDA 通用 ≤15–20 min�
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| **B0 L1/性能新入口** | L1 三个最小 smoke（`test_numerics_smoke`、`test_fit_fraction_smoke`、`test_write_smoke`）；`functional/test_perf_smoke.py` 框架：launch/plan 结构、kernel 资源、分配/边界/缩放、宽松墙钟 canary；快速 CPU AllocLedger/故障注入（若 A2 未覆盖） | L1 仍 ≤2 min；perf 三态输出正确；在 2×A100/5060 验证不 flaky；`test_forward_ad` 进 GPU gate |
-| **B1 物理/状态缺口（P0/P1）** | 4 体端到端（`hess_mult`/`trans_multi*`/`static_nodes`）；`chains_exact` 三类（等价选择/子集 vs 最小配置/真子集差异）；`trans × fit fraction`；非均匀效率（新增带独立 `phsp_truth` 配置）；数据相关 Objective 约束测试 | 每个新用例有明确配置/断言/运行时间；4 体与 chains_exact 不再空白；失败可 `-k` 定位 |
+| **B0 L1/性能/多卡入口** | L1 三个最小 smoke（`test_numerics_smoke`、`test_fit_fraction_smoke`、`test_write_smoke`）；`functional/test_perf_smoke.py` 框架：launch/plan 结构、kernel 资源、分配/边界/缩放、宽松墙钟 canary；快速 CPU AllocLedger/故障注入；**`tests/hardware/multigpu/` 最小增量集 + `scripts/run_tests_multigpu.sh` + 可选 `multigpu_triage.py`**（见 §7.4） | L1 仍 ≤2 min；perf 三态输出正确；在 2×A100/5060 验证不 flaky；`test_forward_ad` 进 GPU gate；双卡常规门禁 ≤15–20 min 且 `multigpu` skip=0 |
+| **B1 物理/状态缺口（P0/P1）** | 4 体端到端（`hess_mult`/`trans_multi*`/`static_nodes`）；`chains_exact` 三类（等价选择/子集 vs 最小配置/真子集差异）；`trans × fit fraction`；非均匀效率（新增带独立 `phsp_truth` 配置）；数据相关 Objective 约束测试；多卡派生量/边界/状态回归（`test_event_split`/`test_derived_multigpu`/`test_state_multigpu`） | 每个新用例有明确配置/断言/运行时间；4 体与 chains_exact 不再空白；失败可 `-k` 定位；多卡 bug 能按 §7.4 阶梯快速定位 |
 | **B2 扩展项（P1/P2）** | 4 体 fit fraction（新配置）；5 体深链；`with_deep_trans` 非有限 NLL 修复或明确“仅结构覆盖”；4 体 identical 评估；硬件/profiler/ncu/native float/multigpu | 对应门禁实际运行并归档证据；不引入静默 skip |
 
 **Invariant 覆盖清单（迁移验收不只看用例数）**：建立机器可读映射（临时 `tests/_migration_map.yaml` 或 JSON），每个不变式记录：
@@ -682,7 +773,8 @@ invariant ID
 | chains_exact 语义写错 | A/B/C 三类分开；真子集不断言 NLL 相等；B 类先对齐参考/映射/归一化 |
 | fixtures/环境互相污染 | shared/fresh 分离；env 快照/恢复已声明变量；teardown release；账本/GC 用例隔离 |
 | 迁移丢覆盖 | invariant 覆盖清单；旧→新逐项核对；删除旧文件前评审 |
-| skip 假绿/多卡/特殊构建未测 | skip/NOT_EVALUATED 清单与预算；GPU 收集对比；2×A100/40GB/float/real-data 独立证据 |
+| skip 假绿/多卡/特殊构建未测 | skip/NOT_EVALUATED 清单与预算；GPU 收集对比；2×A100/40GB/float/real-data 独立证据；多卡常规小集合 + 全量 nightly 分层 |
+| 多卡 bug 定位慢 | 单卡为 oracle 的分阶段 triage（§7.4）；每卡布局/Stage 日志；边界/特征 bisect；triage 脚本；失败最小复现固化回归 |
 | 与现有多卡/发布门禁冲突 | 旧脚本保留为薄包装；新旧门禁并行验证后再切换 |
 
 
@@ -700,7 +792,7 @@ invariant ID
 
 ---
 
-## 10. 待确认决策（建议默认值；v2 已按评审调整 D2/D3/D5）
+## 10. 待确认决策（建议默认值；v2 已按评审调整 D2/D3/D5，v3 补 D9 多卡门禁）
 
 | # | 决策 | 建议默认 | 影响 |
 |---|---|---|---|
@@ -712,6 +804,7 @@ invariant ID
 | D6 | 旧 L0/L1/L2 与旧文件 | retire 旧层名；旧文件按 §8 改名/拆分/合并；历史文档保留原文+注；`conftest` 旧 L0/L1/L2 数据层级注释一起清理 | 消除新旧 L1/L2 混淆 |
 | D7 | 迁移方式 | **Track A（只迁移，不新增物理断言，先 3–5 文件试点）** 与 **Track B（补新覆盖）** 分离；invariant 覆盖清单验收，不只看用例数 | 搬迁错误与新场景失败可区分；风险可控 |
 | D8 | 环境/GC/接口约束 | env 只快照/恢复声明变量；`chdir tests/` 在 P4 取消；`gc.collect()` 不 blanket 禁止但只作辅助；shared/fresh analysis 分离并 teardown release；`make_params` 先在 CPU 生成 | 解决状态污染、路径依赖和跨后端 RNG 误判 |
+| D9 | 多 GPU 门禁范围 | 单卡为 oracle，只测卡数增量；常规双卡门禁 = `multigpu_parity` + `multigpu_results` + `tests/hardware/multigpu`（约 8–12 用例，≤15–20 min）；全量 2 卡 pytest 留 nightly/merge；单卡报告 `NOT_EVALUATED` | 本机开发快、多卡覆盖足够；bug 用 §7.4 阶梯按阶段/特征/每卡布局定位 |
 
 **下一步**：确认 D1–D8 后，先落 **A0 基础设施 + 3–5 文件试点**（约 1 天），验证 marker/runner/失败产物；随后并行推进 A1（L1 debug-core/extended）与 B0（L1 smokes + perf smoke 框架），再按 B1 补 4 体/chains_exact/trans×FF/非均匀效率。期间旧门禁保持全绿。
 
@@ -729,3 +822,15 @@ invariant ID
 6. **迁移拆分**：改为 Track A（只迁移、3–5 文件试点、invariant 覆盖清单验收）与 Track B（补 4 体/chains_exact/trans×FF/非均匀效率/数据相关 Objective 约束）两轨；另采纳 fixtures/env/GC/chdir/golden 验证边界建议。（§9.1–§9.4、§10）
 
 评审未要求改动的大方向（D1 目录+自动 marker、D4 外围门禁边界、D6 旧层名退役、D7 分阶段迁移）保留；D2/D3/D5 已按上述重写。
+
+---
+
+## 附录：v3 补充记录（2026-12-20，多 GPU）
+
+针对“多 GPU pytest 如何加入、出现 bug 如何快速定位”新增 §7.4：
+
+1. **单卡为 oracle，多卡只测卡数增量**：不重复单卡已覆盖的物理/API；只验证 GPU-count invariance 与 nGpus>1 特有路径（事件切分/空分片/offset、reduce/peer/scratch、主设备恢复、plan/ledger、batch cap、streaming/write）。
+2. **常规多 GPU 门禁小集合**：`multigpu_parity.py` + `multigpu_results.py` + `tests/hardware/multigpu/` 约 8–12 个 pytest 用例（事件边界、batch cap 回归、write/device restore、派生量、状态、Objective/ToyMC），目标 ≤15–20 min；全量 2 卡 pytest（1:37:27）留 nightly/merge；单卡报告 `NOT_EVALUATED`，双卡要求 `multigpu` skip=0。
+3. **快速定位阶梯**：单卡先绿 → 最小配置 1-vs-2（NLL→grad）→ 派生量/Hessian → 边界扫描（`N=1/gpus±1/空分片`）→ 特征 bisect（trans/identical/static/流式/权重/精度）→ 每卡布局/partial/reduce/peer → 最小复现固化回归；附症状→首查→可能位置表。
+4. **工具/日志**：所有多卡用例记录 nGpus/设备/每卡事件与 offsets/plan perGpu/阶段；`multigpu_parity/results` 已有 per-config diff 与 worst index；建议新增 `scripts/cluster/multigpu_triage.py` 与 `scripts/run_tests_multigpu.sh`；失败保留完整日志与每卡上下文。
+5. **D9** 新增多卡门禁范围决策；Track B0/B1 补多卡最小集与回归用例；映射表将 3 个双卡用例与 batch API 分卡回归归入 `hardware/multigpu/`。
