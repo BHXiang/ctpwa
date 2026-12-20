@@ -379,27 +379,57 @@ const char* backend_name() { return "cpu"; }
 
 namespace {
 
+// 读 /proc/meminfo 的一行（如 MemAvailable/MemTotal），返回 kB。
+bool proc_meminfo_kb(const char* key, std::size_t* out_kb)
+{
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return false;
+    char line[256];
+    const std::size_t klen = std::strlen(key);
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) == 0) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line + klen, " %llu kB", &kb) == 1) {
+                if (out_kb) *out_kb = static_cast<std::size_t>(kb);
+                found = true;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
+}
+
 // CPU 内存查询的原始实现；available_memory/total_memory/query_device_memory 共用，
-// 避免互相递归。返回 false 表示 sysconf 不可用（无法判定容量）。
+// 避免互相递归。返回 false 表示容量不可判定。
+//
+// 优先用 Linux /proc/meminfo 的 MemAvailable/MemTotal：sysconf(_SC_AVPHYS_PAGES)
+// 只对应 MemFree，而读数据/跑测试产生的可回收 page cache 会把它压到很低 → CPU
+// 内存预检把"还有十几 GiB 可用"误判成不足（并行门禁/大数据测试假失败）。
+// 非 Linux 或 /proc 不可读时退回 sysconf。
 bool cpu_meminfo(std::size_t* free_bytes, std::size_t* total_bytes)
 {
     std::size_t free_b = 0, total_b = 0;
+    std::size_t kb = 0;
+    if (proc_meminfo_kb("MemAvailable:", &kb)) free_b = kb * 1024u;
+    if (proc_meminfo_kb("MemTotal:", &kb)) total_b = kb * 1024u;
+    if (free_b == 0) {
 #ifdef _SC_AVPHYS_PAGES
-    {
         long pages = sysconf(_SC_AVPHYS_PAGES);
         long page_sz = sysconf(_SC_PAGE_SIZE);
         if (pages > 0 && page_sz > 0)
             free_b = (std::size_t)pages * (std::size_t)page_sz;
-    }
 #endif
+    }
+    if (total_b == 0) {
 #ifdef _SC_PHYS_PAGES
-    {
         long pages = sysconf(_SC_PHYS_PAGES);
         long page_sz = sysconf(_SC_PAGE_SIZE);
         if (pages > 0 && page_sz > 0)
             total_b = (std::size_t)pages * (std::size_t)page_sz;
-    }
 #endif
+    }
     if (total_b == 0)
         return false;
     if (free_bytes) *free_bytes = free_b;

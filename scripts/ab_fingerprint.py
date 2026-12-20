@@ -25,6 +25,10 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = ROOT / "tests" / "configs"
+# 保证无论从哪个 cwd 调用都导入仓库内 ctpwa（而不是 site-packages 里的旧安装）；
+# verify_all.sh 从 tests/ 调用本脚本时尤其依赖这一点。
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 DEFAULT_CONFIGS = ["simple", "with_trans", "flatte", "gs", "interp", "ident2", "ident3"]
 SEED = 20240917
 

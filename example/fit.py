@@ -896,7 +896,7 @@ def _legacy_n_params(ana) -> int:
 class _LegacyAnalysisObjective:
     """旧 analysis / 测试桩的 Objective 兼容适配器。
 
-    只用于没有 ``getObjective`` 的旧对象（例如 tests/test_reparam.py 的 stub）。
+    只用于没有 ``getObjective`` 的旧对象（例如 tests/debug/test_reparam.py 的 stub）。
     新代码路径一律经统一 Objective 接口；本类仅把旧的 getNLL/getHessian 包成
     value/gradient/hessian，不涉及模型/求值层重建。
     """

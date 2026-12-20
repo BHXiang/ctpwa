@@ -52,6 +52,7 @@ def _config_for(name, force_double):
 
     GPU 构建默认 precision:auto（A 表存 float32），CPU 构建强制 double；
     要逐值对比必须让两边都用 double。临时文件放在 tests/ 下，data 相对路径照旧可用。
+    （新 pytest 目录布局下，c++/host 工具仍在 tests/cpu_backend/，不受影响。）
     """
     src = os.path.join(CONFIGS, name + ".yml")
     if not force_double:

@@ -471,7 +471,8 @@ FIT_OPT_LEGACY_SIGN  FIT_OPT_POLISH_STEPS
    （L=1, S=0）两顶点 J^P 均可达。`K1_1410` / `tex "K_{1}(1410)"` 是历史命名，
    为参数名/输出名兼容保留（勿改名或改参数）。旧版该 BW 定义被注释，导致 R_Keta
    链被静默丢弃；M1 严格校验后有意恢复（属预期恢复，详见 `example/config.yml`
-   注释与 `tests/test_parameter_plan.py` 的 example 回归用例）。
+   注释与 `tests/functional/test_parameter_plan.py::test_example_config_r_keta_chain_and_k1_1410`
+   及 `tests/scenarios/test_parameter_plan_analysis.py` 的 example 回归用例）。
 
 ---
 

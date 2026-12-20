@@ -40,5 +40,5 @@ for h in "${HITS[@]}"; do
     $VERBOSE || echo "  $h"
     $VERBOSE && echo "  $h"
 done
-echo "  修法：把计算留在 analysis（app/），output/ 只保留吃 FitResult 的写入器。""
+echo "  修法：把计算留在 analysis（app/），output/ 只保留吃 FitResult 的写入器。"
 exit 1

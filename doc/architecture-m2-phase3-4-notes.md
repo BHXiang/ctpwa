@@ -1,5 +1,11 @@
 # Phase 3/4 实施记录：独立 ToyMC / PhaseSpaceSource（G3）与 Objective / LikelihoodTerm（G4）
 
+> **旧测试路径/层名注记（2026-12-20）**：本文为历史归档；文中 `tests/test_*.py` 均为重构前旧根目录路径，
+> 旧 L0/L1/L2（结构/数值/端到端）测试分层也已退役。现行 pytest 按三层目录组织在 `tests/debug/`、
+> `tests/functional/`、`tests/scenarios/`（静态/架构合同在 `tests/contracts/`，硬件专项在 `tests/hardware/`），
+> 设计见 `doc/pytest-development-guide.md`，旧→新逐项映射见 `tests/migration_map.yaml`，实施记录见
+> `doc/pytest-migration-report.md`。历史数字、结论与签收边界不变。
+
 > 分支：`refactor/model-runtime-m1`；Phase 3（G3）与 Phase 4（G4）初版代码/测试提交
 > **`739340e`**（`feat(p34): implement Phase 3 standalone ToyMC/PhaseSpaceSource and Phase 4
 > Objective/LikelihoodTerm`；30 files，+6669 / -213），初版文档提交 **`0dc4a4c`**；

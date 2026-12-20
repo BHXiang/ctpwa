@@ -81,7 +81,7 @@ def _root_result(path):
 def _evaluate(scenario):
     import torch
     import ctpwa
-    from conftest import make_params
+    from support.params import make_params
 
     os.chdir(TESTS)
     torch.cuda.set_device(0)

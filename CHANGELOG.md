@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Tests
+
+- **pytest 三层重构 + 评审跟进修复（2026-12-20）**：
+  - 73 个旧根 `tests/test_*.py` 迁入 `tests/{debug,functional,scenarios,contracts,hardware}/`；
+    报告/映射/门禁见 `doc/pytest-migration-report.md`、`tests/migration_map.yaml`（`--strict`
+    校验）、`tests/README.md`。新增 `tests/support/`（含 `runtime.py`、`provenance.py`）与
+    conftest 自动层 marker/环境隔离/共享 analysis θ 恢复守卫；Track B 补 4 体、chains_exact、
+    trans×FF、非均匀效率、数据 Objective、perf/kernel 资源/多卡最小集。
+  - **评审问题修复**：共享 analysis 的 recorded θ 跨用例污染（P0，conftest teardown 恢复 +
+    FD/权重/拟合测试改 `fresh_analysis`）；CUDA NLL 1–2 ulp 归约噪声（`torch.equal`→
+    `allclose(rtol=1e-12, atol=1e-12)`）；4 体梯度 FD 改 `precision=double` 派生配置并收紧 θ
+    步长；`hess_mult` 固定参考位 FD 误判（只比自由坐标）；λmin 容差统一 5e-5；
+    static/full 梯度只比自由坐标（固定参考位为规范方向）；weights 权重梯度 FD 容差对齐 CPU
+    原子归约（`1e-5`→`5e-3`，旧权重缺失 bug 为 15–30%）；provenance 记录 `_cuda.so` fatbin
+    架构并校验设备兼容（`--require-same-hardware` 可严格同卡/同架构）；多卡分段执行
+    status=`PARTIAL`（require 需显式 `--allow-partial`）；GPU 单卡门禁改耗时权重 LPT 分批
+    （`scripts/plan_gpu_batches.py` + `tests/baselines/gpu_batch_weights.json`，重文件不再堆在
+    同一批）；两例 70–81 s ToyMC 参数化用例标 `slow`；删除残留 `tests/tmp_test_custom_models.py.log`。
+  - **CPU 内存预检**：`src/device/Backend.cpp` 改用 `/proc/meminfo` 的 `MemAvailable`（原
+    `_SC_AVPHYS_PAGES`≈MemFree 在 page cache 占满时把 12 GiB 可用误判成 256 MiB，并行门禁假失败），
+    非 Linux 回退 sysconf；重编 CPU/CUDA `.so`。
+
 ### Changed
 
 - **真实多卡/集群验证（2026-12-20；2×A100-40GB；job 1216779/1231296；`e67e767`+`c2a761a`）**：

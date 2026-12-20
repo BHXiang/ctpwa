@@ -1,6 +1,6 @@
 # CTPWA pytest 测试体系设计与开发指南（三层方案）
 
-> 状态：**设计稿 v4（2026-12-20；v2 采纳首轮评审，v3 补多 GPU §7.4，v4 采纳复审：退出语义/provenance、空分片两种合同、软时间预算与超时现场、本地→集群流程）**。本文只做设计与盘点，**尚未改动任何测试/脚本**。
+> 状态：**设计稿 v4（2026-12-20；v2 采纳首轮评审，v3 补多 GPU §7.4，v4 采纳复审：退出语义/provenance、空分片两种合同、软时间预算与超时现场、本地→集群流程）**。**实施已落地，评审跟进修复已完成并独立复核**（共享 θ 污染、CUDA ulp/FD、λmin/static 稳定性、weights FD 容差、provenance arch、多卡 PARTIAL、GPU 权重分批、CPU 内存预检），见 [pytest-migration-report.md](pytest-migration-report.md)（迁移/验证/遗留 + §11 评审修复 + §11.7 独立复核）、[pytest-qa-notes.md](pytest-qa-notes.md) §11、[tests/README.md](../tests/README.md)（速查）与 [tests/migration_map.yaml](../tests/migration_map.yaml)（73 旧文件 → 新三层逐项映射）。本文保留设计/盘点原文；文中“尚未改动任何测试/脚本”指 v4 定稿时状态。
 > 盘点基线：`refactor/model-runtime-m1` @ `542baa0`（含 2×A100 多卡验证归档）。
 > 涉及范围：`tests/` 下 73 个 `test_*.py`、954 个 pytest 用例；C++ host 测试、golden/fingerprint/A-B/benchmark 工具、集群作业脚本作为外围门禁一并定位，但不改变其用途。
 > 相关文档：[ARCHITECTURE_REFACTOR_PLAN.md](../ARCHITECTURE_REFACTOR_PLAN.md) §7（门禁策略）、[architecture-m2-phase3-4-notes.md](architecture-m2-phase3-4-notes.md)（验证证据）、[free-param-test-plan.md](free-param-test-plan.md)（历史性能实验分层，**不是**本文的测试分层）。
@@ -55,7 +55,7 @@
 ### 1.3 与旧术语的关系（必须先统一）
 
 - `conftest.py` 注释里的 L0/L1/L2 指“合成数据 / 真实数据”数据层级；`test_structure.py` 等 8 个文件 docstring 里的 L0/L1/L2 是旧“结构/数值/端到端”分层；`doc/free-param-test-plan.md` 的 L0–L4 是性能实验分层。三者都与本文三层**无关**。
-- 新约定：**目录/层名用 `debug` / `functional` / `scenario`，marker 用同名；禁止再新增 `L1/L2/L3` 字样的旧式注释**；历史文档保留原文但加注“旧层名，已由 pytest-development-guide 取代”；`scripts/run_tests.sh` 的 `-k "L0 or L1"` 是死示例（实测 0 命中），要删除或改为新 marker 示例。
+- 新约定：**目录/层名用 `debug` / `functional` / `scenario`，marker 用同名**；新体系文档/报告可用 `L1/L2/L3` 作为 debug/functional/scenario 的简称，但测试代码、marker 与运行入口优先写目录/marker 名；**禁止再新增旧数据层语义的 `L0/L1/L2` 注释**。历史文档保留原文但加注“旧层名，已由 pytest-development-guide 取代”；`scripts/run_tests.sh` 的 `-k "L0 or L1"` 是死示例（实测 0 命中），已删除/改为新 marker 示例。
 
 ---
 

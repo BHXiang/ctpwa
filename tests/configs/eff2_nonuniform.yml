@@ -1,0 +1,63 @@
+# 非均匀效率 config（Track B）：基于 eff2 双波拓扑，但 phsp 是 cut 子集、
+# phsp_truth 是完整无效率 MC，因此逐波效率 ε_i ≠ 1 且两波分离。
+#
+#   phsp       = tests/data/test_phsp_cut.dat   (test_phsp.dat 中 M(Kp,Km) < 1.3 GeV 的事例)
+#   phsp_truth = tests/data/test_phsp.dat       (完整 10000 事例；3 体 order [Kp,Km,eta])
+#
+# M(Kp,Km) 低质量 cut 富集 φ(1020) 区、压低 φ(1680) 区 ⇒
+#   ε(phi1020) ≈ 6.44，ε(phi1680) ≈ 0.112（在 seed=42 参数点，见 test_fit_fraction.py）。
+# 数据/本底与 eff2 相同；getFitFractions 只用 phsp_truth（纯形状份额），与 cut 无关。
+Particles:
+  Jpsi:
+    J: 1
+    P: -1
+    mass: 3.0969
+    tex: ['J/\\psi']
+  eta:
+    J: 0
+    P: -1
+    mass: 0.5478
+    tex: ['\eta']
+  Kp:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{+}']
+  Km:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{-}']
+
+Data:
+  order: [Kp, Km, eta]
+  data: [dat, "./data/test_data.dat"]
+  phsp: [dat, "./data/test_phsp_cut.dat"]
+  phsp_truth: [dat, "./data/test_phsp.dat"]
+  bkg:  [dat, "./data/test_sideband.dat"]
+
+DecayChains:
+  chain1:
+    decay:
+      - Jpsi: [eta, R_KK]
+      - R_KK: [Kp, Km]
+    R_KK:
+      - [J: 1, P: -1]: [phi1020, phi1680]
+    legend: [R_KK, " ", eta]
+
+Resonances:
+  phi1020:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.0195, 0.0045]
+    free: [0, 1]
+    tex: ["\\phi(1020)"]
+
+  phi1680:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.66, 0.125]
+    free: [0, 1]
+    tex: ["\\phi(1680)"]

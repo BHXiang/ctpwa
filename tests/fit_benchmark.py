@@ -24,10 +24,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from conftest import TESTS_DIR, GOLDEN_DIR, make_params
+from support.params import make_params
+from support.paths import GOLDEN_DIR, TESTS_DIR
 
 SEED = 42
 NLL_RTOL = 1e-4  # 收敛 NLL 相对容差
@@ -80,7 +82,7 @@ def main():
     import ctpwa
 
     ana = ctpwa.analysis(str(cfg))
-    device = torch.device("cuda")
+    device = torch.device("cuda:0") if ctpwa.backend() == "cuda" else torch.device("cpu")
 
     init_params = make_params(ana, device)
     print(f"初始 NLL = {ana.getNLL(init_params).item():.4f}")

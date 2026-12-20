@@ -19545,6 +19545,9 @@
     "pol2187": "high-polarization stress config (nPolar=2187, large memory/time); covered by precision/polarization tests",
     "pol243": "high-polarization stress config (nPolar=243); covered by precision/polarization tests",
     "pol81": "high-polarization stress config (nPolar=81); covered by precision/polarization tests",
-    "resonance_simple": "external Resonances fragment, not a standalone config (DecayInfo invalid / 0 chains); normal external-resonance path covered by simple_ext"
+    "resonance_simple": "external Resonances fragment, not a standalone config (DecayInfo invalid / 0 chains); normal external-resonance path covered by simple_ext",
+    "eff2_nonuniform": "Track B non-uniform efficiency scenario config; covered by scenarios/test_fit_fraction.py",
+    "eff4": "Track B 4-body fit-fraction/efficiency scenario config; covered by scenarios/test_process_4body.py",
+    "with_trans_eff": "Track B trans x fit-fraction/efficiency scenario config; covered by scenarios/test_trans.py"
   }
 }

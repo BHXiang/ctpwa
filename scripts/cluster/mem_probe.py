@@ -1,7 +1,7 @@
 """getHessian 显存实测探针：逐阶段记录每卡空闲显存 + 打印事件相关理论账本。
 
-用法 (集群, cwd = tests/):
-    python3 mem_probe.py <config.yml> [label]
+用法（集群，仓库根或任意目录；config 相对 tests/ 解析）:
+    python3 scripts/cluster/mem_probe.py <config.yml> [label]
     # 可选环境: MEM_EVENTS=phsp,data,bkg 覆盖自动解析; MEM_NA=.. MEM_NPOL=.. MEM_NFREE=..
 
 流程: 记录初始空闲 → analysis 构造 → make_params(cuda:0) → reCalcAmp →
@@ -21,9 +21,11 @@ import time
 
 import torch
 
-sys.path.insert(0, os.getcwd())                       # 本地/集群 cwd=tests 时
-sys.path.insert(0, "/hpcfs/bes/gpupwa/bhxiang/pwatest/ctpwa/tests")
-from conftest import make_params  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TESTS = os.path.join(ROOT, "tests")
+sys.path.insert(0, ROOT)
+sys.path.insert(0, TESTS)
+from support.params import make_params  # noqa: E402
 
 import ctpwa  # noqa: E402
 
@@ -114,6 +116,11 @@ def stage(tag, fn, prev, label):
 def main():
     cfg = sys.argv[1]
     label = sys.argv[2] if len(sys.argv) > 2 else "mem"
+    if not os.path.isabs(cfg) and not os.path.exists(cfg):
+        cand = os.path.join(TESTS, cfg)
+        if os.path.exists(cand):
+            cfg = cand
+    os.chdir(TESTS)  # config 内 ./data/... 相对 tests/
     n_order, ev_auto, paths = parse_config(cfg)
     print(f"=== mem_probe {label}: {cfg} visible={torch.cuda.device_count()} ===", flush=True)
     print(f"自动解析: 末态数={n_order} 事件={ev_auto}", flush=True)

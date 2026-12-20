@@ -1,30 +1,40 @@
 """双卡 FF/EFF/writeResult 定向复现（三档）——判断上转消费路径双卡 bug。
 
-用法: cd tests && python3 ff_eff_probe.py <config_with_phsp_truth> [label]
+用法（仓库根或任意目录；config 相对 tests/ 解析）:
+    python3 scripts/cluster/ff_eff_probe.py <config_with_phsp_truth> [label]
 逐档依次调 getFitFractions/getEfficiency/writeResult 并同步，
 任一步失败立即打印档位+阶段（不继续），便于归因。
 """
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
 
-TESTS = Path("/home/whitewash/pkgs/ctpwa/tests")
-if not TESTS.exists():
-    TESTS = Path("/hpcfs/bes/gpupwa/bhxiang/pwatest/ctpwa/tests")
+TESTS = Path(__file__).resolve().parents[2] / "tests"
+ROOT = TESTS.parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 
 import ctpwa  # noqa: E402
-from conftest import make_params  # noqa: E402
+from support.params import make_params  # noqa: E402
 
 
 def main():
     cfg = sys.argv[1]
     label = sys.argv[2] if len(sys.argv) > 2 else "ffeff"
-    base = Path(cfg).read_text()
-    gen = TESTS / "_gen_ffeff"
-    gen.mkdir(exist_ok=True)
+    cfg_path = Path(cfg)
+    if not cfg_path.is_absolute():
+        if cfg_path.exists():
+            cfg_path = cfg_path.resolve()
+        elif (TESTS / cfg_path).exists():
+            cfg_path = (TESTS / cfg_path).resolve()
+        else:
+            cfg_path = TESTS / cfg_path
+    os.chdir(TESTS)
+    base = cfg_path.read_text()
+    gen = Path(tempfile.mkdtemp(prefix="ctpwa_ffeff_"))
     preclist = (os.environ.get("FF_PRECS") or "float,hybrid,double").split(",")
     print(f"=== ff_eff_probe {label}: {cfg} visible={torch.cuda.device_count()} "
           f"precs={preclist} ===", flush=True)

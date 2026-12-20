@@ -1,5 +1,11 @@
 # M2 实施记录：Phase 2A（G2A）与 Phase 2B（G2B）
 
+> **旧测试路径/层名注记（2026-12-20）**：本文为历史归档；文中 `tests/test_*.py` 均为重构前旧根目录路径，
+> 旧 L0/L1/L2（结构/数值/端到端）测试分层也已退役。现行 pytest 按三层目录组织在 `tests/debug/`、
+> `tests/functional/`、`tests/scenarios/`（静态/架构合同在 `tests/contracts/`，硬件专项在 `tests/hardware/`），
+> 设计见 `doc/pytest-development-guide.md`，旧→新逐项映射见 `tests/migration_map.yaml`，实施记录见
+> `doc/pytest-migration-report.md`。历史数字、结论与签收边界不变。
+
 > 分支：`refactor/model-runtime-m1`（M2 在 M1 提交 `32803dd`/`a2cbc88` 上继续；M1 收口提交
 > `364aaaf`/`50b00aa`）。M2 hotfix 代码/测试提交 `42a9921`（`fix(architecture): M2 hotfix 关闭
 > G2A/G2B 评审阻断项`）；文档/门禁脚本提交紧随其后（最终 HEAD 为文档提交）。

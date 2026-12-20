@@ -10,3 +10,30 @@ build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-ra --strict-markers --import-mode=importlib"
+xfail_strict = true
+markers = [
+    # 三层主 marker：由目录自动附加（debug/ functional/ scenarios/ contracts/）
+    "debug: L1 debug layer",
+    "functional: L2 functional + speed layer",
+    "scenario: L3 process/scenario layer",
+    "contract: static/architecture/document contract (outside L1-L3)",
+    "debug_core: L1 core subset (debug-core profile, <=60s)",
+    # 后端/硬件语义：默认（不标 cpu_only/cuda_required）= 后端通用
+    "cpu_only: runs only on CPU backend build",
+    "cuda_required: requires a real CUDA device and CUDA backend build",
+    "cpu: runs on CPU backend (legacy alias; prefer cpu_only)",
+    "gpu: requires a real CUDA device (legacy alias; prefer cuda_required)",
+    "multigpu: requires >=2 CUDA devices",
+    "large_mem: requires >=40GB class GPU",
+    "native_float: requires native CTPWA_COMPLEX=float build",
+    "real_data: requires cluster real-data subset",
+    "cuda_artifact: inspects CUDA build artifacts (cuobjdump etc.)",
+    # 正交维度
+    "perf: broad performance/kernel-health canary (NOT_EVALUATED when env unsuitable)",
+    "slow: long-running",
+    "statistical: sampling/statistical assertion",
+    "internal: uses ctpwa._internal or private diagnostics",
+    "hardware: opt-in hardware gate",
+    "audit: allocation/audit tooling",
+]

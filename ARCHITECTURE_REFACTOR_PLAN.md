@@ -959,7 +959,8 @@ CUDA `_cuda.so` 20:25（`api_cuda_build1.log` RC=0；**27,709,232 B**；`build_t
 （`refactor(api): rename public devicemanager to dev`；8 files，+26/-24）；pybind 类名 `"dev"`；
 `__all__` 更新；`devicemanager`/`DeviceManager` 不在顶层、`_internal.DeviceManager` 与
 `_internal.devicemanager` 均指向 `ctpwa.dev`（`test_cpu_api` 断言）；`example/fit.py`、
-`tests/test_structure.py`、`test_precision.py`、`test_runtime_boundaries.py`、
+`tests/test_structure.py`、`test_precision.py`、`test_runtime_boundaries.py`（旧路径；迁移后分别为
+`tests/debug/test_structure.py`、`tests/functional/test_precision_modes.py`、`tests/contracts/test_runtime_boundaries.py`）、
 `tests/baselines/benchmark_baseline.py` 改用 `ctpwa.dev()`。**更名轮已回填**：CPU `_cpu.so` 00:36
 （`dev_cpu_build2.log` RC=0；**6,841,928 B**；`git_revision=43da714-dirty`、
 `build_time=2026-12-19T16:36:25Z`）；CUDA `_cuda.so` 00:37（`dev_cuda_build1.log` RC=0；
@@ -1359,7 +1360,9 @@ Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 b
   见 Phase 3/4 notes §2.5/§2.6）**
 - P3.5 测试不构造 analysis、不读 data/phsp/bkg：同一内建 generator/seed 可逐事件一致；
   TGenPhaseSpace 与内建 GENBOD 比较权重语义和统计分布，不要求逐事件相同。
-  **（已实现：`tests/test_phase3_toymc.py` 19 tests；C++ `test_rejection_sampler` 6–9 组；
+  **（已实现：旧路径 `tests/test_phase3_toymc.py` 19 tests；C++ `test_rejection_sampler` 6–9 组；
+  迁移后见 `tests/functional/test_toymc_contract.py`、`tests/scenarios/test_toymc_process.py`、
+  `tests/contracts/test_toymc_static.py`；
   见 Phase 3/4 notes §4.2/§5）**
 - P3.6 测试 RNG 状态推进：不同 batch 不能重复同一 seed；TGenPhaseSpace 的 `gRandom`
   状态由适配器管理或恢复。
@@ -1530,11 +1533,19 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### 7.1 测试分层
 
-> **当前 pytest 测试体系设计（2026-12-20 设计稿，尚未实施）**：按用户要求重组为
-> L1 Debug / L2 Functional+Speed / L3 Scenario 三层，并给出 73 个测试文件的盘点映射、
-> 宽泛速度/kernel 健康检查、静态审计与硬件门禁归属、分阶段迁移计划；详见
-> `doc/pytest-development-guide.md`。本节下面的五层（模型/运行时/状态/feature/服务）是
-> 既有测试覆盖维度的历史总结，仍可作为覆盖检查表，但不再作为文件/运行入口组织方式。
+> **实施状态（2026-12-20 更新：设计已落地）**：pytest 测试体系已按
+> [doc/pytest-development-guide.md](doc/pytest-development-guide.md)（v4）重组为**三层目录**：
+> `tests/debug/`（L1 Debug）、`tests/functional/`（L2 Functional+Speed）、`tests/scenarios/`（L3 Scenario）；
+> 另设 `tests/contracts/`（三层之外的静态/架构/文档/构建合同）与 `tests/hardware/`（多卡/40GB/audit/float/real-data
+> 专项门禁）。原根目录 `tests/test_*.py`（73 个文件）已按映射迁移/拆分并退役；逐项映射与不变量见
+> `tests/migration_map.yaml`，实施记录与验证结果见 [doc/pytest-migration-report.md](doc/pytest-migration-report.md)。
+> 运行入口：`scripts/run_tests.sh`（全量；`--profile contracts|debug-core|debug-extended|debug-cuda|functional|
+> functional-cuda|scenarios|scenarios-cuda|perf|hardware`）、`scripts/run_tests_parallel.sh`（并行逐文件 CPU）、
+> `scripts/run_tests_gpu.sh`（单卡 GPU，marker/目录驱动分批 + parity/results）、`scripts/run_tests_multigpu.sh`
+> （多卡常规门禁：单卡 `NOT_EVALUATED`，CI 用 `--require-multigpu`）、`scripts/run_tests_float.sh`（原生 float 构建）、
+> `scripts/verify_all.sh`（一键验收）。**本节下面的五层（模型/运行时/状态/feature/服务）是重构前测试覆盖维度的历史总结**，
+> 仍可作为覆盖检查表，但不再是文件/运行入口的组织方式（pytest 已改为三层）；本文其余位置出现的旧
+> `tests/test_*.py` 路径均为迁移前位置，映射见 `tests/migration_map.yaml` 与迁移报告；历史证据数字不变。
 
 1. **模型层（host-only）**：配置负例、显式外部文件缺失/非法 fail-fast、`DecayInfo` 静态
    摘要 golden、`ParameterizationSpec`（FREEPARAMS/VSPACE）与参数计划、默认
@@ -1560,6 +1571,12 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - 多 GPU 用例在真实多卡机器上补跑；单卡环境只允许验证接口和假设备逻辑，
   **（2026-12-20 补：2×A100-40GB 已补跑，见顶部多卡验证块）**，
   不能宣称多 GPU 已通过。
+
+> **新门禁入口（2026-12-20 起，三层体系落地后）**：合同/快速层用 `scripts/run_tests.sh --profile ...`
+> 或 `scripts/run_tests_parallel.sh`；单卡 GPU 用 `scripts/run_tests_gpu.sh`；多卡常规门禁用
+> `scripts/run_tests_multigpu.sh`（单卡 `NOT_EVALUATED` 退出 0，CI 双卡节点 `--require-multigpu`）；原生 float 用
+> `scripts/run_tests_float.sh`；发布前全量仍用 `scripts/run_tests.sh` / `scripts/verify_all.sh`。上面 5 条覆盖要求
+> 保持不变；profile 预算、失败现场保留、skip/NOT_EVALUATED 清单与 provenance 详见 guide §7.4/§9.2 与迁移报告。
 
 ### 7.3 兼容性与 golden 来源
 
@@ -1632,7 +1649,8 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
    `RuntimeSpec`/`ResolvedRuntimeSpec`/`BatchExecutionPlan`/`WorkspaceLayout` 为内部计划
    元数据（可能随 2C 调整）；`FitSnapshot`/`FitResult` 明确不进入公共 API；独立 ToyMC 的
    Python 入口留待 Phase 3。`Runtime.h`/`ExecutionPlan.h`/`main.cu` docstring 已同步标注，
-   `tests/test_runtime_boundaries.py::test_internal_runtime_api_is_marked_unstable_in_python_docs`
+   旧路径 `tests/test_runtime_boundaries.py::test_internal_runtime_api_is_marked_unstable_in_python_docs`
+   （迁移后为 `tests/functional/test_runtime_api.py::test_internal_runtime_api_is_marked_unstable_in_python_docs`）
    守护。
    **2C 结论（2026-12-19）**：稳定公共窄接口未变；2C 新增的 `analysis._fit_plan()`/
    `_memory_ledger()`、`AmplitudeRuntime.hasFitPlan/fitPlan/fit*BytesPerGpu`、
@@ -2310,7 +2328,9 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       一致（CPU 逐事件；GPU 同事件率 >0.99）；旧 stats 键/事件语义保留；`EventWriter` 与
       `ToyMC.write`/模块级 `writeMC`/`analysis.writeMC` 输出一致；`bind_toymc` 接线；
 - [x] 静态边界：io ToyMC/source/EventWriter 不依赖 Analysis/DataReader/IntensityEvaluator/app；
-- [x] Phase 3 专项：`tests/test_phase3_toymc.py` **19 passed / 88.72 s**
+- [x] Phase 3 专项：旧路径 `tests/test_phase3_toymc.py` **19 passed / 88.72 s**
+      （迁移后拆分见 `tests/functional/test_toymc_contract.py`、`tests/scenarios/test_toymc_process.py`、
+      `tests/contracts/test_toymc_static.py`）
       （`build/p34_phase3_test2.log`，15:07 构建/编辑前归档）；**C++ host `build_and_run.sh`
       RC=0**（`build/p34_cpp_host.log`：`test_rejection_sampler` 扩展 6–9 组通过）；
       **CUDA 构建 RC=0**（`p34_cuda_build1.log`）；

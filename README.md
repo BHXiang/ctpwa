@@ -361,25 +361,82 @@ owning（C++ 调用方需保证 analysis 存活）。`Objective`/`LikelihoodTerm
 
 ## 开发与测试
 
+测试按三层目录组织（速查与 triage 表见 [tests/README.md](tests/README.md)）：
+
+| 目录 | 层 | 用途 |
+|---|---|---|
+| `tests/debug/` | debug（L1） | 每次编辑/定位：最小复现、单一故障模式。`-m debug_core` 为核心子集（目标 ≤60 s），完整 debug ≤2 min |
+| `tests/functional/` | functional（L2） | 每提交/PR：公共 API、数值核心、写出/ToyMC/Objective、宽松 perf/kernel 健康（`-m perf`） |
+| `tests/scenarios/` | scenario（L3） | 合并前/nightly：3/4 体、trans、identical、chains_exact、fit fraction、state/write/plan 等过程 |
+| `tests/contracts/` | contract | 三层之外：静态源码/架构/构建/文档合同、kernel 资源与迁移不变量（秒级；C++ host 重编合同标 `slow`） |
+| `tests/hardware/` | hardware | opt-in 硬件门禁：多卡、40GB、audit、native float、真实数据 |
+
+后端选择统一用**排除法**（不用 `-m gpu` 正选）：不标 `cpu_only`/`cuda_required` 的测试是后端通用的；
+CPU 用 `not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data`，
+CUDA 用 `not cpu_only and ...`。全部命令从仓库根执行：
+
 ```bash
-# 编译并运行完整测试门禁
+# 发布/全量入口（编译 + pytest tests）
 bash scripts/run_tests.sh
 
 # 已编译时只运行测试
 bash scripts/run_tests.sh --no-build
+
+# profile 快速入口（完整列表见 scripts/run_tests.sh --help）
+bash scripts/run_tests.sh --no-build --profile contracts       # 静态/架构/文档合同
+bash scripts/run_tests.sh --no-build --profile debug-core     # debug 核心子集（≤60s，CPU）
+bash scripts/run_tests.sh --no-build --profile debug-extended # 完整 debug（≤2min，CPU）
+bash scripts/run_tests.sh --no-build --profile functional     # functional CPU（不含 slow）
+bash scripts/run_tests.sh --no-build --profile scenarios      # scenarios CPU（不含 slow）
+bash scripts/run_tests.sh --profile functional-cuda          # 需 CUDA 构建 + 真卡
+bash scripts/run_tests.sh --profile scenarios-cuda
+bash scripts/run_tests.sh --profile perf                     # 宽松性能/kernel 健康 canary
+bash scripts/run_tests.sh --profile hardware                 # hardware/ 专项（环境不满足自动 skip）
+
+# 直接 pytest（排除法与 profile 等价；示例为 debug-core）
+CTPWA_DEVICE=cpu CTPWA_QUIET=1 python3 -m pytest tests/debug \
+  -m "debug_core and not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data" \
+  -q --tb=short
+
+# 并行逐文件 CPU 门禁（debug/functional/scenarios/contracts；失败/超时/崩溃保留完整日志与 meta）
+bash scripts/run_tests_parallel.sh
+
+# 单卡 GPU 门禁（按当前卡架构重编；marker/目录驱动分批；含 parity/results）
+bash scripts/run_tests_gpu.sh
+SKIP_BUILD=1 bash scripts/run_tests_gpu.sh
+GPU_INCLUDE_SLOW=1 bash scripts/run_tests_gpu.sh
+
+# 多卡常规门禁（单卡报告 NOT_EVALUATED exit 0；CI 双卡节点用 --require-multigpu）
+bash scripts/run_tests_multigpu.sh
+bash scripts/run_tests_multigpu.sh --require-multigpu
+
+# 原生 CTPWA_COMPLEX=float 构建回归（会覆盖现有 _cuda.so，跑完按提示重编 double）
+bash scripts/run_tests_float.sh
+
+# 一键验收：CPU 门禁 + 设备纪律/分配/纯度 + A/B（加 --with-gpu 追加 GPU/多卡门禁与 GPU A/B）
+bash scripts/verify_all.sh
+bash scripts/verify_all.sh --with-gpu
 ```
 
-开发约定、双后端实现和调试方法见仓库中的源码及测试。提交发布前应在 CUDA 和 CPU
-后端上分别完成相应测试。GPU 门禁 `scripts/run_tests_gpu.sh` 在 ≥2 张可见 GPU 时会自动追加
-`multigpu_parity.py`/`multigpu_results.py`（单卡自动跳过）；2×A100-40GB 真实多卡验证已归档
-（job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目与
-[ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)）。
-
-pytest 测试体系的三层设计（L1 Debug / L2 Functional+Speed / L3 Scenario）、已有 73 个测试文件
-的盘点映射、宽松速度/kernel 健康检查与迁移计划见
-[doc/pytest-development-guide.md](doc/pytest-development-guide.md)（设计稿，尚未实施）。
-版本变化记录见
-[CHANGELOG.md](CHANGELOG.md)。
+- **失败现场/产物**：`build/pytest-artifacts/`（`parallel-<run>/failures/` 完整日志 + meta、
+  `gpu-<run>/`、`multigpu-<run>/summary.json`、`verify-<run>/`）；`build/test-artifacts/`
+  （失败上下文、`perf_smoke.json`）。通过的文件/批次日志会清理，失败/超时/崩溃保留。
+- **性能三态**：`perf` 用例输出 `PASS`/`FAIL`/`NOT_EVALUATED`（环境不满足不算通过）；
+  `CTPWA_PERF_STRICT=1` 收紧阈值并要求 perf 为 `PASS`。
+- **合同层 `slow`**：`--profile contracts` 默认 `-m "not slow"`（<10 s）；C++ host 编译合同
+  （`test_host_model_boundaries.py`）标 `slow`，首次重编约 1–3 min，完整 `pytest tests/contracts` 会执行。
+- **多卡退出语义**：单卡跑 `run_tests_multigpu.sh` 报 `NOT_EVALUATED` 并退出 0（不得当成多卡通过）；
+  双卡 CI 必须 `--require-multigpu`（卡数不足或 `multigpu` 用例 skip>0 均非零失败）；
+  软预算默认 20 min，超预算/阶段超时记 `TIMEOUT` 并保留阶段现场与完整日志。
+- **旧测试迁移**：原 `tests/test_*.py` 已按映射迁移/拆分到上述目录并退役（73 个旧文件）；
+  逐项映射与不变量见 `tests/migration_map.yaml`，设计/编写规范见
+  [doc/pytest-development-guide.md](doc/pytest-development-guide.md)，实施记录见
+  [doc/pytest-migration-report.md](doc/pytest-migration-report.md)。
+- 开发约定、双后端实现和调试方法见仓库中的源码与测试。
+  提交发布前应在 CUDA 和 CPU 后端上分别完成相应测试。2×A100-40GB 真实多卡验证已归档
+  （job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目与
+  [ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)）。
+  版本变化记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 
