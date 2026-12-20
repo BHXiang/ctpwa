@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPU 测试门禁（单卡可跑；双卡时额外跑 multigpu parity）
+# GPU 测试门禁（单卡可跑；>=2 张卡时自动追加 multigpu parity/results 一致性断言）
 #
 # 为什么单独一个脚本：CPU 门禁（scripts/run_tests_parallel.sh）在无卡机器上跑，
 # GPU-only 用例全部 skip。真正验证 CUDA 路径需要：
@@ -71,6 +71,27 @@ for entry in "${BATCHES[@]}"; do
     rc=$?
     line=$(echo "$out" | grep -E "passed|failed|error" | tail -1)
     echo "$line"
+    if [[ $rc -ne 0 ]]; then
+        fails=$((fails+1))
+        echo "$out" | tail -20
+    fi
+done
+
+# 多卡一致性：单卡自动跳过（rc=0）；双卡时跑 1 卡 vs N 卡的 NLL/全梯度
+# （multigpu_parity）与加权 rec/gen、streaming、truth、内部 Hessian 等派生量
+# （multigpu_results）。这两个脚本也要跨进程改 CUDA_VISIBLE_DEVICES，不能放进
+# pytest 进程内，故在 13 批之后单独调用；集群统一作业 job_validate_all.sh 仍会
+# 再跑一遍（幂等），两边都能独立门禁。
+echo
+for entry in "多卡一致性:$ROOT/scripts/cluster/multigpu_parity.py" \
+             "多卡派生量:$ROOT/scripts/cluster/multigpu_results.py"; do
+    name="${entry%%:*}"
+    script="${entry#*:}"
+    printf '%-16s ' "$name"
+    out=$(timeout 3600 python3 "$script" 2>&1)
+    rc=$?
+    line=$(echo "$out" | grep -E "多卡一致|多卡派生量一致|跳过|不一致|失败|FAIL" | tail -1)
+    echo "${line:-rc=$rc}"
     if [[ $rc -ne 0 ]]; then
         fails=$((fails+1))
         echo "$out" | tail -20

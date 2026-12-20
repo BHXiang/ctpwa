@@ -5,14 +5,22 @@
 #   cd $CTPWA_ROOT && git pull          # 同步
 #   export CONFIG=<真实分析 config.yml> # 可选: 追加真实分析单步 NLL
 #   sbatch scripts/cluster/job_validate_all.sh
+# 排队提示：gpu 分区的 V100 队列可能长期 100+ pending；同一集群的 gpupwa
+# 分区有空闲 A100-40GB 时，可在命令行覆盖分区/QoS/卡型（脚本其余流程不变）：
+#   sbatch --partition=gpupwa --qos=pwadedicate --gres=gpu:a100:2 \
+#          scripts/cluster/job_validate_all.sh
 # 输出 ./log_validate_all.out（sbatch 时 cwd）
 #SBATCH --partition=gpu
 #SBATCH --qos=pwanormal
 #SBATCH --account=gpupwa
 #SBATCH --job-name=ctpwa-valall
 #SBATCH --output=./log_validate_all.out
-#SBATCH --ntasks=1
-#SBATCH --mem-per-cpu=50000
+# 资源：16 CPU + 50GB 内存。不要用 --mem-per-cpu=50000 --ntasks=1：
+# 在 MaxMemPerCPU=40960 下实际只分到 2 个 CPU，CUDA 构建会慢到不可用
+# （A100 实测 9 分钟只编到 8/62；改 --cpus-per-task=16 --mem=50000 后约 11 分钟编完）。
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=50000
 #SBATCH --gres=gpu:v100:2
 
 set -uo pipefail
@@ -32,7 +40,7 @@ echo "=== 开始: $(date) ==="
 # 避免拿几个月前的 _cuda.so 验证新修复。
 cd "$CTPWA_ROOT"
 echo "===== 0) 构建 CUDA 后端 ====="
-CTPWA_BACKEND=cuda MAX_JOBS=4 "$PY" setup.py build_ext --inplace
+CTPWA_BACKEND=cuda MAX_JOBS=8 "$PY" setup.py build_ext --inplace
 BUILD_RC=$?
 if [ $BUILD_RC -ne 0 ]; then
   echo "!!! CUDA 构建失败 (rc=$BUILD_RC)"

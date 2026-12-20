@@ -5,7 +5,7 @@ probe 脚本均按"自身所在目录"定位（job 脚本内 `HERE=` 解析）�
 
 | 文件 | 用途 |
 |---|---|
-| `job_validate_all.sh` | 统一验证作业：先重编 `_cuda.so`（避免 git pull 后跑旧库），再跑全量 pytest + 三档数值一致性 + mem_probe 显存 + perf_probe 性能 + 多卡 NLL/梯度及派生量一致性 + 可选真实分析 CONFIG 单步 NLL。SLURM 双卡（v100:2） |
+| `job_validate_all.sh` | 统一验证作业：先重编 `_cuda.so`（避免 git pull 后跑旧库），再跑全量 pytest + 三档数值一致性 + mem_probe 显存 + perf_probe 性能 + 多卡 NLL/梯度及派生量一致性 + 可选真实分析 CONFIG 单步 NLL。SLURM 双卡（默认 v100:2；gpupwa 空闲 A100 可用命令行覆盖，见下） |
 | `multigpu_parity.py` | 多卡一致性断言：子进程 `CUDA_VISIBLE_DEVICES=0` 取单卡参考，与 N 卡结果的 NLL/全梯度逐项比（超差 exit 1）。单卡机器自动跳过，`MGP_FORCE=1` 可强制自检脚本本身 |
 | `multigpu_results.py` | 1 卡 vs N 卡的加权 rec/gen 矩阵、误差、N/W、streaming Gram、单事件 truth 及内部 Hessian 对照；同时检查 `reCalcAmp` 设备恢复和故障后的 NLL。超差 exit 1，`MGR_FORCE=1` 可做 1卡/1卡自检 |
 | `mem_probe.py` | 分阶段显存探针（config 解析/积分/A/hessian），物理卡 nvidia-smi 交叉核对 |
@@ -16,6 +16,11 @@ probe 脚本均按"自身所在目录"定位（job 脚本内 `HERE=` 解析）�
 
 > SLURM 头（V100 节点）一律用：
 > `#SBATCH --partition=gpu` `#SBATCH --qos=pwanormal` `#SBATCH --account=gpupwa`
+>
+> 资源：脚本用 `--cpus-per-task=16 --mem=50000` + `MAX_JOBS=8`（不要用
+> `--mem-per-cpu=50000 --ntasks=1`：MaxMemPerCPU=40960 下只分到 2 个 CPU，CUDA 构建极慢）。
+> gpu 分区 V100 队列常 100+ pending 时，可用空闲的 gpupwa A100-40GB（命令行覆盖）：
+> `sbatch --partition=gpupwa --qos=pwadedicate --gres=gpu:a100:2 scripts/cluster/job_validate_all.sh`
 
 ## 集群一次性设置（把已有目录变成 git 仓库）
 
@@ -41,6 +46,10 @@ cd /hpcfs/bes/gpupwa/bhxiang/pwatest/ctpwa
 git pull                      # 代码 + tests/ + 本工具一次到位
 sbatch scripts/cluster/job_validate_all.sh   # 日志 ./log_validate_all.out
 ```
+
+> 单卡 GPU 门禁 `scripts/run_tests_gpu.sh` 现在也会在 13 批之后自动调用
+> `multigpu_parity.py` 与 `multigpu_results.py`（单卡自动跳过，双卡实际断言）；
+> `job_validate_all.sh` 里仍单独跑第 5/5.5 步，两者幂等。
 
 真实分析对照（可选）：
 
