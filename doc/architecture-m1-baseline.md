@@ -9,6 +9,19 @@
 > 旧顶层 `devicemanager` 已移除）。历史数字、结论与签收边界不变；详见 `CHANGELOG.md` 顶部条目、
 > `ARCHITECTURE_REFACTOR_PLAN.md` §3.6 与 `doc/architecture-m2-phase3-4-notes.md` §11。
 
+> **真实多卡/集群验证更新（2026-12-20；2×A100-40GB；job 1216779/1231296；`e67e767`+`c2a761a`）**：
+> 2×A100-40GB（Slurm `gpupwa` 分区，`--gres=gpu:a100:2`、`--qos=pwadedicate`，CUDA sm_80；
+> V100 `gpu` 分区 100+ pending 故用空闲 A100）已完成真实多卡验证：全量 pytest **888 passed /
+> 65 skipped / 1 xfailed / 0 failed（1:37:27，B_RC=0；总 954）**、`multigpu_parity.py`/
+> `multigpu_results.py` PASS；`e67e767` 修复 2 卡 batch API cap 断言（eff2=5000，动态派生）、
+> `c2a761a` 将 parity/results 接入 `run_tests_gpu.sh` 并修 `job_validate_all.sh` 资源（16 CPU/50GB
+> + `MAX_JOBS=8`）与 A100 override。**本文档历史章节中“真实多卡未跑/多卡未验证/仅 fake 2/3 卡”
+> 等表述为当时时点记录，现以本条为准**（历史数字、结论与签收边界不变）。仍待：G0 大样本/
+> GPU benchmark/GPU A-B、原生 float `.so`、CUDA alloc ledger、`test_memory_monitor`（40GB）、
+> 统一脚本新接入的集群端到端复验；正式签收待维护者。详见 `CHANGELOG.md` 顶部条目、
+> `ARCHITECTURE_REFACTOR_PLAN.md` 顶部多卡验证块与 `doc/architecture-m2-notes.md` §5.6 /
+> `doc/architecture-m2-phase3-4-notes.md` §12。
+
 > 状态：Draft（Phase 0 基线已建立；2026-12-17 夜间复核更新——历史捕获与后续 M2/CUDA 证据分开记录）
 > 日期：2026-12-17（2026-12-18 复核更新）
 > 分支：`refactor/model-runtime-m1`
@@ -25,8 +38,9 @@
 > [doc/architecture-m2-notes.md](architecture-m2-notes.md) §3。本文 §1/§4/§6/§7/§8/§9/§10/§11
 > 保留 Phase 0 历史捕获时间线，并在对应位置补充后续状态；**G1 阻断项已关闭、验收条件已具备**
 > （纯 host + clean-parent/ROOT/print A/B + CPU/GPU 最终门禁全过），**G0 仍缺大样本性能基线
-> 与真实多卡 GPU 门禁，G0/G1 尚未正式签收**（正式签收由维护者确认；见 §7.2/§11 与
-> `ARCHITECTURE_REFACTOR_PLAN.md` 顶部）。M2 hotfix（2026-12-18，代码/测试提交 `42a9921`）
+> （真实多卡 GPU 门禁已由 2×A100-40GB 验证归档，2026-12-20，job 1216779/1231296；见顶部注），
+> G0/G1 尚未正式签收**（正式签收由维护者确认；见 §7.2/§11 与 `ARCHITECTURE_REFACTOR_PLAN.md`
+> 顶部）。M2 hotfix（2026-12-18，代码/测试提交 `42a9921`）
 > 后的最终门禁（CPU 794/63/1、纯 host 11975 checks、GPU 775/10/1、post-hotfix M1 A/B PASS）
 > 与 benchmark 重跑覆盖见 [doc/architecture-m2-notes.md](architecture-m2-notes.md)
 > §3.6/§4.3；M1 历史捕获与 A/B 归档保持不动。
@@ -555,7 +569,7 @@ ident4 NLL=643.435798、grad L2=4088.543（H 14×14）。
   并运行 `benchmark_baseline.py` 生成 `benchmark_baseline_cuda*.json`（含 GPU 峰值显存、
   profiler 核实的 launch 配置、多卡注释）。
 
-### 7.2 后续 M2 轮实测（单卡 CUDA 已验；多卡仍未验）
+### 7.2 后续 M2 轮实测（单卡 CUDA 已验；多卡后续已由 2×A100-40GB 验证，2026-12-20，见顶部注）
 
 > 时间线：M1 Phase 0 捕获时本机无 GPU；后续 M2 轮（2026-12-17 晚间）在单张
 > NVIDIA RTX 5060 8 GB（sm_120，CUDA 13.2；torch 2.12.0+cu132，ROOT 6.40.02）上完成
@@ -719,8 +733,9 @@ vs HEAD + 小修）。
     - GPU（单卡 RTX 5060）：**756 passed, 10 skipped, 1 xfailed**（含 slow 1；不含 slow
       755/10/1；分解见 §7.2）；M2 历史 717/10/1 保留。
     - **G1 阻断项已关闭、验收条件已具备**（纯 host + clean-parent/ROOT/print A/B + CPU/单卡
-      GPU 门禁全过）；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
-      （正式签收由维护者确认）。
+      GPU 门禁全过）；**G0 仍缺大样本性能基线（真实多卡 GPU 门禁已由 2×A100-40GB 验证归档，
+      2026-12-20，job 1216779/1231296；见顶部注），G0/G1 尚未正式签收**（正式签收由维护者
+      确认）。
     - **M2 hotfix 后最终状态（2026-12-18，代码/测试提交 `42a9921`；M1 历史记录保留）**：
       CPU 全量 `JOBS=4` **794 passed, 63 skipped, 0 failed, 0 errors** + 1 xfailed；纯 host
       **11975 checks / 0 failures**；state **611 checks**；`build_and_run.sh` 全量 rc=0；
@@ -755,7 +770,9 @@ vs HEAD + 小修）。
    cuda build `50b00aa-dirty / 12:42:25Z`；M1 首次 captured `2026-12-17T17:23:08Z` /
    `60d3296-dirty` 仅作历史；4 配置；NLL 值与旧 benchmark 一致；见 §6/§7.2 与 m2-notes
    §3.6/§4.3）。**仍未完成**：
-   - 真实多卡机器上的 GPU 分组+多卡用例（`getNDevices()>1`、多卡 Gram/Hessian/归约等）；
+   - ~~真实多卡机器上的 GPU 分组+多卡用例（`getNDevices()>1`、多卡 Gram/Hessian/归约等）~~ →
+     **2026-12-20 已由 2×A100-40GB 验证（job 1216779/1231296；全量 888/65/1/0、parity/results
+     PASS，见顶部注）**；
    - 大样本 `benchmark_baseline.py`（GPU 峰值显存、profiler 核实 launch 配置、多卡注释）；
    - 原生 float `.so` 构建与 GPU 路径；
    - `test_memory_monitor`（~40 GB 显存）等重资源用例。
@@ -776,10 +793,11 @@ vs HEAD + 小修）。
      （`tests/baselines/ab_m1/`）；GPU 小样本 benchmark 已归档（§6；后由 M2 hotfix 构建重跑
      覆盖，见 §6 与 m2-notes §3.6/§4.3）。
    - **G1 阻断项已关闭、验收条件已具备**（纯 host + clean-parent/ROOT/print A/B + CPU/单卡
-     GPU 门禁全过）；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
-     （正式签收由维护者确认）。
-   - 仍待补：大样本/profiler launch 配置、真实多卡 GPU 门禁、原生 float `.so`、
-     `test_memory_monitor`（~40 GB 显存）。
+     GPU 门禁全过）；**G0 仍缺大样本性能基线（真实多卡 GPU 门禁已由 2×A100-40GB 验证归档，
+     2026-12-20，job 1216779/1231296；见顶部注），G0/G1 尚未正式签收**（正式签收由维护者
+     确认）。
+   - 仍待补：大样本/profiler launch 配置、原生 float `.so`、`test_memory_monitor`（~40 GB
+     显存）；**真实多卡已由 2×A100-40GB 验证（2026-12-20，见顶部注）**。
 
 ---
 
@@ -816,9 +834,10 @@ host 门禁与 final A/B 均已补齐（见上表/§7.2/§11）。**M2 hotfix �
 CPU 794/63/0/0 + 1 xfailed、纯 host 11975 checks、state 611、golden 34、单卡 GPU 775/10/1；
 post-hotfix M1 回归 PASS（`build/m2_post_hotfix_ab/out`）；GPU benchmark 已由 hotfix 构建重跑
 覆盖（captured `2026-12-18T13:49:45Z`，§6）；M1 历史门禁/A-B 归档保留。**G1 阻断项已关闭、
-验收条件已具备**；仍未完成真实多卡、大样本 GPU 基准、原生 float `.so`、
-`test_memory_monitor`；**G0 仍缺大样本性能基线与真实多卡 GPU 门禁，G0/G1 尚未正式签收**
-（正式签收由维护者确认）。G2A/G2B 阻断项已修、最终门禁通过，正式签收由维护者确认；
+验收条件已具备**；**真实多卡已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296；
+全量 888/65/1/0、parity/results PASS，见顶部注）**；仍未完成大样本 GPU 基准、原生 float
+`.so`、`test_memory_monitor`；**G0 仍缺大样本性能基线（真实多卡 GPU 门禁已由 2×A100-40GB
+验证归档），G0/G1 尚未正式签收**（正式签收由维护者确认）。G2A/G2B 阻断项已修、最终门禁通过，正式签收由维护者确认；
 Phase 2C 未完成。
 
 ---

@@ -9,6 +9,19 @@
 > 旧顶层 `devicemanager` 已移除）。历史数字、结论与签收边界不变；详见 `CHANGELOG.md` 顶部条目、
 > `ARCHITECTURE_REFACTOR_PLAN.md` §3.6 与 `doc/architecture-m2-phase3-4-notes.md` §11。
 
+> **真实多卡/集群验证更新（2026-12-20；2×A100-40GB；job 1216779/1231296；`e67e767`+`c2a761a`）**：
+> 2×A100-40GB（Slurm `gpupwa` 分区，`--gres=gpu:a100:2`、`--qos=pwadedicate`，CUDA sm_80；
+> V100 `gpu` 分区 100+ pending 故用空闲 A100）已完成真实多卡验证：全量 pytest **888 passed /
+> 65 skipped / 1 xfailed / 0 failed（1:37:27，B_RC=0；总 954）**、`multigpu_parity.py`/
+> `multigpu_results.py` PASS；`e67e767` 修复 2 卡 batch API cap 断言（eff2=5000，动态派生）、
+> `c2a761a` 将 parity/results 接入 `run_tests_gpu.sh` 并修 `job_validate_all.sh` 资源（16 CPU/50GB
+> + `MAX_JOBS=8`）与 A100 override。**本文档历史章节中“真实多卡未跑/多卡未验证/仅 fake 2/3 卡”
+> 等表述为当时时点记录，现以本条为准**（历史数字、结论与签收边界不变）。仍待：G0 大样本/
+> GPU benchmark/GPU A-B、原生 float `.so`、CUDA alloc ledger、`test_memory_monitor`（40GB）、
+> 统一脚本新接入的集群端到端复验；正式签收待维护者。详见 `CHANGELOG.md` 顶部条目、
+> `ARCHITECTURE_REFACTOR_PLAN.md` 顶部多卡验证块与 `doc/architecture-m2-notes.md` §5.6 /
+> `doc/architecture-m2-phase3-4-notes.md` §12。
+
 > 日期：2026-12-19（晚）
 > 分支：`refactor/model-runtime-m1`（初版 Phase 2C 代码/测试 `ae56cd1`；v2.1 加固源码/测试
 > `6526b85`、v2.1 文档 `b1d3f1a`；**v2.2 turn-12 阻断修复源码/测试提交 `c807d73`**；
@@ -101,9 +114,12 @@
   `p2c_gpu_fp_final.json`）；**GPU hybrid 实际峰值** 4 配置 actual≤planned
   （`p2c_gpu_peak_evidence2.log`/`p2c_gpu_peak_evidence.log`，§4）。**本轮未重跑 GPU
   benchmark**（旧 `benchmark_baseline_gpu_sm120.json` 保持旧 captured 值）；**GPU A/B 未单独
-  跑**；真实多卡硬件、`test_memory_monitor`、原生 float `.so`、CUDA alloc ledger 仍未跑。
+  跑**；**真实多卡/集群已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296；全量
+  888/65/1/0、parity/results PASS，见顶部注）**；`test_memory_monitor`、原生 float `.so`、
+  CUDA alloc ledger 仍未跑。
 - **正式签收**：复审意见已实现并附证据，**G2C 正式签收待维护者/剩余硬件门禁**；本文件不代签，
-  不写“G2C 已签收”或“Phase 2 全部完成”。G0 仍缺大样本性能基线与真实多卡 GPU 门禁；
+  不写“G2C 已签收”或“Phase 2 全部完成”。G0 仍缺大样本性能基线/GPU benchmark/GPU A-B
+  （真实多卡 GPU 门禁已由 2×A100-40GB 验证归档，2026-12-20）；
   G0/G1/G2A/G2B 签收边界不变；M2 初版 Phase 2A/2B 结论不改写（本轮补齐 G2B helper 残余）。
 
 ## 1. v2.1 复审结论与关闭矩阵（归档）
@@ -248,14 +264,17 @@ init 后 18 项全部记录：未用路径记 0（如 `output_full`/`hessian_tra
 
 ## 6. 残余边界（如实）
 
-1. **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；G0 仍缺大样本基线/真实多卡；G0/G1/G2A/G2B
-   边界不变；Phase 2 整体未宣称完成。
-2. **真实多卡硬件未跑**：仅纯 host fake 2/3 卡公式/placement + 单卡 GPU；真实多卡 P2P/reduce、
-   多卡 scan context 实际峰值未验证（多卡结论仅来自计划公式与 fake 设备测试）。
-3. **GPU 单卡 hybrid 已确认；多卡 actual 未验证**：单卡 RTX 5060 hybrid 4 配置实测
+1. **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；G0 仍缺大样本性能基线/GPU benchmark/
+   GPU A-B（**真实多卡 GPU 门禁已由 2×A100-40GB 验证归档，2026-12-20，job 1216779/1231296**）；
+   G0/G1/G2A/G2B 边界不变；Phase 2 整体未宣称完成。
+2. **真实多卡（2026-12-20 已由 2×A100-40GB 验证）**：job 1216779/1231296（全量 888/65/1/0、
+   parity/results PASS）已在真实 2 卡覆盖多卡 P2P/reduce、多卡 scan context 与 3 个原 skip
+   用例；此前 fake 2/3 卡公式/placement + 单卡 GPU 测试保留。
+3. **GPU 单卡 hybrid 已确认；多卡 actual 峰值专项未测**：单卡 RTX 5060 hybrid 4 配置实测
    actual≤planned（§4/notes §9.4.5；free_phsp streaming `gram_workspace`=plan；with_trans
-   interf `output_full` 4,640,228/4,640,380）；**真实多卡 actual 峰值未跑**，不把单卡证据
-   夸大为多卡已验证。
+   interf `output_full` 4,640,228/4,640,380）；**真实多卡/集群已由 2×A100-40GB 验证（2026-12-20；
+   全量 888/65/1/0、parity/results PASS）**，但本次未做 40GB 级 `test_memory_monitor`/多卡
+   actual 峰值专项测量，不把单卡证据夸大为 40GB/alloc ledger 已验证。
 4. **`computeUnifiedHessian` 裸 `cudaMalloc` 保留**：chunk 由冻结 policy/参数控制、峰值已入
    计划/报告；但内部与 `reorderVVBlockInterleavedToGrouped` 仍裸分配，未全 RAII 化；不宣称
    逐分配 tracker。
@@ -410,9 +429,10 @@ A/B；窗口内 live 稳定+峰值上界+alloc 有界共同捕获遗漏/泄漏�
 1. **状态表述**：turn-12 两项阻断点已实现并附独立审计；**正式签收待维护者/剩余硬件门禁**
    （是否签收由维护者/重审判断）；不写“G2C 已签收”或“Phase 2 全部完成”；G0/G1/G2A/G2B
    与 2A/2B 既有结论不变。
-2. **真实多卡硬件未跑**：`batch_api_cache` 仅 device0 按设计；三上下文共存与 19-region 验证
-   在 CPU 单卡；2/3 卡仅 fake 公式（含 batch_api 仅 device0、max_events 镜像、多卡 reduce/
-   peer）；真实多卡 P2P/reduce、多卡实际峰值/预检未验证。
+2. **真实多卡（2026-12-20 已由 2×A100-40GB 验证）**：job 1216779/1231296（全量 888/65/1/0、
+   parity/results PASS）已覆盖真实 2 卡全量（含 `batch_api_cache` 仅 device0 按设计、
+   `batch_api_max_events` 动态派生修复 `e67e767`、多卡 reduce/peer、3 个原 skip 用例）；
+   此前 CPU 单卡 + fake 2/3 卡验证保留。
 3. **GPU v2.2 已跑（单卡 RTX 5060 8GB）**：CUDA build7 **RC=0**（24/24，13:30，`_cuda.so`
    `b1d3f1a-dirty / 2026-12-19T05:20:06Z`）；**唯一 12 批等效 816 passed / 15 skipped /
    1 xfailed**（v2.1 810/10/1；+6 hardening、+5 audit skip）；实际执行累计 **844 passed /
@@ -420,10 +440,12 @@ A/B；窗口内 live 稳定+峰值上界+alloc 有界共同捕获遗漏/泄漏�
    fingerprint 7/7 一致 0 坏点；hybrid 峰值 4 配置 actual≤planned（eff2 `batch_api_cache`
    19,177,096≤21,362,100；free_phsp 15,976,216≤16,880,676；chunk maxdiff 0.0；ledger
    verify 全过；`batch_api_cache` 仅 device0 非零）。
-4. **未跑项**：真实多卡硬件（见上第 2 条）；`test_memory_monitor`（~40GB）；原生 float `.so`；
-   CUDA alloc ledger 构建（默认 CUDA 不跟踪 cudaMalloc，独立审计仅 CPU；
-   `test_p2c_allocation_audit.py` GPU skip）；GPU benchmark 未重跑；GPU A/B 未单独跑；
-   A/B tracked 基线未同步（v2.2 CPU A/B 已 PASS：`build/p2c_v22_ab.log`，45.9 s）。
+4. **未跑项**：**真实多卡/集群已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296；
+   全量 888/65/1/0、parity/results PASS，见顶部注与第 2 条）**；`test_memory_monitor`（~40GB）；
+   原生 float `.so`；CUDA alloc ledger 构建（默认 CUDA 不跟踪 cudaMalloc，独立审计仅 CPU；
+   `test_p2c_allocation_audit.py` GPU skip）；GPU benchmark 未重跑；GPU A/B 未单独跑；A/B
+   tracked 基线未同步（v2.2 CPU A/B 已 PASS：`build/p2c_v22_ab.log`，45.9 s）；统一脚本新接入
+   的集群端到端复验未跑。
 5. **`computeUnifiedHessian`/`reorderVVBlockInterleavedToGrouped` 内部裸 cudaMalloc 保留**
    （chunk 由冻结 policy/参数控制、峰值入 `hessian_transient` 报告）；未全 RAII 化。
 6. **`JITCustom` 静态自门控保留**（analysis/fit 由 `policy.jit` 冻结；构造前 `CTPWA_JIT=1`

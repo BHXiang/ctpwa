@@ -370,7 +370,11 @@ bash scripts/run_tests.sh --no-build
 ```
 
 开发约定、双后端实现和调试方法见仓库中的源码及测试。提交发布前应在 CUDA 和 CPU
-后端上分别完成相应测试。版本变化记录见 [CHANGELOG.md](CHANGELOG.md)。
+后端上分别完成相应测试。GPU 门禁 `scripts/run_tests_gpu.sh` 在 ≥2 张可见 GPU 时会自动追加
+`multigpu_parity.py`/`multigpu_results.py`（单卡自动跳过）；2×A100-40GB 真实多卡验证已归档
+（job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目与
+[ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)）。版本变化记录见
+[CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 

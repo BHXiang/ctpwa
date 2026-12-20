@@ -4,7 +4,8 @@
 > 日期：2026-12-17（2026-12-18 更新 M1 复核/底座修复；2026-12-18 晚更新 M2 hotfix 与最新
 > 独立评审核验状态；2026-12-19 更新 Phase 2C 实现与 CPU/纯 host/单卡 GPU/A-B/benchmark
 > 门禁记录；2026-12-19 晚追加 Phase 2C 复审加固 v2.1 与 turn-12 阻断修复 v2.2 实现/证据
-> 状态，正式签收待维护者）
+> 状态；2026-12-20 追加 2×A100-40GB 真实多卡/集群验证（job 1216779/1231296，e67e767+c2a761a）
+> 与残余收口；正式签收待维护者）
 > 起点代码基线：`627bb24`（`modularization/workspace-ownership`）  
 > **实施状态（代码/测试）**：M1（Phase 0 + Phase 1）与 M2（Phase 2A + Phase 2B）已实施于
 > 分支 `refactor/model-runtime-m1`（M1 收口提交 `364aaaf`/`50b00aa`；M2 hotfix 代码/测试提交
@@ -42,9 +43,15 @@
 > 25.01/19.66 s；单卡小样本）；**M1-M2 A/B（CPU）PASS**（fingerprint 7/7、静态 17 配置
 > expected=57/unexpected=0、ROOT 4/4 逐位一致）。详见
 > [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §3。
-> **PENDING（仅真正未跑项）**：真实多卡 GPU/集群、大样本性能基线（G0）、原生 float `.so`、
-> CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；另有 GPU 覆盖边界（`test_cpu_*`
-> CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖，不宣称 GPU 全仓无遗漏）。
+> **真实多卡/集群验证（2026-12-20 已归档；2×A100-40GB，job 1216779/1231296；`e67e767`+`c2a761a`）**：
+> 全量 pytest **888 passed / 65 skipped / 1 xfailed / 0 failed（1:37:27，B_RC=0；总 954）**；
+> `multigpu_parity.py`/`multigpu_results.py` PASS；详见下方“真实多卡验证”块与
+> [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) 顶部注。
+> **PENDING（仅真正未跑项）**：G0 大样本性能基线 / GPU benchmark / GPU A-B（本次仅全量 pytest +
+> parity/results，未做 G0 大样本 benchmark/GPU A/B）、原生 float `.so`、CUDA alloc ledger
+> 构建、`test_memory_monitor`（~40 GB）、统一 `job_validate_all.sh` 新资源参数与
+> `run_tests_gpu.sh` 新接入的集群端到端复验；另有 GPU 覆盖边界（`test_cpu_*` CPU-only、GPU
+> 脚本外个别文件未在 GPU 跑，CPU 已覆盖，不宣称 GPU 全仓无遗漏）。
 > **正式签收由维护者确认（本计划不代签）**。
 >
 > **Phase 2C 复审加固（v2.1）归档状态（2026-12-19；历史；18 regions；当前 v2.2 见下段）**：
@@ -271,13 +278,44 @@
 > CHECK OK、fingerprint 7/7 一致 0 坏点（hess ≤3.347e-10）、CPU A/B PASS 48.5 s**；**C++ host
 > 改名轮未重跑**（沿用 `api_cpp_host.log` RC=0）；文档提交紧随 `43da714`。
 > **G3/G4（及既有 Gate）正式签收待维护者。**
+> **真实多卡/集群验证（2026-12-20；2×A100-40GB；Slurm `gpupwa` 分区、`--gres=gpu:a100:2`、
+> `--qos=pwadedicate`；CUDA sm_80；`backend=cuda`、`device_count=2`/`numDevices=2`）**：V100
+> `gpu` 分区 100+ pending，改用空闲 A100。作业 **1216779**（`m1_mgpu_1216779.out`、
+> `job_m1_mgpu.sh`）首轮：构建 + `multigpu_parity.py` + `multigpu_results.py` + 全量 pytest；
+> 修复前全量 **887 passed / 65 skipped / 1 xfailed / 1 failed**，19 文件多卡相关子集
+> **258 passed / 1 failed**。唯一失败为 `test_p2c_hardening.py::
+> test_batch_api_chunking_equivalence_and_generate_mc` 硬编码 `batchApiMaxEvents=10000`；实际
+> `cap=max_g(batch_a_events_gpu)`，2 卡 eff2 按卡切分 = **5000**。**`e67e767`** 改为从
+> `batchScanEvents`/`nGpus`/每卡 streaming chunk 复算并与计划对齐（与 `ExecutionPlan.cu` 同
+> 公式），分块/尾块（`cap+cap//2`）动态切；单卡仍断言 10000；lead review 通过；本地回归 CPU
+> 33 passed/45.07 s（`build/mgpu_fix_cpu_targeted.log`）、单卡 GPU（RTX 5060，sm_120，HEAD
+> `e67e767`+`c2a761a`）33 passed/138.25 s、multigpu 脚本单卡 skip rc=0
+> （`build/mgpu_fix_gpu_targeted.log`）。作业 **1231296**（`m1_verify_1231296.out`、
+> `job_m1_verify2.sh`）修复后：定向 `test_p2c_hardening.py + test_p2c_execution_plan.py`
+> 33 passed（6:02）；全量 pytest **888 passed / 65 skipped / 1 xfailed / 0 failed，1:37:27，
+> B_RC=0**（总 954）。**`multigpu_parity.py` PASS**：static_nodes NLL rel=0/grad 1.67e-8、
+> with_trans NLL 1.04e-15/grad 1.18e-7、ident4 NLL rel=0/grad 3.18e-8，worst rel 1.175e-7
+> （阈值 nll 1e-8、grad 2e-7）；**`multigpu_results.py` PASS**：eff2_weighted 1.07e-11、
+> free_phsp_weighted 2.61e-13、small_truth 0、auto_hessian 3.03e-15。双卡下原本 skip 的 3 个
+> 用例实际执行并通过：`test_truth_batch_smaller_than_gpu_count`、
+> `test_recalc_amp_restores_primary_device`、`test_sequential_analyses_restore_primary_device`。
+> **`c2a761a`** 同步门禁：`scripts/run_tests_gpu.sh` 在 13 批后自动调用 parity/results（单卡
+> skip rc=0；≥2 卡断言）；`scripts/cluster/job_validate_all.sh` 资源改
+> `--cpus-per-task=16 --mem=50000` + `MAX_JOBS=8`、补 A100 override 说明（旧
+> `--mem-per-cpu=50000 --ntasks=1` 在 `MaxMemPerCPU=40960` 下仅 2 CPU，CUDA 构建 9 min 才
+> 8/62；新资源约 11 min 编完）；`scripts/cluster/README.md` 同步；文档提交紧随 `c2a761a`。
+> **残余（仍待）**：G0 大样本性能基线 / GPU benchmark / GPU A-B（本次仅全量 pytest +
+> parity/results，未做 G0 大样本 benchmark/GPU A/B）；原生 float `.so`；CUDA alloc ledger
+> 构建；`test_memory_monitor`（40GB）；统一 `job_validate_all.sh` 新资源参数与
+> `run_tests_gpu.sh` 新接入的集群端到端复验；正式签收待维护者。
 > **G1 状态**：**阻断项已关闭、验收条件已具备**（M1 底座修复/hotfix 前历史）——纯 host
 > 模型层/测试、clean-parent 静态/打印/ROOT A/B、CPU 全量（781 passed/63 skipped/1 xfailed）、C++ host 门禁（纯 host
 > 5940 checks / state 539 checks、全量 rc=0，最终复跑日志 `build/m1_foundation_build_and_run.log`，无失败）、golden 34
 > 配置 `--check` 与单卡 GPU 门禁（756 passed/10 skipped/1 xfailed，含 slow 1）全过。
 > **G0 状态**：仍缺**大样本性能基线**（当前仅单卡小样本 GPU benchmark，已用 Phase 2C 构建
-> 重跑）与**真实多卡 GPU 门禁**；**G0/G1 尚未正式签收，正式签收由维护者确认**。Phase 2C 未
-> 补齐 G0 缺口（真实多卡/大样本仍未跑）。G2A/G2B 以 M2 notes §4/§3.6/§5 与最终门禁记录为准
+> 重跑；本次多卡验证仅全量 pytest + parity/results，未做 G0 大样本 benchmark/GPU A/B）；
+> **真实多卡 GPU 门禁已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296，见上）**；
+> **G0/G1 尚未正式签收，正式签收由维护者确认**。G2A/G2B 以 M2 notes §4/§3.6/§5 与最终门禁记录为准
 > （M2 合并时历史记录保留在 M2 notes §3；M1 clean-parent A/B 证据不受 M2 hotfix/2C 影响，
 > post-2C M1-M2 A/B 已 PASS）。
 > M1 接口合同/基线/复核见 [doc/architecture-m1-notes.md](doc/architecture-m1-notes.md) /
@@ -289,8 +327,9 @@
 > [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md)**。
 > **Phase 3/4（G3/G4）实现、逐项对照、验证证据与残余见
 > [doc/architecture-m2-phase3-4-notes.md](doc/architecture-m2-phase3-4-notes.md)**。
-> Phase 2C 已实现，CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已完成（正式签收待维护者；
-> 真实多卡/大样本等未跑）；**Phase 3/4 初版已归档；turn-17 复审修复已实现并完成最终门禁
+> Phase 2C 已实现，CPU/纯 host + 单卡 GPU 门禁 + A-B + benchmark 已完成；**真实多卡/集群已由
+> 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296）；G0 大样本/GPU benchmark/GPU A-B
+> 等仍未跑**（正式签收待维护者）；**Phase 3/4 初版已归档；turn-17 复审修复已实现并完成最终门禁
 > 归档（提交 `458fa2c`；G3/G4 正式签收待维护者；F1–F5 后续 feature track 待续）**。
 > 前置文档：[MODULARIZATION.md](MODULARIZATION.md)  
 > 目标读者：CTPWA 维护者、后续重构开发者、协作智能体
@@ -661,7 +700,9 @@ Phase 2B 在 Fit/Resident 计划接管前，只允许一个显式、临时的 Fi
 > （`FitExecutionPlan`/`GpuMemoryPlan`/`RegionBudget`；初版 15 regions，v2.1 18 regions，v2.2 19 regions）、`MemoryLedger`、
 > `ExecutionPlanApply`、分块/放置与 B3 已落地；Phase 2B 的 `FitAllocationAdapter` 与
 > 第二套布局 `MemoryLayout` 已删除；CPU/纯 host 与单卡 GPU 门禁通过，A-B PASS、benchmark
-> 已重跑（GPU 单卡）；真实多卡/大样本等未跑（见 §5 与 2C notes §3.4–§3.5）。
+> 已重跑（GPU 单卡）；**真实多卡/集群已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/
+> 1231296；全量 888/65/1/0、parity/results PASS，见顶部）**；大样本 G0/GPU benchmark/GPU A-B
+> 等未跑（见 §5 与 2C notes §3.4–§3.5）。
 > 详见 [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md)。
 
 `DecayInfo::Profile` 只提供静态项（如 nAmp、nSL、nSigma），不能单独决定实际分配。
@@ -1015,6 +1056,7 @@ C++/Python docstring 已同步：
 - P0.6 记录大样本 benchmark 基线：代表 config 的事件数、nAmp、nPolar、kernel launch
   配置、初始化时间、NLL/梯度耗时和峰值内存；与快速单元测试分开。
 - P0.7 记录多 GPU/单 GPU 测试边界；只有单卡的环境不得把多卡用例当作已验证。
+  **（2026-12-20 补：2×A100-40GB 已完成真实多卡验证，见顶部多卡验证块。）**
 - P0.8 按 §7.4 建立 xfail 规则和 issue 跟踪。
 
 Gate G0：新增测试能捕获 B1–B6、B9 的当前行为；已知缺陷按 §7.4 用带 issue 的 strict xfail
@@ -1139,7 +1181,8 @@ runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”
 > （CPU 全量 794/63/1、单卡 GPU 775/10/1、post-hotfix M1 A/B PASS；M2 notes §3.6/§4.3）；
 > **正式签收由维护者确认**；M2 时点 **Phase 2C 未完成**（Fit/Resident ExecutionPlan、完整
 > 内存账本、删除 FitAllocationAdapter、`DeviceManager` 查询失败回退 `total_memory`、多卡/
-> 大样本等）；**2C 随后已实现并通过 CPU/纯 host + 单卡 GPU 门禁，A-B/benchmark 已归档（见下）**；仍不要把
+> 大样本等）；**2C 随后已实现并通过 CPU/纯 host + 单卡 GPU 门禁，A-B/benchmark 已归档（见下）；
+> 真实多卡已由 2×A100-40GB 验证（2026-12-20，见顶部）**；仍不要把
 > Phase 2 说成全部完成。详见 M2 notes §4/§3.6/§5。
 
 ### Phase 2C — Fit/Resident ExecutionPlan / RuntimeSpec / Backend 原语（Gate G2C）
@@ -1167,7 +1210,9 @@ runtime；FitSnapshot 版本检查、调用作用域和“不进入公共 API”
   `MultiGpuStorage` 用 `peer_copy`+持久 scratch，不逐次 malloc；见 2C notes §2.6）**
 - P2C.4 加内存账本/失败路径/设备放置测试；真实多卡在集群补回归，单卡只验证接口和假设备
   逻辑。**（CPU/纯 host + 单卡 GPU 门禁已完成：GPU 12 批 794/10/1；fake 2/3 卡放置；
-  M1-M2 A/B（CPU）PASS；GPU golden/fingerprint/benchmark 已归档；真实多卡/集群/大样本未跑；
+  M1-M2 A/B（CPU）PASS；GPU golden/fingerprint/benchmark 已归档；**真实多卡/集群已在
+  2×A100-40GB 补跑并归档（2026-12-20，job 1216779/1231296；全量 888/65/1/0、parity/results
+  PASS）**；大样本未跑；
   **turn-17 补充（task-45）**：`RuntimeContext` 构造中途异常 guard（异常路径显式 release
   AmpCalc 持久缓冲，成功 disarm；析构复用 helper）+ 仅测试故障注入钩子
   `CTPWA_TEST_FAIL_RUNTIME_CTX` + `test_p2c_allocation_audit.py` 构造异常台账测试；见下段）**
@@ -1199,10 +1244,14 @@ Gate G2C：最小 Batch 计划被扩展而非另起一套 Fit 布局；Fit 与 b
 > **M1-M2 A/B（CPU）PASS**（parent `b901672` vs head `06402a7-dirty`：fingerprint 7/7、
 > 静态 17 配置 expected=57/unexpected=0、ROOT 4/4 逐位一致）。G2C 逐条对照见
 > [doc/architecture-m2-phase2c-notes.md](doc/architecture-m2-phase2c-notes.md) §4。
-> **PENDING（仅真正未跑项）**：真实多卡 GPU/集群、大样本基线（G0）、原生 float `.so`、
-> CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）；GPU 覆盖边界（`test_cpu_*`
-> CPU-only、GPU 脚本外个别文件未在 GPU 跑，CPU 已覆盖）。**正式签收由维护者确认**；
-> G0/G1/G2A/G2B 签收边界不变，Phase 2 不应说成全部完成。
+> **真实多卡/集群验证（2026-12-20 已归档）**：2×A100-40GB（job 1216779/1231296；`e67e767`+
+> `c2a761a`）；全量 pytest **888/65/1/0（1:37:27，B_RC=0；总 954）**、`multigpu_parity.py`/
+> `multigpu_results.py` PASS；见顶部与 2C notes 顶部注。
+> **PENDING（仅真正未跑项）**：G0 大样本性能基线/GPU benchmark/GPU A-B、原生 float `.so`、
+> CUDA alloc ledger 构建、`test_memory_monitor`（~40 GB）、统一 `job_validate_all.sh` 新资源参数
+> 与 `run_tests_gpu.sh` 新接入的集群端到端复验；GPU 覆盖边界（`test_cpu_*` CPU-only、GPU
+> 脚本外个别文件未在 GPU 跑，CPU 已覆盖）。**正式签收由维护者确认**；G0/G1/G2A/G2B 签收边界
+> 不变，Phase 2 不应说成全部完成。
 >
 > **Phase 2C v2.1 复审加固归档状态（2026-12-19；历史；18 regions；当前 v2.2 见下段）**：
 > 复审意见已实现并附证据（G2B helper 内部 RAII；G2C 3.1 写出/Gram/Hessian 全量缓冲与
@@ -1417,7 +1466,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 | W3 | Phase 1 / G1 | helper 反向依赖清理 | W0 | `src/app/ResultBuilder.cu`、`src/fit/PhspGramBuild.cu`、support header |
 | W4 | Phase 2A / G2A | `AmpProgram`、`AmplitudeRuntime`、owning `AmpEvaluator`、最小 `RuntimeSpec`/`BatchExecutionPlan`、AmpGen 边界拆分 | G1 | `src/amplitude/AmpGen.cu`、runtime builder、bindings |
 | W5 | Phase 2B / G2B | `analysis` 接入 runtime；`EventData`/`AnalysisState`/`FitSnapshot` | G2A | `src/app/AnalysisMethods.cu`、`AnalysisWrite.cu`、fit/统计文件 |
-| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语（**初版 + v2.1 + v2.2 turn-12 阻断修复均已实现（v2.1 代码/测试 `6526b85`、文档 `b1d3f1a`；v2.2 代码/测试 `c807d73`）；19 regions（含 `batch_api_cache`）；CPU build7 全量 841/0/63/0、C++ host 142 checks/独立 AllocLedger 审计 5 passed；GPU v2.2 唯一 12 批等效 816/15/1（实际累计 844/19/1）+ golden/fingerprint/hybrid actual≤planned；CPU A/B v2.2 PASS；v2.1 归档 810/10/1+A/B 保留；GPU benchmark 未重跑；真实多卡/大样本未跑；正式签收待维护者**） | G2B | `src/device/`、`include/device/`、分配点、`include/runtime/`、`src/runtime/`、`include/app/ExecutionPlanApply.h` |
+| W6 | Phase 2C / G2C | `RuntimeSpec`、Fit/Resident `ExecutionPlan` 扩展、完整账本、memory/backend 原语（**初版 + v2.1 + v2.2 turn-12 阻断修复均已实现（v2.1 代码/测试 `6526b85`、文档 `b1d3f1a`；v2.2 代码/测试 `c807d73`）；19 regions（含 `batch_api_cache`）；CPU build7 全量 841/0/63/0、C++ host 142 checks/独立 AllocLedger 审计 5 passed；GPU v2.2 唯一 12 批等效 816/15/1（实际累计 844/19/1）+ golden/fingerprint/hybrid actual≤planned；CPU A/B v2.2 PASS；v2.1 归档 810/10/1+A/B 保留；GPU benchmark 未重跑；真实多卡已由 2×A100-40GB 验证（2026-12-20，job 1216779/1231296）；大样本/GPU benchmark/A-B 未跑；正式签收待维护者**） | G2B | `src/device/`、`include/device/`、分配点、`include/runtime/`、`src/runtime/`、`include/app/ExecutionPlanApply.h` |
 | W7 | Phase 3 / G3 | 独立 ToyMC、`PhaseSpaceSource`、TGenPhaseSpace 适配器（**初版 `739340e` 已实现并归档：`PhaseSpaceSource`/`PhaseSpaceBatch`、`GenbodPhaseSpaceSource`、`TGenPhaseSpaceSource`、独立 `ToyMC`、`EventWriter`、`RejectionSampler` 扩展、`analysis.generateMC` 兼容包装、`bind_toymc`；初版 19 passed/88.72 s、CPU 全量 883/0/63/1、C++ host RC=0、CUDA 构建 RC=0、GPU 13 批 858/10/1 等效、golden 4 CHECK OK、fingerprint 7/7、CPU A/B PASS；turn-17 复审修复（task-44）：元数据校验加固（仅 `mother_rest`/每批 expected order/frame/共享 helper）+ TGen `setSeed` 自比较测试修正，Phase 3 20 tests（CPU 20/83.45 s、GPU 20/253.66 s）、C++ 10–11 组；最终 CPU 889/0/63/1、GPU 13 批 863/10/1 等效（新批 47）、golden/fingerprint/A-B 已重跑；提交 `458fa2c`；正式签收待维护者**） | G2A + G2C | `src/io/ToyMC.cu`、`PhaseSpace.cuh`、`RejectionSampler.*`、`PhaseSpaceSource.*`、`TGenPhaseSpaceSource.*`、`EventWriter.*`、`ToyMCBindings.*`、bindings |
 | W8 | Phase 4 / G4 | `Objective`/`LikelihoodTerm` 抽取（**初版 `739340e` 已实现并归档：`Objective`/`LikelihoodTerm`/`ModelObjectiveBackend`/`NLLTerm`/`QuadraticPenaltyTerm`/`GaussianConstraintTerm`；`AnalysisModelBackend`+`analysis.getObjective`；`fit.py` `UnifiedPWAOptimizer(objective=None)` 全目标经 `self.objective`；初版 23 passed/8.62 s、CPU 全量 883/0/63/1、C++ host RC=0、CUDA 构建 RC=0、GPU 13 批 858/10/1 等效、兼容 49/7、扩展 185/1/1、NLL/Hessian 逐位、grad 最大差 6.4e-12；turn-17 复审修复（task-43）：`paramNames` 改 `[全部 Re \| 全部 Im \| θ]` + Python `keep_alive` 持住 analysis，Phase 4 27 tests（16+11；CPU 27/10.58 s、GPU 27/41.82 s）；最终 CPU 889/0/63/1、GPU 13 批 863/10/1 等效、golden/fingerprint/A-B 已重跑；nuisance/profile 拟合留 F1；提交 `458fa2c`；正式签收待维护者**） | G2B + G2C | `include/fit/Objective.h`、`src/fit/Objective.cu`、`AnalysisObjective.*`、`ObjectiveBindings.*`、`example/fit.py`、fit/统计相关文件 |
 | W9 | 后续 | F1–F5 ADR/feature track | 各自 gate | 按 feature 拆分 |
@@ -1503,6 +1552,7 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - 本阶段新增的接口/状态/golden 测试；
 - 大样本性能基准（可在 nightly/集群运行，但结果必须归档并与基线比较）；
 - 多 GPU 用例在真实多卡机器上补跑；单卡环境只允许验证接口和假设备逻辑，
+  **（2026-12-20 补：2×A100-40GB 已补跑，见顶部多卡验证块）**，
   不能宣称多 GPU 已通过。
 
 ### 7.3 兼容性与 golden 来源
@@ -1620,6 +1670,8 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > 2C 现状更新（仅内部诊断新增）；第 4 项保持不做；第 6/7 项未处理。**初版门禁证据已归档**：
 > CPU/纯 host、单卡 GPU 门禁（794/10/1）、GPU golden/fingerprint、GPU benchmark 重跑、
 > M1-M2 A/B（CPU）PASS，详见 [2C notes](doc/architecture-m2-phase2c-notes.md) §3.4；
+> **真实多卡/集群已由 2×A100-40GB 验证归档（2026-12-20；job 1216779/1231296；`e67e767`+`c2a761a`；
+> 全量 888/65/1/0、parity/results PASS；见顶部与 2C notes 顶部注）**；
 > **v2.1 复审加固（session-69ecb397 意见）已实现并附证据**：G2B helper 内部 RAII；
 > 3.1 写出/Gram/Hessian 计划化与 chunk 唯一来源；3.2 单 scan context + 峰值入账；
 > 3.3 `ExecutionPolicy` 冻结；3.4 多卡 reduce scratch 入计划 + `SKIP_MEM_CHECK` 仅放行已知
@@ -1659,9 +1711,11 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > （eff2 `batch_api_cache` 19,177,096≤21,362,100；free_phsp 15,976,216≤16,880,676；chunk
 > maxdiff 0.0）；**CPU A/B v2.2 PASS**（`p2c_v22_ab.log`，45.9 s；fresh
 > `build/ab_m1_artifacts/`；tracked 旧基线未改）。
-> **仍未跑**：真实多卡/集群/大样本（G0）、原生 float `.so`、CUDA alloc ledger、
-> `test_memory_monitor`；GPU benchmark 未重跑、GPU A/B 未单独跑、`tests/baselines/ab_m1/`
-> tracked 旧基线未同步。**G2C 状态：复审 2 阻断点已实现并附独立
+> **仍未跑**：大样本性能基线（G0）/GPU benchmark/GPU A-B、原生 float `.so`、CUDA alloc
+> ledger、`test_memory_monitor`、统一 `job_validate_all.sh` 新资源与 `run_tests_gpu.sh` 新接入的
+> 集群端到端复验（**真实多卡/集群已由 2×A100-40GB 验证归档，2026-12-20，见顶部**）；GPU
+> benchmark 未重跑、GPU A/B 未单独跑、`tests/baselines/ab_m1/` tracked 旧基线未同步。
+> **G2C 状态：复审 2 阻断点已实现并附独立
 > 审计；正式签收待维护者/剩余硬件门禁，本计划不代签**；不写成“G2C 已签收”或“Phase 2
 > 全部完成”。
 
@@ -1703,8 +1757,9 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > ≤18 末态；**Phase 3 参考系仅 `mother_rest`**；GENBOD flat 高末态显式报错；nuisance/profile
 > 拟合留 F1；`analysis.generateMC`
 > 候选 seed 派生改为 source 连续推进（旧签名/stats 键/语义/可复现保留）；`fit.py` 非目标接口
-> 仍用 analysis；真实多卡/大样本/原生 float `.so`/CUDA alloc ledger/`test_memory_monitor`/
-> GPU benchmark/GPU A/B 沿用 Phase 2C 未跑项。**G3/G4 状态：初版实现与证据已归档；turn-17
+> 仍用 analysis；**真实多卡/集群已由 2×A100-40GB 验证归档（2026-12-20，job 1216779/1231296）**；
+> 大样本 G0/原生 float `.so`/CUDA alloc ledger/`test_memory_monitor`/GPU benchmark/GPU A-B
+> 沿用 Phase 2C 残余。**G3/G4 状态：初版实现与证据已归档；turn-17
 > 复审修复已实现并完成最终门禁归档（提交 `458fa2c`）；正式签收待维护者，本计划不代签**；不写成“G3/G4
 > 已签收”或“Phase 3/4 全部完成”。
 >
@@ -1793,9 +1848,12 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 > 816 passed / 15 skipped / 1 xfailed**（实际执行累计 844/19/1，重复 MC/amp 28+4 均过）+
 > golden 4 配置 CHECK OK + fingerprint 7/7 一致 0 坏点 + hybrid 峰值 4 配置 actual≤planned；
 > **CPU A/B v2.2 PASS**（`p2c_v22_ab.log`，45.9 s）。
-> **PENDING（仅未跑项）**：真实多卡/集群、
-> 大样本基线（G0）、原生 float `.so`、CUDA alloc ledger、
-> `test_memory_monitor`；**正式签收待维护者确认**。
+> **真实多卡/集群验证（2026-12-20 已归档）**：2×A100-40GB（job 1216779/1231296；`e67e767`+
+> `c2a761a`）；全量 pytest **888/65/1/0（1:37:27，B_RC=0）**、`multigpu_parity`/`multigpu_results`
+> PASS（见顶部多卡验证块）。
+> **PENDING（仅未跑项）**：G0 大样本性能基线/GPU benchmark/GPU A-B、原生 float `.so`、CUDA
+> alloc ledger、`test_memory_monitor`、统一 `job_validate_all.sh` 新资源与 `run_tests_gpu.sh`
+> 新接入的集群端到端复验；**正式签收待维护者确认**。
 > **Phase 3（G3）已实现（2026-12-19）**：独立 ToyMC + `PhaseSpaceSource`/`PhaseSpaceBatch` +
 > `GenbodPhaseSpaceSource` + `TGenPhaseSpaceSource` + `RejectionSampler` 扩展 + `EventWriter` +
 > `analysis.generateMC` 兼容包装 + `bind_toymc`；Phase 3 专项 **19 passed / 88.72 s**
@@ -1840,7 +1898,8 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
   `test_p2c_hardening.py` 17 + `test_p2c_allocation_audit.py` 5，19 regions 全记录、
   `batch_api_cache` 懒建/报告、`getAmps` 收口/offset 始终计入、独立 AllocLedger 审计
   （5 场景 peak≤plan + live 稳定 + alloc 有界）；JIT 仍未入账（默认关闭，构造前
-  `CTPWA_JIT=1` fail-fast）、真实多卡/大样本未跑——见 2C notes §10）**
+  `CTPWA_JIT=1` fail-fast）、**真实多卡已由 2×A100-40GB 验证（2026-12-20，job 1216779/1231296）；
+  大样本 G0/GPU benchmark/A-B 未跑**——见 2C notes §10）**
 - ToyMC 不构造 analysis、不读 data/phsp/bkg；**（Phase 3 已实现并测试：
   `test_toymc_works_without_analysis_or_data_files`；静态边界
   `test_phase3_io_does_not_depend_on_analysis_or_data_reader`；见 Phase 3/4 notes §2.5/§5）**
@@ -2018,13 +2077,20 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       单卡小样本，非 G0/多卡）；
 - [x] **M1-M2 A/B（CPU）**：overall PASS；fingerprint 7/7、静态 17 配置 expected=57/
       unexpected=0、ROOT 4/4 逐位一致（`build/p2c_ab/out/summary.txt`）；
-- [ ] 真实多卡 GPU/集群/大样本基线（G0 缺口；本机仅 1 卡，fake 2/3 卡仅纯 host）— 未运行；
+- [x] **真实多卡 GPU/集群（2026-12-20；2×A100-40GB，job 1216779/1231296；`e67e767`+`c2a761a`）**：
+      全量 pytest **888 passed / 65 skipped / 1 xfailed / 0 failed（1:37:27，B_RC=0；总 954）**；
+      `multigpu_parity.py`/`multigpu_results.py` PASS；双卡下 3 个原 skip 用例实际执行通过；
+      见顶部多卡验证块与 2C notes 顶部注；
+- [ ] **G0 大样本性能基线 / GPU benchmark / GPU A-B**：本次仅全量 pytest + parity/results，
+      未做 G0 大样本 benchmark/GPU A/B（旧 `benchmark_baseline_gpu_sm120.json` 保持旧 captured 值）；
 - [ ] 原生 float `.so` 验证；`CTPWA_ALLOC_LEDGER=1` 的 CUDA 构建（GPU ledger 门禁，若需要）；
       `test_memory_monitor`（~40 GB）— 未运行；
+- [ ] 统一 `job_validate_all.sh` 新资源参数（`--cpus-per-task=16 --mem=50000`、`MAX_JOBS=8`、
+      A100 override）与 `run_tests_gpu.sh` 新接入 parity/results 的集群端到端复验 — 未运行；
 - [ ] GPU 覆盖边界：`test_cpu_*`（CPU-only）、GPU 脚本外个别文件未在 GPU 跑（CPU 已覆盖）—
       不宣称 GPU 全仓无遗漏；
 - [ ] **正式签收**：G2C（及 G0/G1/G2A/G2B）由维护者确认；本计划不代签；G0 缺口（大样本/
-      真实多卡）补齐前不写成“G2C 已签收”或“Phase 2 全部完成”。
+      GPU benchmark/A-B）补齐前不写成“G2C 已签收”或“Phase 2 全部完成”。
 
 #### v2.1 复审加固检查单（2026-12-19；历史归档；18 regions；session-69ecb397 意见）
 
@@ -2085,14 +2151,17 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       `p2c_gpu_fp_final.json`）；
 - [x] **GPU hybrid actual≤planned**：4 配置 hybrid（floatAmps=True）全部 verify 通过、0 超限
       （`p2c_gpu_peak_evidence2.log`/`p2c_gpu_peak_evidence.log`，详见 2C notes §9.4.5）；
-- [ ] **GPU benchmark / GPU A/B（v2.1）**：本轮未重跑 GPU benchmark（旧
-      `tests/baselines/benchmark_baseline_gpu_sm120.json` 保持旧 captured 值，不写成已更新）；
-      GPU A/B 未单独跑（A/B 为 CPU clean-parent）；另 `tests/baselines/ab_m1/` tracked 基线
-      未同步；
-- [ ] **覆盖边界/残余**：真实多卡硬件（`test_memory_monitor` 需 ~40GB 显存）、原生 float
-      `.so`、CUDA alloc ledger 未跑；`computeUnifiedHessian` 内部裸 cudaMalloc 保留（chunk/
-      峰值已入计划/报告）；`JITCustom` 静态自门控保留；CPU OMP `getFitFractions` ~1e-12 漂移
-      （既有 atomicAdd）；不宣称 GPU 全仓无遗漏；
+- [ ] **GPU benchmark / GPU A/B（v2.1；历史时点）**：当时未重跑 GPU benchmark（旧
+      `tests/baselines/benchmark_baseline_gpu_sm120.json` 保持旧 captured 值）；GPU A/B 未单独跑
+      （A/B 为 CPU clean-parent）；另 `tests/baselines/ab_m1/` tracked 基线未同步。
+      **后续（2026-12-20）**：2×A100-40GB 真实多卡已验（job 1216779/1231296；全量 888/65/1/0、
+      parity/results PASS），但 G0 大样本/GPU benchmark/GPU A-B 仍未做；
+- [ ] **覆盖边界/残余**：**真实多卡/集群已由 2×A100-40GB 验证（2026-12-20，job 1216779/1231296；
+      全量 888/65/1/0、parity/results PASS）**；`test_memory_monitor`（~40GB 显存）、原生 float
+      `.so`、CUDA alloc ledger、G0 大样本/GPU benchmark/GPU A-B、统一脚本新接入的集群端到端
+      复验仍未跑；`computeUnifiedHessian` 内部裸 cudaMalloc 保留（chunk/峰值已入计划/报告）；
+      `JITCustom` 静态自门控保留；CPU OMP `getFitFractions` ~1e-12 漂移（既有 atomicAdd）；
+      不宣称 GPU 全仓无遗漏；
 - [ ] **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；本计划不代签；不写成“G2C 已签收”
       或“Phase 2 全部完成”。
 
@@ -2255,8 +2324,9 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
       （expected differences only，42.4 s；`p34_ab.log`）；
 - [ ] **残余**：Python 自定义 `PhaseSpaceSource` 子类不支持；TGen 全局 `gRandom` 单线程、≤18；
       GENBOD flat 高末态显式报错；`analysis.generateMC` 候选 seed 派生改为 source 连续推进
-      （旧签名/stats 键/语义/可复现保留，不保证与旧实现逐事件逐位相同）；真实多卡/大样本等
-      Phase 2C 未跑项沿用；
+      （旧签名/stats 键/语义/可复现保留，不保证与旧实现逐事件逐位相同）；**真实多卡/集群已由
+      2×A100-40GB 验证（2026-12-20，job 1216779/1231296）**；大样本 G0/GPU benchmark/GPU A-B/
+      原生 float `.so`/CUDA alloc ledger/`test_memory_monitor` 等 Phase 2C 残余沿用；
 - [ ] **正式签收**：G3 正式签收待维护者；本计划不代签；不写成“G3 已签收”或“Phase 3 全部完成”。
 
 ### Phase 4 / G4 完成检查单（2026-12-19；实现 + 最终证据已归档）
@@ -2367,9 +2437,14 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 - [x] **CPU A/B v2.2**：`p2c_v22_ab.log` overall PASS（expected differences only），45.9 s
       （parent `b901672` vs head `b1d3f1a-dirty`）；fresh 捕获/指纹在 `build/ab_m1_artifacts/`；
       tracked `tests/baselines/ab_m1/` 旧基线未改；
-- [ ] **未跑/残余**：真实多卡硬件；`test_memory_monitor`（~40GB）；原生 float `.so`；
-      CUDA alloc ledger 构建（CPU 真实审计；CUDA 默认不跟踪）；GPU benchmark 未重跑；
-      GPU A/B 未单独跑；`tests/baselines/ab_m1/` tracked 旧基线未同步；
+- [x] **真实多卡/集群（2026-12-20；2×A100-40GB）**：job 1216779/1231296；`e67e767`（batch API
+      cap 动态派生）+ `c2a761a`（`run_tests_gpu.sh` 双卡自动 parity/results、`job_validate_all.sh`
+      资源 16 CPU/50GB + `MAX_JOBS=8`、A100 override）；全量 pytest **888/65/1/0（1:37:27，
+      B_RC=0）**、parity/results PASS；
+- [ ] **未跑/残余**：`test_memory_monitor`（~40GB）；原生 float `.so`；
+      CUDA alloc ledger 构建（CPU 真实审计；CUDA 默认不跟踪）；G0 大样本/GPU benchmark/GPU A-B
+      未重跑；`tests/baselines/ab_m1/` tracked 旧基线未同步；统一脚本新资源/新接入的集群端到端
+      复验未跑；
       `computeUnifiedHessian`/`reorderVVBlockInterleavedToGrouped` 裸 cudaMalloc 保留；
       `JITCustom` 静态自门控；CPU OMP `getFitFractions` ~1e-12 漂移；
 - [ ] **正式签收**：G2C 正式签收待维护者/剩余硬件门禁；本计划不代签；不写成“G2C 已签收”
