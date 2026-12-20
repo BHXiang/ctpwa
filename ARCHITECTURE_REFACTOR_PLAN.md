@@ -1530,6 +1530,12 @@ term；现有公开 API/ROOT 输出不变；模型语义未因目标改动而重
 
 ### 7.1 测试分层
 
+> **当前 pytest 测试体系设计（2026-12-20 设计稿，尚未实施）**：按用户要求重组为
+> L1 Debug / L2 Functional+Speed / L3 Scenario 三层，并给出 73 个测试文件的盘点映射、
+> 宽泛速度/kernel 健康检查、静态审计与硬件门禁归属、分阶段迁移计划；详见
+> `doc/pytest-development-guide.md`。本节下面的五层（模型/运行时/状态/feature/服务）是
+> 既有测试覆盖维度的历史总结，仍可作为覆盖检查表，但不再作为文件/运行入口组织方式。
+
 1. **模型层（host-only）**：配置负例、显式外部文件缺失/非法 fail-fast、`DecayInfo` 静态
    摘要 golden、`ParameterizationSpec`（FREEPARAMS/VSPACE）与参数计划、默认
    `print()/paramNames()` 兼容、`CouplingMap`/`ThetaBindings`、精确链串、free/fixed/trans/var_equal。

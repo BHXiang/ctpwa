@@ -373,7 +373,12 @@ bash scripts/run_tests.sh --no-build
 后端上分别完成相应测试。GPU 门禁 `scripts/run_tests_gpu.sh` 在 ≥2 张可见 GPU 时会自动追加
 `multigpu_parity.py`/`multigpu_results.py`（单卡自动跳过）；2×A100-40GB 真实多卡验证已归档
 （job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目与
-[ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)）。版本变化记录见
+[ARCHITECTURE_REFACTOR_PLAN.md](ARCHITECTURE_REFACTOR_PLAN.md)）。
+
+pytest 测试体系的三层设计（L1 Debug / L2 Functional+Speed / L3 Scenario）、已有 73 个测试文件
+的盘点映射、宽松速度/kernel 健康检查与迁移计划见
+[doc/pytest-development-guide.md](doc/pytest-development-guide.md)（设计稿，尚未实施）。
+版本变化记录见
 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
