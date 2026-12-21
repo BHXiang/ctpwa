@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -94,10 +95,12 @@ CTPWA_KERNEL void gpuSamplerBlockMaxKernel(const double* __restrict__ w_eff,
     int* __restrict__ bad)
 {
     const int b = CTPWA_TID();
-    const int lo = b * block_size;
-    if (lo >= n) return;
-    int hi = lo + block_size;
-    if (hi > n) hi = n;
+    const long long lo64 = static_cast<long long>(b) * block_size;
+    if (lo64 >= n) return;
+    long long hi64 = lo64 + block_size;
+    if (hi64 > n) hi64 = n;
+    const int lo = static_cast<int>(lo64);
+    const int hi = static_cast<int>(hi64);
     double m = -DBL_MAX;
     int had_bad = 0;
     for (int i = lo; i < hi; ++i) {
@@ -118,10 +121,12 @@ CTPWA_KERNEL void gpuSamplerMaskCountKernel(const double* __restrict__ w_eff,
     unsigned char* __restrict__ keep, int* __restrict__ block_counts)
 {
     const int b = CTPWA_TID();
-    const int lo = b * block_size;
-    if (lo >= n) return;
-    int hi = lo + block_size;
-    if (hi > n) hi = n;
+    const long long lo64 = static_cast<long long>(b) * block_size;
+    if (lo64 >= n) return;
+    long long hi64 = lo64 + block_size;
+    if (hi64 > n) hi64 = n;
+    const int lo = static_cast<int>(lo64);
+    const int hi = static_cast<int>(hi64);
     int c = 0;
     for (int i = lo; i < hi; ++i) {
         const bool k = u[i] * imax < w_eff[i];
@@ -155,10 +160,12 @@ CTPWA_KERNEL void gpuSamplerScatterKernel(const double* __restrict__ momenta,
     double* __restrict__ acc_u, double* __restrict__ acc_base)
 {
     const int b = CTPWA_TID();
-    const int lo = b * block_size;
-    if (lo >= n) return;
-    int hi = lo + block_size;
-    if (hi > n) hi = n;
+    const long long lo64 = static_cast<long long>(b) * block_size;
+    if (lo64 >= n) return;
+    long long hi64 = lo64 + block_size;
+    if (hi64 > n) hi64 = n;
+    const int lo = static_cast<int>(lo64);
+    const int hi = static_cast<int>(hi64);
     int pos = offsets[b];
     for (int i = lo; i < hi; ++i) {
         if (!keep[i]) continue;
@@ -245,6 +252,9 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
         throw std::runtime_error(
             "runRejectionSamplerGPU: source nFinal() exceeds INT_MAX");
     const int n_final = static_cast<int>(n_final_i64);
+    if (n_final > std::numeric_limits<int>::max() / 4)
+        throw std::runtime_error(
+            "runRejectionSamplerGPU: n_final*4 exceeds INT_MAX");
     const ToyMCBatchPlan plan = buildToyMCBatchPlan(n_final, batch_cap);
     const int block_size = plan.block_size;
     const std::int64_t n_blocks_plan = plan.n_blocks;
@@ -292,10 +302,31 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
     require(static_cast<bool>(d_acc_u), "accepted_u");
     require(static_cast<bool>(d_acc_base), "accepted_base_weights");
 
-    g_diag.d.plan_bytes = static_cast<int64_t>(plan.total_sampler_bytes);
-    g_diag.d.peak_sampler_bytes = static_cast<int64_t>(plan.total_sampler_bytes);
+    auto add_bytes = [](std::initializer_list<std::size_t> vals) {
+        std::int64_t sum = 0;
+        for (std::size_t v : vals) sum += static_cast<std::int64_t>(v);
+        return sum;
+    };
+    const std::int64_t actual_sampler_bytes = add_bytes({
+        d_momenta.bytes(), d_base.bytes(), d_u.bytes(), d_w_eff.bytes(),
+        d_block_max.bytes(), d_mask.bytes(), d_block_counts.bytes(),
+        d_block_offsets.bytes(), d_total_count.bytes(), d_bad.bytes(),
+        d_acc_events.bytes(), d_acc_weights.bytes(), d_acc_u.bytes(),
+        d_acc_base.bytes()});
+    g_diag.d.planned_sampler_bytes =
+        static_cast<int64_t>(plan.total_sampler_bytes);
+    g_diag.d.actual_sampler_bytes = actual_sampler_bytes;
+    g_diag.d.peak_sampler_bytes =
+        std::max(g_diag.d.peak_sampler_bytes, actual_sampler_bytes);
+    g_diag.d.live_sampler_bytes = actual_sampler_bytes;
+    g_diag.d.sampler_buffer_count = 14;
+    struct LiveSamplerGuard {
+        ~LiveSamplerGuard() { g_diag.d.live_sampler_bytes = 0; }
+    } live_sampler_guard;
     g_diag.d.last_total_candidates = 0;
     g_diag.d.last_accepted = 0;
+    g_diag.d.imax_updates = 0;
+    g_diag.d.rejudged_dropped = 0;
     g_diag.d.n_calls += 1;
 
     auto opts = torch::TensorOptions().dtype(torch::kFloat64);
@@ -318,6 +349,8 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
 
     bool have_max = ctx.max_weight.has_value();
     double Imax = have_max ? *ctx.max_weight : 0.0;
+    int64_t imax_updates = 0;
+    int64_t rejudged_dropped = 0;
     if (have_max && !(Imax > 0.0 && std::isfinite(Imax)))
         throw std::invalid_argument(
             "runRejectionSamplerGPU: max_weight 必须为正有限值");
@@ -440,11 +473,11 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
                 std::to_string(Iview.n_events) + ") != batch (" +
                 std::to_string(got_i) + ")");
 
-        const int n_blocks_used =
-            static_cast<int>((got + block_size - 1) / block_size);
-        if (static_cast<int64_t>(n_blocks_used) > n_blocks_plan)
+        const int64_t n_blocks_used64 = (got + block_size - 1) / block_size;
+        if (n_blocks_used64 > n_blocks_plan)
             throw std::runtime_error(
                 "runRejectionSamplerGPU: internal error: n_blocks exceeds plan");
+        const int n_blocks_used = static_cast<int>(n_blocks_used64);
 
         CTPWA_LAUNCH(gpuSamplerWEffKernel, n_blocks_used, block_size, 0,
             Iview.data, batch_has_base ? d_base.data() : nullptr, got_i,
@@ -475,6 +508,7 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
             const double new_max = std::max(bmax * 1.05, 1e-300);
             if (have_max && new_max > Imax) {
                 // Imax 抬高后，已接受事例按保存的 u 精确重判（与 host 同式）。
+                const int64_t before = accepted_total;
                 for (auto& c : chunks) {
                     auto keep = (c.u * new_max < c.w);
                     c.ev = c.ev.index({ keep });
@@ -485,9 +519,11 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
                 accepted_total = 0;
                 for (const auto& c : chunks)
                     accepted_total += c.ev.size(0);
+                rejudged_dropped += before - accepted_total;
             }
             Imax = new_max;
             have_max = true;
+            ++imax_updates;
         }
 
         // RNG：u 在 Imax 更新/重判之后按候选顺序生成（与 host 完全相同）。
@@ -593,6 +629,8 @@ RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
     out.n_source_batches = source_batches;
     g_diag.d.last_total_candidates = total_flat;
     g_diag.d.last_accepted = accepted_total;
+    g_diag.d.imax_updates = imax_updates;
+    g_diag.d.rejudged_dropped = rejudged_dropped;
     return out;
 }
 

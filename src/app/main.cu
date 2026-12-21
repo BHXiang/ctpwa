@@ -717,8 +717,9 @@ static void bind_ctpwa(pybind11::module_& m)
                                          {v.n_events}, opts);
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
+             pybind11::keep_alive<0, 1>(),
              "**内部/不稳定测试 API**：返回 device 强度视图（CUDA tensor，不 D2H）；"
-             "有效窗口至下一次求值。")
+             "有效窗口至下一次求值；Tensor 持住 evaluator 生命周期。")
         .def("batchDfPeakBytesPerGpu",
              [](ctpwa::AmpEvaluator& e) {
                  return e.batchDfPeakBytesPerGpu();
@@ -747,8 +748,9 @@ static void bind_ctpwa(pybind11::module_& m)
                                          {v.n_events}, opts);
              },
              pybind11::arg("momenta"), pybind11::arg("params"),
+             pybind11::keep_alive<0, 1>(),
              "**内部/不稳定测试 API**：device 末态动量输入（CUDA [N,n_final,4]）；"
-             "返回 device 强度视图（不 D2H）。")
+             "返回 device 强度视图（不 D2H）；Tensor 持住 evaluator 生命周期。")
         .def("nVector", &ctpwa::AmpEvaluator::nVector)
         .def("nTheta", &ctpwa::AmpEvaluator::nTheta)
         .def_property_readonly("spec", [](const ctpwa::AmpEvaluator& e) {

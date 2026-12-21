@@ -2201,7 +2201,10 @@ DeviceIntensityView AmplitudeRuntime::intensityForwardOnlyDevice(
 
 std::vector<std::size_t> AmplitudeRuntime::batchDfPeakBytesPerGpu() const
 {
-    const auto bd = ampCalc().persistentCacheBreakdownPerGpu();
+    // 诊断的是 batch API 的 forward-only；fit runtime 的 fit_ctx 是 resident
+    // 路径，不能拿它当 batch 诊断（fit runtime 的 batch_ctx 可能尚未懒建）。
+    if (!impl_->batch_ctx) return {};
+    const auto bd = impl_->batch_ctx->amp_calc.persistentCacheBreakdownPerGpu();
     std::vector<std::size_t> out;
     out.reserve(bd.size());
     for (const auto& b : bd) out.push_back(b.dF);

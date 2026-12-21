@@ -85,6 +85,10 @@ inline ToyMCBatchPlan buildToyMCBatchPlan(int n_final, int64_t batch_cap,
         throw std::invalid_argument(
             "buildToyMCBatchPlan: block_size must be positive (got " +
             std::to_string(block_size) + ")");
+    if (n_final > std::numeric_limits<int>::max() / 4)
+        throw std::invalid_argument(
+            "buildToyMCBatchPlan: n_final*4 exceeds INT_MAX (n_final=" +
+            std::to_string(n_final) + ")");
 
     ToyMCBatchPlan p;
     p.n_final = n_final;

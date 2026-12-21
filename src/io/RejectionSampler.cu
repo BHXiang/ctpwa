@@ -246,6 +246,12 @@ RejectionSamplerResult runRejectionSampler(const RejectionSamplerCtx& ctx, int64
             continue;
         }
 
+        // 与 GPU 路径一致：unweighted 也拒绝任何非有限有效权重（含混合
+        // finite/-Inf 的批）；否则 host 的 clamp/比较行为和 GPU bad_flag 不一致。
+        if (!torch::isfinite(w_eff).all().item<bool>())
+            throw std::runtime_error(
+                "runRejectionSampler: unweighted 模式出现非有限强度/有效权重"
+                "（检查 params/模型/base_weights）");
         const double bmax = w_eff.max().item<double>();
         if (!(std::isfinite(bmax) && bmax > 0.0))
             throw std::runtime_error(

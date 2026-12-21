@@ -29,6 +29,19 @@
   `DevBuffer<cuDoubleComplex>` 改为 `DevBuffer<ctComplex>`（double/hybrid 下等价，
   `CTPWA_COMPLEX=float` 下 `ctComplex=float2` 不再编译失败）；float `.so` 构建与
   PR1/PR2/float 回归（59 passed）已通过。
+- **PR2/PR3 复审加固（session-69ecb397）**：
+  - device 测试先拷贝视图再调用 full，避免同一 runtime 覆写视图导致自比较；任意 θ
+    测试改为 fresh evaluator 先 forward-only，并新增同一 evaluator 的 θ1→θ2 连续
+    forward-only 用例；
+  - `intensityForwardOnlyDevice*` 绑定增加 `keep_alive<0,1>`（device 视图持住
+    evaluator），并新增析构后读取用例；
+  - `batchDfPeakBytesPerGpu()` 改为直接读取 `batch_ctx`（fit runtime 不再误读 fit_ctx）；
+  - GPU sampler 诊断区分 `planned_sampler_bytes` 与实际 `DevBuffer` 字节
+    `actual_sampler_bytes`、`live_sampler_bytes`（退出/异常归零）、
+    `imax_updates`/`rejudged_dropped`；测试断言真实重判、max_trials 精确截断、
+    计划边界、NaN 异常恢复与重复调用显存不增长；
+  - host unweighted 与 GPU 一致拒绝非有限有效权重；GPU kernel 的 block 边界改用
+    64 位计算，计划拒绝 `n_final*4 > INT_MAX`。
 
 ### Tests
 

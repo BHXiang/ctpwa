@@ -83,8 +83,10 @@ def test_forward_only_matches_full_any_theta(case, precision):
     ev = _evaluator(case, precision)
     mom = _momenta(case)
     params = _params(case)
-    full = ev.intensity(mom, params)
+    # 先 forward-only（fresh evaluator，未经 full 预热），再 full 参考；避免
+    # “full 先写设备参数，forward-only 即使漏上传也能通过”的假绿。
     fwd = ev.intensityForwardOnly(mom, params)
+    full = ev.intensity(mom, params)
     assert torch.isfinite(full).all() and torch.isfinite(fwd).all()
     assert (full >= -1e-12).all() and (fwd >= -1e-12).all()
     rtol, atol = _tol(precision)
@@ -99,8 +101,8 @@ def test_forward_only_theta_zero_is_identity():
     ev = _evaluator("hess_mult", "auto")
     mom = _momenta("hess_mult")
     params = _params("hess_mult")
-    full = ev.intensity(mom, params)
     fwd = ev.intensityForwardOnly(mom, params)
+    full = ev.intensity(mom, params)
     assert torch.equal(fwd, full)
 
 
@@ -171,10 +173,13 @@ def test_device_intensity_view_matches_full_cpu(case):
     got = ev.intensityForwardOnlyDevice(mom, params)
     assert got.is_cuda and got.dtype == torch.float64
     assert got.shape == (mom.size(0),)
+    # 必须在 full 求值覆写同一 intensity buffer 之前取走副本；否则本测试可能
+    # 把 full 的结果与它自己比较（view 生命周期到下一次求值）。
+    got_cpu = got.cpu().clone()
     ref = ev.intensity(mom, params)
     rtol, atol = _tol("auto")
     scale = max(1.0, float(ref.abs().max()))
-    _assert_close_with(got.cpu(), ref, rtol, atol * scale,
+    _assert_close_with(got_cpu, ref, rtol, atol * scale,
                        f"device intensity[{case}]", precision="auto")
 
 
@@ -192,11 +197,58 @@ def test_device_momenta_path_matches_host(case):
     mom_dev = mom_host.cuda()
     got = ev.intensityForwardOnlyDeviceFromDevice(mom_dev, params)
     assert got.is_cuda and got.shape == (mom_host.size(0),)
+    got_cpu = got.cpu().clone()
     ref = ev.intensity(mom_host, params)
     rtol, atol = _tol("auto")
     scale = max(1.0, float(ref.abs().max()))
-    _assert_close_with(got.cpu(), ref, rtol, atol * scale,
+    _assert_close_with(got_cpu, ref, rtol, atol * scale,
                        f"device momenta[{case}]", precision="auto")
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("case", ["simple", "eff2", "gs", "custom_q0"])
+def test_forward_only_theta_sequence_without_full(case):
+    """同一 evaluator 连续 θ1→θ2 forward-only（中间不调用 full）必须都按新 θ 计算。"""
+    ev = _evaluator(case, "auto")
+    ev_ref = _evaluator(case, "auto")
+    mom = _momenta(case)
+    info = _decay_info(_CASES[case][0])
+    plan = info.parameterPlan(0)
+    p1 = _make_params(plan, seed=31, theta_shift=0.05)
+    p2 = _make_params(plan, seed=37, theta_shift=0.35)
+    f1 = ev.intensityForwardOnly(mom, p1)
+    f2 = ev.intensityForwardOnly(mom, p2)
+    r1 = ev_ref.intensity(mom, p1)
+    r2 = ev_ref.intensity(mom, p2)
+    rtol, atol = _tol("auto")
+    scale = max(1.0, float(r1.abs().max()), float(r2.abs().max()))
+    _assert_close_with(f1, r1, rtol, atol * scale,
+                       f"theta1 forward-only[{case}]", precision="auto")
+    _assert_close_with(f2, r2, rtol, atol * scale,
+                       f"theta2 forward-only[{case}]", precision="auto")
+
+
+@pytest.mark.internal
+@pytest.mark.cuda_required
+def test_device_view_keeps_evaluator_alive():
+    """device 视图 Tensor 必须持住 evaluator；临时 evaluator 析构后仍可读取。"""
+    import gc
+
+    mom = _momenta("simple")
+    params = _params("simple")
+    ref = _evaluator("simple", "auto").intensity(mom, params)
+
+    def _make_view():
+        ev = _evaluator("simple", "auto")
+        return ev.intensityForwardOnlyDevice(mom, params)
+
+    view = _make_view()
+    gc.collect()
+    got = view.cpu().clone()
+    rtol, atol = _tol("auto")
+    scale = max(1.0, float(ref.abs().max()))
+    _assert_close_with(got, ref, rtol, atol * scale,
+                       "device view lifetime", precision="auto")
 
 
 @pytest.mark.internal

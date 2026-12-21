@@ -482,10 +482,15 @@ void bind_toymc(pybind11::module_& m)
             const ctpwa::GPUSamplerDiagnostics d =
                 ctpwa::lastGPUSamplerDiagnostics();
             pybind11::dict out;
-            out["plan_bytes"] = d.plan_bytes;
+            out["planned_sampler_bytes"] = d.planned_sampler_bytes;
+            out["actual_sampler_bytes"] = d.actual_sampler_bytes;
             out["peak_sampler_bytes"] = d.peak_sampler_bytes;
+            out["live_sampler_bytes"] = d.live_sampler_bytes;
+            out["sampler_buffer_count"] = d.sampler_buffer_count;
             out["last_total_candidates"] = d.last_total_candidates;
             out["last_accepted"] = d.last_accepted;
+            out["imax_updates"] = d.imax_updates;
+            out["rejudged_dropped"] = d.rejudged_dropped;
             out["n_calls"] = d.n_calls;
             return out;
         },

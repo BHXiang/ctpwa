@@ -111,6 +111,11 @@ def test_adaptive_imax_rejudge_parity(monkeypatch):
     _assert_same(host, gpu, "adaptive-imax")
     assert host["stats"]["max_weight"] > 1.0
     assert host["stats"]["max_weight"] == gpu["stats"]["max_weight"]
+    # 必须真的发生“已有接受 chunk 后再次抬高 + 历史事件被重判删除”。
+    diag = ctpwa._internal.toymcGPUSamplerDiagnostics()
+    assert diag["imax_updates"] > 0, "adaptive Imax 未记录到更新"
+    assert diag["rejudged_dropped"] > 0, "adaptive Imax 未真正触发历史重判删除"
+    assert diag["live_sampler_bytes"] == 0
 
 
 def test_tail_target_not_batch_multiple_parity(monkeypatch):
@@ -134,7 +139,8 @@ def test_max_trials_truncation_parity(monkeypatch):
     gpu = _generate(tmc, 1000, params, monkeypatch, "gpu", **kwargs)
     _assert_same(host, gpu, "max-trials")
     assert host["stats"]["truncated"] is True
-    assert host["stats"]["n_flat"] <= 120
+    assert host["stats"]["n_flat"] == 120, "尾批必须精确停在 max_trials"
+    assert host["stats"]["n_source_batches"] == 3
     assert host["events"].size(0) < 1000
 
 
@@ -286,11 +292,77 @@ def test_batch_plan_and_repeated_calls(monkeypatch):
     d_small = ctpwa._internal.toymcGPUSamplerDiagnostics()
     r_large = tmc.generate(200, params, seed=31, mode="unweighted", batch=100)
     d_large = ctpwa._internal.toymcGPUSamplerDiagnostics()
-    assert d_small["plan_bytes"] == plan100["total_sampler_bytes"]
-    assert d_large["plan_bytes"] == plan100["total_sampler_bytes"]
-    assert d_small["peak_sampler_bytes"] == plan100["total_sampler_bytes"]
-    assert d_large["peak_sampler_bytes"] == plan100["total_sampler_bytes"]
+    assert d_small["planned_sampler_bytes"] == plan100["total_sampler_bytes"]
+    assert d_large["planned_sampler_bytes"] == plan100["total_sampler_bytes"]
+    # actual 由实际 DevBuffer.bytes() 求和，不是计划的简单回写
+    assert d_small["actual_sampler_bytes"] == plan100["total_sampler_bytes"]
+    assert d_large["actual_sampler_bytes"] == plan100["total_sampler_bytes"]
+    assert d_small["sampler_buffer_count"] == 14
+    assert d_small["live_sampler_bytes"] == 0
+    assert d_large["live_sampler_bytes"] == 0
+    assert d_small["peak_sampler_bytes"] >= d_small["actual_sampler_bytes"]
+    assert d_large["peak_sampler_bytes"] >= d_large["actual_sampler_bytes"]
     assert d_small["last_total_candidates"] == r_small["stats"]["n_flat"]
     assert d_large["last_total_candidates"] == r_large["stats"]["n_flat"]
     assert d_large["last_accepted"] >= 200
     assert d_large["n_calls"] == d_small["n_calls"] + 1
+
+
+def test_plan_edge_limits():
+    """batch/n_final 计划边界：INT_MAX batch 可规划、非法值显式拒绝。"""
+    import pytest as _pytest
+
+    plan = ctpwa._internal.toymcBatchPlan(3, 2**31 - 1)
+    assert plan["n_blocks"] == (2**31 - 1 + 255) // 256
+    with _pytest.raises((ValueError, RuntimeError)):
+        ctpwa._internal.toymcBatchPlan(3, 0)
+    with _pytest.raises((ValueError, RuntimeError)):
+        ctpwa._internal.toymcBatchPlan(3, 2**31)
+    with _pytest.raises((ValueError, RuntimeError)):
+        ctpwa._internal.toymcBatchPlan(2**29, 10)  # n_final*4 > INT_MAX
+
+
+def test_nonfinite_params_error_and_recovery(monkeypatch):
+    """NaN 有效权重显式失败；异常后 sampler 缓冲 live 归零且可正常重试。"""
+    params = _params("simple.yml")
+    bad = params.clone()
+    bad[0] = float("nan")
+    tmc = _toymc("simple.yml")
+    monkeypatch.setenv(_SAMPLER_ENV, "gpu")
+    with pytest.raises(RuntimeError):
+        tmc.generate(10, bad, seed=4242, mode="unweighted", batch=100)
+    diag = ctpwa._internal.toymcGPUSamplerDiagnostics()
+    assert diag["live_sampler_bytes"] == 0, "异常路径未释放 sampler 缓冲"
+    # host 路径同样拒绝非有限有效权重
+    host_tmc = _toymc("simple.yml")
+    with pytest.raises(RuntimeError):
+        _generate(host_tmc, 10, bad, monkeypatch, "host",
+                  seed=4242, mode="unweighted", batch=100)
+    # 有效参数在同一实例上可重试，并与 host 精确一致
+    gpu = _generate(tmc, 25, params, monkeypatch, "gpu",
+                    seed=4242, mode="unweighted", batch=100)
+    host = _generate(host_tmc, 25, params, monkeypatch, "host",
+                     seed=4242, mode="unweighted", batch=100)
+    _assert_same(host, gpu, "nonfinite recovery")
+
+
+def test_repeated_gpu_calls_do_not_grow_device_memory(monkeypatch):
+    """独立 CUDA 内存观测：warm 后重复调用不应持续吃显存；sampler live 归零。"""
+    import gc
+
+    params = _params("simple.yml")
+    tmc = _toymc("simple.yml")
+    monkeypatch.setenv(_SAMPLER_ENV, "gpu")
+    tmc.generate(20, params, seed=8181, mode="unweighted", batch=200)
+    torch.cuda.synchronize()
+    gc.collect()
+    free0, _ = torch.cuda.mem_get_info()
+    for _ in range(5):
+        tmc.generate(20, params, seed=8181, mode="unweighted", batch=200)
+    torch.cuda.synchronize()
+    gc.collect()
+    free1, _ = torch.cuda.mem_get_info()
+    assert free0 - free1 < 16 * 1024 * 1024, (
+        f"重复 GPU sampler 调用后显存持续下降: {free0 - free1} B"
+    )
+    assert ctpwa._internal.toymcGPUSamplerDiagnostics()["live_sampler_bytes"] == 0

@@ -44,12 +44,20 @@ bool gpuSamplerAvailable();
 RejectionSamplerResult runRejectionSamplerGPU(const RejectionSamplerGpuCtx& ctx,
                                               int64_t n);
 
-// 只读诊断（非公共 API）：最近一次成功进入 GPU sampler 的计划/峰值/计数。
+// 只读诊断（非公共 API）：最近一次成功进入 GPU sampler 的计划/实际/计数。
+// planned_sampler_bytes 来自 ToyMCBatchPlan；actual_sampler_bytes 是实际
+// DevBuffer 分配字节之和（非计划自证）；live_sampler_bytes 调用结束应回 0；
+// peak_sampler_bytes 为进程内 actual 的历史最大值。
 struct GPUSamplerDiagnostics {
-    int64_t plan_bytes = 0;
+    int64_t planned_sampler_bytes = 0;
+    int64_t actual_sampler_bytes = 0;
     int64_t peak_sampler_bytes = 0;
+    int64_t live_sampler_bytes = 0;
+    int64_t sampler_buffer_count = 0;
     int64_t last_total_candidates = 0;
     int64_t last_accepted = 0;
+    int64_t imax_updates = 0;
+    int64_t rejudged_dropped = 0;
     int64_t n_calls = 0;
 };
 
