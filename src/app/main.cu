@@ -696,6 +696,59 @@ static void bind_ctpwa(pybind11::module_& m)
              "独立 owning runtime 的求值入口。\n"
              "momenta=[N,n_final,4] CPU float64（顺序=finalStateOrder），"
              "params=[2*nVector+nTheta] CPU float64。")
+        .def("intensityForwardOnly",
+             [](ctpwa::AmpEvaluator& e, pybind11::object momenta,
+                pybind11::object params) {
+                 return vector_to_cpu_tensor(
+                     e.intensityForwardOnly(to_momenta_batch(momenta), to_param_vector(params)));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "**内部/不稳定测试 API**：forward-only 强度（任意 θ，值路径不算 dF）；"
+             "内部稳定窄接口仍是 intensity。")
+        .def("intensityForwardOnlyDevice",
+             [](ctpwa::AmpEvaluator& e, pybind11::object momenta,
+                pybind11::object params) {
+                 auto v = e.intensityForwardOnlyDevice(
+                     to_momenta_batch(momenta), to_param_vector(params));
+                 auto opts = torch::TensorOptions().dtype(torch::kFloat64)
+                     .device(torch::kCUDA, v.device);
+                 if (!v.data) return torch::empty({0}, opts);
+                 return torch::from_blob(const_cast<double*>(v.data),
+                                         {v.n_events}, opts);
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "**内部/不稳定测试 API**：返回 device 强度视图（CUDA tensor，不 D2H）；"
+             "有效窗口至下一次求值。")
+        .def("batchDfPeakBytesPerGpu",
+             [](ctpwa::AmpEvaluator& e) {
+                 return e.batchDfPeakBytesPerGpu();
+             },
+             "**内部/不稳定诊断**：最近 batch 的 AmpCalc dF 峰值字节（逐 GPU）。")
+        .def("intensityForwardOnlyDeviceFromDevice",
+             [](ctpwa::AmpEvaluator& e, torch::Tensor momenta,
+                pybind11::object params) {
+                 TORCH_CHECK(momenta.is_cuda(),
+                     "intensityForwardOnlyDeviceFromDevice: momenta must be CUDA");
+                 TORCH_CHECK(momenta.scalar_type() == torch::kFloat64,
+                     "intensityForwardOnlyDeviceFromDevice: momenta must be float64");
+                 TORCH_CHECK(momenta.dim() == 3 && momenta.size(2) == 4,
+                     "intensityForwardOnlyDeviceFromDevice: momenta must be [N,n_final,4]");
+                 auto tn = momenta.contiguous();
+                 ctpwa::DeviceMomentaBatchView view;
+                 view.data = tn.data_ptr<double>();
+                 view.n_events = static_cast<int>(tn.size(0));
+                 view.n_final = static_cast<int>(tn.size(1));
+                 view.device = static_cast<int>(tn.device().index());
+                 auto v = e.intensityForwardOnlyDevice(view, to_param_vector(params));
+                 auto opts = torch::TensorOptions().dtype(torch::kFloat64)
+                     .device(torch::kCUDA, v.device);
+                 if (!v.data) return torch::empty({0}, opts);
+                 return torch::from_blob(const_cast<double*>(v.data),
+                                         {v.n_events}, opts);
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "**内部/不稳定测试 API**：device 末态动量输入（CUDA [N,n_final,4]）；"
+             "返回 device 强度视图（不 D2H）。")
         .def("nVector", &ctpwa::AmpEvaluator::nVector)
         .def("nTheta", &ctpwa::AmpEvaluator::nTheta)
         .def_property_readonly("spec", [](const ctpwa::AmpEvaluator& e) {
@@ -725,6 +778,14 @@ static void bind_ctpwa(pybind11::module_& m)
              pybind11::arg("momenta"), pybind11::arg("params"),
              "**内部/不稳定测试 API（非稳定公共接口）**：返回 CPU float64 [N]；\n"
              "内部稳定窄接口请用 AmpEvaluator.intensity。可能随 M2 2C/后续调整。")
+        .def("intensityForwardOnly",
+             [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
+                pybind11::object params) {
+                 return vector_to_cpu_tensor(
+                     r.intensityForwardOnly(to_momenta_batch(momenta), to_param_vector(params)));
+             },
+             pybind11::arg("momenta"), pybind11::arg("params"),
+             "**内部/不稳定测试 API**：forward-only 强度（任意 θ，值路径不算 dF）。")
         .def("evaluateAmplitudes",
              [](ctpwa::AmplitudeRuntime& r, pybind11::object momenta,
                 pybind11::object params) {

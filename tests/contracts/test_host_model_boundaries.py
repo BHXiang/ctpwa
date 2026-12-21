@@ -460,11 +460,11 @@ def test_runtime_consumes_precomputed_sl_and_perm_topology():
     assert ampgen.count("if (!applyPrecomputedPermTopology()) buildPermTopologies();") >= 2
     # computeSLAmps 内不直接做 SL 笛卡尔积（getSLCombinations 有预计算分支/fallback）。
     m = re.search(
-        r"void\s+AmpCasDecay::computeSLAmps\s*\(.*?\n\{(.*?)\n\}\n",
+        r"void\s+AmpCasDecay::computeSLAmpsImpl\s*\(.*?\n\{(.*?)\n\}\n",
         ampgen,
         flags=re.S,
     )
-    assert m, "未找到 AmpCasDecay::computeSLAmps 定义"
+    assert m, "未找到 AmpCasDecay::computeSLAmpsImpl 定义"
     compute_body = m.group(1)
     assert "getSLCombinations()" in compute_body
     assert "slCombinations(desc_.nodes())" not in compute_body

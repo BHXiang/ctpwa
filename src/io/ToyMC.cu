@@ -550,7 +550,7 @@ torch::Tensor ToyMC::intensity(const MomentaBatch& momenta,
             std::to_string(impl_->n_theta) + ", parameterization=" +
             parameterizationSpecName(impl_->plan_spec) +
             "); 复用最佳拟合参数时必须显式使用同一 ParameterPlan");
-    return vectorToCpuTensor(impl_->evaluator->intensity(momenta, params));
+    return vectorToCpuTensor(impl_->evaluator->intensityForwardOnly(momenta, params));
 }
 
 pybind11::dict ToyMC::generate(int64_t n, const std::vector<double>& params,
@@ -574,7 +574,7 @@ pybind11::dict ToyMC::generate(int64_t n, const std::vector<double>& params,
                          const torch::Tensor& ev) -> torch::Tensor {
         MomentaBatch mb =
             momentaFromTensor(ev, expected_nfinal, "ToyMC.generate");
-        return vectorToCpuTensor(impl_->evaluator->intensity(mb, params));
+        return vectorToCpuTensor(impl_->evaluator->intensityForwardOnly(mb, params));
     };
 
     return runToyMCGenerate(*impl_->source, impl_->final_state_order,

@@ -69,6 +69,17 @@ struct DeviceMomenta {
     __device__ LorentzVector getMomentum(int event_idx, int particle_idx) const;
 };
 
+// 非 owning：调用方已上传到 device 0 的末态四动量视图。
+// data 布局 [n_events, n_final, 4]（E,px,py,pz 连续），列序 = final_state_order。
+// 仅用于单 GPU（device 0）的 ToyMC/GPU 批路径；生命周期覆盖 computeSLAmpsFromDevice。
+struct DeviceFinalMomentaView {
+    const double* data = nullptr;
+    int n_events = 0;
+    int n_final = 0;
+    int device = 0;
+    std::vector<std::string> final_state_order;
+};
+
 
 // 级联衰变振幅类
 class AmpCasDecay {
@@ -152,6 +163,16 @@ private:
         const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta,
         const std::map<std::string, int>& particleToIndex,
         const std::vector<DecayNodeHost>& decayChain);
+    // 设备端末态动量 → 每 cas 粒子索引空间的完整动量数组（含中间态求和与
+    // σ 置换放置）。与 convertToDeviceMomenta 的 host 结果逐事件一致。
+    std::vector<DeviceMomenta*> convertToDeviceMomentaFromDevice(
+        const DeviceFinalMomentaView& view,
+        const std::map<std::string, int>& placement_map,
+        const std::vector<DecayNodeHost>& decayChain);
+    // computeSLAmps 的共同实现：host momenta 或 device 末态视图二选一。
+    void computeSLAmpsImpl(
+        const std::vector<std::map<std::string, std::vector<LorentzVector>>>* finalMomenta,
+        const DeviceFinalMomentaView* device_view);
     // 旧 host 推导 fallback：生成全同粒子置换拓扑（coset）。仅当未设置预计算
     // 置换拓扑、或索引空间/全同组与预计算不一致时调用；预计算路径见
     // applyPrecomputedPermTopology()。
@@ -210,6 +231,9 @@ public:
     void setBatchSizes(const std::vector<int>& batchSizes);
 
     void computeSLAmps(const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta);
+    // 设备端末态动量入口（单 GPU/device 0）：避免 ToyMC/GPU sampler 的重复 H2D。
+    // final_state_order 必须与 prepareModelIndices 的索引空间一致。
+    void computeSLAmpsFromDevice(const DeviceFinalMomentaView& view);
     // 复审阻断②（task-36）：纯 kernel 发射版 getAmps。
     // 所有设备指针都由调用方（AmpCalc::computeBlockAmplitudes）从持久缓冲传入：
     //   d_resonances[g]   = ResBlock::d_resonances[g]（addBlock 持久模板）
@@ -575,7 +599,24 @@ public:
                        const std::vector<std::vector<int>>& event_offsets,
                        const std::vector<std::vector<int>>& amp_offsets,
                        size_t n_polar,
-                       int params_dev);
+                       int params_dev,
+                       // true = 全量（ToyMC/fit 默认路径不变）；false = 只算 A 值，
+                       // 不分配/不写 d_dF 导数表（forward-only A1：模型内核仍算一阶中间量）。
+                       bool need_derivatives = true);
+    // 仅把 θ 写入所有 GPU 的 DeviceResonance 参数（不重算 A、不分配 dF）。
+    // 旧 reComputeAmps 与 forward-only 值路径共用，保证参数更新语义只有一份。
+    void updateResonanceParametersOnly(const double* d_params, int n_gpu,
+                                       int primary_dev);
+    // forward-only 值路径：更新 θ 后用 value kernel 重算全部 block 的 A，
+    // 不分配/不写 d_dF、不跑 AD kernel（模型求值也只算值，不算导数）。
+    // 用于 ToyMC 的任意 θ；fit/NLL/Hessian 仍走 reComputeAmps(..., true)。
+    void reComputeAmpsValueOnly(std::vector<ctComplex*>& d_amplitudes,
+                                const double* d_params,
+                                int n_amplitudes,
+                                const std::vector<std::vector<int>>& event_offsets,
+                                const std::vector<std::vector<int>>& amp_offsets,
+                                int params_dev,
+                                bool out_float);
 
     // 复审阻断②（task-36）：用持久 block metadata + 持久 offset cache 计算单个
     // block 的振幅（AmpCasDecay::getAmps 的零瞬态替代入口）。

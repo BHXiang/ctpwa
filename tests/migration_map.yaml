@@ -2009,4 +2009,7 @@ new_invariants:
 - file: tests/functional/test_intensity_direct_paths.py
   source: pr1_direct_intensity
   note: PR1 direct 总强度 vs 旧 cuBLAS 独立对照、自动分发阈值/回退与 ToyMC 权重一致性。
+- file: tests/functional/test_forward_only_intensity.py
+  source: pr2_forward_only
+  note: PR2 任意 θ forward-only（value 路径）与全量 AD 路径独立对照、ToyMC 默认路径与 CPU dF 分配证据。
 unmapped_new: []

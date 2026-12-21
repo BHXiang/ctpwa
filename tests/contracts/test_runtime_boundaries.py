@@ -857,11 +857,11 @@ def test_runtime_consumes_precomputed_sl_and_perm_topology():
         assert sym in ampgen, f"AmpGen.cu 缺少 {sym!r}"
 
     m = re.search(
-        r"void\s+AmpCasDecay::computeSLAmps\s*\(.*?\n\{(.*?)\n\}\n",
+        r"void\s+AmpCasDecay::computeSLAmpsImpl\s*\(.*?\n\{(.*?)\n\}\n",
         ampgen,
         flags=re.S,
     )
-    assert m, "未找到 AmpCasDecay::computeSLAmps 定义"
+    assert m, "未找到 AmpCasDecay::computeSLAmpsImpl 定义"
     body = m.group(1)
     assert "getSLCombinations()" in body, "computeSLAmps 未消费（预计算优先的）SL 组合"
     assert "slCombinations(desc_.nodes())" not in body, (

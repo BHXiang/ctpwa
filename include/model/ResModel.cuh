@@ -185,6 +185,41 @@ __device__ auto computeNodeFactor(
             interpEval(aux + aux_offset, (double)mm, Fr, Fi, dFr, dFi, 0);
             return ResResult<T>::make(T(Fr), T(Fi));
         }
+        case ResModelType::GS: {
+            // Gounaris-Sakurai 值路径（与 buildModelAST/gsFdf 同式；仅算 F，不算导数）。
+            // 此前 value kernel 缺此 case 会落到 default=1，forward-only 会错。
+            const double m0 = (double)params[0];
+            const double g0 = (double)params[1];
+            const double m = (double)mm;
+            const double q = (double)q_ad;
+            const double q0 = (double)q0_ad;
+            const double mpi = (n_channels > 0 && channels) ? channels[0] : 0.1396;
+            const double pi = 3.14159265358979323846;
+            const double logArg = log((m0 + 2.0 * q0) / (2.0 * mpi));
+            const double h = (2.0 / pi) * (q / m) *
+                             log((m + 2.0 * q) / (2.0 * mpi));
+            const double dval = (3.0 / pi) * (mpi * mpi / (q0 * q0)) * logArg
+                + m0 / (2.0 * pi * q0) - (mpi * mpi * m0) / (pi * q0 * q0 * q0);
+            const double h0 = (2.0 / pi) * (q0 / m0) * logArg;
+            const double dh0 = h0 * (1.0 / (8.0 * q0 * q0) - 1.0 / (2.0 * m0 * m0))
+                + 1.0 / (2.0 * pi * m0 * m0);
+            const double qratio = q / q0;
+            const double gam = g0 * qratio * qratio * qratio * (m0 / m);
+            const double f = g0 * (m0 * m0) / (q0 * q0 * q0) *
+                (q * q * (h - h0) + (m0 * m0 - m * m) * q0 * q0 * dh0);
+            const double Num = 1.0 + dval * g0 / m0;
+            const double DenRe = m0 * m0 - m * m + f;
+            const double DenIm = -m0 * gam;
+            const double DenSq = DenRe * DenRe + DenIm * DenIm;
+            double Fr = Num * DenRe / DenSq;
+            double Fi = -Num * DenIm / DenSq;
+            if (has_bf) {
+                const double bf = Bf<double>(L, q, q0, bf_d);
+                Fr *= bf;
+                Fi *= bf;
+            }
+            return ResResult<T>::make(T(Fr), T(Fi));
+        }
         case ResModelType::Custom: {
             // DSL 字节码求值（值段 F；∂F/∂θ 由符号微分 aux 在
             // computeCustomAmpsKernel / resonanceGradientKernelRuntime 中计算）

@@ -845,11 +845,30 @@ struct AmplitudeRuntime::Impl {
     RuntimeContext& ensure_batch_ctx();
     int effective_batch_api_chunk_cap() const;
     void evaluate_single(const MomentaBatch& momenta,
-                         const std::vector<double>& params);
+                         const std::vector<double>& params,
+                         bool forward_only = false);
+    void evaluate_single_device(const DeviceMomentaBatchView& momenta,
+                                const std::vector<double>& params,
+                                bool forward_only = false);
+    void evaluate_single_impl(const MomentaBatch* host_momenta,
+                              const DeviceMomentaBatchView* device_view,
+                              const std::vector<double>& params,
+                              bool forward_only);
     std::vector<double> current_intensity(const std::vector<double>& params);
-    void evaluate(const MomentaBatch& momenta, const std::vector<double>& params);
+    double* current_intensity_device(const std::vector<double>& params);
+    DeviceIntensityView intensity_forward_only_device_impl(
+        const MomentaBatch* host_momenta,
+        const DeviceMomentaBatchView* device_view,
+        const std::vector<double>& params);
+    void evaluate(const MomentaBatch& momenta, const std::vector<double>& params,
+                  bool forward_only = false);
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
+    std::vector<double> intensityForwardOnly(const MomentaBatch& momenta,
+                                             const std::vector<double>& params);
+    std::vector<double> intensity_impl(const MomentaBatch& momenta,
+                                       const std::vector<double>& params,
+                                       bool forward_only);
     std::vector<AmplitudeDerivativeBlock> derivative_blocks() const;
 
     // ---- Phase 2B Fit/Resident 接口 ----
@@ -1455,7 +1474,8 @@ int AmplitudeRuntime::Impl::effective_batch_api_chunk_cap() const
 }
 
 void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
-                                      const std::vector<double>& params)
+                                      const std::vector<double>& params,
+                                      bool forward_only)
 {
     const int n_events = momenta.n_events;
     const int cap = effective_batch_api_chunk_cap();
@@ -1466,7 +1486,7 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
             for (int off = 0; off < n_events; off += cap) {
                 const int nch = std::min(cap, n_events - off);
                 const MomentaBatch sub = slice_momenta_batch(momenta, off, nch);
-                evaluate_single(sub, params);
+                evaluate_single(sub, params, forward_only);
             }
             // 状态语义：last_plan / amp_ptrs / amp_tables 为最后一块。
             ctpwa::ensure_device(batch_ctx ? batch_ctx->theta_dev : 0);
@@ -1476,15 +1496,70 @@ void AmplitudeRuntime::Impl::evaluate(const MomentaBatch& momenta,
             throw;
         }
     }
-    evaluate_single(momenta, params);
+    evaluate_single(momenta, params, forward_only);
 }
 
 void AmplitudeRuntime::Impl::evaluate_single(const MomentaBatch& momenta,
-                                             const std::vector<double>& params)
+                                             const std::vector<double>& params,
+                                             bool forward_only)
+{
+    evaluate_single_impl(&momenta, nullptr, params, forward_only);
+}
+
+void AmplitudeRuntime::Impl::evaluate_single_device(
+    const DeviceMomentaBatchView& momenta, const std::vector<double>& params,
+    bool forward_only)
+{
+    evaluate_single_impl(nullptr, &momenta, params, forward_only);
+}
+
+void AmplitudeRuntime::Impl::evaluate_single_impl(
+    const MomentaBatch* host_momenta,
+    const DeviceMomentaBatchView* device_view,
+    const std::vector<double>& params,
+    bool forward_only)
 {
     // 输入校验在改任何状态之前完成：非法输入不破坏已有 batch 状态。
-    validate_inputs(momenta, params);
-    const int n_events = momenta.n_events;
+    int n_events = 0;
+    if (host_momenta) {
+        validate_inputs(*host_momenta, params);
+        n_events = host_momenta->n_events;
+    } else {
+        if (!device_view)
+            throw std::runtime_error(
+                "AmplitudeRuntime: device momenta view is null");
+        if (device_view->n_events > 0 && !device_view->data)
+            throw std::runtime_error(
+                "AmplitudeRuntime: device momenta view has null data");
+        if (device_view->device != 0)
+            throw std::runtime_error(
+                "AmplitudeRuntime: device momenta view only supports device 0 (got " +
+                std::to_string(device_view->device) + ")");
+        if (device_view->n_events < 0)
+            throw std::runtime_error(
+                "AmplitudeRuntime: device momenta n_events must be >= 0");
+        const int expected_final = static_cast<int>(program->finalStateOrder().size());
+        if (device_view->n_events > 0 && device_view->n_final != expected_final)
+            throw std::runtime_error(
+                "AmplitudeRuntime: device momenta n_final (" +
+                std::to_string(device_view->n_final) +
+                ") != model final-state count (" + std::to_string(expected_final) + ")");
+        if (device_view->n_events == 0 &&
+            device_view->n_final != 0 && device_view->n_final != expected_final)
+            throw std::runtime_error(
+                "AmplitudeRuntime: empty device batch n_final (" +
+                std::to_string(device_view->n_final) +
+                ") must be 0 or model final-state count (" +
+                std::to_string(expected_final) + ")");
+        const std::size_t expected_params =
+            2 * static_cast<std::size_t>(program->nVector()) +
+            static_cast<std::size_t>(program->nTheta());
+        if (params.size() != expected_params)
+            throw std::runtime_error(
+                "AmplitudeRuntime: params size (" + std::to_string(params.size()) +
+                ") != 2*nVector + nTheta (" + std::to_string(expected_params) + ")");
+        n_events = device_view->n_events;
+    }
     if (batch_plan_spec.batch_size > 0 &&
         static_cast<int64_t>(n_events) > batch_plan_spec.batch_size)
         throw std::runtime_error(
@@ -1496,6 +1571,9 @@ void AmplitudeRuntime::Impl::evaluate_single(const MomentaBatch& momenta,
     BatchExecutionPlan plan = buildBatchExecutionPlan(
         batch_plan_spec, program->profile(), program->nPolarizations(), n_events);
     validate_plan(plan);
+    if (!host_momenta && plan.n_gpus != 1)
+        throw std::runtime_error(
+            "AmplitudeRuntime: device momenta path requires single GPU batch context");
 
     if (n_events == 0) {
         // 空 batch：不启动任何 kernel（0 事件下 computeSLAmps/getAmps 的边界不可靠）；
@@ -1522,17 +1600,29 @@ void AmplitudeRuntime::Impl::evaluate_single(const MomentaBatch& momenta,
             amp_ptrs[static_cast<std::size_t>(g)] =
                 amp_tables[static_cast<std::size_t>(g)].data();
 
-        // 1) 组装 per-GPU 四动量表（键集合 = finalStateOrder；列序即 MomentaBatch 列序）。
-        const std::vector<Vp4Table> vp4 = build_vp4(momenta, plan.events_per_gpu);
+        // 1) host 输入时组装 per-GPU 四动量表（键集合 = finalStateOrder；列序即
+        //    MomentaBatch 列序）。device 输入已由调用方上传，不重复 H2D。
+        std::vector<Vp4Table> vp4;
+        if (host_momenta)
+            vp4 = build_vp4(*host_momenta, plan.events_per_gpu);
 
         // 2) 逐 chain program 物化 SL 振幅（computeSLAmps 会按本次事件数重建表；
-        //    同一 cas 可被多次 evaluate 复用）。
-        for (auto& cas : batch_ctx->cas_per_chain)
-            cas->computeSLAmps(vp4);
+        //    同一 cas 可被多次 evaluate 复用）。device 输入走设备端展开。
+        if (host_momenta) {
+            for (auto& cas : batch_ctx->cas_per_chain)
+                cas->computeSLAmps(vp4);
+        } else {
+            DeviceFinalMomentaView dv;
+            dv.data = device_view->data;
+            dv.n_events = device_view->n_events;
+            dv.n_final = device_view->n_final;
+            dv.device = device_view->device;
+            dv.final_state_order = program->finalStateOrder();
+            for (auto& cas : batch_ctx->cas_per_chain)
+                cas->computeSLAmpsFromDevice(dv);
+        }
 
-        // 3) 逐 block 计算振幅（按 program.blocks() 顺序；site 写全局振幅列）。
-        //    v2.2：改走 AmpCalc::computeBlockAmplitudes（复用持久 block metadata +
-        //    offset cache；零瞬态 cudaMalloc），不再直接调用 AmpCasDecay::getAmps。
+        // 3) 校验 block↔chain cas 一致（forward-only 也做，避免静默错块）
         const auto& blocks = program->blocks();
         for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
             const AmpProgramBlock& blk = blocks[bi];
@@ -1544,14 +1634,14 @@ void AmplitudeRuntime::Impl::evaluate_single(const MomentaBatch& momenta,
                 throw std::runtime_error(
                     "AmplitudeRuntime::evaluate: block " + std::to_string(bi) +
                     " cas mismatch with chain program " + std::to_string(cpi));
-            batch_ctx->amp_calc.computeBlockAmplitudes(
-                bi, amp_ptrs, plan.events_offsets, plan.amp_offsets,
-                plan.n_amplitudes, batch_ctx->float_amps);
         }
-
-        // 4) 若有自由 theta：拷贝到主设备 workspace，由 AmpCalc::reComputeAmps 重算
-        //    A（同时按需生成 ∂A/∂θ 表；与旧 getIntensity/NLL 路径同一入口与顺序）。
-        if (plan.n_theta > 0) {
+        auto compute_initial_blocks = [&]() {
+            for (std::size_t bi = 0; bi < blocks.size(); ++bi)
+                batch_ctx->amp_calc.computeBlockAmplitudes(
+                    bi, amp_ptrs, plan.events_offsets, plan.amp_offsets,
+                    plan.n_amplitudes, batch_ctx->float_amps);
+        };
+        auto upload_theta = [&]() -> double* {
             const int primary = batch_ctx->theta_dev;
             const int g = primary;  // batch API 上下文恒 1 GPU（device 0）
             const double* host_theta =
@@ -1566,9 +1656,32 @@ void AmplitudeRuntime::Impl::evaluate_single(const MomentaBatch& momenta,
                                   static_cast<std::size_t>(plan.n_theta) * sizeof(double),
                                   cudaMemcpyHostToDevice),
                        "AmplitudeRuntime: copy theta H2D");
-            batch_ctx->amp_calc.reComputeAmps(amp_ptrs, d_theta, plan.n_amplitudes,
-                                              plan.events_offsets, plan.amp_offsets,
-                                              static_cast<std::size_t>(plan.n_polar), primary);
+            return d_theta;
+        };
+
+        if (forward_only) {
+            if (plan.n_theta > 0) {
+                // 任意 θ 的 forward-only：先更新参数，再用 value kernel 只算 A 值；
+                // 不分配/不写 d_dF、不跑 AD kernel（ToyMC 默认路径）。
+                double* d_theta = upload_theta();
+                batch_ctx->amp_calc.reComputeAmpsValueOnly(
+                    amp_ptrs, d_theta, plan.n_amplitudes,
+                    plan.events_offsets, plan.amp_offsets,
+                    batch_ctx->theta_dev, batch_ctx->float_amps);
+            } else {
+                compute_initial_blocks();
+            }
+        } else {
+            // 3) 初值 A（fit/NLL/Hessian 参考路径保持原顺序）。
+            compute_initial_blocks();
+            // 4) 有自由 theta：重算 A 并生成 ∂A/∂θ 表（原路径不变）。
+            if (plan.n_theta > 0) {
+                double* d_theta = upload_theta();
+                batch_ctx->amp_calc.reComputeAmps(amp_ptrs, d_theta, plan.n_amplitudes,
+                                                  plan.events_offsets, plan.amp_offsets,
+                                                  static_cast<std::size_t>(plan.n_polar),
+                                                  batch_ctx->theta_dev);
+            }
         }
 
         ctpwa::ensure_device(batch_ctx->theta_dev);
@@ -1643,8 +1756,81 @@ std::vector<double> AmplitudeRuntime::Impl::current_intensity(
     return out;
 }
 
-std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& momenta,
-                                                      const std::vector<double>& params)
+double* AmplitudeRuntime::Impl::current_intensity_device(
+    const std::vector<double>& params)
+{
+    if (!batch_ready)
+        throw std::runtime_error(
+            "AmplitudeRuntime: internal error: batch not ready after evaluate");
+    const BatchExecutionPlan& plan = last_plan;
+    if (plan.n_gpus != 1)
+        throw std::runtime_error(
+            "AmplitudeRuntime: device intensity view requires single GPU batch");
+    const int n_g = plan.events_per_gpu[0];
+    if (n_g <= 0) return nullptr;
+    const std::vector<ctComplex> v_host = build_coupling_vector(params);
+    ctpwa::ensure_device(0);
+    unsigned char* ws = workspaces[0].data();
+    if (!ws)
+        throw std::runtime_error("AmplitudeRuntime: workspace not allocated");
+    const WorkspaceLayout& lay = plan.workspace_layouts_per_gpu[0];
+    ctComplex* d_v = reinterpret_cast<ctComplex*>(ws + lay.v_ext_off);
+    check_cuda(cudaMemcpy(d_v, v_host.data(),
+                          v_host.size() * sizeof(ctComplex),
+                          cudaMemcpyHostToDevice),
+               "AmplitudeRuntime: copy v_ext H2D");
+    const ctComplex* a_base = amp_tables[0].data();
+    if (!a_base)
+        throw std::runtime_error("AmplitudeRuntime: A table not allocated");
+    ctComplex* a_use = const_cast<ctComplex*>(a_base);
+    if (need_upcast) {
+        const std::size_t n_el = static_cast<std::size_t>(n_g) *
+                                 static_cast<std::size_t>(plan.n_polar) *
+                                 static_cast<std::size_t>(plan.n_amplitudes);
+        ctComplex* up_buf = reinterpret_cast<ctComplex*>(ws + lay.upcast_off);
+        a_use = upcastAmpSegToDouble(a_base, n_el, up_buf);
+        if (!a_use && n_el > 0)
+            throw std::runtime_error("AmplitudeRuntime: float2 A upcast failed");
+    }
+    double* d_out = intensity_outs[0].data();
+    if (!d_out)
+        throw std::runtime_error("AmplitudeRuntime: intensity output not allocated");
+    computeTotalIntensity(a_use, d_v, d_out, n_g, plan.n_amplitudes,
+                          plan.n_polar);
+    ctpwa::ensure_device(batch_ctx ? batch_ctx->theta_dev : 0);
+    return d_out;
+}
+
+DeviceIntensityView AmplitudeRuntime::Impl::intensity_forward_only_device_impl(
+    const MomentaBatch* host_momenta,
+    const DeviceMomentaBatchView* device_view,
+    const std::vector<double>& params)
+{
+    const int cap = effective_batch_api_chunk_cap();
+    const int n_events = host_momenta ? host_momenta->n_events
+                                      : (device_view ? device_view->n_events : 0);
+    if (cap > 0 && n_events > cap)
+        throw std::runtime_error(
+            "AmplitudeRuntime: device intensity view requires a single batch "
+            "(n_events=" + std::to_string(n_events) + " > batch cap " +
+            std::to_string(cap) + ")");
+    if (host_momenta)
+        evaluate_single(*host_momenta, params, /*forward_only=*/true);
+    else
+        evaluate_single_device(*device_view, params, /*forward_only=*/true);
+    if (n_events == 0) return DeviceIntensityView{};
+    try {
+        double* d = current_intensity_device(params);
+        return DeviceIntensityView{d, n_events, 0};
+    } catch (...) {
+        reset_batch_state();
+        throw;
+    }
+}
+
+std::vector<double> AmplitudeRuntime::Impl::intensity_impl(
+    const MomentaBatch& momenta, const std::vector<double>& params,
+    bool forward_only)
 {
     const int n_events = momenta.n_events;
     const int cap = effective_batch_api_chunk_cap();
@@ -1658,7 +1844,7 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
             for (int off = 0; off < n_events; off += cap) {
                 const int nch = std::min(cap, n_events - off);
                 const MomentaBatch sub = slice_momenta_batch(momenta, off, nch);
-                evaluate(sub, params);
+                evaluate(sub, params, forward_only);
                 const std::vector<double> part = current_intensity(params);
                 out.insert(out.end(), part.begin(), part.end());
             }
@@ -1669,7 +1855,7 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
             throw;
         }
     }
-    evaluate(momenta, params);
+    evaluate(momenta, params, forward_only);
     if (n_events == 0) return {};
     try {
         return current_intensity(params);
@@ -1677,6 +1863,18 @@ std::vector<double> AmplitudeRuntime::Impl::intensity(const MomentaBatch& moment
         reset_batch_state();
         throw;
     }
+}
+
+std::vector<double> AmplitudeRuntime::Impl::intensity(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    return intensity_impl(momenta, params, /*forward_only=*/false);
+}
+
+std::vector<double> AmplitudeRuntime::Impl::intensityForwardOnly(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    return intensity_impl(momenta, params, /*forward_only=*/true);
 }
 
 // ============================================================================
@@ -1983,6 +2181,33 @@ std::vector<double> AmplitudeRuntime::intensity(const MomentaBatch& momenta,
     return impl_->intensity(momenta, params);
 }
 
+std::vector<double> AmplitudeRuntime::intensityForwardOnly(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    return impl_->intensityForwardOnly(momenta, params);
+}
+
+DeviceIntensityView AmplitudeRuntime::intensityForwardOnlyDevice(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    return impl_->intensity_forward_only_device_impl(&momenta, nullptr, params);
+}
+
+DeviceIntensityView AmplitudeRuntime::intensityForwardOnlyDevice(
+    const DeviceMomentaBatchView& momenta, const std::vector<double>& params)
+{
+    return impl_->intensity_forward_only_device_impl(nullptr, &momenta, params);
+}
+
+std::vector<std::size_t> AmplitudeRuntime::batchDfPeakBytesPerGpu() const
+{
+    const auto bd = ampCalc().persistentCacheBreakdownPerGpu();
+    std::vector<std::size_t> out;
+    out.reserve(bd.size());
+    for (const auto& b : bd) out.push_back(b.dF);
+    return out;
+}
+
 void AmplitudeRuntime::evaluateAmplitudes(const MomentaBatch& momenta,
                                           const std::vector<double>& params)
 {
@@ -2242,6 +2467,37 @@ std::vector<double> AmpEvaluator::intensity(const MomentaBatch& momenta,
     if (!impl_ || !impl_->runtime)
         throw std::runtime_error("AmpEvaluator: moved-from or empty evaluator");
     return impl_->runtime->intensity(momenta, params);
+}
+
+std::vector<double> AmpEvaluator::intensityForwardOnly(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    if (!impl_ || !impl_->runtime)
+        throw std::runtime_error("AmpEvaluator: moved-from or empty evaluator");
+    return impl_->runtime->intensityForwardOnly(momenta, params);
+}
+
+DeviceIntensityView AmpEvaluator::intensityForwardOnlyDevice(
+    const MomentaBatch& momenta, const std::vector<double>& params)
+{
+    if (!impl_ || !impl_->runtime)
+        throw std::runtime_error("AmpEvaluator: moved-from or empty evaluator");
+    return impl_->runtime->intensityForwardOnlyDevice(momenta, params);
+}
+
+DeviceIntensityView AmpEvaluator::intensityForwardOnlyDevice(
+    const DeviceMomentaBatchView& momenta, const std::vector<double>& params)
+{
+    if (!impl_ || !impl_->runtime)
+        throw std::runtime_error("AmpEvaluator: moved-from or empty evaluator");
+    return impl_->runtime->intensityForwardOnlyDevice(momenta, params);
+}
+
+std::vector<std::size_t> AmpEvaluator::batchDfPeakBytesPerGpu() const
+{
+    if (!impl_ || !impl_->runtime)
+        throw std::runtime_error("AmpEvaluator: moved-from or empty evaluator");
+    return impl_->runtime->batchDfPeakBytesPerGpu();
 }
 
 int AmpEvaluator::nVector() const

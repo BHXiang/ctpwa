@@ -60,6 +60,26 @@ struct ResidentMomentaBatchView {
     const std::vector<std::vector<int>>* amp_offsets = nullptr;
 };
 
+// 非 owning 设备视图（内部/不稳定）：调用方已上传到 device 0 的末态四动量。
+// data 布局 [n_events, n_final, 4]（E,px,py,pz），列序 = AmpProgram::finalStateOrder()。
+// 生命周期由调用方保证覆盖 runtime 调用；runtime 不释放/不复制。
+// 仅支持单 GPU/device 0（ToyMC 与 GPU 批路径）。
+struct DeviceMomentaBatchView {
+    const double* data = nullptr;
+    int n_events = 0;
+    int n_final = 0;
+    int device = 0;
+};
+
+// 非 owning 设备强度视图：由 runtime 拥有，指向 batch_ctx 的 intensity_outs。
+// 有效窗口 = 本次求值结束后、下一次 evaluate/reset_batch_state/析构/扩容之前；
+// 下一次求值会覆写同一缓冲（调用方必须同步消费，不能跨 batch 持有）。
+struct DeviceIntensityView {
+    const double* data = nullptr;
+    int n_events = 0;
+    int device = 0;
+};
+
 // 内部/不稳定测试 API（非稳定公共接口）：内部稳定窄接口是 AmpEvaluator::intensity。
 // AmplitudeRuntime 保留用于 M2 2C 内部接线（fit/ToyMC）与 G2A/M2 测试；接口、字段
 // 与行为可能随 M2 2C 及后续演进调整，外部代码不应依赖。
@@ -78,6 +98,17 @@ public:
     // cap 顺序分块求值并拼接结果（逐事件结果与分块调用一致）；非 fit runtime 不分块。
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
+    // 内部 forward-only：任意 θ 只重算 A 值（value kernel），不生成 dF 表/导数路径。
+    // 语义与 intensity 相同；供 ToyMC 使用与独立 parity 测试。
+    std::vector<double> intensityForwardOnly(const MomentaBatch& momenta,
+                                             const std::vector<double>& params);
+    // 设备强度输出（单 GPU；不 D2H）：host 输入或 device 末态输入。
+    DeviceIntensityView intensityForwardOnlyDevice(const MomentaBatch& momenta,
+                                                   const std::vector<double>& params);
+    DeviceIntensityView intensityForwardOnlyDevice(const DeviceMomentaBatchView& momenta,
+                                                   const std::vector<double>& params);
+    // 内部诊断：最近 batch 的 AmpCalc dF 表峰值字节（逐 GPU）；forward-only 应为 0。
+    std::vector<std::size_t> batchDfPeakBytesPerGpu() const;
 
     // 内部拟合接口（内部/不稳定测试 API；内部稳定窄接口是 AmpEvaluator::intensity）：
     // 计算并保留本 batch 的 A 表（写入本 runtime 自己的 workspace）。
@@ -219,6 +250,14 @@ public:
 
     std::vector<double> intensity(const MomentaBatch& momenta,
                                   const std::vector<double>& params);
+    // 内部 forward-only（见 AmplitudeRuntime 同名接口）。
+    std::vector<double> intensityForwardOnly(const MomentaBatch& momenta,
+                                             const std::vector<double>& params);
+    DeviceIntensityView intensityForwardOnlyDevice(const MomentaBatch& momenta,
+                                                   const std::vector<double>& params);
+    DeviceIntensityView intensityForwardOnlyDevice(const DeviceMomentaBatchView& momenta,
+                                                   const std::vector<double>& params);
+    std::vector<std::size_t> batchDfPeakBytesPerGpu() const;
 
     int nVector() const;
     int nTheta() const;
