@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- **ToyMC GPU 批处理并入（2026-12-21；MERGE_TO_MAIN PR1–PR3）**：
+  - **PR1 direct intensity**（`ComputeResults.cu`）：新增 CPU/CUDA 双后端
+    `computeTotalIntensityDirect`，按实测工作量在 direct kernel 与旧 cuBLAS
+    （`computeTotalIntensityCublas`，独立参考/回退）间自动分发；内部 A/B 开关
+    `CTPWA_TOTAL_INTENSITY_PATH=direct|legacy|cublas`；新增 23 例独立对照测试。
+  - **PR2 forward-only + device batch paths**：`AmpCalc::reComputeAmps` 增加
+    `need_derivatives`（默认 true）并新增 `reComputeAmpsValueOnly`（value kernel，
+    不算 dF/导数）；value kernel 补全 GS 值路径与 Custom 全参数/极角值路径；
+    `ToyMC` 默认走 forward-only；新增 `DeviceIntensityView`（不 D2H）与
+    `DeviceMomentaBatchView`/`computeSLAmpsFromDevice`（device 末态动量的每 cas
+    展开与 σ 置换，单 GPU/device 0）；内部绑定 forward-only/device 诊断接口。
+  - **PR3 内部 GPU 舍选（默认关闭）**：新增 host-only `ToyMCBatchPlan` 与
+    `GPUBatchSampler`（w_eff/block max/mask/scan/保序 scatter，host 编排 RNG/Imax/
+    重判/统计与 host `RejectionSampler` 精确 parity）；内部开关
+    `CTPWA_TOYMC_SAMPLER=host|gpu`（默认 host，仅 unweighted；weighted 与
+    `analysis.generateMC` 保持 host）。实测 GPU 舍选无稳定收益，按 MERGE 停止条件
+    不默认启用；新增 19 例 parity/计划测试。
+  - 合同/基线：`computeSLAmps` 静态检查指向 `computeSLAmpsImpl`；kernel 资源基线
+    更新 `computeAmpsKernel` max_stack 18320→18336。
+
 ### Tests
 
 - **pytest 三层重构 + 评审跟进修复（2026-12-20）**：
