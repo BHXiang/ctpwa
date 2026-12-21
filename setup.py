@@ -222,6 +222,7 @@ SOURCES_CORE = [
     "src/runtime/AmpProgram.cu",    # M2/2A：不可变 host 振幅程序
     "src/runtime/Runtime.cu",       # M2/2A：AmplitudeRuntime/AmpEvaluator/RuntimeBuilder
     "src/io/RejectionSampler.cu",
+    "src/io/GPUBatchSampler.cu",   # PR3：内部 GPU mask/compaction 舍选（host 语义参考在 RejectionSampler）
     "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
     "src/io/PhaseSpaceSource.cu",   # Phase 3：PhaseSpaceSource/PhaseSpaceBatch（GENBOD）
     "src/io/TGenPhaseSpaceSource.cu",  # Phase 3：ROOT TGenPhaseSpace 适配器

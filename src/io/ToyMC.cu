@@ -13,6 +13,7 @@
 #include <BackendHelpers.h>
 #include <Config.cuh>
 #include <ExecutionPlan.h>
+#include <GPUBatchSampler.h>
 #include <Info.cuh>
 #include <ParameterPlan.cuh>
 #include <PhaseSpace.cuh>
@@ -27,6 +28,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -195,7 +197,9 @@ pybind11::dict runToyMCGenerate(PhaseSpaceSource& source,
     uint64_t* last_seed_out,
     const std::string& plan_spec_name,
     int n_vector,
-    int n_theta)
+    int n_theta,
+    AmpEvaluator* gpu_evaluator = nullptr,
+    const std::vector<double>* gpu_params = nullptr)
 {
     TORCH_CHECK(n > 0, "ToyMC.generate: n must be positive (got ", n, ")");
     TORCH_CHECK(mode == "unweighted" || mode == "weighted",
@@ -223,25 +227,44 @@ pybind11::dict runToyMCGenerate(PhaseSpaceSource& source,
     }
     if (last_seed_out) *last_seed_out = accept_seed;
 
-    RejectionSamplerCtx sctx;
-    sctx.batch = batch;
-    sctx.seed = accept_seed;
-    sctx.weighted = (mode == "weighted");
-    sctx.max_weight = max_weight;
-    sctx.max_trials = max_trials.value_or(-1);
-    sctx.generate_next = [&source](int64_t want) { return source.next(want); };
-    sctx.expected_final_state_order = expected_order;
-    sctx.expected_frame = std::string(kMotherRestFrameName);
-    sctx.intensity = intensity;
-
-    const RejectionSamplerResult r = runRejectionSampler(sctx, n);
+    const bool weighted = (mode == "weighted");
+    RejectionSamplerResult r;
+    if (gpu_evaluator != nullptr && gpu_params != nullptr) {
+        if (weighted)
+            throw std::invalid_argument(
+                "runToyMCGenerate: GPU sampler path only supports unweighted "
+                "mode");
+        RejectionSamplerGpuCtx gctx;
+        gctx.source = &source;
+        gctx.evaluator = gpu_evaluator;
+        gctx.params = *gpu_params;
+        gctx.expected_final_state_order = expected_order;
+        gctx.expected_frame = std::string(kMotherRestFrameName);
+        gctx.batch = batch;
+        gctx.max_trials = max_trials.value_or(-1);
+        gctx.max_weight = max_weight;
+        gctx.seed = accept_seed;
+        r = runRejectionSamplerGPU(gctx, n);
+    } else {
+        RejectionSamplerCtx sctx;
+        sctx.batch = batch;
+        sctx.seed = accept_seed;
+        sctx.weighted = weighted;
+        sctx.max_weight = max_weight;
+        sctx.max_trials = max_trials.value_or(-1);
+        sctx.generate_next = [&source](int64_t want) { return source.next(want); };
+        sctx.expected_final_state_order = expected_order;
+        sctx.expected_frame = std::string(kMotherRestFrameName);
+        sctx.intensity = intensity;
+        r = runRejectionSampler(sctx, n);
+    }
 
     torch::Tensor events = r.events;
     torch::Tensor weights = r.weights;
     const int64_t n_events = events.size(0);
 
     double max_w = r.max_weight;
-    if (sctx.weighted && weights.numel() > 0)
+    if (weighted && weights.numel() > 0)
         max_w = weights.max().item<double>();
 
     pybind11::dict stats;
@@ -577,11 +600,35 @@ pybind11::dict ToyMC::generate(int64_t n, const std::vector<double>& params,
         return vectorToCpuTensor(impl_->evaluator->intensityForwardOnly(mb, params));
     };
 
+    // 内部开关（默认 host；weighted 始终回退 host 参考路径）。
+    bool use_gpu_sampler = false;
+    if (const char* sampler_env = std::getenv("CTPWA_TOYMC_SAMPLER")) {
+        if (sampler_env[0] != '\0') {
+            const std::string sampler(sampler_env);
+            if (sampler == "host") {
+                use_gpu_sampler = false;
+            } else if (sampler == "gpu") {
+                if (mode == "unweighted") {
+                    if (!gpuSamplerAvailable())
+                        throw std::runtime_error(
+                            "ToyMC.generate: CTPWA_TOYMC_SAMPLER=gpu 需要 CUDA "
+                            "后端与可用 GPU；请移除该环境变量或改用 host 路径");
+                    use_gpu_sampler = true;
+                }
+            } else {
+                throw std::invalid_argument(
+                    "ToyMC.generate: CTPWA_TOYMC_SAMPLER must be host|gpu (got '" +
+                    sampler + "')");
+            }
+        }
+    }
+
     return runToyMCGenerate(*impl_->source, impl_->final_state_order,
         impl_->n_vector * 2 + impl_->n_theta, intensity, n, seed, mode, batch,
         max_weight, max_trials, &impl_->next_accept_seed, &impl_->last_seed,
         parameterizationSpecName(impl_->plan_spec), impl_->n_vector,
-        impl_->n_theta);
+        impl_->n_theta, use_gpu_sampler ? impl_->evaluator.get() : nullptr,
+        use_gpu_sampler ? &params : nullptr);
 }
 
 void ToyMC::write(const torch::Tensor& events, const std::string& filename,

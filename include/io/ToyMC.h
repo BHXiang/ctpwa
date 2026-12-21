@@ -128,6 +128,8 @@ public:
     // mode: "unweighted" | "weighted"；w_eff = base_weight * intensity。
     // seed：有值 → 重置 source + 接受拒绝 RNG；空 → 继续当前 source RNG 状态。
     // batch/max_weight/max_trials 语义同 RejectionSampler。
+    // 内部测试开关（非公共 API）：CTPWA_TOYMC_SAMPLER=host|gpu，默认 host；
+    // gpu 仅启用 unweighted 的 GPU mask/compaction（weighted 仍走 host 参考路径）。
     pybind11::dict generate(int64_t n, const std::vector<double>& params,
                             std::optional<uint64_t> seed = std::nullopt,
                             const std::string& mode = "unweighted",

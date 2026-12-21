@@ -2012,4 +2012,7 @@ new_invariants:
 - file: tests/functional/test_forward_only_intensity.py
   source: pr2_forward_only
   note: PR2 任意 θ forward-only（value 路径）与全量 AD 路径独立对照、ToyMC 默认路径与 CPU dF 分配证据。
+- file: tests/functional/test_toymc_gpu_sampler.py
+  source: pr3_gpu_sampler
+  note: PR3 GPU mask/compaction 与 host RejectionSampler 的 seed/Imax/重判/尾批/统计/weighted 回退 parity，以及 batch 计划诊断。
 unmapped_new: []

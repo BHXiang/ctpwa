@@ -7,11 +7,13 @@
 #include <ToyMCBindings.h>
 
 #include <EventWriter.h>
+#include <GPUBatchSampler.h>
 #include <Info.cuh>
 #include <ParameterPlan.cuh>
 #include <PhaseSpace.cuh>
 #include <PhaseSpaceSource.h>
 #include <TGenPhaseSpaceSource.h>
+#include <ToyMCBatchPlan.h>
 #include <ToyMC.h>
 #include <runtime/Runtime.h>
 
@@ -443,4 +445,52 @@ void bind_toymc(pybind11::module_& m)
         "writeMC(decay_or_config, events, filename, weights=None)：模块级写出"
         "（只依赖最终态信息/EventWriter）；decay_or_config 可为 DecayInfo 或 "
         "config path。.dat 不支持 weights；.root 写 TTree 'mc' 与可选 weight 分支。");
+
+    // ---- PR3 只读诊断（非公共 API；经 ctpwa._internal 暴露） ----
+    m.def("toymcBatchPlan",
+        [](int n_final, int64_t batch_cap) {
+            const ctpwa::ToyMCBatchPlan p =
+                ctpwa::buildToyMCBatchPlan(n_final, batch_cap);
+            pybind11::dict d;
+            d["n_final"] = p.n_final;
+            d["batch_cap"] = p.batch_cap;
+            d["block_size"] = p.block_size;
+            d["n_blocks"] = p.n_blocks;
+            d["device"] = p.device;
+            d["momenta_bytes"] = p.momenta_bytes;
+            d["base_weights_bytes"] = p.base_weights_bytes;
+            d["u_bytes"] = p.u_bytes;
+            d["w_eff_bytes"] = p.w_eff_bytes;
+            d["block_max_bytes"] = p.block_max_bytes;
+            d["mask_bytes"] = p.mask_bytes;
+            d["block_counts_bytes"] = p.block_counts_bytes;
+            d["block_offsets_bytes"] = p.block_offsets_bytes;
+            d["total_count_bytes"] = p.total_count_bytes;
+            d["bad_flag_bytes"] = p.bad_flag_bytes;
+            d["accepted_events_bytes"] = p.accepted_events_bytes;
+            d["accepted_weights_bytes"] = p.accepted_weights_bytes;
+            d["accepted_u_bytes"] = p.accepted_u_bytes;
+            d["accepted_base_weights_bytes"] = p.accepted_base_weights_bytes;
+            d["total_sampler_bytes"] = p.total_sampler_bytes;
+            return d;
+        },
+        pybind11::arg("n_final"), pybind11::arg("batch_cap"),
+        "toymcBatchPlan(n_final, batch_cap)：host-only GPU 舍选缓冲计划"
+        "（只随 batch 上限与末态数变化，不依赖 target）。");
+    m.def("toymcGPUSamplerDiagnostics",
+        []() {
+            const ctpwa::GPUSamplerDiagnostics d =
+                ctpwa::lastGPUSamplerDiagnostics();
+            pybind11::dict out;
+            out["plan_bytes"] = d.plan_bytes;
+            out["peak_sampler_bytes"] = d.peak_sampler_bytes;
+            out["last_total_candidates"] = d.last_total_candidates;
+            out["last_accepted"] = d.last_accepted;
+            out["n_calls"] = d.n_calls;
+            return out;
+        },
+        "toymcGPUSamplerDiagnostics()：最近一次 GPU 舍选的计划字节/接受计数"
+        "（内部诊断；host 路径不会更新）。");
+    m.def("toymcGPUSamplerAvailable", &ctpwa::gpuSamplerAvailable,
+        "toymcGPUSamplerAvailable()：当前构建/设备是否可用 GPU 舍选路径。");
 }

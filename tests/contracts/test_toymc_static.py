@@ -19,9 +19,12 @@ def test_phase3_io_does_not_depend_on_analysis_or_data_reader():
         "include/io/TGenPhaseSpaceSource.h",
         "include/io/EventWriter.h",
         "include/io/ToyMC.h",
+        "include/io/ToyMCBatchPlan.h",
+        "include/io/GPUBatchSampler.h",
         "src/io/PhaseSpaceSource.cu",
         "src/io/TGenPhaseSpaceSource.cu",
         "src/io/EventWriter.cu",
+        "src/io/GPUBatchSampler.cu",
         "src/io/ToyMC.cu",
     ]
     forbidden_inc = re.compile(r"(^|/)(Analysis\.h|DataReader\.h|IntensityEvaluator\.h|app/)")
