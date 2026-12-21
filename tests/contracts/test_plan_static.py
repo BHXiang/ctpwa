@@ -487,8 +487,10 @@ def test_batch_integrals_workspace_raii_and_peak_report_static():
     src = _code(SRC / "fit" / "BatchIntegrals.cu")
     src_sq = squash(src)
     # RAII 所有者（ws_complex/ws_matrix/ws_upcast/ws_weights）。
+    # ws_upcast 缓冲同为 ctComplex：double/hybrid 下是 double2，native float 下是
+    # float2（need_upcast=false）；用 cuDoubleComplex 会让 float .so 编译失败。
     assert "ctpwa::DevBuffer<ctComplex>" in src_sq
-    assert "ctpwa::DevBuffer<cuDoubleComplex>" in src_sq
+    assert "ctpwa::DevBuffer<cuDoubleComplex>" not in src_sq
     assert "ctpwa::DevBuffer<double>" in src_sq
     assert "DevBuffer.h" in raw_src
     # 不再有裸 workspace cudaMalloc/cudaFree。
