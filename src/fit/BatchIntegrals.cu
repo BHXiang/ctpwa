@@ -162,7 +162,7 @@ double computeFileBatchIntegrals(
         // 由 vector 析构自动回收，不再依赖手写 ws_guard。数值/尺寸不变。
         std::vector<ctpwa::DevBuffer<ctComplex>> ws_complex_buf(ctx.n_gpus);
         std::vector<ctpwa::DevBuffer<ctComplex>> ws_matrix_buf(ctx.n_gpus);
-        std::vector<ctpwa::DevBuffer<cuDoubleComplex>> ws_upcast_buf(ctx.n_gpus);
+        std::vector<ctpwa::DevBuffer<ctComplex>> ws_upcast_buf(ctx.n_gpus);
         std::vector<ctpwa::DevBuffer<double>> ws_weights_buf(ctx.n_gpus);
         // 传给 computeTruthIntegrals 的裸指针视图（不含所有权）。
         std::vector<ctComplex*> ws_complex(ctx.n_gpus, nullptr);
@@ -188,7 +188,7 @@ double computeFileBatchIntegrals(
                 ws_upcast_buf[g].allocate(g, ws_mat);
                 TORCH_CHECK(static_cast<bool>(ws_upcast_buf[g]),
                     "[", file_key, "] upcast workspace 分配失败 (",
-                    ws_mat * sizeof(cuDoubleComplex), " B)");
+                    ws_mat * sizeof(ctComplex), " B)");
             }
             if (need_weights) {
                 ws_weights_buf[g].allocate(g, (size_t)batch_size);
