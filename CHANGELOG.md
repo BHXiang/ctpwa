@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+## [v0.3.31rc1] - 2026-12-21
+
+> 首个 v0.3.31 预览版（Release Candidate）：包含 `refactor/model-runtime-m1` 合并后的运行期/ToyMC GPU 批处理与三层 pytest 测试体系。
+
 ### Added
 
 - **ToyMC GPU 批处理并入（2026-12-21；MERGE_TO_MAIN PR1–PR3）**：

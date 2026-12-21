@@ -50,7 +50,7 @@ Objective 及合成项类型等）**不是公共 API**，统一放在 ``ctpwa._i
 import os as _os
 import sys as _sys
 
-__version__ = "0.3.30"
+__version__ = "0.3.31rc1"
 
 #: 运行时按后端模块实际暴露的名字生成（见文件末尾）
 __all__ = []
