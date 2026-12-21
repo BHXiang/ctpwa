@@ -24,6 +24,12 @@
   - 合同/基线：`computeSLAmps` 静态检查指向 `computeSLAmpsImpl`；kernel 资源基线
     更新 `computeAmpsKernel` max_stack 18320→18336。
 
+### Fixed
+- **native float 构建**（`BatchIntegrals.cu`）：upcast 工作区缓冲类型由
+  `DevBuffer<cuDoubleComplex>` 改为 `DevBuffer<ctComplex>`（double/hybrid 下等价，
+  `CTPWA_COMPLEX=float` 下 `ctComplex=float2` 不再编译失败）；float `.so` 构建与
+  PR1/PR2/float 回归（59 passed）已通过。
+
 ### Tests
 
 - **pytest 三层重构 + 评审跟进修复（2026-12-20）**：
