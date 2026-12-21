@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <cstdlib>
 // #include <iostream>
 // #include <complex>
 #include <cublas_v2.h>
@@ -447,7 +448,64 @@ void computeResults(const ctComplex* d_matrix, const ctComplex* d_vector,
 //   S[e,p] = Σ_i A[e,p,i] v_i,  out[e] = Σ_p |S[e,p]|²
 // 矩阵布局与 A 表一致：[nEvents*npolar × ngls]，列主序。
 // ---------------------------------------------------------------------------
-void computeTotalIntensity(const ctComplex* d_matrix, const ctComplex* d_vector,
+// 直接强度核：每事件一线程，逐极化算 S=A·v 再 |S|² 求和（极化间不先相干
+// 相加——与 computeModTotalWeight 的约定一致）。累加用 double，native float
+// 构建下也先提升再累加（按约定只要求容差一致，不承诺 float 逐位一致）。
+CTPWA_KERNEL void
+computeTotalIntensityDirectKernel(const ctComplex* __restrict__ d_matrix,
+    const ctComplex* __restrict__ d_vector,
+    double* __restrict__ d_total_result, int nEvents, int ngls, int npolar)
+{
+    const int event = CTPWA_TID();
+    if (event >= nEvents)
+        return;
+
+    double intensity = 0.0;
+    for (int polar = 0; polar < npolar; ++polar) {
+        double re = 0.0;
+        double im = 0.0;
+        const ctComplex* row =
+            d_matrix + static_cast<std::size_t>(event) * npolar * ngls +
+            static_cast<std::size_t>(polar) * ngls;
+        for (int a = 0; a < ngls; ++a) {
+            const double ar = static_cast<double>(row[a].x);
+            const double ai = static_cast<double>(row[a].y);
+            const double vr = static_cast<double>(d_vector[a].x);
+            const double vi = static_cast<double>(d_vector[a].y);
+            re += ar * vr - ai * vi;
+            im += ar * vi + ai * vr;
+        }
+        intensity += re * re + im * im;
+    }
+    d_total_result[event] = intensity;
+}
+
+void computeTotalIntensityDirect(const ctComplex* d_matrix, const ctComplex* d_vector,
+    double* d_total_result, int nEvents, int ngls, int npolar)
+{
+    if (nEvents <= 0) return;
+    if ((long long)nEvents * (long long)npolar > 2147483647LL)
+        throw std::runtime_error(
+            "computeTotalIntensityDirect: nEvents*npolar exceeds INT_MAX; "
+            "reduce the batch size");
+
+    const int blockSize = 128;
+    const int gridSize = (nEvents + blockSize - 1) / blockSize;
+    CTPWA_LAUNCH(computeTotalIntensityDirectKernel, gridSize, blockSize, 0,
+        d_matrix, d_vector, d_total_result, nEvents, ngls, npolar);
+    cudaError_t e = cudaDeviceSynchronize();
+    if (e == cudaSuccess)
+        e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "computeTotalIntensityDirect: kernel 失败: %s",
+                 cudaGetErrorString(e));
+        throw std::runtime_error(buf);
+    }
+}
+
+void computeTotalIntensityCublas(const ctComplex* d_matrix, const ctComplex* d_vector,
     double* d_total_result, int nEvents, int ngls, int npolar)
 {
     if (nEvents <= 0) return;
@@ -511,4 +569,61 @@ void computeTotalIntensity(const ctComplex* d_matrix, const ctComplex* d_vector,
     cudaFree(d_complex);
     cublasDestroy(handle);
     if (e != cudaSuccess) fail("computeModTotalWeight", e);
+}
+
+namespace {
+
+enum class TotalIntensityPath { Auto, Direct, Cublas };
+
+// 内部 A/B 与失败回退测试用的测试专用环境变量（不属于公共 API）：
+//   CTPWA_TOTAL_INTENSITY_PATH=direct → 强制 direct
+//   CTPWA_TOTAL_INTENSITY_PATH=legacy 或 cublas → 强制旧 cuBLAS 路径
+// 未设置/空 → 按规模自动选择。非法非空值显式报错，不静默退回。
+TotalIntensityPath totalIntensityPathOverride()
+{
+    const char* e = std::getenv("CTPWA_TOTAL_INTENSITY_PATH");
+    if (e == nullptr || e[0] == '\0') return TotalIntensityPath::Auto;
+    const std::string v(e);
+    if (v == "direct") return TotalIntensityPath::Direct;
+    if (v == "legacy" || v == "cublas") return TotalIntensityPath::Cublas;
+    throw std::runtime_error(
+        "CTPWA_TOTAL_INTENSITY_PATH must be direct|legacy|cublas (got '" + v + "')");
+}
+
+// 实测自动选择阈值（RTX 5060 8GB，PR1 验收记录）：
+// direct 每事件一线程，代价 ≈ 读 A 表元素数 nEvents*npolar*ngls；旧 cuBLAS 路径
+// 每批省不掉 cublasCreate/cudaMalloc 的约 2.4 ms 固定开销，且大批量高 npolar 时
+// GEMV 形状更慢，而 direct 在单线程工作量过大（高 npolar×ngls、低 nEvents）时
+// 又退化为延迟受限。阈值同时限制每线程工作量与总工作量，超出即回退 cuBLAS。
+constexpr long long kTotalIntensityDirectMaxWorkPerThread = 8192LL;  // npolar*ngls
+constexpr long long kTotalIntensityDirectMaxTotalWork = 32000000LL;  // nEvents*npolar*ngls
+
+}  // namespace
+
+void computeTotalIntensity(const ctComplex* d_matrix, const ctComplex* d_vector,
+    double* d_total_result, int nEvents, int ngls, int npolar)
+{
+    if (nEvents <= 0) return;
+    if ((long long)nEvents * (long long)npolar > 2147483647LL)
+        throw std::runtime_error(
+            "computeTotalIntensity: nEvents*npolar exceeds INT_MAX; "
+            "reduce the batch size");
+
+    TotalIntensityPath path = totalIntensityPathOverride();
+    if (path == TotalIntensityPath::Auto) {
+        const long long work_per_thread =
+            static_cast<long long>(npolar) * static_cast<long long>(ngls);
+        const long long total_work =
+            static_cast<long long>(nEvents) * work_per_thread;
+        path = (work_per_thread <= kTotalIntensityDirectMaxWorkPerThread &&
+                total_work <= kTotalIntensityDirectMaxTotalWork)
+                   ? TotalIntensityPath::Direct
+                   : TotalIntensityPath::Cublas;
+    }
+    if (path == TotalIntensityPath::Direct)
+        computeTotalIntensityDirect(d_matrix, d_vector, d_total_result, nEvents,
+                                    ngls, npolar);
+    else
+        computeTotalIntensityCublas(d_matrix, d_vector, d_total_result, nEvents,
+                                    ngls, npolar);
 }
