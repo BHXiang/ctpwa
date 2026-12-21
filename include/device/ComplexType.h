@@ -72,6 +72,7 @@ inline __host__ __device__ ctComplex ctMake(double re, double im)
 #define CUBLAS_CGEMM_STRIDED_BATCHED cublasZgemmStridedBatched
 #define CUBLAS_CDGMM cublasZdgmm
 #define CUBLAS_CDOTC cublasZdotc
+#define CUBLAS_CAXPY cublasZaxpy
 
 using ctFloat = double;
 using ctFloat2 = double2;
@@ -120,6 +121,7 @@ inline __host__ __device__ ctComplex ctMake(double re, double im)
 #define CUBLAS_CGEMM_STRIDED_BATCHED cublasCgemmStridedBatched
 #define CUBLAS_CDGMM cublasCdgmm
 #define CUBLAS_CDOTC cublasCdotc
+#define CUBLAS_CAXPY cublasCaxpy
 
 using ctFloat = float;
 using ctFloat2 = float2;

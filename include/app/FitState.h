@@ -1,23 +1,22 @@
-// include/app/FitState.h — 运行期拟合状态（阶段 4.1 分组）
+// include/app/FitState.h — 运行期拟合状态（阶段 4.1 分组；M2/2B 收敛）
 //
-// 与"模型的常驻数据"（EventLayout / AmplitudeStore）不同，这里是**这次拟合处于什么状态**：
-// θ、参数化模式、精度档、是否初始化完成。它们会被 writeResult / matrixErrors 临时改，
-// 出函数必须还原——所以集中在一个对象里，快照/恢复才有一处可依。
+// M2 / Phase 2B 后，本结构只保留**只读/兼容显示**的拟合状态字段：
+//   * 当前 θ / 常驻 A / phsp Gram / 版本与就绪标志 → AnalysisState（唯一同步协议）；
+//   * 四动量 / 权重 / Σw / resident 布局 → EventData；
+//   * 精度/存储档位是构造期冻结的不可变 traits（EventData::AmplitudeLayout /
+//     运行期 RuntimeSpec），`prec_mode` 仅作兼容显示/诊断保留；
+//   * `theta` 字段已删除：不再存在第二份 θ 真相（旧 fit_state_.theta 的职责归
+//     AnalysisState::theta()/thetaHost()）。
 #pragma once
 
 #include <PrecCpx.h>      // PrecMode
 
-#include <torch/extension.h>
-
 namespace ctpwa {
 
 struct FitState {
-    // 当前自由共振态参数（设备张量）。真值积分（份额/效率/矩阵/writeResult 原始矩阵）
-    // 从这里取 θ —— 那条路径重建振幅不读驻留表，必须显式带上。
-    torch::Tensor theta;
-
     // 运行期精度档：Float=全 float，Hybrid=A 存 float2，Double=全 double。
-    // 构造期由 config 决定，运行期只读。
+    // 构造期由 config 决定，运行期只读（兼容显示字段；权威档位在 runtime 的
+    // ResolvedRuntimeSpec / EventData 的 AmplitudeLayout::float_amps）。
     PrecMode prec_mode = PrecMode::Double;
 
     bool initialized = false;

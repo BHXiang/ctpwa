@@ -186,7 +186,8 @@ print("NLL:", nll.item())
 print("gradient:", grad)
 ```
 
-参数布局为 `[Re(couplings), Im(couplings), resonance_parameters]`。实际拟合可使用
+参数布局为 `[全部 Re | 全部 Im | 共振参数]`（即 `Re_0..Re_{n-1}, Im_0..Im_{n-1}, θ...`）。
+实际拟合可使用
 PyTorch 优化器，或参考 [example/fit.py](example/fit.py) 中的完整流程。
 
 ### 3. 保存拟合结果
@@ -224,21 +225,45 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 算一次 `getHessian`）；成本 = `2·n_free` 趟积分（`n_free` = 自由耦合去掉参考方向 + θ）。
 `CTPWA_WR_NO_INTEGRALS=1` 跳过矩阵与 `integrals`，`CTPWA_WR_NO_ERR=1` 只跳过误差矩阵。
 
-## 常用 Python 接口
+## 公共 Python 接口
+
+顶层公共 API 刻意保持精简，只有 **4 个小写类** 加 2 个查询函数（`ctpwa.__all__ ==
+["decayinfo", "dev", "analysis", "toymc", "backend", "build_info"]`）：
 
 | 接口 | 用途 |
 |---|---|
-| `ctpwa.analysis(config)` | 读取配置并初始化振幅、数据和设备缓冲区 |
+| `ctpwa.decayinfo(config)` | 解析配置、静态模型视图与参数计划（不读数据文件） |
+| `ctpwa.dev()` | 设备探测、精度/显存查询与容量估算 |
+| `ctpwa.analysis(config, fit_mode=0)` | 读取配置并初始化振幅、数据和设备缓冲区；拟合/结果/兼容 MC 入口 |
+| `ctpwa.toymc(decayinfo_or_config, ...)` | 独立 ToyMC：不构造 `analysis`、不读数据文件；`source="genbod"\|"genbod-weighted"\|"tgen"` |
+| `ctpwa.backend()` / `ctpwa.build_info()` | 当前后端（`cuda`/`cpu`）与构建信息 |
+
+`analysis` 的常用方法：
+
+| 方法 | 用途 |
+|---|---|
 | `getNLL(params)` | 计算负对数似然，支持 PyTorch autograd |
 | `getHessian(params)` | 计算耦合及自由共振态参数的 Hessian |
+| `getObjective(...)` | 统一拟合目标（`value`/`gradient`/`hessian`；可追加合成约束项） |
 | `getFitFractions(...)` | 计算分波份额（非相干分母，`Σ_i FF_i = 1`） |
 | `getFitFractionMatrix(vector, sample="truth"\|"phsp")` | 原始积分矩阵 `M[i][i]=Σw\|A_i\|²`、`M[i][j]=Σw·2Re(A_iA_j*)`；`W=trace+Σ_{i<j}M_ij` 归一后即文献口径（`FF_i`、`FF_ij`），两样本 `W` 之比 = 模型加权平均效率 |
 | `getEfficiency(...)` | 计算效率修正 |
 | `writeResult(...)` | 输出 ROOT 拟合结果、投影和干涉矩阵 |
-| `writeInterfResult(...)` | 输出指定波对的逐事件干涉项 |
-| `PhaseSpaceGenerator(config)` | 生成平坦多体相空间 |
+| `writeInterfResult(...)` | 输出指定波对的逐事件干涉项（deprecated，保留兼容） |
 | `getIntensity(momenta, params)` | 计算任意四动量样本的逐事件强度 |
-| `generateMC(...)` / `writeMC(...)` | 生成并保存振幅加权 MC 样本 |
+| `generateMC(...)` / `writeMC(...)` | 兼容包装：生成并保存振幅加权 MC 样本（内部走与 `toymc` 同一编排） |
+
+> **内部/调试接口**：`RuntimeBuilder`、`AmpEvaluator`、`AmplitudeRuntime`、
+> `PhaseSpaceGenerator`/`PhaseSpaceSource`/`TGenPhaseSpaceSource`、`Objective` 及
+> `QuadraticPenaltyTerm`/`GaussianConstraintTerm` 等旧调试/实现类型不再出现在顶层，
+> 统一放在 `ctpwa._internal`（下划线命名空间，**非公共 API**，可能随重构调整；
+> 仅测试/高级/调试用途）。`ctpwa.__all__` 精确为上述 6 个公共名字；`_internal` 转发后端
+> 全部非下划线符号，并保留旧 `DecayInfo`/`DeviceManager`/`devicemanager`/`ToyMC` 别名（指向
+> 同一类型）与 `BACKEND`/`FALLBACK_REASON`。历史 `ctpwa.DecayInfo`/`DeviceManager`/`ToyMC`
+> 已更名为小写公共名 `decayinfo`/`dev`/`toymc`；设备管理器公共名在 `2026-12-19` 晚期曾为
+> `ctpwa.devicemanager`，`2026-12-20` 起进一步更名为 **`ctpwa.dev`**（旧顶层
+> `ctpwa.devicemanager` 已移除，仅 `_internal.devicemanager` 保留别名）。`ctpwa.diagnostics`
+> 仍是独立子模块。
 
 ## 大样本与精度
 
@@ -255,14 +280,10 @@ Constraints:
 ## Monte Carlo 样本
 
 ```python
-# 平坦相空间
-mcgen = ctpwa.PhaseSpaceGenerator("config.yml")
-events = mcgen.generate(100_000, seed=42)
-mcgen.write(events, "flat.root")
-
-# 平坦事例 + GENBOD 权重（weighted 输出只能写 .root，权重进 "mc" 树的 weight 分支）
-flat, w = mcgen.generateWeighted(100_000, seed=42)
-mcgen.write(flat, "flat_weighted.root", weights=w)
+# 独立 toymc：默认内建 GENBOD flat 相空间 + 振幅舍选/加权
+toy = ctpwa.toymc(ctpwa.decayinfo("config.yml"), source="genbod")
+events = toy.generate(100_000, params, seed=42, mode="unweighted")["events"]
+toy.write(events, "mc.root")
 
 # 按当前振幅舍选，生成等权 MC
 result = ana.generateMC(10_000, params.detach(), seed=42, mode="unweighted")
@@ -275,18 +296,145 @@ ana.writeMC(weighted["events"], "mc_weighted.root", weighted["weights"])
 
 相空间样本必须足以分辨模型中最窄的共振态，否则归一化统计涨落会影响拟合和 Hessian。
 
+## 独立 ToyMC 与统一拟合目标（Phase 3/4）
+
+### 独立 `toymc` 与来源选择（`source=`）
+
+`toymc` 可以完全脱离 `analysis` 与数据文件运行（`decayinfo` + 可选 `source` 字符串）：
+
+```python
+info = ctpwa.decayinfo("config.yml")          # 只展开静态模型，不读数据文件
+params_cpu = params.detach().cpu()            # [2*nVector + nTheta]，与所持 plan 一致
+
+# 默认：FREEPARAMS + 内建 GENBOD flat 候选；也可显式 source="genbod"
+toy = ctpwa.toymc(info, source="genbod")
+res = toy.generate(10_000, params_cpu, seed=42, mode="unweighted", batch=10_000)
+toy.write(res["events"], "mc.root")           # 或 .dat；只依赖末态顺序
+
+# 外部来源：ROOT TGenPhaseSpace（保留 Generate() 的 proposal 权重到 base_weights；
+# ≤18 末态；gRandom 由适配器接管并恢复）
+toy_tgen = ctpwa.toymc(info, source="tgen")
+res = toy_tgen.generate(10_000, params_cpu, seed=42, mode="weighted", batch=10_000)
+
+# GENBOD proposal 权重作 base_weights（非平坦来源语义）
+toy_gw = ctpwa.toymc(info, source="genbod-weighted")
+```
+
+统一权重语义：`w_eff = base_weight × intensity`。`mode="weighted"` 输出 `weights = w_eff`；
+`mode="unweighted"` 接受概率 ∝ `w_eff / Imax`。`toymc`/来源第一版非线程安全；Python 侧
+只支持内建来源（`source="genbod"|"genbod-weighted"|"tgen"`；自定义来源需 C++ 继承或经
+`ctpwa._internal` 的 `PhaseSpaceSource` 对象）。旧
+`analysis.generateMC/writeMC` 仍可用，内部走同一编排。
+
+当前参考系仅支持 **`mother_rest`**：来源的 `final_state_order`/`nFinal()`/`frame`/
+`weightMax()` 在 `toymc` 构造、`generate` 与每批抽样时校验，非 `mother_rest`、空 frame、
+order 不匹配、`nFinal`/`weightMax` 非法均显式报错。
+
+### 统一拟合目标（`analysis.getObjective()`）
+
+`analysis.getObjective()` 返回统一目标（默认只含 NLL 项），`value` 保持可微，`gradient`/
+`hessian` 给出目标参数导数；兼容 API `getNLL`/`getHessian` 不变：
+
+```python
+obj = ana.getObjective()                      # 默认含 NLL
+val = obj.value(params)                       # 标量，可 backward
+grad = obj.gradient(params)                   # [nParams]
+H = obj.hessian(params)                       # [nParams, nParams]
+# obj.paramNames 布局为 [全部 Re | 全部 Im | θ]（+ nuisance），与 params 坐标一致
+
+# 追加合成约束项（indices 为 Objective 全局下标；注意 params 需在分析设备上）
+obj.addGaussianConstraint([0, 2], mean=[0.5, 1.6], sigma=[2.0, 0.5], name="prior")
+obj.addQuadraticPenalty([1], center=0.0, weight=1.0, name="q")
+
+# nuisance 只扩展 Objective 参数布局（不进入 decayinfo / 内部 ParameterPlan / getParamNames）
+obj_nuis = ana.getObjective(nuisance_names=["nuis_a"])
+```
+
+`example/fit.py` 的 `UnifiedPWAOptimizer(objective=...)` 可注入自定义目标对象，目标
+value/gradient/Hessian 全部经该接口；当前拟合器要求 `nNuisanceParams == 0`（nuisance/profile
+拟合留待后续 feature track）。Python 侧 `analysis.getObjective()` 返回的目标对象会持住
+`analysis`（`keep_alive`），`del ana` 后仍可求值；C++ 的 `AnalysisModelBackend` 仍为非
+owning（C++ 调用方需保证 analysis 存活）。`Objective`/`LikelihoodTerm` 及自定义 term 类属于
+`ctpwa._internal`（非公共 API）；公共用法只需 `analysis.getObjective()` 与上述便捷方法。
+完整合同、验证证据与残余边界见 [CHANGELOG.md](CHANGELOG.md) 顶部条目。
+
 ## 开发与测试
 
+测试按三层目录组织（速查与 triage 表见 [tests/README.md](tests/README.md)）：
+
+| 目录 | 层 | 用途 |
+|---|---|---|
+| `tests/debug/` | debug（L1） | 每次编辑/定位：最小复现、单一故障模式。`-m debug_core` 为核心子集（目标 ≤60 s），完整 debug ≤2 min |
+| `tests/functional/` | functional（L2） | 每提交/PR：公共 API、数值核心、写出/ToyMC/Objective、宽松 perf/kernel 健康（`-m perf`） |
+| `tests/scenarios/` | scenario（L3） | 合并前/nightly：3/4 体、trans、identical、chains_exact、fit fraction、state/write/plan 等过程 |
+| `tests/contracts/` | contract | 三层之外：静态源码/架构/构建/文档合同、kernel 资源与迁移不变量（秒级；C++ host 重编合同标 `slow`） |
+| `tests/hardware/` | hardware | opt-in 硬件门禁：多卡、40GB、audit、native float、真实数据 |
+
+后端选择统一用**排除法**（不用 `-m gpu` 正选）：不标 `cpu_only`/`cuda_required` 的测试是后端通用的；
+CPU 用 `not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data`，
+CUDA 用 `not cpu_only and ...`。全部命令从仓库根执行：
+
 ```bash
-# 编译并运行完整测试门禁
+# 发布/全量入口（编译 + pytest tests）
 bash scripts/run_tests.sh
 
 # 已编译时只运行测试
 bash scripts/run_tests.sh --no-build
+
+# profile 快速入口（完整列表见 scripts/run_tests.sh --help）
+bash scripts/run_tests.sh --no-build --profile contracts       # 静态/架构/文档合同
+bash scripts/run_tests.sh --no-build --profile debug-core     # debug 核心子集（≤60s，CPU）
+bash scripts/run_tests.sh --no-build --profile debug-extended # 完整 debug（≤2min，CPU）
+bash scripts/run_tests.sh --no-build --profile functional     # functional CPU（不含 slow）
+bash scripts/run_tests.sh --no-build --profile scenarios      # scenarios CPU（不含 slow）
+bash scripts/run_tests.sh --profile functional-cuda          # 需 CUDA 构建 + 真卡
+bash scripts/run_tests.sh --profile scenarios-cuda
+bash scripts/run_tests.sh --profile perf                     # 宽松性能/kernel 健康 canary
+bash scripts/run_tests.sh --profile hardware                 # hardware/ 专项（环境不满足自动 skip）
+
+# 直接 pytest（排除法与 profile 等价；示例为 debug-core）
+CTPWA_DEVICE=cpu CTPWA_QUIET=1 python3 -m pytest tests/debug \
+  -m "debug_core and not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data" \
+  -q --tb=short
+
+# 并行逐文件 CPU 门禁（debug/functional/scenarios/contracts；失败/超时/崩溃保留完整日志与 meta）
+bash scripts/run_tests_parallel.sh
+
+# 单卡 GPU 门禁（按当前卡架构重编；marker/目录驱动分批；含 parity/results）
+bash scripts/run_tests_gpu.sh
+SKIP_BUILD=1 bash scripts/run_tests_gpu.sh
+GPU_INCLUDE_SLOW=1 bash scripts/run_tests_gpu.sh
+
+# 多卡常规门禁（单卡报告 NOT_EVALUATED exit 0；CI 双卡节点用 --require-multigpu）
+bash scripts/run_tests_multigpu.sh
+bash scripts/run_tests_multigpu.sh --require-multigpu
+
+# 原生 CTPWA_COMPLEX=float 构建回归（会覆盖现有 _cuda.so，跑完按提示重编 double）
+bash scripts/run_tests_float.sh
+
+# 一键验收：CPU 门禁 + 设备纪律/分配/纯度 + A/B（加 --with-gpu 追加 GPU/多卡门禁与 GPU A/B）
+bash scripts/verify_all.sh
+bash scripts/verify_all.sh --with-gpu
 ```
 
-开发约定、双后端实现和调试方法见仓库中的源码及测试。提交发布前应在 CUDA 和 CPU
-后端上分别完成相应测试。版本变化记录见 [CHANGELOG.md](CHANGELOG.md)。
+- **失败现场/产物**：`build/pytest-artifacts/`（`parallel-<run>/failures/` 完整日志 + meta、
+  `gpu-<run>/`、`multigpu-<run>/summary.json`、`verify-<run>/`）；`build/test-artifacts/`
+  （失败上下文、`perf_smoke.json`）。通过的文件/批次日志会清理，失败/超时/崩溃保留。
+- **性能三态**：`perf` 用例输出 `PASS`/`FAIL`/`NOT_EVALUATED`（环境不满足不算通过）；
+  `CTPWA_PERF_STRICT=1` 收紧阈值并要求 perf 为 `PASS`。
+- **合同层 `slow`**：`--profile contracts` 默认 `-m "not slow"`（<10 s）；C++ host 编译合同
+  （`test_host_model_boundaries.py`）标 `slow`，首次重编约 1–3 min，完整 `pytest tests/contracts` 会执行。
+- **多卡退出语义**：单卡跑 `run_tests_multigpu.sh` 报 `NOT_EVALUATED` 并退出 0（不得当成多卡通过）；
+  双卡 CI 必须 `--require-multigpu`（卡数不足或 `multigpu` 用例 skip>0 均非零失败）；
+  软预算默认 20 min，超预算/阶段超时记 `TIMEOUT` 并保留阶段现场与完整日志。
+- **旧测试迁移**：原 `tests/test_*.py` 已按映射迁移/拆分到上述目录并退役（73 个旧文件）；
+  逐项映射与不变量见 `tests/migration_map.yaml`，设计/编写规范见
+  [doc/pytest-development-guide.md](doc/pytest-development-guide.md)，实施记录见
+  [doc/pytest-migration-report.md](doc/pytest-migration-report.md)。
+- 开发约定、双后端实现和调试方法见仓库中的源码与测试。
+  提交发布前应在 CUDA 和 CPU 后端上分别完成相应测试。2×A100-40GB 真实多卡验证已归档
+  （job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目）。
+  版本变化记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 

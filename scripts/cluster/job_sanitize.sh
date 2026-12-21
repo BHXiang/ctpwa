@@ -3,7 +3,7 @@
 # 默认目标来自 log_validate_all.out 中当前最早的 CUDA 非法访问。
 # 用法：
 #   sbatch scripts/cluster/job_sanitize.sh
-#   sbatch --export=ALL,SANITIZE_TEST='test_xxx.py::test_yyy' scripts/cluster/job_sanitize.sh
+#   sbatch --export=ALL,SANITIZE_TEST='tests/scenarios/test_x.py::test_yyy' scripts/cluster/job_sanitize.sh
 # 可选：SANITIZE_BUILD=1 时带 -lineinfo 强制重编，以获得 CUDA 源码行号。
 # 输出：提交时当前目录的 log_sanitize.out。
 #SBATCH --partition=gpupwa
@@ -21,7 +21,7 @@ CTPWA_ROOT=/hpcfs/bes/gpupwa/bhxiang/pwatest/ctpwa
 ENV=/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/envs/ctpwa
 PY="$ENV/bin/python3"
 SAN=${COMPUTE_SANITIZER:-/usr/local/cuda-12.9/bin/compute-sanitizer}
-TEST_TARGET=${SANITIZE_TEST:-test_free_phsp_matrix.py::test_free_phsp_weighted_matrix_matches_resident}
+TEST_TARGET=${SANITIZE_TEST:-tests/scenarios/test_streaming_phsp.py::test_free_phsp_weighted_matrix_matches_resident}
 
 export LD_LIBRARY_PATH="$ENV/lib:$ENV/lib/python3.12/site-packages/torch/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-13.2/lib64:/usr/lib64/root:/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="$CTPWA_ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -43,7 +43,6 @@ else
     echo "===== 跳过构建，直接使用当前 ctpwa/_cuda.so ====="
 fi
 
-cd "$CTPWA_ROOT/tests" || exit 2
 "$PY" -c 'import ctpwa; print("backend:", ctpwa.__file__, ctpwa.build_info())'
 nvidia-smi --query-gpu=index,name --format=csv
 

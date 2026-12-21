@@ -1,0 +1,454 @@
+{
+  "schema_version": 1,
+  "description": "Kernel static resource budgets for ctpwa CUDA artifact (STACK/REG/SHARED/MAX_THREADS); readings from cuobjdump on current build with 2-3x headroom (see budget_rules).",
+  "artifact": "ctpwa/_cuda.so",
+  "generated_from_arch": "sm_120",
+  "generated_at_utc": "2026-12-20T07:43:33Z",
+  "tools": {
+    "res_usage": "cuobjdump -res-usage ctpwa/_cuda.so",
+    "max_threads": "cuobjdump -xelf all ctpwa/_cuda.so; cuobjdump -elf <cubin> (EIATTR_MAX_THREADS in .nv.info.<kernel>)"
+  },
+  "units": {
+    "stack": "bytes per thread (ptxas STACK; local frame)",
+    "reg": "registers per thread (ptxas REG)",
+    "shared": "bytes per block (ptxas SHARED)",
+    "max_threads": "max threads per block from EIATTR_MAX_THREADS x; null/absent = no launch_bounds cap (hardware default 1024)"
+  },
+  "budget_rules": {
+    "stack_hot_kernels": "max(ceil_to_4KiB(3 * measured_max_stack), 4096)",
+    "stack_compute_mod": "N_PAIRS=0: 32768 (except legacy (200,0)<=8192); export buckets: 65536 (except legacy (200,2048)<=32768); export buckets monotonic in N_PAIRS",
+    "reg": "min(255, ceil_to_32(3 * measured_max_reg))",
+    "shared": "max(ceil_to_32(3 * measured_max_shared), 4096)",
+    "max_threads": "declared EIATTR_MAX_THREADS (if present) must satisfy launch_block_size <= value <= 1024; target kernels currently declare none"
+  },
+  "hardware": {
+    "max_regs_per_thread": 255,
+    "max_threads_per_block": 1024
+  },
+  "compute_mod_with_interference": {
+    "template": "computeModWithInterference<N_PARTIALS, N_PAIRS>",
+    "partial_buckets": [
+      50,
+      200,
+      1000
+    ],
+    "pair_buckets": [
+      0,
+      32,
+      128,
+      512,
+      2048
+    ],
+    "launch_block_size": 128,
+    "max_threads_min": 128,
+    "max_threads_max": 1024,
+    "stack_rules": {
+      "no_export_max_bytes": 32768,
+      "no_export_200_max_bytes": 8192,
+      "export_200_max_bytes": 32768,
+      "export_max_bytes": 65536,
+      "export_max_pairs": 2048,
+      "export_monotonic_in_pairs": true
+    },
+    "instances": {
+      "50,0": {
+        "stack": 816,
+        "reg": 255,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 255,
+        "shared_max": 4096
+      },
+      "50,32": {
+        "stack": 1072,
+        "reg": 255,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 255,
+        "shared_max": 4096
+      },
+      "50,128": {
+        "stack": 1840,
+        "reg": 255,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 255,
+        "shared_max": 4096
+      },
+      "50,512": {
+        "stack": 4912,
+        "reg": 255,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 255,
+        "shared_max": 4096
+      },
+      "50,2048": {
+        "stack": 17200,
+        "reg": 255,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 255,
+        "shared_max": 4096
+      },
+      "200,0": {
+        "stack": 3216,
+        "reg": 44,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 8192,
+        "reg_max": 160,
+        "shared_max": 4096
+      },
+      "200,32": {
+        "stack": 3472,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "200,128": {
+        "stack": 4240,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "200,512": {
+        "stack": 7312,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "200,2048": {
+        "stack": 19600,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "1000,0": {
+        "stack": 16016,
+        "reg": 44,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 32768,
+        "reg_max": 160,
+        "shared_max": 4096
+      },
+      "1000,32": {
+        "stack": 16272,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "1000,128": {
+        "stack": 17040,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "1000,512": {
+        "stack": 20112,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 192,
+        "shared_max": 4096
+      },
+      "1000,2048": {
+        "stack": 32400,
+        "reg": 54,
+        "shared": 0,
+        "max_threads": null,
+        "stack_max": 65536,
+        "reg_max": 192,
+        "shared_max": 4096
+      }
+    }
+  },
+  "hot_kernels": {
+    "computeAmpsKernel": {
+      "pattern": "computeAmpsKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 10,
+        "max_stack": 18336,
+        "max_reg": 158,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 57344,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "computeCustomAmpsKernel": {
+      "pattern": "computeCustomAmpsKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 21,
+        "max_stack": 21504,
+        "max_reg": 255,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 65536,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "computeBFKernel": {
+      "pattern": "computeBFKernel",
+      "launch_block_size": 128,
+      "measured": {
+        "count": 3,
+        "max_stack": 16000,
+        "max_reg": 46,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 49152,
+        "reg_max": 160,
+        "shared_max": 4096,
+        "max_threads_min": 128,
+        "max_threads_max": 1024
+      }
+    },
+    "computeCustomHessianKernel": {
+      "pattern": "computeCustomHessianKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 63056,
+        "max_reg": 255,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 192512,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "computeSLAmpKernel": {
+      "pattern": "computeSLAmpKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 1088,
+        "max_reg": 254,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "hessianMixedBlockKernel": {
+      "pattern": "hessianMixedBlockKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 0,
+        "max_reg": 96,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "hessianCrossBlockKernel": {
+      "pattern": "hessianCrossBlockKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 0,
+        "max_reg": 64,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 192,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "hessianCrossMixedKernel": {
+      "pattern": "hessianCrossMixedKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 0,
+        "max_reg": 56,
+        "max_shared": 1024,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 192,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "hessianFullTransformKernel": {
+      "pattern": "hessianFullTransformKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 1,
+        "max_stack": 0,
+        "max_reg": 50,
+        "max_shared": 0,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 160,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "kern_fused_fwd": {
+      "pattern": "kern_fused_fwd",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 14,
+        "max_stack": 0,
+        "max_reg": 128,
+        "max_shared": 1024,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 255,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "computeFactorsAndWeights": {
+      "pattern": "computeFactorsAndWeights",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 2,
+        "max_stack": 0,
+        "max_reg": 43,
+        "max_shared": 3072,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 160,
+        "shared_max": 9216,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "reduceHessianKernel": {
+      "pattern": "reduceHessianKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 2,
+        "max_stack": 0,
+        "max_reg": 40,
+        "max_shared": 3072,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 128,
+        "shared_max": 9216,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "perEventHessianKernel": {
+      "pattern": "perEventHessianKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 2,
+        "max_stack": 0,
+        "max_reg": 56,
+        "max_shared": 1024,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 192,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    },
+    "phspHessianKernel": {
+      "pattern": "phspHessianKernel",
+      "launch_block_size": 256,
+      "measured": {
+        "count": 2,
+        "max_stack": 0,
+        "max_reg": 44,
+        "max_shared": 1024,
+        "max_threads": null
+      },
+      "limits": {
+        "stack_max": 4096,
+        "reg_max": 160,
+        "shared_max": 4096,
+        "max_threads_min": 256,
+        "max_threads_max": 1024
+      }
+    }
+  },
+  "max_threads": {
+    "hardware_limit": 1024,
+    "declared": {
+      "count": 10,
+      "min": 512,
+      "max": 640
+    },
+    "note": "Only CUB reduce kernels declare EIATTR_MAX_THREADS in the current artifact; computeModWithInterference and hot kernels are unrestricted (null)."
+  }
+}

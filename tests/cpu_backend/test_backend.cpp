@@ -10,10 +10,14 @@
 
 #include "Backend.h"
 
+#include <AllocLedger.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 #ifdef _OPENMP
 #  include <omp.h>
@@ -327,6 +331,272 @@ int main()
 #else
         std::printf("  (skipped: not built with -fopenmp)\n");
 #endif
+    }
+
+    // ---- 8. query_device_memory（Phase 2C / B3：统一设备查询原语）----
+    std::printf("[8] query_device_memory\n");
+    {
+        std::size_t free_b = 0, total_b = 0;
+        T_CHECK(ctpwa::query_device_memory(0, &free_b, &total_b));
+        T_CHECK(total_b > 0);
+        T_CHECK(free_b > 0 && free_b <= total_b);
+        T_CHECK(ctpwa::query_device_memory(0, nullptr, nullptr));
+
+        // 失败时不修改输出（不得把失败当成 0 或回退 total）。
+        std::size_t f_sentinel = 12345, t_sentinel = 67890;
+        T_CHECK(!ctpwa::query_device_memory(1, &f_sentinel, &t_sentinel));
+        T_CHECK(f_sentinel == 12345 && t_sentinel == 67890);
+        T_CHECK(!ctpwa::query_device_memory(-1, &f_sentinel, &t_sentinel));
+        T_CHECK(f_sentinel == 12345 && t_sentinel == 67890);
+
+        // available_memory/total_memory 复用同一查询原语。
+        T_CHECK(ctpwa::total_memory() == total_b);
+        T_CHECK(ctpwa::available_memory() > 0);
+        T_CHECK(ctpwa::available_memory() <= ctpwa::total_memory());
+    }
+
+    // ---- 9. peer_copy（Phase 2C：跨设备拷贝原语）----
+    std::printf("[9] peer_copy\n");
+    {
+        double src[4] = {1.0, 2.0, 3.0, 4.0};
+        double dst[4] = {0.0, 0.0, 0.0, 0.0};
+        T_CHECK(ctpwa::peer_copy(dst, 1, src, 0, sizeof(src)));
+        bool ok = true;
+        for (int i = 0; i < 4; ++i) ok = ok && (dst[i] == src[i]);
+        T_CHECK(ok);
+        // 反方向 + 0 字节 + 失败路径。
+        double back[4] = {0.0, 0.0, 0.0, 0.0};
+        T_CHECK(ctpwa::peer_copy(back, 0, dst, 1, sizeof(dst)));
+        ok = true;
+        for (int i = 0; i < 4; ++i) ok = ok && (back[i] == src[i]);
+        T_CHECK(ok);
+        T_CHECK(ctpwa::peer_copy(nullptr, 0, nullptr, 1, 0));
+        T_CHECK(!ctpwa::peer_copy(nullptr, 1, src, 0, sizeof(src)));
+        T_CHECK(!ctpwa::peer_copy(dst, -1, src, 0, sizeof(src)));
+        T_CHECK(!ctpwa::peer_copy(dst, 0, src, -1, sizeof(src)));
+    }
+
+    // ---- 10. peer_reduce_sum（Phase 2C：跨设备归约原语 dst += alpha*src）----
+    std::printf("[10] peer_reduce_sum\n");
+    {
+        // double
+        double dst[3] = {1.0, 2.0, 3.0};
+        const double src[3] = {10.0, 20.0, 30.0};
+        T_CHECK(ctpwa::peer_reduce_sum(dst, 0, src, 1, 3,
+                                       ctpwa::PeerElemType::Double, 0.5));
+        T_CHECK_NEAR(dst[0], 6.0, 1e-15);
+        T_CHECK_NEAR(dst[1], 12.0, 1e-15);
+        T_CHECK_NEAR(dst[2], 18.0, 1e-15);
+
+        // ComplexDouble（cuDoubleComplex）
+        cuDoubleComplex cdst[2] = {make_cuDoubleComplex(1.0, 1.0),
+                                   make_cuDoubleComplex(2.0, -1.0)};
+        const cuDoubleComplex csrc[2] = {make_cuDoubleComplex(3.0, 4.0),
+                                         make_cuDoubleComplex(5.0, 6.0)};
+        T_CHECK(ctpwa::peer_reduce_sum(cdst, 0, csrc, 1, 2,
+                                       ctpwa::PeerElemType::ComplexDouble, 2.0));
+        T_CHECK_NEAR(cdst[0].x, 7.0, 1e-15);
+        T_CHECK_NEAR(cdst[0].y, 9.0, 1e-15);
+        T_CHECK_NEAR(cdst[1].x, 12.0, 1e-15);
+        T_CHECK_NEAR(cdst[1].y, 11.0, 1e-15);
+
+        // Float / ComplexFloat：CPU 后端支持；CUDA 后端对 Float 返回 false。
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            float fdst[2] = {1.0f, 2.0f};
+            const float fsrc[2] = {4.0f, 8.0f};
+            T_CHECK(ctpwa::peer_reduce_sum(fdst, 0, fsrc, 1, 2,
+                                           ctpwa::PeerElemType::Float, 0.25));
+            T_CHECK_NEAR(fdst[0], 2.0, 1e-6);
+            T_CHECK_NEAR(fdst[1], 4.0, 1e-6);
+            cuComplex cfdst[2] = {make_cuComplex(1.0f, 0.0f),
+                                  make_cuComplex(0.0f, 1.0f)};
+            const cuComplex cfsrc[2] = {make_cuComplex(2.0f, 4.0f),
+                                        make_cuComplex(6.0f, 8.0f)};
+            T_CHECK(ctpwa::peer_reduce_sum(cfdst, 1, cfsrc, 0, 2,
+                                           ctpwa::PeerElemType::ComplexFloat,
+                                           0.5));
+            T_CHECK_NEAR(cfdst[0].x, 2.0, 1e-6);
+            T_CHECK_NEAR(cfdst[0].y, 2.0, 1e-6);
+            T_CHECK_NEAR(cfdst[1].x, 3.0, 1e-6);
+            T_CHECK_NEAR(cfdst[1].y, 5.0, 1e-6);
+        }
+
+        // 边界：count==0 成功；空指针/非法设备失败。
+        T_CHECK(ctpwa::peer_reduce_sum(nullptr, 0, nullptr, 1, 0));
+        T_CHECK(!ctpwa::peer_reduce_sum(nullptr, 0, src, 1, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, nullptr, 1, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, -1, src, 0, 3));
+        T_CHECK(!ctpwa::peer_reduce_sum(dst, 0, src, -1, 3));
+    }
+
+    // ---- 11. AllocLedger：live_bytes / peak_live_bytes 独立台账 ----
+    std::printf("[11] AllocLedger live_bytes / peak_live_bytes\n");
+    {
+        using ctpwa::ledger::Snapshot;
+
+        // 11a) 基本记账：100B + 200B → 峰值 300 → 释放 100 → 200 → 释放 200 → 0
+        ctpwa::ledger::setEnabled(true);
+        ctpwa::ledger::reset();
+        int a = 0, b = 0, c = 0;
+        ctpwa::ledger::noteAlloc(&a, 100);
+        ctpwa::ledger::noteAlloc(&b, 200);
+        Snapshot s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 2);
+        T_CHECK(s.live_bytes == 300);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.alloc_bytes == 300);
+        T_CHECK(s.total_allocs == 2);
+        T_CHECK(s.total_frees == 0);
+
+        ctpwa::ledger::noteFree(&a);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1);
+        T_CHECK(s.live_bytes == 200);
+        T_CHECK(s.peak_live_bytes == 300);   // 峰值不随释放回落
+        T_CHECK(s.total_frees == 1);
+
+        ctpwa::ledger::noteFree(&b);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.total_frees == 2);
+
+        // 11b) 未知/重复 free 与 nullptr 安全：不产生负值，不增加 total_frees
+        ctpwa::ledger::noteFree(&a);         // 重复 free
+        ctpwa::ledger::noteFree(&c);         // 从未登记
+        ctpwa::ledger::noteFree(nullptr);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 300);
+        T_CHECK(s.total_frees == 2);
+
+        // 11c) reset 前分配 → reset 后 free：未知 free 忽略，不出现负值
+        ctpwa::ledger::noteAlloc(&c, 64);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1 && s.live_bytes == 64);
+        ctpwa::ledger::reset();
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.peak_live_bytes == 0 &&
+                s.alloc_bytes == 0 && s.total_allocs == 0 && s.total_frees == 0);
+        ctpwa::ledger::noteFree(&c);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0);
+        T_CHECK(s.live_bytes == 0);
+        T_CHECK(s.peak_live_bytes == 0);
+        T_CHECK(s.total_frees == 0);
+
+        // 重复 reset 幂等
+        ctpwa::ledger::reset();
+        ctpwa::ledger::reset();
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.peak_live_bytes == 0 &&
+                s.alloc_bytes == 0 && s.total_allocs == 0 && s.total_frees == 0);
+
+        // 11d) 同一指针未注销即重复登记：按最新字节替换，不重复计数
+        ctpwa::ledger::noteAlloc(&a, 100);
+        ctpwa::ledger::noteAlloc(&a, 150);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 1);
+        T_CHECK(s.live_bytes == 150);
+        T_CHECK(s.peak_live_bytes == 150);
+        T_CHECK(s.alloc_bytes == 250);
+        T_CHECK(s.total_allocs == 2);
+        ctpwa::ledger::noteFree(&a);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0);
+
+        // 11e) 关闭时快路径：不记账、不改变已有计数
+        ctpwa::ledger::reset();
+        ctpwa::ledger::noteAlloc(&a, 128);
+        const Snapshot before_off = ctpwa::ledger::snapshot();
+        ctpwa::ledger::setEnabled(false);
+        ctpwa::ledger::noteAlloc(&b, 256);
+        ctpwa::ledger::noteFree(&a);
+        const Snapshot after_off = ctpwa::ledger::snapshot();
+        T_CHECK(after_off.live_count == before_off.live_count);
+        T_CHECK(after_off.live_bytes == before_off.live_bytes);
+        T_CHECK(after_off.peak_live_bytes == before_off.peak_live_bytes);
+        T_CHECK(after_off.total_allocs == before_off.total_allocs);
+        T_CHECK(after_off.total_frees == before_off.total_frees);
+        ctpwa::ledger::setEnabled(true);
+        ctpwa::ledger::reset();
+
+        // 11f) 真实分配出口：CPU 后端 ctpwa::alloc/dealloc 走真实字节台账
+        //      （CUDA 默认构建未开 CTPWA_ALLOC_LEDGER，不跟踪，此处只释放）。
+        void* p1 = ctpwa::alloc(100);
+        void* p2 = ctpwa::alloc(200);
+        T_CHECK(p1 != nullptr && p2 != nullptr);
+        s = ctpwa::ledger::snapshot();
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            T_CHECK(s.live_count == 2);
+            T_CHECK(s.live_bytes == 300);
+            T_CHECK(s.peak_live_bytes == 300);
+            T_CHECK(s.alloc_bytes == 300);
+            ctpwa::dealloc(p1);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 1);
+            T_CHECK(s.live_bytes == 200);
+            T_CHECK(s.peak_live_bytes == 300);
+            ctpwa::dealloc(p2);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 0);
+            T_CHECK(s.live_bytes == 0);
+            T_CHECK(s.peak_live_bytes == 300);
+            T_CHECK(s.total_frees == 2);
+        } else {
+            ctpwa::dealloc(p1);
+            ctpwa::dealloc(p2);
+        }
+
+        // alloc(0) / dealloc(nullptr) 不记
+        ctpwa::ledger::reset();
+        T_CHECK(ctpwa::alloc(0) == nullptr);
+        ctpwa::dealloc(nullptr);
+        s = ctpwa::ledger::snapshot();
+        T_CHECK(s.live_count == 0 && s.live_bytes == 0 && s.total_allocs == 0);
+        T_CHECK(s.alloc_bytes == 0 && s.total_frees == 0);
+
+        // 11g) 并发记账一致性（多线程同时 alloc/dealloc，互不破坏 map/计数器）
+        if (std::strcmp(ctpwa::backend_name(), "cpu") == 0) {
+            ctpwa::ledger::reset();
+            constexpr int n_threads = 4;
+            constexpr int iters = 500;
+            constexpr std::size_t chunk = 16;
+            std::atomic<int> alloc_failures{0};
+            std::vector<std::thread> workers;
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([chunk, iters, &alloc_failures]() {
+                    for (int i = 0; i < iters; ++i) {
+                        void* q = ctpwa::alloc(chunk);
+                        if (!q) {
+                            alloc_failures.fetch_add(1);
+                            continue;
+                        }
+                        ctpwa::dealloc(q);
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            T_CHECK(alloc_failures.load() == 0);
+            s = ctpwa::ledger::snapshot();
+            T_CHECK(s.live_count == 0);
+            T_CHECK(s.live_bytes == 0);
+            T_CHECK(s.peak_live_bytes >= static_cast<std::int64_t>(chunk));
+            T_CHECK(s.peak_live_bytes <=
+                    static_cast<std::int64_t>(chunk) * n_threads);
+            T_CHECK(s.total_allocs ==
+                    static_cast<std::int64_t>(n_threads) * iters);
+            T_CHECK(s.total_frees ==
+                    static_cast<std::int64_t>(n_threads) * iters);
+            T_CHECK(s.alloc_bytes ==
+                    static_cast<std::int64_t>(n_threads) * iters *
+                        static_cast<std::int64_t>(chunk));
+        }
+
+        ctpwa::ledger::reset();
+        ctpwa::ledger::setEnabled(false);
     }
 
     if (g_failures == 0) {

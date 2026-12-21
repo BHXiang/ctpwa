@@ -1,7 +1,9 @@
 #include "ComplexType.h"
 #include "Backend.h"     // CTPWA_KERNEL / CTPWA_LAUNCH(_SERIAL) / 双后端
+#include <DevBuffer.h>   // Phase 2C 复审加固：Hessian chunk 缓冲改 RAII（分配失败显式抛）
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,23 +13,43 @@
 #include <CustomExpr.cuh>
 #include "AmpGen.cuh"
 
-// 带诊断的 cudaMalloc（本文件局部版；OOM 时给出 缓冲/大小/卡号/剩余）
-static void hessCheckedMalloc(void** ptr, size_t bytes, const char* what)
+// 带诊断的设备缓冲分配（本文件局部版；OOM 时给出 缓冲/大小/卡号/剩余）。
+// Phase 2C 复审加固：返回 DevBuffer（move-only RAII，在分配它的设备上释放），
+// 任何异常/早退路径都不会泄漏；分配失败仍显式抛出（不再交给调用方裸 cudaMalloc）。
+template <class T>
+static ctpwa::DevBuffer<T> hessCheckedBuffer(int dev, size_t n, const char* what)
 {
-    cudaError_t e = cudaMalloc(ptr, bytes);
-    if (e != cudaSuccess) {
-        int dev = 0;
-        cudaGetDevice(&dev);
+    ctpwa::DevBuffer<T> buf(dev, n);
+    const size_t bytes = n * sizeof(T);
+    if (n > 0 && !buf) {
         size_t mf = 0, mt = 0;
-        cudaMemGetInfo(&mf, &mt);
+        // Phase 2C（P2C.3）：统一走后端查询原语；失败时只标注未知（此信息仅用于
+        // 诊断打印，不参与任何容量决策；分配失败仍显式抛出）。
+        const bool mem_ok = ctpwa::query_device_memory(dev, &mf, &mt);
+        char meminfo[96];
+        if (mem_ok)
+            std::snprintf(meminfo, sizeof(meminfo), "可用 %zu / %zu MiB",
+                          mf >> 20, mt >> 20);
+        else
+            std::snprintf(meminfo, sizeof(meminfo), "可用未知(查询失败)");
         char msg[512];
         std::snprintf(msg, sizeof(msg),
-            "[ctpwa] cudaMalloc(%s) 失败: 需要 %zu MiB, gpu=%d 可用 %zu / %zu MiB (%s)",
-            what, bytes >> 20, dev, mf >> 20, mt >> 20, cudaGetErrorString(e));
+            "[ctpwa] device alloc(%s) 失败: 需要 %zu MiB, gpu=%d %s",
+            what, bytes >> 20, dev, meminfo);
         std::fprintf(stderr, "%s\n", msg);
         throw std::runtime_error(msg);
     }
+    return buf;
 }
+
+// cublas 句柄 RAII（异常路径不泄漏）。
+struct HessCublasHandle {
+    cublasHandle_t h = nullptr;
+    HessCublasHandle() { cublasCreate(&h); }
+    ~HessCublasHandle() { if (h) cublasDestroy(h); }
+    HessCublasHandle(const HessCublasHandle&) = delete;
+    HessCublasHandle& operator=(const HessCublasHandle&) = delete;
+};
 
 [[noreturn]] static void throwCudaError(const char* what, cudaError_t err,
                                          int n, size_t smem, int limit);
@@ -309,7 +331,9 @@ void computeDataHessianContrib(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes)
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events,
+    std::size_t* peak_bytes)
 {
     const int n = n_amplitudes;
     const int n2 = 2 * n;
@@ -318,13 +342,15 @@ void computeDataHessianContrib(
     const int hess_sz   = n2 * n2;
     constexpr int kBlockSize = 256;
 
-    // 估算chunk大小（取1/4空闲内存）
-    size_t free_mem, total_mem;
-    cudaMemGetInfo(&free_mem, &total_mem);
-    // per-event: B(n² complex) + localHess(4n² double)
-    size_t per_event = stride_B * sizeof(ctComplex) + hess_sz * sizeof(double);
-    int max_chunk = (free_mem / 4) / per_event;
-    if (max_chunk > nEvents) max_chunk = nEvents;
+    if (nEvents <= 0) {
+        if (peak_bytes) *peak_bytes = 0;
+        return;
+    }
+    // Phase 2C 复审加固：chunk 由 FitExecutionPlan/ExecutionPolicy 冻结后传入
+    // （0 → 默认 50000）。**不再查询空闲显存决定 chunk**——计划构造后显存状态
+    // 变化不得改变执行分块/预算（旧实现按 free_mem/4 动态取 chunk，计划漂移）。
+    const int chunk_cap = (chunk_events > 0) ? chunk_events : kDefaultHessChunkEvents;
+    int max_chunk = std::min(chunk_cap, nEvents);
     if (max_chunk < 1) max_chunk = 1;
 
     // 一次性分配chunk缓冲区 (B + hessian_chunk)
@@ -333,22 +359,34 @@ void computeDataHessianContrib(
     const size_t bytes_B = (size_t)max_chunk * (size_t)stride_B * sizeof(ctComplex);
     const size_t bytes_H = (size_t)max_chunk * (size_t)hess_sz * sizeof(double);
     if (std::getenv("CTPWA_MEMPROBE") != nullptr) {
-        size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
+        size_t mf = 0, mt = 0;
+        const bool mem_ok =
+            ctpwa::query_device_memory(ctpwa::current_device(), &mf, &mt);
         std::printf("[UH] nEvents=%d n=%d hess_sz=%d max_chunk=%d chunk_x_hess=%.3g\n",
                     nEvents, n, hess_sz, max_chunk,
                     (double)max_chunk * (double)hess_sz);
-        std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB (free=%.1f MiB)\n",
-                    (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0,
-                    (double)mf / 1048576.0);
+        if (mem_ok)
+            std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB (free=%.1f MiB)\n",
+                        (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0,
+                        (double)mf / 1048576.0);
+        else
+            std::printf("[UH] alloc d_B=%.1f MiB d_hessian_chunk=%.1f MiB "
+                        "(free=未知: query_device_memory 失败)\n",
+                        (double)bytes_B / 1048576.0, (double)bytes_H / 1048576.0);
         std::fflush(stdout);
     }
-    ctComplex *d_B;
-    double *d_hessian_chunk;
-    hessCheckedMalloc((void**)&d_B, bytes_B, "computeUnifiedHessian:d_B");
-    hessCheckedMalloc((void**)&d_hessian_chunk, bytes_H, "computeUnifiedHessian:d_hessian_chunk");
+    // DevBuffer RAII：异常/早退自动在分配它的设备上释放（不再裸 cudaMalloc/cudaFree）。
+    const int dev = ctpwa::current_device();
+    auto buf_B = hessCheckedBuffer<ctComplex>(dev, (size_t)max_chunk * (size_t)stride_B,
+                                              "computeDataHessianContrib:d_B");
+    auto buf_H = hessCheckedBuffer<double>(dev, (size_t)max_chunk * (size_t)hess_sz,
+                                           "computeDataHessianContrib:d_hessian_chunk");
+    ctComplex *d_B = buf_B.data();
+    double *d_hessian_chunk = buf_H.data();
+    if (peak_bytes) *peak_bytes = buf_B.bytes() + buf_H.bytes();
 
-    cublasHandle_t handle;
-    cublasCreate(&handle);
+    HessCublasHandle handle_guard;
+    cublasHandle_t handle = handle_guard.h;
     ctComplex alpha = ctMake(1.0f, 0.0f);
     ctComplex beta  = ctMake(0.0f, 0.0f);
 
@@ -398,8 +436,7 @@ void computeDataHessianContrib(
             chunk, n);
     }
 
-    cublasDestroy(handle);
-    cudaFree(d_B); cudaFree(d_hessian_chunk);
+    // buf_B / buf_H / handle_guard 析构释放
 }
 
 // ========== phsp Hessian ==========
@@ -2192,33 +2229,58 @@ void computeDataHessianContribFast(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes)
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events,
+    std::size_t* peak_bytes)
 {
     // Fall back to the per-event CGEMM path for unsupported n_polar
     if (n_polar < 2 || n_polar > 10) {
         computeDataHessianContrib(d_amp, d_vector, d_weights,
-            d_hessian, nEvents, n_polar, n_amplitudes);
+            d_hessian, nEvents, n_polar, n_amplitudes, chunk_events, peak_bytes);
         return;
     }
-    if (nEvents <= 0) return;
+    if (nEvents <= 0) {
+        if (peak_bytes) *peak_bytes = 0;
+        return;
+    }
 
     const int n = n_amplitudes;
     const int n2 = 2 * n;
     const int hess_sz = n2 * n2;
 
     // Per-GPU temporary buffers (allocated on the current device)
-    const int max_chunk = 50000;  // events per chunk (bounds memory)
-    int chunk_evt = min(max_chunk, nEvents);
-    int chunk_total = chunk_evt * n_polar * n;
+    // Phase 2C 复审加固：chunk 由计划/调用方传入（0 → 默认 50000），不再写死/查显存。
+    const int chunk_cap = (chunk_events > 0) ? chunk_events : kDefaultHessChunkEvents;
+    int chunk_evt = std::min(chunk_cap, nEvents);
+    if (chunk_evt < 1) chunk_evt = 1;
+    const int chunk_total = chunk_evt * n_polar * n;
 
-    ctComplex* dA_pos; cudaMalloc(&dA_pos, chunk_total * sizeof(ctComplex));
-    ctComplex* dA_neg; cudaMalloc(&dA_neg, chunk_total * sizeof(ctComplex));
-    ctComplex* dS;     cudaMalloc(&dS, chunk_evt * n_polar * sizeof(ctComplex));
-    ctFloat*   dI;     cudaMalloc(&dI, chunk_evt * sizeof(ctFloat));
-    ctComplex* dB_total; cudaMalloc(&dB_total, n * n * sizeof(ctComplex));
-    ctComplex* dB_neg;   cudaMalloc(&dB_neg, n * n * sizeof(ctComplex));
+    // DevBuffer RAII：异常/早退自动在分配它的设备上释放。
+    const int dev = ctpwa::current_device();
+    auto dA_pos_b = hessCheckedBuffer<ctComplex>(dev, (size_t)chunk_total,
+                                                 "computeDataHessianContribFast:dA_pos");
+    auto dA_neg_b = hessCheckedBuffer<ctComplex>(dev, (size_t)chunk_total,
+                                                 "computeDataHessianContribFast:dA_neg");
+    auto dS_b = hessCheckedBuffer<ctComplex>(dev, (size_t)chunk_evt * n_polar,
+                                             "computeDataHessianContribFast:dS");
+    auto dI_b = hessCheckedBuffer<ctFloat>(dev, (size_t)chunk_evt,
+                                           "computeDataHessianContribFast:dI");
+    auto dB_total_b = hessCheckedBuffer<ctComplex>(dev, (size_t)n * n,
+                                                   "computeDataHessianContribFast:dB_total");
+    auto dB_neg_b = hessCheckedBuffer<ctComplex>(dev, (size_t)n * n,
+                                                 "computeDataHessianContribFast:dB_neg");
+    ctComplex* dA_pos = dA_pos_b.data();
+    ctComplex* dA_neg = dA_neg_b.data();
+    ctComplex* dS = dS_b.data();
+    ctFloat*   dI = dI_b.data();
+    ctComplex* dB_total = dB_total_b.data();
+    ctComplex* dB_neg = dB_neg_b.data();
+    if (peak_bytes)
+        *peak_bytes = dA_pos_b.bytes() + dA_neg_b.bytes() + dS_b.bytes() +
+                      dI_b.bytes() + dB_total_b.bytes() + dB_neg_b.bytes();
 
-    cublasHandle_t handle; cublasCreate(&handle);
+    HessCublasHandle handle_guard;
+    cublasHandle_t handle = handle_guard.h;
     ctComplex alpha = ctMake(1.0, 0.0);
     ctComplex beta0 = ctMake(0.0, 0.0);
 
@@ -2233,8 +2295,8 @@ void computeDataHessianContribFast(
         shm = bu_shm + 4096 * sizeof(double);
     }
 
-    for (int off = 0; off < nEvents; off += max_chunk) {
-        int chunk = min(max_chunk, nEvents - off);
+    for (int off = 0; off < nEvents; off += chunk_cap) {
+        int chunk = std::min(chunk_cap, nEvents - off);
         const ctComplex* Achunk = d_amp + off * n_polar * n;
         const double* Wchunk = (d_weights != nullptr) ? d_weights + off : nullptr;
 
@@ -2275,9 +2337,7 @@ void computeDataHessianContribFast(
         }
     }
 
-    cublasDestroy(handle);
-    cudaFree(dA_pos); cudaFree(dA_neg); cudaFree(dS); cudaFree(dI);
-    cudaFree(dB_total); cudaFree(dB_neg);
+    // dA_pos_b/dA_neg_b/dS_b/dI_b/dB_total_b/dB_neg_b/handle_guard 析构释放
 }
 
 // Gauss-Newton approximation (drops the -2w·tildeB/I term):
@@ -2289,26 +2349,39 @@ void computeDataHessianContribGN(
     const ctComplex* d_amp, const ctComplex* d_vector,
     const double* d_weights,
     double* d_hessian,
-    int nEvents, int n_polar, int n_amplitudes)
+    int nEvents, int n_polar, int n_amplitudes,
+    int chunk_events,
+    std::size_t* peak_bytes)
 {
     // Fall back to the per-event CGEMM path for unsupported n_polar
     if (n_polar < 2 || n_polar > 10) {
         computeDataHessianContrib(d_amp, d_vector, d_weights,
-            d_hessian, nEvents, n_polar, n_amplitudes);
+            d_hessian, nEvents, n_polar, n_amplitudes, chunk_events, peak_bytes);
         return;
     }
-    if (nEvents <= 0) return;
+    if (nEvents <= 0) {
+        if (peak_bytes) *peak_bytes = 0;
+        return;
+    }
 
     const int n = n_amplitudes;
     const int n2 = 2 * n;
 
-    const int max_chunk = 50000;
-    int chunk_evt = min(max_chunk, nEvents);
+    const int chunk_cap = (chunk_events > 0) ? chunk_events : kDefaultHessChunkEvents;
+    int chunk_evt = std::min(chunk_cap, nEvents);
+    if (chunk_evt < 1) chunk_evt = 1;
 
-    ctComplex* dS; cudaMalloc(&dS, chunk_evt * n_polar * sizeof(ctComplex));
-    ctFloat*   dI; cudaMalloc(&dI, chunk_evt * sizeof(ctFloat));
+    const int dev = ctpwa::current_device();
+    auto dS_b = hessCheckedBuffer<ctComplex>(dev, (size_t)chunk_evt * n_polar,
+                                             "computeDataHessianContribGN:dS");
+    auto dI_b = hessCheckedBuffer<ctFloat>(dev, (size_t)chunk_evt,
+                                           "computeDataHessianContribGN:dI");
+    ctComplex* dS = dS_b.data();
+    ctFloat*   dI = dI_b.data();
+    if (peak_bytes) *peak_bytes = dS_b.bytes() + dI_b.bytes();
 
-    cublasHandle_t handle; cublasCreate(&handle);
+    HessCublasHandle handle_guard;
+    cublasHandle_t handle = handle_guard.h;
     ctComplex alpha = ctMake(1.0, 0.0);
     ctComplex beta0 = ctMake(0.0, 0.0);
 
@@ -2322,8 +2395,8 @@ void computeDataHessianContribGN(
         shm = bu_shm + 4096 * sizeof(double);
     }
 
-    for (int off = 0; off < nEvents; off += max_chunk) {
-        int chunk = min(max_chunk, nEvents - off);
+    for (int off = 0; off < nEvents; off += chunk_cap) {
+        int chunk = std::min(chunk_cap, nEvents - off);
         const ctComplex* Achunk = d_amp + off * n_polar * n;
         const double* Wchunk = (d_weights != nullptr) ? d_weights + off : nullptr;
 
@@ -2337,8 +2410,7 @@ void computeDataHessianContribGN(
             Achunk, dS, dI, Wchunk, d_hessian, chunk, n);
     }
 
-    cublasDestroy(handle);
-    cudaFree(dS); cudaFree(dI);
+    // dS_b/dI_b/handle_guard 析构释放
 }
 
 // float2 A 段 → double2 上转（float_amps_ 模式: A 存 float2, B̄/hessian 消费端按块上转）

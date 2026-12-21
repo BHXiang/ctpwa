@@ -63,6 +63,10 @@ struct DecayStep {
 
 struct DecayChainConfig {
   std::string name;
+  // Constraints.chains_exact 多命中复制实例时的原始链名（name 会追加共振态签名
+  // 以保持唯一）。耦合/步参数分组仍按原始链名进行，确保 trans 约束与未过滤
+  // 模型一致；空 = 直接用 name。
+  std::string base_name;
   std::vector<DecayStep> decay_steps;
   std::vector<ResonanceChainConfig> resonance_chains;
   std::vector<std::string> legend_template;
@@ -112,7 +116,25 @@ public:
   ConfigParser() = default;
   ConfigParser(const std::string &config_file);
 
-  bool isValid() const { return !particles_.empty(); }
+  // ---------- 解析/校验契约（P1.1 / INV-06）----------
+  // 解析与校验分离：
+  //   * 构造器只做"文件加载 + 解析 + 基本结构/显式外部文件校验"；任一失败都记录到
+  //     errors_ 并把 parsed_ok 置 false，不再只打印 warning 后留下半配置。
+  //   * isValid() 表示解析阶段成功（文件可读、YAML 合法、显式外部文件合法、
+  //     Particles 非空且基本结构合法）。它**不要求** DecayChains/Data 存在，
+  //     以兼容 PhaseSpaceGenerator 使用的最小配置。
+  //   * 模型级校验（DecayChains 非空、每条链有 decay step、step 连续、
+  //     intermediate 引用的共振态存在于 Resonances、过滤后链非空等）由
+  //     validateModel() 单独完成，供 DecayInfo/analysis 调用。
+  // parsed_ok/errors_ 按接口合同公开，同时提供 isValid()/errors() 访问器。
+  bool parsed_ok = false;
+  std::vector<std::string> errors_;
+  bool isValid() const;
+  const std::vector<std::string> &errors() const { return errors_; }
+  // 模型级校验。若解析阶段已失败（!isValid()）直接返回 false，不向 out 追加；
+  // 否则检查模型结构，并把发现的模型级错误 append 到 *out（若 out 非空）。
+  // 返回值：isValid() 且无模型级错误。
+  bool validateModel(std::vector<std::string> *out = nullptr) const;
 
   const std::vector<Particle> &getParticles() const { return particles_; }
   const std::vector<DecayChainConfig> &getDecayChains() const {
@@ -169,6 +191,7 @@ public:
       int chain_idx, const std::string &containing = "") const;
 
 private:
+  void addError(const std::string &msg);
   // 解析函数
   void parseParticles(const YAML::Node &node);
   void parseData(const YAML::Node &node);
@@ -176,6 +199,7 @@ private:
   void parseResonances(const YAML::Node &node);
   void parseConstraints(const YAML::Node &node);
   void parsePlotConfig(const YAML::Node &node);
+  void parseIdenticalGroups(const YAML::Node &node);
   // 势垒因子三级作用域决议: per-step > ResonanceConfig(母粒子) > Constraints 全局 > 默认
   void resolveStepBF();
 

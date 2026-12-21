@@ -1,0 +1,347 @@
+{
+ "schema_version": 1,
+ "kind": "ab_m1_parent_vs_head",
+ "generated_at_utc": "2026-12-17T16:37:06Z",
+ "head_note": "final: CPU .so rebuilt 2026-12-17T16:34:18Z (60d3296 + host-model/small-fixes working tree; build log build/m1_foundation_cpu_build.log)",
+ "repo_root": "<repo>",
+ "parent_root": "<parent_worktree>",
+ "head_root": "<repo>",
+ "parent": {
+  "build_info": {
+   "backend": "cpu",
+   "precision": "double",
+   "complex_bytes": 16,
+   "git_revision": "b901672",
+   "build_time": "2026-12-17T16:08:11Z",
+   "has_cuda": false
+  },
+  "ctpwa_file": "<parent_worktree>/ctpwa/__init__.py",
+  "captured_at_utc": "2026-12-17T16:35:54Z",
+  "git": {
+   "head": "b901672daed1687ccfb83c5d2d155fda814ba2fa",
+   "dirty": false,
+   "status_short": [],
+   "status_total": 0
+  },
+  "env": {
+   "python": "3.12.13",
+   "torch": "2.12.0+cu132",
+   "numpy": "2.4.4",
+   "uproot": "5.7.4",
+   "platform": "Linux-6.18.33.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+   "cwd": "<parent_worktree>/tests",
+   "PYTHONPATH": "<parent_worktree>",
+   "CTPWA_QUIET": "1",
+   "CTPWA_BACKEND": null
+  }
+ },
+ "head": {
+  "build_info": {
+   "backend": "cpu",
+   "precision": "double",
+   "complex_bytes": 16,
+   "git_revision": "60d3296-dirty",
+   "build_time": "2026-12-17T16:34:18Z",
+   "has_cuda": false
+  },
+  "ctpwa_file": "<repo>/ctpwa/__init__.py",
+  "captured_at_utc": "2026-12-17T16:36:03Z",
+  "git": {
+   "head": "60d32965b9128947469a8d5820a8aefe11e58455",
+   "dirty": true,
+   "status_short": [
+    "M ARCHITECTURE_REFACTOR_PLAN.md",
+    " M CHANGELOG.md",
+    " M doc/architecture-m1-baseline.md",
+    " M doc/architecture-m1-notes.md",
+    " M doc/architecture-m2-notes.md",
+    " M example/README.md",
+    " M example/config.yml",
+    " M include/app/Analysis.h",
+    " M include/app/FitAllocationAdapter.h",
+    " M include/config/DecayDesc.h",
+    " M include/config/Info.cuh",
+    " M include/config/ParameterPlan.cuh",
+    " M include/model/Resonance.cuh",
+    " M include/parameters/Parameters.cuh",
+    " M setup.py",
+    " M src/amplitude/AmpGen.cu",
+    " M src/app/Initialize.cu",
+    " M src/app/main.cu",
+    " M src/config/DecayDesc.cu",
+    " M src/config/Info.cu",
+    " M src/model/CustomExpr.cu",
+    " M src/parameters/Parameters.cu",
+    " M src/runtime/AmpProgram.cu",
+    " M tests/baselines/benchmark_baseline.py",
+    " M tests/cpu_backend/build_and_run.sh",
+    " M tests/test_fit_mode.py",
+    " M tests/test_parameter_plan.py",
+    "?? ctpwa/_cuda.so.bak-before-abl",
+    "?? include/config/CouplingMatrix.h",
+    "?? include/config/ModelHost.h",
+    "?? src/config/CouplingMatrix.cu",
+    "?? src/config/ModelHost.cu",
+    "?? tests/baselines/ab_m1/",
+    "?? tests/cpu_backend/test_model_host_only.cpp",
+    "?? tests/cpu_backend/test_precheck_plan.cpp",
+    "?? tests/test_m2_precheck_plan.py",
+    "?? tests/test_pure_host_model.py"
+   ],
+   "status_total": 37
+  },
+  "env": {
+   "python": "3.12.13",
+   "torch": "2.12.0+cu132",
+   "numpy": "2.4.4",
+   "uproot": "5.7.4",
+   "platform": "Linux-6.18.33.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+   "cwd": "<repo>/tests",
+   "PYTHONPATH": "<repo>",
+   "CTPWA_QUIET": "1",
+   "CTPWA_BACKEND": null
+  }
+ },
+ "configs": {
+  "static": [
+   "simple",
+   "with_trans",
+   "no_trans",
+   "custom",
+   "constraints_fix",
+   "constraints_equal",
+   "constraints_range",
+   "trans_multi",
+   "trans_multi_step",
+   "flatte",
+   "interp",
+   "ident2",
+   "ident3",
+   "dupjp",
+   "free_phsp",
+   "nested_free",
+   "example"
+  ],
+  "root": [
+   "simple",
+   "with_trans",
+   "constraints_equal",
+   "custom"
+  ],
+  "fingerprint": [
+   "simple",
+   "with_trans",
+   "flatte",
+   "gs",
+   "interp",
+   "ident2",
+   "ident3"
+  ],
+  "fingerprint_note": "与 scripts/ab_fingerprint.py DEFAULT_CONFIGS 一致（7 配置）"
+ },
+ "tolerances": {
+  "fingerprint": {
+   "rel_tol": 1e-07,
+   "atol_scale": 1e-08,
+   "abs_floor": 1e-10,
+   "note": "逐元素 |Δ| <= max(atol_scale·‖v‖∞, abs_floor) + rel_tol·max(|a|,|b|)；单耦合模型跳过 grad[0]（整体相位方向，解析恒 0）"
+  },
+  "root": {
+   "rtol": 1e-09,
+   "atol": 1e-12
+  }
+ },
+ "commands": {
+  "note": "所有捕获均在各自树的 tests/ 下以 PYTHONPATH=<树根> CTPWA_QUIET=1 运行；parent 使用 clean worktree b901672 的独立 CPU 构建",
+  "runs": {
+   "capture_parent": {
+    "label": "parent_b901672",
+    "root": "<parent_worktree>",
+    "capture_json": "<ab_artifacts>/capture_parent_b901672.json",
+    "root_dir": "<ab_artifacts>/root_parent_b901672",
+    "log": "<ab_artifacts>/capture_parent_b901672.log",
+    "elapsed_s": 9.2,
+    "command": [
+     "<python>",
+     "<repo>/scripts/ab_m1_capture.py",
+     "--label",
+     "parent_b901672",
+     "--out",
+     "<ab_artifacts>/capture_parent_b901672.json",
+     "--root-dir",
+     "<ab_artifacts>/root_parent_b901672",
+     "--static-configs",
+     "simple,with_trans,no_trans,custom,constraints_fix,constraints_equal,constraints_range,trans_multi,trans_multi_step,flatte,interp,ident2,ident3,dupjp,free_phsp,nested_free,example",
+     "--root-configs",
+     "simple,with_trans,constraints_equal,custom"
+    ]
+   },
+   "capture_head": {
+    "label": "head_final",
+    "root": "<repo>",
+    "capture_json": "<ab_artifacts>/capture_head_final.json",
+    "root_dir": "<ab_artifacts>/root_head_final",
+    "log": "<ab_artifacts>/capture_head_final.log",
+    "elapsed_s": 15.24,
+    "command": [
+     "<python>",
+     "<repo>/scripts/ab_m1_capture.py",
+     "--label",
+     "head_final",
+     "--out",
+     "<ab_artifacts>/capture_head_final.json",
+     "--root-dir",
+     "<ab_artifacts>/root_head_final",
+     "--static-configs",
+     "simple,with_trans,no_trans,custom,constraints_fix,constraints_equal,constraints_range,trans_multi,trans_multi_step,flatte,interp,ident2,ident3,dupjp,free_phsp,nested_free,example",
+     "--root-configs",
+     "simple,with_trans,constraints_equal,custom"
+    ]
+   },
+   "fingerprint_parent": {
+    "label": "parent",
+    "root": "<parent_worktree>",
+    "fingerprint_json": "<ab_artifacts>/fingerprint_parent.json",
+    "log": "<ab_artifacts>/fingerprint_parent.log",
+    "elapsed_s": 15.69,
+    "command": [
+     "<python>",
+     "<repo>/scripts/ab_fingerprint.py",
+     "--out",
+     "<ab_artifacts>/fingerprint_parent.json",
+     "--configs",
+     "simple",
+     "with_trans",
+     "flatte",
+     "gs",
+     "interp",
+     "ident2",
+     "ident3"
+    ]
+   },
+   "fingerprint_head": {
+    "label": "head",
+    "root": "<repo>",
+    "fingerprint_json": "<ab_artifacts>/fingerprint_head.json",
+    "log": "<ab_artifacts>/fingerprint_head.log",
+    "elapsed_s": 28.53,
+    "command": [
+     "<python>",
+     "<repo>/scripts/ab_fingerprint.py",
+     "--out",
+     "<ab_artifacts>/fingerprint_head.json",
+     "--configs",
+     "simple",
+     "with_trans",
+     "flatte",
+     "gs",
+     "interp",
+     "ident2",
+     "ident3"
+    ]
+   }
+  },
+  "rerun_compare": "python3 scripts/ab_m1_parent_vs_head.py --reuse",
+  "full_rerun": "python3 scripts/ab_m1_parent_vs_head.py"
+ },
+ "scripts": {
+  "capture_sha256": "f3947cc3fd7cb4a30b67ab2b95f5f1ff12f0199fcb0272d821d93c42ca2c8e31",
+  "fingerprint_sha256": "f2082e12d1d715bb4f36ca751d63e68107b519920698813b4e654463fb2544b8",
+  "comparator_sha256": "afa0c33ddcb9f2d5f9210929cfc0f39994e00cda3cf64c3fb3ab4105fe419b31"
+ },
+ "classification_rules": {
+  "expected": [
+   "B2 theta 修正：with_trans/no_trans 去重、constraints_fix 去掉 fix_var 的 r1_mass、constraints_equal 去掉 var_equal ghost r2_mass（resonanceParamNames 与打印 theta 行）",
+   "print(3) 末尾新增 Theta params 段（M1 打印增强，commit 83a4caf）",
+   "example：parent K1_1410 被注释导致 R_Keta 链 waves=0/amps=3/theta=7 且构造期告警；HEAD 恢复后 waves=1/amps=5/theta=9（M1 严格校验 + 取消注释）",
+   "HEAD 新增 M1 API（errors/profile/parameterPlan）；parent 无这些字段（N/A）"
+  ],
+  "unexpected": [
+   "任何未命中上述规则的公共字段/打印/构造流差异",
+   "ROOT 对象名/类/TTree 分支或类型/数值超出容差",
+   "fingerprint 任一配置/字段坏点 > 0 或 compare 退出码非 0",
+   "HEAD 新增 API 自洽性检查失败"
+  ]
+ },
+ "results": {
+  "fingerprint": {
+   "returncode": 0,
+   "numeric_status": "ok",
+   "bad_total": 0
+  },
+  "static": {
+   "configs_total": 17,
+   "identical": 0,
+   "expected_diff": 17,
+   "unexpected": 0,
+   "expected_items": 57,
+   "unexpected_items": 0,
+   "expected_rule_keys": [
+    "construct_stderr",
+    "field",
+    "print"
+   ]
+  },
+  "root": {
+   "configs_total": 4,
+   "identical": 4,
+   "unexpected": 0,
+   "unexpected_items": 0,
+   "rtol": 1e-09,
+   "atol": 1e-12
+  },
+  "unexpected": [],
+  "overall": "PASS (expected differences only)"
+ },
+ "outputs": {
+  "fingerprint_parent.json": {
+   "path": "fingerprint_parent.json",
+   "bytes": 7680,
+   "sha256": "960c7e97d7c4fc678e919f9b46ded946c14c0d2070a22235ca9031417d52c7ab"
+  },
+  "fingerprint_head.json": {
+   "path": "fingerprint_head.json",
+   "bytes": 7685,
+   "sha256": "bd7dae848e469c513dccdbfcc15724a275f84a1a10e7ec3f13e95ecde58694b0"
+  },
+  "fingerprint_compare.txt": {
+   "path": "fingerprint_compare.txt",
+   "bytes": 1581,
+   "sha256": "5f7e9ce92b4ce2645f58fbece93644384cb7a03fa4061d984c837bddf2051015"
+  },
+  "fingerprint_compare_v0.3.27_parent.txt": {
+   "path": "fingerprint_compare_v0.3.27_parent.txt",
+   "bytes": 1601,
+   "sha256": "1f7b4d77c687b0ef8ab25e334de9a341d13f7d2e7ece03a42606ec55d5866616"
+  },
+  "fingerprint_compare_v0.3.27_head.txt": {
+   "path": "fingerprint_compare_v0.3.27_head.txt",
+   "bytes": 1599,
+   "sha256": "722d7468a8fa1b78147481cdbad8f0308d6799af9bd04f21ce806c55aa006de7"
+  },
+  "static_compare.json": {
+   "path": "static_compare.json",
+   "bytes": 71451,
+   "sha256": "05adf39fb32b4e4cd0909a4cd58cc8a695aea24eb3ab043b52d18a14bc9c0767"
+  },
+  "root_compare.json": {
+   "path": "root_compare.json",
+   "bytes": 28541,
+   "sha256": "77f7af09fd30d905b1862ee0d43a611a562f551f69b8fdac197cad3025477b91"
+  },
+  "summary.txt": {
+   "path": "summary.txt",
+   "bytes": 11010,
+   "sha256": "60891e6666fdfa654ac1b42748b447d7992e532ab950d1734503cab909dae84f"
+  }
+ },
+ "artifacts": {
+  "work_dir": "<ab_artifacts>",
+  "note": "完整捕获 JSON / 原始 ROOT 文件 / 构建日志留在 ignored 的 build 目录，不提交；tests/baselines/ab_m1/ 只放紧凑比较产物。"
+ },
+ "reproducibility": {
+  "parent_build_cmd": "git worktree add --detach build/ab_parent b901672 && (cd build/ab_parent && CTPWA_BACKEND=cpu MAX_JOBS=4 python3 setup.py build_ext --inplace)",
+  "parent_build_log": "<parent_worktree>/build/ab_parent_build.log",
+  "parent_worktree_clean_expected": "b901672"
+ }
+}

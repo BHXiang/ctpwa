@@ -23,11 +23,22 @@ ctpwa/*.so
 !scripts/
 !scripts/run_tests.sh
 !scripts/run_tests_float.sh
+!scripts/run_tests_multigpu.sh
+!scripts/aggregate_test_reports.py
+!scripts/check_test_migration.py
+!scripts/plan_gpu_batches.py
 !scripts/check_interp_shape.py
 !scripts/port_cuda_to_cpu.py
 !scripts/bench_free_params.py
 !scripts/cluster/
 !scripts/cluster/**
+!doc/
+# 仅本次 pytest 重构新增文档入库；历史未跟踪草稿保持忽略
+!doc/pytest-development-guide.md
+!doc/pytest-refactor-execution-notes.md
+!doc/pytest-migration-report.md
+!doc/pytest-trackb-notes.md
+!doc/pytest-qa-notes.md
 tests/outputs/
 tests/_gen_float_mode/
 tests/_gen_*.yml

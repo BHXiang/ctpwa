@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
+import datetime
 import os
 import subprocess
 
@@ -9,6 +10,42 @@ conda_prefix = os.environ.get("CONDA_PREFIX")
 root_dir = os.environ.get("ROOTSYS")  # 默认使用 /usr
 cuda_dir = os.environ.get("CUDA_HOME")
 project_dir = os.path.dirname(os.path.abspath(__file__))
+
+
+def _write_build_info_header():
+    """生成编译期构建标识（git 短哈希 + UTC 构建时间）。
+
+    用生成头而不是 -D 宏，避免 ninja/nvcc 对字符串宏引号的转义差异；该目录
+    只加入 include_dirs，不进入源码树。
+    """
+    rev = "unknown"
+    try:
+        rev = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=project_dir, stderr=subprocess.DEVNULL, text=True).strip()
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=project_dir, stderr=subprocess.DEVNULL, text=True).strip()
+        if dirty:
+            rev += "-dirty"
+    except Exception:
+        pass
+    build_time = os.environ.get("CTPWA_BUILD_TIME")
+    if not build_time:
+        build_time = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    gen_dir = os.path.join(project_dir, "build", "generated")
+    os.makedirs(gen_dir, exist_ok=True)
+    path = os.path.join(gen_dir, "ctpwa_build_info.h")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("// 自动生成：setup.py；不要手改。\n")
+        f.write("#pragma once\n")
+        f.write(f'#define CTPWA_GIT_REVISION "{rev}"\n')
+        f.write(f'#define CTPWA_BUILD_TIME "{build_time}"\n')
+    return gen_dir
+
+
+_BUILD_INFO_DIR = _write_build_info_header()
 
 
 class ForceBuildExtension(BuildExtension):
@@ -178,7 +215,19 @@ SOURCES_CORE = [
     "src/device/AllocLedger.cu",
     "src/device/DeviceManager.cu",
     "src/config/Config.cu",
+    "src/config/ParameterPlan.cu",  # M1：ParameterPlan 纯 host 派生算法
+    "src/config/CouplingMatrix.cu", # M1 底座：耦合矩阵宿主实现（纯 host）
+    "src/config/ModelHost.cu",      # M1 底座：Amp2BD/SL/全同组单份推导（纯 host）
+    "src/runtime/ExecutionPlan.cu", # M2/2A：RuntimeSpec/BatchExecutionPlan
+    "src/runtime/AmpProgram.cu",    # M2/2A：不可变 host 振幅程序
+    "src/runtime/Runtime.cu",       # M2/2A：AmplitudeRuntime/AmpEvaluator/RuntimeBuilder
     "src/io/RejectionSampler.cu",
+    "src/io/GPUBatchSampler.cu",   # PR3：内部 GPU mask/compaction 舍选（host 语义参考在 RejectionSampler）
+    "src/io/ToyMC.cu",          # DIYMC 生成编排（与 analysis 解耦）
+    "src/io/PhaseSpaceSource.cu",   # Phase 3：PhaseSpaceSource/PhaseSpaceBatch（GENBOD）
+    "src/io/TGenPhaseSpaceSource.cu",  # Phase 3：ROOT TGenPhaseSpace 适配器
+    "src/io/EventWriter.cu",         # Phase 3：事件写出（仅依赖末态顺序）
+    "src/io/ToyMCBindings.cu",       # Phase 3：独立 ToyMC/PhaseSpaceSource Python 绑定
     "src/io/IntensityEvaluator.cu",
     "src/io/PhaseSpace.cu",
     "src/config/Info.cu",
@@ -188,6 +237,7 @@ SOURCES_CORE = [
     "src/config/DecayDesc.cu",      # P3：Amp2BD 实现（纯 host）
     "src/io/DataReader.cu",     # P4：数据文件读取（纯 host）
     "src/fit/MatrixStats.cu",    # P4：矩阵统计（纯张量数学）
+    "src/fit/MatrixIntegrator.cu", # P4：干涉矩阵积分
     "src/fit/PhspGramBuild.cu",
     "src/fit/PhspGram.cu",       # P4：phsp Gram → 干涉矩阵
     "src/fit/MatrixErrors.cu",   # P4：干涉矩阵统计误差
@@ -199,11 +249,17 @@ SOURCES_CORE = [
     "src/fit/HessianContrib.cu", # P4：单段 Hessian 贡献
     "src/fit/CouplingHessian.cu", # P4：耦合方向 Hessian
     "src/fit/FullHessian.cu",    # P4：统一 Hessian（685 行）
+    "src/fit/Objective.cu",      # Phase 4：Objective/LikelihoodTerm（value/grad/Hessian）
     "src/output/OutputWorkspace.cu",
     "src/output/RootResultWriter.cu",
     "src/app/AnalysisWrite.cu",   # P4：writeResult / writeInterfResult（1836 行）
+    "src/app/ResultBuilder.cu",   # P4：writeResult 的结果构建/直方图填充
     "src/app/Initialize.cu",     # P4：initialize / initializeDecayChains / getIntensity
     "src/app/AnalysisMethods.cu", # P4：剩余成员实现（装配层）
+    "src/app/AnalysisObjective.cu", # Phase 4：analysis 的 ModelObjectiveBackend 适配器
+    "src/app/ObjectiveBindings.cu", # Phase 4：Objective/LikelihoodTerm Python 绑定
+    "src/app/EventData.cu",      # M2/2B：不可变数据侧状态（权重/四动量/布局/Σw）
+    "src/app/AnalysisState.cu",  # M2/2B：θ/A/Gram 两级同步与 FitSnapshot
 ]
 SOURCES_BACKEND = ["src/device/Backend.cpp", "src/device/JitStubs_cpu.cpp"]
 
@@ -284,8 +340,10 @@ def make_cuda_extension():
         name="ctpwa._cuda",
         sources=SOURCES_CORE + SOURCES_BACKEND,
         include_dirs=[
+            _BUILD_INFO_DIR,
             os.path.join(project_dir, "include"),
             os.path.join(project_dir, "include", "config"),
+            os.path.join(project_dir, "include", "runtime"),
             os.path.join(project_dir, "include", "model"),
             os.path.join(project_dir, "include", "device"),
             os.path.join(project_dir, "include", "amplitude"),
@@ -353,10 +411,12 @@ def make_cpu_extension():
         name="ctpwa._cpu",
         sources=make_cpu_shadow_sources(SOURCES_CPU + SOURCES_BACKEND),
         include_dirs=[
+            _BUILD_INFO_DIR,
             # CUDA Runtime / cuBLAS / thrust / cub 的 CPU 垫片。必须排在 include/ 之前。
             os.path.join(project_dir, "include", "cpu_shims"),
             os.path.join(project_dir, "include"),
             os.path.join(project_dir, "include", "config"),
+            os.path.join(project_dir, "include", "runtime"),
             os.path.join(project_dir, "include", "model"),
             os.path.join(project_dir, "include", "device"),
             os.path.join(project_dir, "include", "amplitude"),

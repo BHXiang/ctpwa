@@ -2,12 +2,14 @@
 #include <complex>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -34,26 +36,336 @@ static std::vector<std::string> splitComma(const std::string &s)
     return out;
 }
 
+// ================================================================
+// 解析/校验辅助（P1.1 / INV-06）：显式失败而不是 warning 后半构造
+// ================================================================
+
+// 读取 YAML scalar 并转成 string；失败返回 false 而不抛异常。
+static bool yamlScalarToString(const YAML::Node &node, std::string &out)
+{
+    if (!node || !node.IsScalar()) return false;
+    try {
+        out = node.as<std::string>();
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// 严格解析整数 scalar（拒绝小数/布尔/非数字），失败时给出原因。
+static bool yamlStrictInt(const YAML::Node &node, int &out, std::string &err)
+{
+    if (!node) { err = "missing value"; return false; }
+    if (!node.IsScalar()) { err = "expected an integer scalar"; return false; }
+    std::string raw;
+    try {
+        raw = node.as<std::string>();
+    } catch (...) {
+        err = "expected an integer scalar";
+        return false;
+    }
+    std::string s = trimStr(raw);
+    if (s.empty()) { err = "expected an integer scalar"; return false; }
+    errno = 0;
+    char *end = nullptr;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str()) {
+        err = "invalid integer \"" + raw + "\"";
+        return false;
+    }
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (end && *end != '\0') {
+        err = "invalid integer \"" + raw + "\"";
+        return false;
+    }
+    if (v < std::numeric_limits<int>::min() ||
+        v > std::numeric_limits<int>::max()) {
+        err = "integer out of range \"" + raw + "\"";
+        return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+// 严格解析有限浮点数 scalar。
+static bool yamlStrictDouble(const YAML::Node &node, double &out, std::string &err)
+{
+    if (!node) { err = "missing value"; return false; }
+    if (!node.IsScalar()) { err = "expected a numeric scalar"; return false; }
+    try {
+        out = node.as<double>();
+    } catch (...) {
+        err = "expected a numeric scalar";
+        return false;
+    }
+    if (!std::isfinite(out)) { err = "must be finite"; return false; }
+    return true;
+}
+
+// 严格解析 bool scalar。
+static bool yamlStrictBool(const YAML::Node &node, bool &out, std::string &err)
+{
+    if (!node) { err = "missing value"; return false; }
+    if (!node.IsScalar()) { err = "expected true/false"; return false; }
+    try {
+        out = node.as<bool>();
+    } catch (...) {
+        err = "expected true/false";
+        return false;
+    }
+    return true;
+}
+
+// 严格解析数字文本（支持 "1/2" 分数与小数）。allow_negative 为 false 时要求 >= 0。
+static bool parseHalfIntegerText(const std::string &raw, double &value,
+                                 bool allow_negative, std::string &err)
+{
+    std::string s = trimStr(raw);
+    if (s.empty()) { err = "empty number"; return false; }
+    auto parseFull = [](const std::string &t, double &v) -> bool {
+        if (t.empty()) return false;
+        errno = 0;
+        char *end = nullptr;
+        v = std::strtod(t.c_str(), &end);
+        if (errno != 0 || end == t.c_str()) return false;
+        while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        return end && *end == '\0' && std::isfinite(v);
+    };
+
+    double v = 0.0;
+    size_t slash = s.find('/');
+    if (slash != std::string::npos) {
+        if (s.find('/', slash + 1) != std::string::npos) {
+            err = "invalid fraction \"" + raw + "\"";
+            return false;
+        }
+        double a = 0.0, b = 0.0;
+        if (!parseFull(trimStr(s.substr(0, slash)), a) ||
+            !parseFull(trimStr(s.substr(slash + 1)), b)) {
+            err = "invalid fraction \"" + raw + "\"";
+            return false;
+        }
+        if (b == 0.0) { err = "division by zero in \"" + raw + "\""; return false; }
+        v = a / b;
+    } else if (!parseFull(s, v)) {
+        err = "invalid number \"" + raw + "\"";
+        return false;
+    }
+
+    if (!std::isfinite(v)) { err = "number must be finite"; return false; }
+    if (!allow_negative && v < 0.0) {
+        err = "must be >= 0 (got \"" + raw + "\")";
+        return false;
+    }
+    double two_v = 2.0 * v;
+    if (std::fabs(two_v - std::round(two_v)) > 1e-9) {
+        err = "must be an integer or half-integer (got \"" + raw + "\")";
+        return false;
+    }
+    value = v;
+    return true;
+}
+
+// YAML scalar（int/float/string 均可）→ 半整数；失败时给出原因。
+static bool yamlHalfInteger(const YAML::Node &node, double &value,
+                            bool allow_negative, std::string &err)
+{
+    if (!node) { err = "missing value"; return false; }
+    if (!node.IsScalar()) { err = "expected a number or half-integer string"; return false; }
+    std::string raw;
+    if (!yamlScalarToString(node, raw)) {
+        err = "expected a number or half-integer string";
+        return false;
+    }
+    return parseHalfIntegerText(raw, value, allow_negative, err);
+}
+
+// JP 块解析：YAML 语法 [J: 1, P: -1]（解析成两项单键映射的序列）或
+// [{J: 1, P: -1}] 都接受；必须同时给出 J 与 P。
+static bool parseJpSequence(const YAML::Node &jp_node, int &spin_2j1,
+                            int &parity, std::string &err)
+{
+    if (!jp_node || !jp_node.IsSequence()) {
+        err = "JP block must be a sequence like [J: 1, P: -1]";
+        return false;
+    }
+    bool has_j = false, has_p = false, ok = true;
+    double j_val = 0.0;
+    int p_val = 0;
+    auto takeJ = [&](const YAML::Node &jn) {
+        double v = 0.0;
+        std::string jerr;
+        if (has_j) { err = "duplicate J in JP block"; ok = false; return; }
+        if (!yamlHalfInteger(jn, v, false, jerr)) {
+            err = "invalid J in JP block: " + jerr;
+            ok = false;
+            return;
+        }
+        has_j = true;
+        j_val = v;
+    };
+    auto takeP = [&](const YAML::Node &pn) {
+        int v = 0;
+        std::string perr;
+        if (has_p) { err = "duplicate P in JP block"; ok = false; return; }
+        if (!yamlStrictInt(pn, v, perr) || (v != 1 && v != -1)) {
+            err = "invalid P in JP block: expected +1 or -1";
+            ok = false;
+            return;
+        }
+        has_p = true;
+        p_val = v;
+    };
+    for (const auto &item : jp_node) {
+        if (item.IsMap()) {
+            for (const auto &kv : item) {
+                std::string key;
+                if (!yamlScalarToString(kv.first, key)) {
+                    err = "JP block key must be J or P";
+                    ok = false;
+                    continue;
+                }
+                if (key == "J") takeJ(kv.second);
+                else if (key == "P") takeP(kv.second);
+                else {
+                    err = "unknown key \"" + key + "\" in JP block";
+                    ok = false;
+                }
+            }
+        } else if (item.IsScalar()) {
+            // 兼容把 J 与 P 直接写在同一映射里的变体（[{J: 1, P: -1}] 已由 IsMap 分支处理）；
+            // 序列里出现裸标量无法确定是 J 还是 P，明确报错。
+            err = "JP block entries must be mappings like J: 1 / P: -1";
+            ok = false;
+        } else {
+            err = "JP block entries must be mappings like J: 1 / P: -1";
+            ok = false;
+        }
+    }
+    if (!ok) return false;
+    if (!has_j) { err = "JP block is missing J"; return false; }
+    if (!has_p) { err = "JP block is missing P"; return false; }
+    spin_2j1 = static_cast<int>(std::lround(2.0 * j_val + 1.0));
+    parity = p_val;
+    return true;
+}
+
+// chains_exact 单项基本语法检查：形如 "[a->b+c, b->d+e]"。
+static bool isChainExactPattern(const std::string &pat, std::string &err)
+{
+    std::string s = trimStr(pat);
+    if (s.size() < 2 || s.front() != '[' || s.back() != ']') {
+        err = "chains_exact entry must be a bracketed chain like "
+              "\"[Jpsi->eta+R, R->Kp+Km]\": \"" + pat + "\"";
+        return false;
+    }
+    std::string inner = trimStr(s.substr(1, s.size() - 2));
+    if (inner.empty()) {
+        err = "chains_exact entry is empty: \"" + pat + "\"";
+        return false;
+    }
+    // 顶层逗号分步；每一步必须含 "->" 且右侧含 "+"。
+    int depth = 0;
+    std::string step;
+    auto checkStep = [&](const std::string &raw_step) -> bool {
+        std::string st = trimStr(raw_step);
+        if (st.empty()) {
+            err = "chains_exact entry has an empty decay step: \"" + pat + "\"";
+            return false;
+        }
+        size_t arrow = st.find("->");
+        if (arrow == std::string::npos || arrow == 0) {
+            err = "chains_exact decay step missing \"->\": \"" + st + "\"";
+            return false;
+        }
+        std::string rhs = st.substr(arrow + 2);
+        size_t plus = rhs.find('+');
+        if (plus == std::string::npos || plus == 0 || plus + 1 >= rhs.size()) {
+            err = "chains_exact decay step must have two daughters (a->b+c): \"" + st + "\"";
+            return false;
+        }
+        return true;
+    };
+    for (char ch : inner) {
+        if (ch == '[') ++depth;
+        else if (ch == ']') --depth;
+        if (ch == ',' && depth == 0) {
+            if (!checkStep(step)) return false;
+            step.clear();
+        } else {
+            step += ch;
+        }
+    }
+    if (!checkStep(step)) return false;
+    return true;
+}
+
 // 分波白名单解析 → 内部统一存 {2S+1, L}（S 为物理自旋, 可为半整数 0.5）:
 //   sl: [[S, L], ...] 或扁平 [S, L]   —— S 在前
 //   ls: [[L, S], ...] 或扁平 [L, S]   —— L 在前（TFPWA ls_list 同序）
 // 内部 SL.S 用 2S+1 记号（整数方便）; 用户侧始终用物理自旋。
-static std::vector<std::vector<int>> parseSLFilter(const YAML::Node &node,
-                                                   bool ls_first)
+static bool parseSLFilterChecked(const YAML::Node &node, bool ls_first,
+                                 std::vector<std::vector<int>> &out,
+                                 std::string &err)
 {
-    std::vector<std::vector<int>> out;
-    std::vector<std::vector<double>> raw;
-    if (node[0].IsSequence())
-        raw = node.as<std::vector<std::vector<double>>>();
-    else
-        raw.push_back(node.as<std::vector<double>>());
-    for (const auto &row : raw) {
-        if (row.size() < 2) continue;
+    out.clear();
+    if (!node) { err = "missing value"; return false; }
+    if (!node.IsSequence() || node.size() == 0) {
+        err = "must be a non-empty sequence of [S, L] pairs";
+        return false;
+    }
+    std::vector<std::vector<double>> rows;
+    if (node[0].IsSequence()) {
+        for (size_t i = 0; i < node.size(); ++i) {
+            if (!node[i].IsSequence()) {
+                err = "row " + std::to_string(i) + " must be a sequence";
+                return false;
+            }
+            std::vector<double> row;
+            try {
+                row = node[i].as<std::vector<double>>();
+            } catch (...) {
+                err = "row " + std::to_string(i) + " must contain numbers";
+                return false;
+            }
+            if (row.size() < 2) {
+                err = "row " + std::to_string(i) + " must have at least 2 numbers";
+                return false;
+            }
+            rows.push_back(std::move(row));
+        }
+    } else {
+        std::vector<double> row;
+        try {
+            row = node.as<std::vector<double>>();
+        } catch (...) {
+            err = "must be a numeric [S, L] pair";
+            return false;
+        }
+        if (row.size() < 2) {
+            err = "must have at least 2 numbers [S, L]";
+            return false;
+        }
+        rows.push_back(std::move(row));
+    }
+    for (const auto &row : rows) {
         double s_phys = ls_first ? row[1] : row[0]; // ls: [L,S]→S=row[1]; sl: [S,L]→S=row[0]
         double L      = ls_first ? row[0] : row[1];
-        out.push_back({(int)lround(2.0 * s_phys + 1.0), (int)lround(L)});
+        if (!std::isfinite(s_phys) || !std::isfinite(L)) {
+            err = "contains non-finite number";
+            return false;
+        }
+        if (s_phys < 0.0 || std::fabs(2.0 * s_phys - std::round(2.0 * s_phys)) > 1e-9) {
+            err = "S must be a non-negative integer or half-integer";
+            return false;
+        }
+        if (L < 0.0 || std::fabs(L - std::round(L)) > 1e-9) {
+            err = "L must be a non-negative integer";
+            return false;
+        }
+        out.push_back({(int)std::lround(2.0 * s_phys + 1.0), (int)std::lround(L)});
     }
-    return out;
+    return true;
 }
 
 // ================================================================
@@ -140,14 +452,24 @@ static int mapObsFunc(const std::string &name)
     return -1;
 }
 
-static ObsSpec parseObsExpr(const std::string &expr)
+static bool parseObsExpr(const std::string &expr, ObsSpec &spec_out,
+                         std::string &err)
 {
     ObsSpec spec;
+    std::string raw = trimStr(expr);
+    if (raw.empty()) {
+        err = "empty observation expression";
+        return false;
+    }
     size_t lp = expr.find('(');
     size_t rp = expr.rfind(')');
     if (lp == std::string::npos || rp == std::string::npos || rp < lp) {
-        std::cerr << "Warning: 观测表达式缺少括号, 跳过: " << expr << std::endl;
-        return spec;
+        err = "observation expression must look like Func(args): \"" + expr + "\"";
+        return false;
+    }
+    if (rp != raw.size() - 1) {
+        err = "unexpected trailing characters after ')': \"" + expr + "\"";
+        return false;
     }
     std::string fname = trimStr(expr.substr(0, lp));
     std::string inner = trimStr(expr.substr(lp + 1, rp - lp - 1));
@@ -198,12 +520,16 @@ static ObsSpec parseObsExpr(const std::string &expr)
 
     spec.func = mapObsFunc(fname);
     if (spec.func < 0) {
-        std::cerr << "Warning: 未知观测函数 \"" << fname
-                  << "\" (支持: M/M2/P/E/Perp/Pt/Theta/Phi/CosTheta/Angle/CosAngle), "
-                  << "跳到 M" << std::endl;
-        spec.func = OBS_M;
+        err = "unknown observation function \"" + fname +
+              "\" (supported: M/M2/P/E/Perp/Pt/Theta/Phi/CosTheta/Angle/CosAngle)";
+        return false;
     }
-    return spec;
+    if (spec.args.empty()) {
+        err = "observation expression has no particle/system argument: \"" + expr + "\"";
+        return false;
+    }
+    spec_out = std::move(spec);
+    return true;
 }
 
 float transJValue(const std::string &str)
@@ -229,124 +555,291 @@ float transJValue(const std::string &str)
 ConfigParser::ConfigParser(const std::string &config_file)
 {
     config_file_ = config_file;
+    parsed_ok = false;
+    errors_.clear();
+
+    // ---- 1) 加载配置文件：缺失/语法错/根不是 mapping 一律显式失败 ----
+    YAML::Node config;
     try {
-        YAML::Node config = YAML::LoadFile(config_file);
+        config = YAML::LoadFile(config_file);
+    } catch (const YAML::Exception &e) {
+        addError("failed to load config file \"" + config_file + "\": " + e.what());
+        return;
+    } catch (const std::exception &e) {
+        addError("failed to load config file \"" + config_file + "\": " + e.what());
+        return;
+    } catch (...) {
+        addError("failed to load config file \"" + config_file + "\": unknown error");
+        return;
+    }
+    if (!config || !config.IsMap()) {
+        addError("config file \"" + config_file +
+                 "\" must contain a top-level YAML mapping");
+        return;
+    }
 
-        if (config["Particles"])
-            parseParticles(config["Particles"]);
+    // 各 section 的兜底 catch：解析函数内部已尽量逐项记录，这里防止任何未预期
+    // 异常逃出构造器并留下"半有效"状态。
+    auto runSection = [&](const std::string &name, const std::function<void()> &fn) {
+        try {
+            fn();
+        } catch (const YAML::Exception &e) {
+            addError(name + ": " + e.what());
+        } catch (const std::exception &e) {
+            addError(name + ": " + e.what());
+        } catch (...) {
+            addError(name + ": unknown exception");
+        }
+    };
 
-        if (config["Data"])
-            parseData(config["Data"]);
+    try {
+        // ---- 2) Particles（必需）----
+        const YAML::Node particles_node = config["Particles"];
+        if (!particles_node) {
+            addError("Particles section is missing");
+        } else if (particles_node.IsNull()) {
+            addError("Particles section is empty");
+        } else {
+            runSection("Particles", [&]() { parseParticles(particles_node); });
+        }
+
+        // ---- 3) Data（可选；只校验类型，不检查文件是否存在）----
+        const YAML::Node data_node = config["Data"];
+        if (data_node) {
+            if (data_node.IsNull()) addError("Data section is empty");
+            else runSection("Data", [&]() { parseData(data_node); });
+        }
+
+        // Constraints 类型提前判断：identical / chains / chains_exact 都在这里读取。
+        const YAML::Node constraints_node = config["Constraints"];
+        bool constraints_is_map = false;
+        if (constraints_node) {
+            if (constraints_node.IsNull()) addError("Constraints section is empty");
+            else if (!constraints_node.IsMap()) addError("Constraints must be a mapping");
+            else constraints_is_map = true;
+        }
 
         // Parse identical groups from Constraints BEFORE DecayChains
-        // so that symmetrization auto-detection can see them
-        if (config["Constraints"] && config["Constraints"]["identical"]) {
-            int group_idx = 1;
-            for (const auto& group : config["Constraints"]["identical"]) {
-                auto names = group.as<std::vector<std::string>>();
-                std::string group_name = "identical" + std::to_string(group_idx++);
-                for (auto& p : particles_) {
-                    for (const auto& name : names) {
-                        if (p.name == name) p.identical_group = group_name;
+        // so that symmetrization auto-detection can see them.
+        if (constraints_is_map && constraints_node["identical"]) {
+            runSection("Constraints.identical", [&]() {
+                parseIdenticalGroups(constraints_node["identical"]);
+            });
+        }
+
+        // 链过滤器（Constraints.chains / chains_exact）早提：需在 DecayChains 解析前读取。
+        // 显式外部文件缺失、不可读、空、语法非法 → 记录 error 并置 parsed_ok=false。
+        if (constraints_is_map) {
+            auto loadPatternFile = [&](const YAML::Node &node, const char *key,
+                                       std::vector<std::string> &out,
+                                       bool exact) -> bool {
+                std::string raw;
+                if (!yamlScalarToString(node, raw) || trimStr(raw).empty()) {
+                    addError(std::string("Constraints.") + key +
+                             ": external file path is empty or invalid");
+                    return false;
+                }
+                std::filesystem::path path;
+                try {
+                    path = std::filesystem::path(config_file_).parent_path() / raw;
+                } catch (const std::exception &e) {
+                    addError(std::string("Constraints.") + key +
+                             ": invalid external file path \"" + raw + "\": " + e.what());
+                    return false;
+                }
+                std::ifstream f(path);
+                if (!f.is_open()) {
+                    addError(std::string("Constraints.") + key + ": external file \"" +
+                             path.string() + "\" not found or unreadable");
+                    return false;
+                }
+                std::string line;
+                bool bad = false;
+                while (std::getline(f, line)) {
+                    size_t b = line.find_first_not_of(" \t\r\n");
+                    if (b == std::string::npos) continue;
+                    size_t e = line.find_last_not_of(" \t\r\n");
+                    std::string pat = line.substr(b, e - b + 1);
+                    if (pat.empty() || pat[0] == '#') continue;
+                    if (exact) {
+                        std::string perr;
+                        if (!isChainExactPattern(pat, perr)) {
+                            addError(std::string("Constraints.") + key +
+                                     ": external file \"" + path.string() + "\": " + perr);
+                            bad = true;
+                            continue;
+                        }
+                    }
+                    out.push_back(pat);
+                }
+                if (f.bad()) {
+                    addError(std::string("Constraints.") + key +
+                             ": failed reading external file \"" + path.string() + "\"");
+                    return false;
+                }
+                if (out.empty()) {
+                    addError(std::string("Constraints.") + key + ": external file \"" +
+                             path.string() + "\" is empty (no patterns)");
+                    return false;
+                }
+                return !bad;
+            };
+
+            auto loadInlinePatterns = [&](const YAML::Node &node, const char *key,
+                                          std::vector<std::string> &out,
+                                          bool exact) {
+                if (!node.IsSequence()) {
+                    addError(std::string("Constraints.") + key +
+                             " must be a sequence of strings or a file path");
+                    return;
+                }
+                if (node.size() == 0) {
+                    addError(std::string("Constraints.") + key + " is an empty list");
+                    return;
+                }
+                for (size_t i = 0; i < node.size(); ++i) {
+                    std::string pat;
+                    if (!yamlScalarToString(node[i], pat)) {
+                        addError(std::string("Constraints.") + key + "[" +
+                                 std::to_string(i) + "] must be a string");
+                        continue;
+                    }
+                    if (trimStr(pat).empty()) {
+                        addError(std::string("Constraints.") + key + "[" +
+                                 std::to_string(i) + "] is empty");
+                        continue;
+                    }
+                    if (exact) {
+                        std::string perr;
+                        if (!isChainExactPattern(pat, perr)) {
+                            addError(std::string("Constraints.") + key + "[" +
+                                     std::to_string(i) + "]: " + perr);
+                            continue;
+                        }
+                    }
+                    out.push_back(pat);
+                }
+            };
+
+            if (constraints_node["chains"]) {
+                const YAML::Node ch = constraints_node["chains"];
+                if (ch.IsScalar()) loadPatternFile(ch, "chains", chain_filter_, false);
+                else if (ch.IsSequence()) loadInlinePatterns(ch, "chains", chain_filter_, false);
+                else addError("Constraints.chains must be a sequence of strings or a file path");
+            }
+            // 链精确整链过滤器（Constraints.chains_exact, TFPWA chains.inp 兼容）：
+            // 每条 = 一条完整衰变链串 "[a->b+c, b->d+e, ...]"（中间态名用共振态名替换），
+            // 精确匹配 → 该完整组合保留为一个独立链实例；支持内联列表或外部文件。
+            if (constraints_node["chains_exact"]) {
+                const YAML::Node ce = constraints_node["chains_exact"];
+                if (ce.IsScalar()) loadPatternFile(ce, "chains_exact", chain_exact_filter_, true);
+                else if (ce.IsSequence()) loadInlinePatterns(ce, "chains_exact", chain_exact_filter_, true);
+                else addError("Constraints.chains_exact must be a sequence of strings or a file path");
+            }
+        }
+
+        // ---- 6) Resonances（可选；外部文件显式声明时缺失/非法即失败）----
+        const YAML::Node res_node = config["Resonances"];
+        if (res_node) {
+            if (res_node.IsNull()) {
+                addError("Resonances section is empty");
+            } else if (res_node.IsScalar()) {
+                // 外部共振态文件: Resonances 栏写文件名 → 从该文件读取（相对 config.yml 所在目录）
+                std::string raw;
+                if (!yamlScalarToString(res_node, raw) || trimStr(raw).empty()) {
+                    addError("Resonances: external file path is empty or invalid");
+                } else {
+                    std::filesystem::path res_path;
+                    try {
+                        res_path = std::filesystem::path(config_file).parent_path() / raw;
+                    } catch (const std::exception &e) {
+                        addError("Resonances: invalid external file path \"" + raw +
+                                 "\": " + e.what());
+                    }
+                    if (!res_path.empty()) {
+                        try {
+                            YAML::Node external = YAML::LoadFile(res_path.string());
+                            if (!external || external.IsNull()) {
+                                addError("Resonances: external file \"" + res_path.string() +
+                                         "\" is empty");
+                            } else if (!external.IsMap()) {
+                                addError("Resonances: external file \"" + res_path.string() +
+                                         "\" must contain a mapping");
+                            } else {
+                                // 容错: 外部文件若带顶层 Resonances 键则取其子节点
+                                YAML::Node table = external;
+                                if (external["Resonances"]) table = external["Resonances"];
+                                if (!table || table.IsNull()) {
+                                    addError("Resonances: external file \"" +
+                                             res_path.string() +
+                                             "\" has an empty Resonances section");
+                                } else if (!table.IsMap()) {
+                                    addError("Resonances: external file \"" +
+                                             res_path.string() +
+                                             "\" Resonances node must be a mapping");
+                                } else if (table.size() == 0) {
+                                    addError("Resonances: external file \"" +
+                                             res_path.string() +
+                                             "\" defines no resonances");
+                                } else {
+                                    runSection("Resonances", [&]() {
+                                        parseResonances(table);
+                                    });
+                                }
+                            }
+                        } catch (const YAML::Exception &e) {
+                            addError("Resonances: failed to load external file \"" +
+                                     res_path.string() + "\": " + e.what());
+                        } catch (const std::exception &e) {
+                            addError("Resonances: failed to load external file \"" +
+                                     res_path.string() + "\": " + e.what());
+                        }
                     }
                 }
-            }
-        }
-
-        // 链过滤器（Constraints.chains）早提：需在 DecayChains 解析前读取
-        if (config["Constraints"] && config["Constraints"]["chains"]) {
-            const auto& ch = config["Constraints"]["chains"];
-            if (ch.IsScalar()) {
-                // 外部文件：每行一个子串（跳过空行与 # 注释），相对 config.yml 所在目录
-                std::filesystem::path filter_path =
-                    std::filesystem::path(config_file).parent_path() /
-                    ch.as<std::string>();
-                std::ifstream f(filter_path);
-                std::string line;
-                while (std::getline(f, line)) {
-                    // 去首尾空白
-                    size_t b = line.find_first_not_of(" \t\r\n");
-                    if (b == std::string::npos) continue;
-                    size_t e = line.find_last_not_of(" \t\r\n");
-                    std::string pat = line.substr(b, e - b + 1);
-                    if (pat.empty() || pat[0] == '#') continue;
-                    chain_filter_.push_back(pat);
-                }
-                if (chain_filter_.empty())
-                    std::cerr << "Warning: chain filter file \"" << filter_path
-                              << "\" empty or not found" << std::endl;
-            } else if (ch.IsSequence()) {
-                chain_filter_ = ch.as<std::vector<std::string>>();
-            }
-        }
-
-        // 链精确整链过滤器（Constraints.chains_exact, TFPWA chains.inp 兼容）：
-        // 每条 = 一条完整衰变链串 "[a->b+c, b->d+e, ...]"（中间态名用共振态名替换），
-        // 精确匹配 → 该完整组合保留为一个独立链实例（每条命中链串指定了每一级
-        // 共振态, 整链唯一）; 同一级联拓扑命中多条 → 复制为多条单组合实例
-        // （不再按槽取并集: 同一槽多共振态会笛卡尔叉乘出输入没有的组合）;
-        // 无命中 → 剔除。可内联列表或外部文件（每行一条, # 注释）。
-        if (config["Constraints"] && config["Constraints"]["chains_exact"]) {
-            const auto& ce = config["Constraints"]["chains_exact"];
-            if (ce.IsScalar()) {
-                std::filesystem::path exact_path =
-                    std::filesystem::path(config_file).parent_path() /
-                    ce.as<std::string>();
-                std::ifstream f(exact_path);
-                std::string line;
-                while (std::getline(f, line)) {
-                    size_t b = line.find_first_not_of(" \t\r\n");
-                    if (b == std::string::npos) continue;
-                    size_t e = line.find_last_not_of(" \t\r\n");
-                    std::string pat = line.substr(b, e - b + 1);
-                    if (pat.empty() || pat[0] == '#') continue;
-                    chain_exact_filter_.push_back(pat);
-                }
-                if (chain_exact_filter_.empty())
-                    std::cerr << "Warning: chains_exact file \"" << exact_path
-                              << "\" empty or not found" << std::endl;
-            } else if (ce.IsSequence()) {
-                for (const auto& s : ce)
-                    chain_exact_filter_.push_back(s.as<std::string>());
-            }
-        }
-
-        if (config["Resonances"]) {
-            if (config["Resonances"].IsScalar()) {
-                // 外部共振态文件: Resonances 栏写文件名 → 从该文件读取（相对 config.yml 所在目录）
-                std::filesystem::path res_path =
-                    std::filesystem::path(config_file).parent_path() /
-                    config["Resonances"].as<std::string>();
-                try {
-                    YAML::Node res_node = YAML::LoadFile(res_path.string());
-                    // 容错: 外部文件若带顶层 Resonances 键则取其子节点
-                    if (res_node["Resonances"])
-                        res_node = res_node["Resonances"];
-                    parseResonances(res_node);
-                } catch (const YAML::Exception &e) {
-                    std::cerr << "Warning: failed to load external resonance file \""
-                              << res_path << "\": " << e.what() << std::endl;
-                }
+            } else if (!res_node.IsMap()) {
+                addError("Resonances must be a mapping or an external file path");
             } else {
-                parseResonances(config["Resonances"]);
+                runSection("Resonances", [&]() { parseResonances(res_node); });
             }
         }
 
-        if (config["DecayChains"])
-            parseDecayChains(config["DecayChains"]);
+        // ---- 7) DecayChains（可选；PhaseSpaceGenerator 的最小配置可没有）----
+        const YAML::Node chains_node = config["DecayChains"];
+        if (chains_node) {
+            if (chains_node.IsNull()) addError("DecayChains section is empty");
+            else runSection("DecayChains", [&]() { parseDecayChains(chains_node); });
+        }
 
-        if (config["Constraints"])
-            parseConstraints(config["Constraints"]);
+        // ---- 8) Constraints（identical 已在上面提前解析）----
+        if (constraints_is_map) {
+            runSection("Constraints", [&]() { parseConstraints(constraints_node); });
+        }
 
-        if (config["Plot"])
-            parsePlotConfig(config["Plot"]);
+        // ---- 9) Plot（可选；显式非法项 fail-fast，legacy mass/cosbeta/dalitz 仍接受）----
+        const YAML::Node plot_node = config["Plot"];
+        if (plot_node) {
+            if (plot_node.IsNull()) addError("Plot section is empty");
+            else runSection("Plot", [&]() { parsePlotConfig(plot_node); });
+        }
 
         // 势垒因子三级作用域决议（per-step > ResonanceConfig > Constraints 全局 > 默认）
-        resolveStepBF();
+        runSection("bf resolution", [&]() { resolveStepBF(); });
 
         // 用户请求的精度（auto=不检查，显式 float/double 时与 .so 比对）
-        if (config["precision"])
-            precision_ = config["precision"].as<std::string>();
+        const YAML::Node prec_node = config["precision"];
+        if (prec_node) {
+            std::string prec;
+            if (!yamlScalarToString(prec_node, prec) || trimStr(prec).empty()) {
+                addError("precision must be one of auto | hybrid | float | double");
+            } else {
+                prec = trimStr(prec);
+                if (prec != "auto" && prec != "hybrid" && prec != "float" && prec != "double")
+                    addError("invalid precision \"" + prec +
+                             "\" (supported: auto | hybrid | float | double)");
+                else
+                    precision_ = prec;
+            }
+        }
 
         // ================================================================
         // 链过滤器（确保 legends/Info/Analysis 一致）：
@@ -447,6 +940,9 @@ ConfigParser::ConfigParser(const std::string &config_file)
                     // 多命中: 每个命中组合复制一个独立链实例
                     for (const auto& combo : hits) {
                         DecayChainConfig inst = dc;
+                        // 保留原始链名用于耦合/步分组（Constraints.trans 等按它
+                        // 配对）；name 只负责实例唯一标识。
+                        inst.base_name = dc.name;
                         std::map<std::string, std::set<std::string>> kp;
                         for (const auto& [iname, r] : combo)
                             kp[iname].insert(r);
@@ -469,9 +965,118 @@ ConfigParser::ConfigParser(const std::string &config_file)
             }
         }
     } catch (const YAML::Exception &e) {
-        std::cerr << "Warning: Failed to parse config file \"" << config_file
-                  << "\": " << e.what() << std::endl;
+        addError("failed to parse config file \"" + config_file + "\": " + e.what());
+    } catch (const std::exception &e) {
+        addError("failed to parse config file \"" + config_file + "\": " + e.what());
+    } catch (...) {
+        addError("failed to parse config file \"" + config_file + "\": unknown error");
     }
+
+    // 解析阶段结束：只有整个解析/显式外部文件/基本结构都没有错误才算 parsed_ok。
+    // 模型级校验（DecayChains 非空等）不在这里做，留给 validateModel()。
+    parsed_ok = errors_.empty();
+}
+
+void ConfigParser::addError(const std::string &msg)
+{
+    errors_.push_back(msg);
+}
+
+bool ConfigParser::isValid() const
+{
+    return parsed_ok && errors_.empty() && !particles_.empty();
+}
+
+// 模型级校验：不重新解析，只检查解析结果是否构成完整可构建的物理模型。
+// 解析阶段失败时直接返回 false（解析错误在 errors() 中）；否则把模型级错误
+// append 到 *out（若给出），返回值 = 无模型级错误。
+bool ConfigParser::validateModel(std::vector<std::string> *out) const
+{
+    if (!isValid()) return false;
+
+    std::vector<std::string> errs;
+    std::set<std::string> seen;
+    auto addModelError = [&](const std::string &msg) {
+        if (seen.insert(msg).second) errs.push_back(msg);
+    };
+
+    if (decay_chains_.empty()) {
+        if (!chain_filter_.empty() || !chain_exact_filter_.empty())
+            addModelError("Constraints chain filter selected no decay chains");
+        else
+            addModelError("DecayChains is empty or missing (model has no decay chains)");
+        if (out) out->insert(out->end(), errs.begin(), errs.end());
+        return false;
+    }
+
+    std::set<std::string> particle_names;
+    for (const auto &p : particles_) particle_names.insert(p.name);
+
+    for (const auto &chain : decay_chains_) {
+        const std::string ctx = "DecayChains." + (chain.name.empty() ? "<unnamed>" : chain.name);
+        if (chain.decay_steps.empty())
+            addModelError(ctx + ": chain has no decay steps");
+
+        // 该链声明的中间态（展开格式的顶层 R_* 键 / 紧凑格式 intermediates）
+        std::set<std::string> intermediate_names;
+        for (const auto &rc : chain.resonance_chains) {
+            intermediate_names.insert(rc.intermediate);
+            if (rc.spin_chains.empty()) {
+                addModelError(ctx + ": intermediate '" + rc.intermediate +
+                              "' has no spin/JP definitions");
+                continue;
+            }
+            for (const auto &sc : rc.spin_chains) {
+                if (sc.spin_parity.size() != 2) {
+                    addModelError(ctx + ": intermediate '" + rc.intermediate +
+                                  "' has an invalid JP block (missing J or P)");
+                    continue;
+                }
+                if (sc.resonances.empty()) {
+                    addModelError(ctx + ": intermediate '" + rc.intermediate +
+                                  "' JP block has no resonances");
+                    continue;
+                }
+                for (const auto &rname : sc.resonances) {
+                    auto rit = resonances_.find(rname);
+                    if (rit == resonances_.end()) {
+                        addModelError(ctx + ": intermediate '" + rc.intermediate +
+                                      "' references unknown resonance '" + rname +
+                                      "' (not defined in Resonances)");
+                        continue;
+                    }
+                    // Resonances 里显式写了 J/P 时，必须与 intermediates 的块一致；
+                    // 未写 J/P 的条目（哨兵 J=-1/P=0，如 CP 共轭对共享条目）不检查。
+                    const ResonanceConfig &rcfg = rit->second;
+                    if (rcfg.J >= 0 && rcfg.J != sc.spin_parity[0])
+                        addModelError(ctx + ": resonance '" + rname +
+                                      "' J does not match intermediate '" +
+                                      rc.intermediate + "' JP block");
+                    if (rcfg.P != 0 && rcfg.P != sc.spin_parity[1])
+                        addModelError(ctx + ": resonance '" + rname +
+                                      "' P does not match intermediate '" +
+                                      rc.intermediate + "' JP block");
+                }
+            }
+        }
+
+        // 步的粒子连续性：每个 mother/daughter 必须是已声明粒子或该链声明的中间态。
+        for (const auto &step : chain.decay_steps) {
+            std::string step_desc = step.mother;
+            for (size_t di = 0; di < step.daughters.size(); ++di)
+                step_desc += (di == 0 ? "->" : "+") + step.daughters[di];
+            auto checkName = [&](const std::string &nm) {
+                if (particle_names.count(nm) || intermediate_names.count(nm)) return;
+                addModelError(ctx + ": decay step " + step_desc +
+                              " references unknown particle/intermediate '" + nm + "'");
+            };
+            checkName(step.mother);
+            for (const auto &d : step.daughters) checkName(d);
+        }
+    }
+
+    if (out) out->insert(out->end(), errs.begin(), errs.end());
+    return errs.empty();
 }
 
 // 完整链串生成（与 chains_exact 过滤器共用同一实现; containing 非空时只返回包含它的串）
@@ -723,83 +1328,252 @@ std::vector<std::string> ConfigParser::getLegends() const
 
 void ConfigParser::parseParticles(const YAML::Node &node)
 {
+    if (!node.IsMap()) {
+        addError("Particles must be a mapping of particle_name -> properties");
+        return;
+    }
+    if (node.size() == 0) {
+        addError("Particles section contains no particles");
+        return;
+    }
+    std::set<std::string> seen_names;
     for (const auto &particle_node : node) {
-        std::string name = particle_node.first.as<std::string>();
-        const auto &props = particle_node.second;
+        std::string name;
+        if (!yamlScalarToString(particle_node.first, name) || trimStr(name).empty()) {
+            addError("Particles: particle name must be a non-empty scalar");
+            continue;
+        }
+        name = trimStr(name);
+        if (!seen_names.insert(name).second) {
+            addError("Particles." + name + ": duplicate particle name");
+            continue;
+        }
+        const std::string ctx = "Particles." + name;
+        try {
+            const YAML::Node &props = particle_node.second;
+            if (!props || !props.IsMap()) {
+                addError(ctx + ": properties must be a mapping");
+                continue;
+            }
 
-        Particle particle;
-        particle.name = name;
-        // particle.spin = props["J"].as<int>();
-        // particle.spin = 2 * props["J"].as<float>() + 1;
-        std::string spin_str = props["J"].as<std::string>();
-        particle.spin = static_cast<int>(2 * transJValue(spin_str) + 1);
-        particle.parity = props["P"].as<int>();
-        particle.mass = props["mass"].as<double>();
+            Particle particle;
+            particle.name = name;
+            bool ok = true;
 
-        // 处理tex字段，可能是字符串或字符串数组；缺失时默认用粒子名字
-        // （与 Resonance 的 tex 处理一致；不写 tex 也应能通过解析）
-        if (props["tex"]) {
-            if (props["tex"].IsSequence()) {
-                // tex是数组
-                for (const auto &tex_part : props["tex"]) {
-                    particle.tex.push_back(tex_part.as<std::string>());
+            // J（物理自旋；存储为 2J+1；允许整数/半整数或 "1/2" 文本）
+            double j_val = 0.0;
+            std::string err;
+            if (!props["J"]) {
+                addError(ctx + ": missing J");
+                ok = false;
+            } else if (!yamlHalfInteger(props["J"], j_val, false, err)) {
+                addError(ctx + ": invalid J: " + err);
+                ok = false;
+            } else {
+                particle.spin = static_cast<int>(std::lround(2.0 * j_val + 1.0));
+            }
+
+            // P（宇称 ±1）
+            int parity = 0;
+            if (!props["P"]) {
+                addError(ctx + ": missing P");
+                ok = false;
+            } else if (!yamlStrictInt(props["P"], parity, err) ||
+                       (parity != 1 && parity != -1)) {
+                addError(ctx + ": P must be +1 or -1");
+                ok = false;
+            } else {
+                particle.parity = parity;
+            }
+
+            // mass（允许 0，如 gamma；拒绝负数/非有限）
+            double mass = 0.0;
+            if (!props["mass"]) {
+                addError(ctx + ": missing mass");
+                ok = false;
+            } else if (!yamlStrictDouble(props["mass"], mass, err)) {
+                addError(ctx + ": invalid mass: " + err);
+                ok = false;
+            } else if (mass < 0.0) {
+                addError(ctx + ": mass must be >= 0 (got " + std::to_string(mass) + ")");
+                ok = false;
+            } else {
+                particle.mass = mass;
+            }
+
+            // 处理tex字段，可能是字符串或字符串数组；缺失时默认用粒子名字
+            // （与 Resonance 的 tex 处理一致；不写 tex 也应能通过解析）
+            if (props["tex"]) {
+                if (props["tex"].IsSequence()) {
+                    for (const auto &tex_part : props["tex"]) {
+                        std::string t;
+                        if (!yamlScalarToString(tex_part, t)) {
+                            addError(ctx + ": tex entries must be strings");
+                            ok = false;
+                            continue;
+                        }
+                        particle.tex.push_back(t);
+                    }
+                } else {
+                    std::string t;
+                    if (!yamlScalarToString(props["tex"], t)) {
+                        addError(ctx + ": tex must be a string or a list of strings");
+                        ok = false;
+                    } else {
+                        particle.tex.push_back(t);
+                    }
                 }
             } else {
-                // 单个字符串，放入向量中
-                particle.tex.push_back(props["tex"].as<std::string>());
+                particle.tex.push_back(name);
             }
-        } else {
-            particle.tex.push_back(name);
-        }
 
-        // 处理极化设置: polarization: [1, -1] 表示仅 m=±1
-        if (props["polarization"]) {
-            if (props["polarization"].IsSequence()) {
-                for (const auto& m_node : props["polarization"]) {
-                    std::string m_str = m_node.as<std::string>();
-                    int two_m = static_cast<int>(2 * transJValue(m_str));
-                    particle.polarization_2m.push_back(two_m);
+            // 处理极化设置: polarization: [1, -1] 表示仅 m=±1
+            if (props["polarization"]) {
+                if (!props["polarization"].IsSequence()) {
+                    addError(ctx + ": polarization must be a sequence (e.g. [1, -1])");
+                    ok = false;
+                } else {
+                    for (const auto &m_node : props["polarization"]) {
+                        double m_val = 0.0;
+                        if (!yamlHalfInteger(m_node, m_val, true, err)) {
+                            addError(ctx + ": invalid polarization entry: " + err);
+                            ok = false;
+                            continue;
+                        }
+                        int two_m = static_cast<int>(std::lround(2.0 * m_val));
+                        particle.polarization_2m.push_back(two_m);
+                    }
+                }
+            }
+
+            if (ok) particles_.push_back(particle);
+        } catch (const std::exception &e) {
+            addError(ctx + ": " + e.what());
+        }
+    }
+    if (particles_.empty())
+        addError("Particles section contains no valid particles");
+}
+
+// Constraints.identical: 全同粒子分组。需在 DecayChains 之前调用（对称化检测可见）。
+void ConfigParser::parseIdenticalGroups(const YAML::Node &node)
+{
+    if (!node || node.IsNull() || !node.IsSequence() || node.size() == 0) {
+        addError("Constraints.identical must be a non-empty sequence of particle-name groups");
+        return;
+    }
+    std::set<std::string> known;
+    for (const auto &p : particles_) known.insert(p.name);
+
+    int group_idx = 1;
+    for (size_t gi = 0; gi < node.size(); ++gi) {
+        const std::string gctx = "Constraints.identical[" + std::to_string(gi) + "]";
+        const int this_group = group_idx++;
+        const YAML::Node &group = node[gi];
+        if (!group.IsSequence() || group.size() == 0) {
+            addError(gctx + " must be a non-empty sequence of particle names");
+            continue;
+        }
+        std::vector<std::string> names;
+        bool ok = true;
+        for (size_t ni = 0; ni < group.size(); ++ni) {
+            std::string nm;
+            if (!yamlScalarToString(group[ni], nm) || trimStr(nm).empty()) {
+                addError(gctx + "[" + std::to_string(ni) +
+                         "] must be a non-empty particle name");
+                ok = false;
+                continue;
+            }
+            nm = trimStr(nm);
+            if (!known.count(nm)) {
+                addError(gctx + " references unknown particle '" + nm + "'");
+                ok = false;
+                continue;
+            }
+            names.push_back(nm);
+        }
+        if (!ok) continue;
+        const std::string group_name = "identical" + std::to_string(this_group);
+        for (auto &p : particles_) {
+            for (const auto &nm : names) {
+                if (p.name == nm) p.identical_group = group_name;
+            }
+        }
+    }
+
+    // 保留旧行为：同一分组内粒子自旋不一致时给出 warning（非致命）。
+    auto groups = getIdenticalGroups();
+    for (const auto &[gname, pnames] : groups) {
+        if (pnames.empty()) continue;
+        int ref_spin = -1;
+        for (const auto &p : particles_) {
+            if (p.name == pnames[0]) { ref_spin = p.spin; break; }
+        }
+        for (const auto &nm : pnames) {
+            for (const auto &p : particles_) {
+                if (p.name == nm && p.spin != ref_spin) {
+                    std::cerr << "Warning: identical group \"" << gname
+                              << "\" contains particles with different spins" << std::endl;
                 }
             }
         }
-
-        particles_.push_back(particle);
     }
 }
 
 void ConfigParser::parseData(const YAML::Node &node)
 {
-    if (node["order"])
-        data_order_ = node["order"].as<std::vector<std::string>>();
+    if (!node.IsMap()) {
+        addError("Data must be a mapping");
+        return;
+    }
 
-    if (node["data"])
-        data_files_["data"] = node["data"].as<std::vector<std::string>>();
+    auto parseStringList = [&](const char *key, bool is_order) {
+        YAML::Node v = node[key];
+        if (!v) return;
+        if (v.IsNull()) {
+            addError(std::string("Data.") + key + " is empty");
+            return;
+        }
+        if (!v.IsSequence()) {
+            addError(std::string("Data.") + key + " must be a sequence");
+            return;
+        }
+        std::vector<std::string> list;
+        for (size_t i = 0; i < v.size(); ++i) {
+            std::string s;
+            if (!yamlScalarToString(v[i], s) || trimStr(s).empty()) {
+                addError(std::string("Data.") + key + "[" + std::to_string(i) +
+                         "] must be a non-empty string");
+                return;
+            }
+            list.push_back(s);
+        }
+        if (is_order) data_order_ = std::move(list);
+        else data_files_[key] = std::move(list);
+    };
 
-    if (node["phsp"])
-        data_files_["phsp"] = node["phsp"].as<std::vector<std::string>>();
+    parseStringList("order", true);
+    parseStringList("data", false);
+    parseStringList("phsp", false);
+    parseStringList("phsp_truth", false);
+    parseStringList("phsp_truth_weights", false);
+    parseStringList("bkg", false);
+    parseStringList("bkg_weights", false);
+    parseStringList("data_weights", false);
+    parseStringList("phsp_weights", false);
 
-    if (node["phsp_truth"])
-        data_files_["phsp_truth"] =
-            node["phsp_truth"].as<std::vector<std::string>>();
-
-    if (node["phsp_truth_weights"])
-        data_files_["phsp_truth_weights"] =
-            node["phsp_truth_weights"].as<std::vector<std::string>>();
-
-    if (node["bkg"])
-        data_files_["bkg"] = node["bkg"].as<std::vector<std::string>>();
-
-    if (node["bkg_weights"])
-        data_files_["bkg_weights"] =
-            node["bkg_weights"].as<std::vector<std::string>>();
-
-    if (node["data_weights"])
-        data_files_["data_weights"] =
-            node["data_weights"].as<std::vector<std::string>>();
-
-    if (node["phsp_weights"])
-        data_files_["phsp_weights"] =
-            node["phsp_weights"].as<std::vector<std::string>>();
+    // 粒子连续性：Data.order 中声明的末态必须都在 Particles 表中。
+    // 注意：这里只校验声明连续性，不检查 Data.file 指向的文件是否存在
+    // （文件存在性由运行期 DataReader 检查）。
+    if (!data_order_.empty()) {
+        std::set<std::string> known;
+        for (const auto &p : particles_) known.insert(p.name);
+        for (const auto &nm : data_order_) {
+            if (!known.count(nm))
+                addError("Data.order references unknown particle '" + nm +
+                         "' (not defined in Particles)");
+        }
+    }
 }
 
 void ConfigParser::parseDecayChains(const YAML::Node &node)
@@ -808,35 +1582,66 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
     std::set<std::string> particle_names;
     for (const auto& p : particles_) particle_names.insert(p.name);
 
+    if (!node.IsMap()) {
+        addError("DecayChains must be a mapping of chain_name -> chain definition");
+        return;
+    }
+
     for (const auto &chain_node : node) {
-        std::string chain_name = chain_node.first.as<std::string>();
-        const auto &chain_data = chain_node.second;
+        const size_t chain_start = decay_chains_.size();
+        std::string chain_name;
+        if (!yamlScalarToString(chain_node.first, chain_name) ||
+            trimStr(chain_name).empty()) {
+            addError("DecayChains: chain name must be a non-empty scalar");
+            continue;
+        }
+        chain_name = trimStr(chain_name);
+        const std::string process_ctx = "DecayChains." + chain_name;
+        try {
+            const YAML::Node &chain_data = chain_node.second;
+            if (!chain_data || !chain_data.IsMap()) {
+                addError(process_ctx + ": chain definition must be a mapping");
+                continue;
+            }
 
-        // ---------------------------------------------------------------
-        // Detect compact format:
-        //   No "decay" key, has a particle-name key whose value is a
-        //   sequence of [bachelor, intermediate] pairs.
-        // ---------------------------------------------------------------
-        std::string mother;
-        bool is_compact = false;
+            // ---------------------------------------------------------------
+            // Detect compact format:
+            //   No "decay" key, has a particle-name key whose value is a
+            //   sequence of [bachelor, intermediate] pairs.
+            // ---------------------------------------------------------------
+            std::string mother;
+            bool is_compact = false;
+            bool compact_malformed = false;
 
-        if (!chain_data["decay"]) {
-            for (const auto& kv : chain_data) {
-                std::string key = kv.first.as<std::string>();
-                if (key == "intermediates" || key == "legend" || key == "symmetrize")
-                    continue;
-                if (particle_names.count(key) && kv.second.IsSequence()) {
-                    // Must be a sequence of [bachelor, intermediate, {opts}] pairs
-                    if (kv.second.size() > 0 &&
-                        kv.second[0].IsSequence() &&
-                        kv.second[0].size() >= 2) {
-                        mother = key;
-                        is_compact = true;
-                        break;
+            if (!chain_data["decay"]) {
+                for (const auto& kv : chain_data) {
+                    std::string key;
+                    if (!yamlScalarToString(kv.first, key)) continue;
+                    key = trimStr(key);
+                    if (key == "intermediates" || key == "legend" ||
+                        key == "legends" || key == "symmetrize")
+                        continue;
+                    if (particle_names.count(key) && kv.second.IsSequence()) {
+                        // Must be a sequence of [bachelor, intermediate, {opts}] pairs
+                        if (kv.second.size() > 0 &&
+                            kv.second[0].IsSequence() &&
+                            kv.second[0].size() >= 2) {
+                            mother = key;
+                            is_compact = true;
+                            break;
+                        }
+                        compact_malformed = true;
                     }
                 }
             }
-        }
+            if (!is_compact && !chain_data["decay"] &&
+                (compact_malformed || chain_data["intermediates"] ||
+                 chain_data["legends"])) {
+                addError(process_ctx + ": malformed compact chain definition "
+                         "(expected mother: [[bachelor, intermediate, opts?], ...] "
+                         "plus intermediates/legends)");
+                continue;
+            }
 
         if (is_compact) {
             // ============================================================
@@ -858,41 +1663,144 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                 std::vector<std::vector<int>> sl_filter; // 允许的 [S, L] 分波; 空 = 全允许
             };
             std::map<std::string, std::vector<IntDecay>> int_decay_modes;
-            for (const auto& kv : chain_data) {
-                std::string key = kv.first.as<std::string>();
-                if (key == mother || key == "intermediates" ||
-                    key == "legend" || key == "symmetrize")
-                    continue;
-                if (!kv.second.IsSequence() || kv.second.size() == 0) continue;
 
-                auto parseOneMode = [](const YAML::Node& node) -> IntDecay {
-                    IntDecay id;
-                    id.d1 = node[0].as<std::string>();
-                    id.d2 = node[1].as<std::string>();
-                    if (node.size() >= 3 && node[2].IsMap()) {
-                        const auto& dopts = node[2];
-                        if (dopts["has_bf"]) {
-                            id.has_bf = dopts["has_bf"].as<bool>();
+            auto parseBFDOption = [&](const YAML::Node &v, double &out,
+                                      const std::string &where) -> bool {
+                std::string err;
+                if (!yamlStrictDouble(v, out, err)) {
+                    addError(where + ": bf_d: " + err);
+                    return false;
+                }
+                if (out < 0.0) {
+                    addError(where + ": bf_d must be >= 0");
+                    return false;
+                }
+                return true;
+            };
+
+            auto parseOneMode = [&](const YAML::Node &mode_node,
+                                    const std::string &key, size_t mode_idx,
+                                    IntDecay &id) -> bool {
+                const std::string where = "intermediate '" + key + "' decay mode " +
+                                          std::to_string(mode_idx);
+                if (!mode_node || !mode_node.IsSequence()) {
+                    addError(process_ctx + ": " + where +
+                             " must be a sequence [d1, d2, opts?]");
+                    return false;
+                }
+                if (mode_node.size() < 2 || mode_node.size() > 3) {
+                    addError(process_ctx + ": " + where +
+                             " must have exactly 2 daughters and optional options mapping");
+                    return false;
+                }
+                std::string d1, d2;
+                if (!yamlScalarToString(mode_node[0], d1) || trimStr(d1).empty() ||
+                    !yamlScalarToString(mode_node[1], d2) || trimStr(d2).empty()) {
+                    addError(process_ctx + ": " + where +
+                             ": daughters must be non-empty particle names");
+                    return false;
+                }
+                id.d1 = trimStr(d1);
+                id.d2 = trimStr(d2);
+                if (mode_node.size() == 3) {
+                    const YAML::Node &dopts = mode_node[2];
+                    if (!dopts || !dopts.IsMap()) {
+                        addError(process_ctx + ": " + where +
+                                 ": optional third element must be a mapping");
+                        return false;
+                    }
+                    std::string err;
+                    bool ok = true;
+                    if (dopts["has_bf"]) {
+                        bool hb = true;
+                        if (!yamlStrictBool(dopts["has_bf"], hb, err)) {
+                            addError(process_ctx + ": " + where + ": has_bf: " + err);
+                            ok = false;
+                        } else {
+                            id.has_bf = hb;
                             id.has_bf_explicit = true;
                         }
-                        if (dopts["bf_d"]) id.bf_d = dopts["bf_d"].as<double>();
-                        if (dopts["p_break"]) id.p_break = dopts["p_break"].as<bool>();
-                        // 分波白名单: sl=[S,L] 或 ls=[L,S]（S 为物理自旋）→ 内部 {2S+1, L}
-                        if (dopts["ls"])
-                            id.sl_filter = parseSLFilter(dopts["ls"], true);
-                        else if (dopts["sl"])
-                            id.sl_filter = parseSLFilter(dopts["sl"], false);
                     }
-                    return id;
-                };
+                    if (dopts["bf_d"]) {
+                        if (!parseBFDOption(dopts["bf_d"], id.bf_d,
+                                            process_ctx + ": " + where))
+                            ok = false;
+                    }
+                    if (dopts["p_break"]) {
+                        bool pb = false;
+                        if (!yamlStrictBool(dopts["p_break"], pb, err)) {
+                            addError(process_ctx + ": " + where + ": p_break: " + err);
+                            ok = false;
+                        } else {
+                            id.p_break = pb;
+                        }
+                    }
+                    // 分波白名单: sl=[S,L] 或 ls=[L,S]（S 为物理自旋）→ 内部 {2S+1, L}
+                    if (dopts["ls"]) {
+                        std::vector<std::vector<int>> sl;
+                        if (!parseSLFilterChecked(dopts["ls"], true, sl, err)) {
+                            addError(process_ctx + ": " + where + ": ls: " + err);
+                            ok = false;
+                        } else {
+                            id.sl_filter = std::move(sl);
+                        }
+                    } else if (dopts["sl"]) {
+                        std::vector<std::vector<int>> sl;
+                        if (!parseSLFilterChecked(dopts["sl"], false, sl, err)) {
+                            addError(process_ctx + ": " + where + ": sl: " + err);
+                            ok = false;
+                        } else {
+                            id.sl_filter = std::move(sl);
+                        }
+                    }
+                    if (!ok) return false;
+                }
+                return true;
+            };
 
-                if (kv.second[0].IsSequence()) {
+            for (const auto &kv : chain_data) {
+                std::string key;
+                if (!yamlScalarToString(kv.first, key)) {
+                    addError(process_ctx + ": intermediate key must be a scalar name");
+                    continue;
+                }
+                key = trimStr(key);
+                if (key == mother || key == "intermediates" || key == "legend" ||
+                    key == "legends" || key == "symmetrize")
+                    continue;
+                const YAML::Node &modes_node = kv.second;
+                if (!modes_node || modes_node.IsNull()) {
+                    addError(process_ctx + ": intermediate '" + key +
+                             "' has an empty decay definition");
+                    continue;
+                }
+                if (!modes_node.IsSequence()) {
+                    addError(process_ctx + ": intermediate '" + key +
+                             "' must be a sequence of decay modes");
+                    continue;
+                }
+                if (modes_node.size() == 0) {
+                    addError(process_ctx + ": intermediate '" + key +
+                             "' has no decay modes");
+                    continue;
+                }
+                if (modes_node[0].IsSequence()) {
                     // Multi-mode: [[R2,R3], [R4,R5], ...]
-                    for (const auto& mode : kv.second)
-                        int_decay_modes[key].push_back(parseOneMode(mode));
-                } else if (kv.second.size() >= 2 && kv.second[0].IsScalar()) {
+                    std::vector<IntDecay> parsed;
+                    for (size_t mi = 0; mi < modes_node.size(); ++mi) {
+                        IntDecay id;
+                        if (parseOneMode(modes_node[mi], key, mi, id))
+                            parsed.push_back(id);
+                    }
+                    if (!parsed.empty()) int_decay_modes[key] = std::move(parsed);
+                } else if (modes_node[0].IsScalar()) {
                     // Single mode: [Kp, Km]
-                    int_decay_modes[key].push_back(parseOneMode(kv.second));
+                    IntDecay id;
+                    if (parseOneMode(modes_node, key, 0, id))
+                        int_decay_modes[key].push_back(id);
+                } else {
+                    addError(process_ctx + ": intermediate '" + key +
+                             "' has a malformed decay mode");
                 }
             }
 
@@ -908,77 +1816,161 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
             //   Explicit JP:  R_KK: [{J: 1, P: -1}: [phi1680]]
             //   Auto-detect:  R_KK: [phi1680]   or   [phi1680, phi2170]
             std::map<std::string, ResonanceChainConfig> res_chain_map;
-            if (chain_data["intermediates"]) {
-                for (const auto& res_node : chain_data["intermediates"]) {
-                    std::string int_name = res_node.first.as<std::string>();
-                    ResonanceChainConfig res_chain;
-                    res_chain.intermediate = int_name;
+            const YAML::Node inter_node = chain_data["intermediates"];
+            if (inter_node) {
+                if (inter_node.IsNull()) {
+                    addError(process_ctx + ": intermediates section is empty");
+                } else if (!inter_node.IsMap()) {
+                    addError(process_ctx + ": intermediates must be a mapping");
+                } else {
+                    for (const auto &res_node : inter_node) {
+                        std::string int_name;
+                        if (!yamlScalarToString(res_node.first, int_name) ||
+                            trimStr(int_name).empty()) {
+                            addError(process_ctx +
+                                     ": intermediate name must be a non-empty scalar");
+                            continue;
+                        }
+                        int_name = trimStr(int_name);
+                        const std::string ictx =
+                            process_ctx + ": intermediate '" + int_name + "'";
+                        ResonanceChainConfig res_chain;
+                        res_chain.intermediate = int_name;
 
-                    for (const auto& spin_node : res_node.second) {
-                        if (spin_node.IsMap()) {
-                            // Explicit JP: {[J:1,P:-1]: [phi1680]}
-                            for (const auto& spin_pair : spin_node) {
-                                SpinChainConfig spin_chain;
+                        const YAML::Node &entries = res_node.second;
+                        if (!entries || entries.IsNull() || !entries.IsSequence() ||
+                            entries.size() == 0) {
+                            addError(ictx + ": requires a non-empty sequence of "
+                                     "spin/JP entries");
+                            res_chain_map[int_name] = res_chain;
+                            continue;
+                        }
 
-                                if (spin_pair.first.IsSequence()) {
-                                    for (const auto& jp : spin_pair.first) {
-                                        if (jp["J"]) {
-                                            std::string j_str = jp["J"].as<std::string>();
-                                            spin_chain.spin_parity.push_back(
-                                                2 * transJValue(j_str) + 1);
-                                        }
-                                        if (jp["P"])
-                                            spin_chain.spin_parity.push_back(
-                                                jp["P"].as<int>());
+                        for (const auto &spin_node : entries) {
+                            if (spin_node.IsMap()) {
+                                // Explicit JP: {[J:1,P:-1]: [phi1680]}
+                                for (const auto &spin_pair : spin_node) {
+                                    int spin_2j1 = 0, parity = 0;
+                                    std::string jerr;
+                                    if (!parseJpSequence(spin_pair.first, spin_2j1,
+                                                         parity, jerr)) {
+                                        addError(ictx + ": " + jerr);
+                                        continue;
                                     }
+                                    if (!spin_pair.second ||
+                                        !spin_pair.second.IsSequence()) {
+                                        addError(ictx + ": JP block value must be a "
+                                                 "sequence of resonance names");
+                                        continue;
+                                    }
+                                    if (spin_pair.second.size() == 0) {
+                                        addError(ictx + ": JP block has an empty "
+                                                 "resonance list");
+                                        continue;
+                                    }
+                                    std::vector<std::string> rnames;
+                                    bool ok = true;
+                                    for (size_t ri = 0; ri < spin_pair.second.size(); ++ri) {
+                                        std::string rn;
+                                        if (!yamlScalarToString(spin_pair.second[ri], rn) ||
+                                            trimStr(rn).empty()) {
+                                            addError(ictx + ": resonance name at index " +
+                                                     std::to_string(ri) +
+                                                     " must be a non-empty string");
+                                            ok = false;
+                                            continue;
+                                        }
+                                        rnames.push_back(trimStr(rn));
+                                    }
+                                    if (!ok) continue;
+                                    SpinChainConfig spin_chain;
+                                    spin_chain.spin_parity = {spin_2j1, parity};
+                                    spin_chain.resonances = std::move(rnames);
+                                    res_chain.spin_chains.push_back(std::move(spin_chain));
                                 }
-
-                                spin_chain.resonances =
-                                    spin_pair.second.as<std::vector<std::string>>();
-                                res_chain.spin_chains.push_back(spin_chain);
-                            }
-                        } else if (spin_node.IsSequence()) {
-                            // Auto-detect: [phi1680] or [phi1680, phi2170]
-                            // Group resonances by (J, P) from the Resonances section
-                            std::map<std::pair<int,int>, std::vector<std::string>> jp_groups;
-                            for (const auto& rname_node : spin_node) {
-                                std::string rname = rname_node.as<std::string>();
-                                auto rit = resonances_.find(rname);
-                                if (rit != resonances_.end()) {
-                                    if (rit->second.J < 0) {
+                            } else if (spin_node.IsSequence()) {
+                                // Auto-detect: [[phi1680]] / [[phi1680, phi2170]]
+                                // Group resonances by (J, P) from the Resonances section
+                                if (spin_node.size() == 0) {
+                                    addError(ictx + ": auto-detect resonance list is empty");
+                                    continue;
+                                }
+                                std::map<std::pair<int, int>,
+                                         std::vector<std::string>> jp_groups;
+                                for (const auto &rname_node : spin_node) {
+                                    std::string rname;
+                                    if (!yamlScalarToString(rname_node, rname) ||
+                                        trimStr(rname).empty()) {
+                                        addError(ictx + ": auto-detect resonance names "
+                                                 "must be non-empty strings");
+                                        continue;
+                                    }
+                                    rname = trimStr(rname);
+                                    auto rit = resonances_.find(rname);
+                                    if (rit == resonances_.end()) {
+                                        addError(ictx + ": auto-detect references unknown "
+                                                 "resonance '" + rname +
+                                                 "' (not defined in Resonances)");
+                                        continue;
+                                    }
+                                    if (rit->second.J < 0 ||
+                                        (rit->second.P != 1 && rit->second.P != -1)) {
                                         // Resonances 段未写 J/P：auto-detect 无法推断量子数，
                                         // 必须用显式 [J: .., P: ..] 写法
-                                        std::cerr << "Error: resonance '" << rname
-                                                  << "' has no J/P in Resonances section; "
-                                                  << "auto-detect form requires J/P. Use explicit "
-                                                  << "[J: .., P: ..]: [" << rname << "] instead."
-                                                  << std::endl;
-                                        throw std::runtime_error(
-                                            "resonance without J/P requires explicit [J,P] form");
+                                        addError(ictx + ": auto-detect requires resonance '" +
+                                                 rname + "' to define J and P in "
+                                                 "Resonances; use explicit "
+                                                 "[J: .., P: ..]: [" + rname + "] instead");
+                                        continue;
                                     }
                                     jp_groups[{rit->second.J, rit->second.P}].push_back(rname);
-                                } else {
-                                    std::cerr << "Warning: resonance '" << rname
-                                              << "' not found in Resonances section" << std::endl;
                                 }
-                            }
-                            for (const auto& [jp, names] : jp_groups) {
-                                SpinChainConfig spin_chain;
-                                spin_chain.spin_parity = {jp.first, jp.second};
-                                spin_chain.resonances = names;
-                                res_chain.spin_chains.push_back(spin_chain);
+                                for (const auto &[jp, names] : jp_groups) {
+                                    SpinChainConfig spin_chain;
+                                    spin_chain.spin_parity = {jp.first, jp.second};
+                                    spin_chain.resonances = names;
+                                    res_chain.spin_chains.push_back(std::move(spin_chain));
+                                }
+                            } else {
+                                addError(ictx + ": entry must be a mapping "
+                                         "[J: .., P: ..]: [res...] or a sequence [res...]");
                             }
                         }
+                        res_chain_map[int_name] = res_chain;
                     }
-                    res_chain_map[int_name] = res_chain;
                 }
             }
 
             // --- legends: one per channel ---
             std::vector<std::vector<std::string>> all_legends;
-            if (chain_data["legends"] && chain_data["legends"].IsSequence()) {
-                for (const auto& leg : chain_data["legends"])
-                    all_legends.push_back(leg.as<std::vector<std::string>>());
+            if (chain_data["legends"]) {
+                const YAML::Node &leg_node = chain_data["legends"];
+                if (!leg_node.IsSequence()) {
+                    addError(process_ctx + ": legends must be a sequence of rules");
+                } else {
+                    for (size_t li = 0; li < leg_node.size(); ++li) {
+                        const YAML::Node &leg = leg_node[li];
+                        if (!leg.IsSequence()) {
+                            addError(process_ctx + ": legends[" + std::to_string(li) +
+                                     "] must be a sequence of strings");
+                            continue;
+                        }
+                        std::vector<std::string> rule;
+                        bool ok = true;
+                        for (const auto &part : leg) {
+                            std::string s;
+                            if (!yamlScalarToString(part, s)) {
+                                addError(process_ctx + ": legends[" +
+                                         std::to_string(li) +
+                                         "] entries must be strings");
+                                ok = false;
+                                break;
+                            }
+                            rule.push_back(s);
+                        }
+                        if (ok) all_legends.push_back(std::move(rule));
+                    }
+                }
             }
 
             // 规则选择：优先按占位符（R_*）与链上中间态做内容匹配，而不是只按
@@ -1052,8 +2044,21 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
 
             // --- Expand each channel: for multi-mode intermediates, generate one chain per mode ---
             for (const auto& ch : channels) {
-                std::string bachelor = ch[0].as<std::string>();
-                std::string intermediate = ch[1].as<std::string>();
+                if (!ch.IsSequence() || ch.size() < 2 || ch.size() > 3) {
+                    addError(process_ctx + ": channel entry must be "
+                             "[bachelor, intermediate, opts?] with exactly 2 daughters");
+                    continue;
+                }
+                std::string bachelor, intermediate;
+                if (!yamlScalarToString(ch[0], bachelor) || trimStr(bachelor).empty() ||
+                    !yamlScalarToString(ch[1], intermediate) ||
+                    trimStr(intermediate).empty()) {
+                    addError(process_ctx + ": channel daughters must be non-empty "
+                             "particle/intermediate names");
+                    continue;
+                }
+                bachelor = trimStr(bachelor);
+                intermediate = trimStr(intermediate);
 
                 // Parse per-channel constraints (3rd element) — overrides all defaults
                 bool ch_has_bf1 = true, ch_has_bf2 = true;
@@ -1064,45 +2069,127 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                 std::vector<std::vector<int>> ch_sl_filter; // 第一步 (mother) 的分波白名单
                 std::vector<std::string> ch_legend;   // 本行显式 legend 覆盖 (opts["legend"])
                 bool ch_legend_from_opts = false;      // opts 显式给出时整行共用、不消耗规则
+                bool ch_opts_ok = true;
+                const std::string cctx = process_ctx + ": channel '" + bachelor + "+" +
+                                         intermediate + "'";
 
-                if (ch.size() >= 3 && ch[2].IsMap()) {
+                if (ch.size() == 3) {
+                    if (!ch[2].IsMap()) {
+                        addError(cctx + ": optional third element must be a mapping");
+                        continue;
+                    }
                     const auto& opts = ch[2];
                     if (opts["legend"]) {
-                        ch_legend = opts["legend"].as<std::vector<std::string>>();
-                        ch_legend_from_opts = true;
+                        const YAML::Node &ln = opts["legend"];
+                        if (!ln.IsSequence()) {
+                            addError(cctx + ": legend must be a sequence of strings");
+                            ch_opts_ok = false;
+                        } else {
+                            for (const auto &part : ln) {
+                                std::string s;
+                                if (!yamlScalarToString(part, s)) {
+                                    addError(cctx + ": legend entries must be strings");
+                                    ch_opts_ok = false;
+                                    break;
+                                }
+                                ch_legend.push_back(s);
+                            }
+                            ch_legend_from_opts = ch_opts_ok;
+                        }
                     }
                     if (opts["has_bf"]) {
+                        std::string err;
+                        bool hb1 = true, hb2 = true;
                         if (opts["has_bf"].IsSequence()) {
-                            ch_has_bf1 = opts["has_bf"][0].as<bool>();
-                            ch_has_bf2 = opts["has_bf"][1].as<bool>();
+                            if (opts["has_bf"].size() != 2 ||
+                                !yamlStrictBool(opts["has_bf"][0], hb1, err) ||
+                                !yamlStrictBool(opts["has_bf"][1], hb2, err)) {
+                                addError(cctx + ": has_bf must be true/false or "
+                                         "[has_bf1, has_bf2]");
+                                ch_opts_ok = false;
+                            }
                         } else {
-                            ch_has_bf1 = ch_has_bf2 = opts["has_bf"].as<bool>();
+                            if (!yamlStrictBool(opts["has_bf"], hb1, err)) {
+                                addError(cctx + ": has_bf: " + err);
+                                ch_opts_ok = false;
+                            }
+                            hb2 = hb1;
                         }
-                        ch_has_bf1_explicit = ch_has_bf2_explicit = true;
+                        if (ch_opts_ok) {
+                            ch_has_bf1 = hb1;
+                            ch_has_bf2 = hb2;
+                            ch_has_bf1_explicit = true;
+                            ch_has_bf2_explicit = true;
+                        }
                     }
                     if (opts["bf_d"]) {
                         if (opts["bf_d"].IsSequence()) {
-                            ch_bf_d1 = opts["bf_d"][0].as<double>();
-                            ch_bf_d2 = opts["bf_d"][1].as<double>();
+                            double d1 = 0.0, d2 = 0.0;
+                            if (opts["bf_d"].size() != 2 ||
+                                !parseBFDOption(opts["bf_d"][0], d1, cctx) ||
+                                !parseBFDOption(opts["bf_d"][1], d2, cctx)) {
+                                addError(cctx + ": bf_d sequence must contain exactly "
+                                         "two non-negative numbers");
+                                ch_opts_ok = false;
+                            } else {
+                                ch_bf_d1 = d1;
+                                ch_bf_d2 = d2;
+                            }
                         } else {
-                            ch_bf_d1 = ch_bf_d2 = opts["bf_d"].as<double>();
+                            double d = 0.0;
+                            if (!parseBFDOption(opts["bf_d"], d, cctx)) {
+                                ch_opts_ok = false;
+                            } else {
+                                ch_bf_d1 = ch_bf_d2 = d;
+                            }
                         }
                     }
                     if (opts["p_break"]) {
-                        has_ch_p_break = true;
+                        std::string err;
+                        bool pb1 = false, pb2 = false;
                         if (opts["p_break"].IsSequence()) {
-                            ch_p_break1 = opts["p_break"][0].as<bool>();
-                            ch_p_break2 = opts["p_break"][1].as<bool>();
+                            if (opts["p_break"].size() != 2 ||
+                                !yamlStrictBool(opts["p_break"][0], pb1, err) ||
+                                !yamlStrictBool(opts["p_break"][1], pb2, err)) {
+                                addError(cctx + ": p_break must be true/false or "
+                                         "[p_break1, p_break2]");
+                                ch_opts_ok = false;
+                            }
                         } else {
-                            ch_p_break1 = ch_p_break2 = opts["p_break"].as<bool>();
+                            if (!yamlStrictBool(opts["p_break"], pb1, err)) {
+                                addError(cctx + ": p_break: " + err);
+                                ch_opts_ok = false;
+                            }
+                            pb2 = pb1;
+                        }
+                        if (ch_opts_ok) {
+                            has_ch_p_break = true;
+                            ch_p_break1 = pb1;
+                            ch_p_break2 = pb2;
                         }
                     }
                     // 分波白名单(作用于第一步): sl=[S,L] 或 ls=[L,S]（S 物理自旋）→ 内部 {2S+1, L}
-                    if (opts["ls"])
-                        ch_sl_filter = parseSLFilter(opts["ls"], true);
-                    else if (opts["sl"])
-                        ch_sl_filter = parseSLFilter(opts["sl"], false);
+                    if (opts["ls"]) {
+                        std::string err;
+                        std::vector<std::vector<int>> sl;
+                        if (!parseSLFilterChecked(opts["ls"], true, sl, err)) {
+                            addError(cctx + ": ls: " + err);
+                            ch_opts_ok = false;
+                        } else {
+                            ch_sl_filter = std::move(sl);
+                        }
+                    } else if (opts["sl"]) {
+                        std::string err;
+                        std::vector<std::vector<int>> sl;
+                        if (!parseSLFilterChecked(opts["sl"], false, sl, err)) {
+                            addError(cctx + ": sl: " + err);
+                            ch_opts_ok = false;
+                        } else {
+                            ch_sl_filter = std::move(sl);
+                        }
+                    }
                 }
+                if (!ch_opts_ok) continue;
 
                 // --- Determine multi-mode iteration driver ---
                 // Priority: intermediate modes > bachelor modes
@@ -1340,201 +2427,579 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
             chain.name = chain_name;
 
             // 解析衰变步骤
-            if (chain_data["decay"]) {
-                for (const auto &step_node : chain_data["decay"]) {
-                    for (const auto &decay_pair : step_node) {
-                        DecayStep step;
-                        step.mother = decay_pair.first.as<std::string>();
-
-                        if (decay_pair.second.IsSequence()) {
-                            step.daughters =
-                                decay_pair.second.as<std::vector<std::string>>();
-                        } else if (decay_pair.second.IsMap()) {
-                            step.daughters =
-                                decay_pair.second["daughters"]
-                                    .as<std::vector<std::string>>();
-                            if (decay_pair.second["has_bf"]) {
-                                step.has_bf = decay_pair.second["has_bf"].as<bool>();
-                                step.has_bf_explicit = true;
-                            }
-                            if (decay_pair.second["bf_d"])
-                                step.bf_d = decay_pair.second["bf_d"].as<double>();
-                            if (decay_pair.second["p_break"])
-                                step.p_break =
-                                    decay_pair.second["p_break"].as<bool>();
-                            // 分波白名单: sl=[S,L] 或 ls=[L,S]（S 物理自旋）→ 内部 {2S+1, L}
-                            if (decay_pair.second["ls"])
-                                step.sl_filter = parseSLFilter(
-                                    decay_pair.second["ls"], true);
-                            else if (decay_pair.second["sl"])
-                                step.sl_filter = parseSLFilter(
-                                    decay_pair.second["sl"], false);
+            const YAML::Node decay_node = chain_data["decay"];
+            if (decay_node) {
+                if (!decay_node.IsSequence()) {
+                    addError(process_ctx + ": decay must be a sequence of step mappings");
+                } else {
+                    for (size_t si = 0; si < decay_node.size(); ++si) {
+                        const YAML::Node &step_node = decay_node[si];
+                        if (!step_node.IsMap()) {
+                            addError(process_ctx + ": decay[" + std::to_string(si) +
+                                     "] must be a mapping of mother -> daughters");
+                            continue;
                         }
-                        chain.decay_steps.push_back(step);
+                        for (const auto &decay_pair : step_node) {
+                            std::string mother;
+                            if (!yamlScalarToString(decay_pair.first, mother) ||
+                                trimStr(mother).empty()) {
+                                addError(process_ctx + ": decay step mother must be a "
+                                         "non-empty name");
+                                continue;
+                            }
+                            mother = trimStr(mother);
+                            const std::string sctx =
+                                process_ctx + ": decay step '" + mother + "'";
+                            DecayStep step;
+                            step.mother = mother;
+                            bool step_ok = true;
+                            std::vector<std::string> daughters;
+                            const YAML::Node &dnode = decay_pair.second;
+
+                            auto parseDaughters = [&](const YAML::Node &list) {
+                                if (!list || !list.IsSequence()) {
+                                    addError(sctx + ": daughters must be a sequence "
+                                             "of exactly 2 particle names");
+                                    step_ok = false;
+                                    return;
+                                }
+                                for (size_t di = 0; di < list.size(); ++di) {
+                                    std::string dn;
+                                    if (!yamlScalarToString(list[di], dn) ||
+                                        trimStr(dn).empty()) {
+                                        addError(sctx + ": daughter at index " +
+                                                 std::to_string(di) +
+                                                 " must be a non-empty name");
+                                        step_ok = false;
+                                        continue;
+                                    }
+                                    daughters.push_back(trimStr(dn));
+                                }
+                            };
+
+                            if (dnode.IsSequence()) {
+                                parseDaughters(dnode);
+                            } else if (dnode.IsMap()) {
+                                YAML::Node dn = dnode["daughters"];
+                                if (!dn) {
+                                    addError(sctx + ": step mapping requires a "
+                                             "'daughters' key");
+                                    step_ok = false;
+                                } else {
+                                    parseDaughters(dn);
+                                }
+                                if (step_ok) {
+                                    std::string err;
+                                    if (dnode["has_bf"]) {
+                                        bool hb = true;
+                                        if (!yamlStrictBool(dnode["has_bf"], hb, err)) {
+                                            addError(sctx + ": has_bf: " + err);
+                                            step_ok = false;
+                                        } else {
+                                            step.has_bf = hb;
+                                            step.has_bf_explicit = true;
+                                        }
+                                    }
+                                    if (dnode["bf_d"]) {
+                                        double bd = 0.0;
+                                        if (!yamlStrictDouble(dnode["bf_d"], bd, err) ||
+                                            bd < 0.0) {
+                                            addError(sctx + ": bf_d must be a "
+                                                     "non-negative number");
+                                            step_ok = false;
+                                        } else {
+                                            step.bf_d = bd;
+                                        }
+                                    }
+                                    if (dnode["p_break"]) {
+                                        bool pb = false;
+                                        if (!yamlStrictBool(dnode["p_break"], pb, err)) {
+                                            addError(sctx + ": p_break: " + err);
+                                            step_ok = false;
+                                        } else {
+                                            step.p_break = pb;
+                                        }
+                                    }
+                                    // 分波白名单: sl=[S,L] 或 ls=[L,S]（S 物理自旋）→ 内部 {2S+1, L}
+                                    if (dnode["ls"]) {
+                                        std::vector<std::vector<int>> sl;
+                                        if (!parseSLFilterChecked(dnode["ls"], true, sl, err)) {
+                                            addError(sctx + ": ls: " + err);
+                                            step_ok = false;
+                                        } else {
+                                            step.sl_filter = std::move(sl);
+                                        }
+                                    } else if (dnode["sl"]) {
+                                        std::vector<std::vector<int>> sl;
+                                        if (!parseSLFilterChecked(dnode["sl"], false, sl, err)) {
+                                            addError(sctx + ": sl: " + err);
+                                            step_ok = false;
+                                        } else {
+                                            step.sl_filter = std::move(sl);
+                                        }
+                                    }
+                                }
+                            } else {
+                                addError(sctx + ": daughters must be a sequence or a "
+                                         "mapping {daughters: [...], ...}");
+                                step_ok = false;
+                            }
+
+                            if (!step_ok) continue;
+                            if (daughters.size() != 2) {
+                                addError(sctx + ": must have exactly 2 daughters (got " +
+                                         std::to_string(daughters.size()) + ")");
+                                continue;
+                            }
+                            step.daughters = std::move(daughters);
+                            chain.decay_steps.push_back(std::move(step));
+                        }
                     }
                 }
             }
 
             // 解析共振态链
             for (const auto &res_node : chain_data) {
-                std::string key = res_node.first.as<std::string>();
-                if (key != "decay" && key != "legend" && key != "symmetrize") {
-                    ResonanceChainConfig res_chain;
-                    res_chain.intermediate = key;
-
-                    for (const auto &spin_node : res_node.second) {
-                        for (const auto &spin_pair : spin_node) {
-                            SpinChainConfig spin_chain;
-
-                            if (spin_pair.first.IsSequence()) {
-                                for (const auto &jp : spin_pair.first) {
-                                    if (jp["J"]) {
-                                        std::string j_str =
-                                            jp["J"].as<std::string>();
-                                        spin_chain.spin_parity.push_back(
-                                            2 * transJValue(j_str) + 1);
-                                    }
-                                    if (jp["P"])
-                                        spin_chain.spin_parity.push_back(
-                                            jp["P"].as<int>());
-                                }
-                            }
-
-                            spin_chain.resonances =
-                                spin_pair.second.as<std::vector<std::string>>();
-                            res_chain.spin_chains.push_back(spin_chain);
-                        }
-                    }
+                std::string key;
+                if (!yamlScalarToString(res_node.first, key) || trimStr(key).empty()) {
+                    addError(process_ctx + ": intermediate key must be a non-empty scalar");
+                    continue;
+                }
+                key = trimStr(key);
+                if (key == "decay" || key == "legend" || key == "symmetrize") continue;
+                if (key == "legends") {
+                    addError(process_ctx + ": 'legends' (plural) is only supported in "
+                             "compact format; use 'legend'");
+                    continue;
+                }
+                const std::string ictx =
+                    process_ctx + ": intermediate '" + key + "'";
+                ResonanceChainConfig res_chain;
+                res_chain.intermediate = key;
+                const YAML::Node &entries = res_node.second;
+                if (!entries || entries.IsNull() || !entries.IsSequence() ||
+                    entries.size() == 0) {
+                    addError(ictx + ": must be a non-empty sequence of "
+                             "[J: .., P: ..]: [res...] entries");
                     chain.resonance_chains.push_back(res_chain);
+                    continue;
+                }
+                for (const auto &spin_node : entries) {
+                    if (!spin_node.IsMap()) {
+                        addError(ictx + ": JP entry must be a mapping like "
+                                 "[J: 1, P: -1]: [res]");
+                        continue;
+                    }
+                    for (const auto &spin_pair : spin_node) {
+                        int spin_2j1 = 0, parity = 0;
+                        std::string jerr;
+                        if (!parseJpSequence(spin_pair.first, spin_2j1, parity, jerr)) {
+                            addError(ictx + ": " + jerr);
+                            continue;
+                        }
+                        if (!spin_pair.second || !spin_pair.second.IsSequence() ||
+                            spin_pair.second.size() == 0) {
+                            addError(ictx + ": JP block value must be a non-empty "
+                                     "sequence of resonance names");
+                            continue;
+                        }
+                        std::vector<std::string> rnames;
+                        bool ok = true;
+                        for (size_t ri = 0; ri < spin_pair.second.size(); ++ri) {
+                            std::string rn;
+                            if (!yamlScalarToString(spin_pair.second[ri], rn) ||
+                                trimStr(rn).empty()) {
+                                addError(ictx + ": resonance name at index " +
+                                         std::to_string(ri) +
+                                         " must be a non-empty string");
+                                ok = false;
+                                continue;
+                            }
+                            rnames.push_back(trimStr(rn));
+                        }
+                        if (!ok) continue;
+                        SpinChainConfig spin_chain;
+                        spin_chain.spin_parity = {spin_2j1, parity};
+                        spin_chain.resonances = std::move(rnames);
+                        res_chain.spin_chains.push_back(std::move(spin_chain));
+                    }
+                }
+                chain.resonance_chains.push_back(std::move(res_chain));
+            }
+
+            if (chain_data["legend"]) {
+                const YAML::Node &ln = chain_data["legend"];
+                if (!ln.IsSequence()) {
+                    addError(process_ctx + ": legend must be a sequence of strings");
+                } else {
+                    for (const auto &part : ln) {
+                        std::string s;
+                        if (!yamlScalarToString(part, s)) {
+                            addError(process_ctx + ": legend entries must be strings");
+                            break;
+                        }
+                        chain.legend_template.push_back(s);
+                    }
                 }
             }
 
-            if (chain_data["legend"])
-                chain.legend_template =
-                    chain_data["legend"].as<std::vector<std::string>>();
-
             decay_chains_.push_back(chain);
+        }
+        } catch (const std::exception &e) {
+            decay_chains_.resize(chain_start);
+            addError(process_ctx + ": " + e.what());
+        } catch (...) {
+            decay_chains_.resize(chain_start);
+            addError(process_ctx + ": unknown exception");
         }
     }
 }
 
 void ConfigParser::parseResonances(const YAML::Node &node)
 {
+    if (!node || !node.IsMap()) {
+        addError("Resonances must be a mapping of resonance_name -> definition");
+        return;
+    }
+    if (node.size() == 0) {
+        addError("Resonances section contains no resonances");
+        return;
+    }
     for (const auto &res_node : node) {
-        std::string name = res_node.first.as<std::string>();
-        const auto &props = res_node.second;
-
-        ResonanceConfig res;
-        res.name = name;
-        // J/P 可选：不写时 J=-1（哨兵）、P=0（哨兵）——由 intermediates 的
-        // [J, P] 决定量子数（CP 共轭对等场景：同一共振 N 在两条链中宇称相反）。
-        // auto-detect（intermediates 不带 [J,P] 只写名字）依赖此字段分组，
-        // 哨兵值在该路径下会被报错跳过（见下方 jp_groups 检查）。
-        if (props["J"])
-            res.J = static_cast<int>(2 * transJValue(props["J"].as<std::string>()) + 1);
-        else
-            res.J = -1;
-        res.P = props["P"] ? props["P"].as<int>() : 0;
-        res.type = props["model"].as<std::string>();
-        // 参数值: paramValues（新规范名）或 parameters（旧名，兼容）
-        if (props["paramValues"])
-            res.parameters = props["paramValues"].as<std::vector<double>>();
-        else if (props["parameters"])
-            res.parameters = props["parameters"].as<std::vector<double>>();
-
-        // 模型选项（Hist: file/bins/range/extrapolate；Interp: file/method）
-        // 支持两种写法（直接键优先于嵌套映射）：
-        //   1) 直接键:   file: xxx  method: linear
-        //   2) 嵌套映射: options: {file: xxx, method: linear}
-        // 旧解析器只读直接键 → tests/configs/interp.yml、example/config.yml 的
-        // options 嵌套写法被静默丢弃（Interp 表读不到 → F≡1）。
-        auto yamlScalarStr = [](const YAML::Node& v) -> std::string {
-            if (v.IsSequence()) {
-                std::string s;
-                for (size_t i = 0; i < v.size(); ++i) {
-                    if (i) s += ",";
-                    s += v[i].as<std::string>();
-                }
-                return s;
-            }
-            return v.as<std::string>();
-        };
-        if (props["options"] && props["options"].IsMap()) {
-            for (const auto& kv : props["options"])
-                res.options[kv.first.as<std::string>()] = yamlScalarStr(kv.second);
+        std::string name;
+        if (!yamlScalarToString(res_node.first, name) || trimStr(name).empty()) {
+            addError("Resonances: resonance name must be a non-empty scalar");
+            continue;
         }
-        if (props["file"])        res.options["file"] = props["file"].as<std::string>();
-        if (props["method"])      res.options["method"] = props["method"].as<std::string>();
-        if (props["bins"])        res.options["bins"] = props["bins"].as<std::string>();
-        if (props["range"]) {
-            auto r = props["range"].as<std::vector<double>>();
-            std::string s;
-            for (size_t i = 0; i < r.size(); ++i) {
-                if (i) s += ",";
-                s += std::to_string(r[i]);
-            }
-            res.options["range"] = s;
+        name = trimStr(name);
+        const std::string ctx = "Resonances." + name;
+        if (resonances_.count(name)) {
+            addError(ctx + ": duplicate resonance definition");
+            continue;
         }
-        if (props["extrapolate"]) res.options["extrapolate"] = props["extrapolate"].as<std::string>();
-        // Custom 模型: paramNames(参数名列表) 和 expr(表达式)
-        // （旧名 params 兼容）
-        YAML::Node pnames = props["paramNames"] ? props["paramNames"]
-                                                : props["params"];
-        if (pnames) {
-            auto pl = pnames.as<std::vector<std::string>>();
-            std::string s;
-            for (size_t i = 0; i < pl.size(); ++i) {
-                if (i) s += ",";
-                s += pl[i];
+        try {
+            const YAML::Node &props = res_node.second;
+            if (!props || !props.IsMap()) {
+                addError(ctx + ": definition must be a mapping");
+                continue;
             }
-            res.options["params"] = s;
-        }
-        if (props["expr"]) res.options["expr"] = props["expr"].as<std::string>();
 
-        // 解析 channels 字段（仅 Flatte 使用）
-        if (props["channels"]) {
-            for (const auto& ch : props["channels"]) {
-                res.channels.push_back(ch.as<std::vector<double>>());
-            }
-        }
+            ResonanceConfig res;
+            res.name = name;
+            bool ok = true;
+            std::string err;
 
-        // 处理tex字段，可能是字符串或字符串数组；缺失时默认用共振态名字
-        if (props["tex"]) {
-            if (props["tex"].IsSequence()) {
-                // tex是数组
-                for (const auto &tex_part : props["tex"]) {
-                    res.tex.push_back(tex_part.as<std::string>());
+            // J/P 可选：不写时 J=-1（哨兵）、P=0（哨兵）——由 intermediates 的
+            // [J, P] 决定量子数（CP 共轭对等场景：同一共振 N 在两条链中宇称相反）。
+            if (props["J"]) {
+                double j_val = 0.0;
+                if (!yamlHalfInteger(props["J"], j_val, false, err)) {
+                    addError(ctx + ": invalid J: " + err);
+                    ok = false;
+                } else {
+                    res.J = static_cast<int>(std::lround(2.0 * j_val + 1.0));
                 }
             } else {
-                // 单个字符串，放入向量中
-                res.tex.push_back(props["tex"].as<std::string>());
+                res.J = -1;
             }
-        } else {
-            res.tex.push_back(name);   // 默认: 用共振态名字显示
-        }
-
-        // 解析free字段: [0,1] 扫params[0]和params[1]; [-1] 全扫
-        if (props["free"]) {
-            res.free = props["free"].as<std::vector<int>>();
-        }
-
-        // 势垒因子（此共振态作为中间态时）: has_bf / bf_d
-        if (props["has_bf"]) {
-            res.has_bf = props["has_bf"].as<bool>();
-            res.has_bf_explicit = true;
-        }
-        if (props["bf_d"]) {
-            res.bf_d = props["bf_d"].as<double>();
-        }
-
-        // 解析free_range: 每个free参数对应的 [lower, upper]
-        if (props["free_range"]) {
-            for (const auto& range_node : props["free_range"]) {
-                res.free_range.push_back(range_node.as<std::vector<double>>());
+            if (props["P"]) {
+                int p_val = 0;
+                if (!yamlStrictInt(props["P"], p_val, err) ||
+                    (p_val != 1 && p_val != -1)) {
+                    addError(ctx + ": P must be +1 or -1");
+                    ok = false;
+                } else {
+                    res.P = p_val;
+                }
+            } else {
+                res.P = 0;
             }
-        }
 
-        resonances_[name] = res;
+            // model（必需；具体模型名由模型层校验）
+            if (!props["model"]) {
+                addError(ctx + ": missing model");
+                ok = false;
+            } else {
+                std::string model;
+                if (!yamlScalarToString(props["model"], model) || trimStr(model).empty()) {
+                    addError(ctx + ": model must be a non-empty string");
+                    ok = false;
+                } else {
+                    res.type = trimStr(model);
+                }
+            }
+
+            // 参数值: paramValues（新规范名）或 parameters（旧名，兼容）
+            auto parseParamList = [&](const YAML::Node &pn) -> bool {
+                if (!pn.IsSequence()) {
+                    addError(ctx + ": parameters must be a sequence of numbers");
+                    return false;
+                }
+                std::vector<double> vals;
+                for (size_t i = 0; i < pn.size(); ++i) {
+                    double v = 0.0;
+                    if (!yamlStrictDouble(pn[i], v, err)) {
+                        addError(ctx + ": parameters[" + std::to_string(i) + "]: " + err);
+                        return false;
+                    }
+                    vals.push_back(v);
+                }
+                res.parameters = std::move(vals);
+                return true;
+            };
+            if (props["paramValues"]) {
+                if (!parseParamList(props["paramValues"])) ok = false;
+            } else if (props["parameters"]) {
+                if (!parseParamList(props["parameters"])) ok = false;
+            }
+
+            // 模型选项（Hist: file/bins/range/extrapolate；Interp: file/method）
+            // 支持两种写法（直接键优先于嵌套映射）：
+            //   1) 直接键:   file: xxx  method: linear
+            //   2) 嵌套映射: options: {file: xxx, method: linear}
+            auto yamlScalarStr = [&](const YAML::Node &v, std::string &out) -> bool {
+                if (v.IsSequence()) {
+                    std::string s;
+                    for (size_t i = 0; i < v.size(); ++i) {
+                        std::string part;
+                        if (!yamlScalarToString(v[i], part)) return false;
+                        if (i) s += ",";
+                        s += part;
+                    }
+                    out = s;
+                    return true;
+                }
+                return yamlScalarToString(v, out);
+            };
+            if (props["options"]) {
+                if (!props["options"].IsMap()) {
+                    addError(ctx + ": options must be a mapping");
+                    ok = false;
+                } else {
+                    for (const auto &kv : props["options"]) {
+                        std::string key, val;
+                        if (!yamlScalarToString(kv.first, key) || key.empty()) {
+                            addError(ctx + ": options keys must be non-empty strings");
+                            ok = false;
+                            continue;
+                        }
+                        if (!yamlScalarStr(kv.second, val)) {
+                            addError(ctx + ": options." + key +
+                                     " must be a scalar or a sequence of scalars");
+                            ok = false;
+                            continue;
+                        }
+                        res.options[key] = val;
+                    }
+                }
+            }
+            auto copyScalarOption = [&](const char *field, const char *opt) {
+                if (!props[field]) return;
+                std::string s;
+                if (!yamlScalarToString(props[field], s)) {
+                    addError(ctx + ": " + field + " must be a scalar");
+                    ok = false;
+                    return;
+                }
+                res.options[opt] = s;
+            };
+            copyScalarOption("file", "file");
+            copyScalarOption("method", "method");
+            copyScalarOption("bins", "bins");
+            copyScalarOption("extrapolate", "extrapolate");
+            if (props["range"]) {
+                if (!props["range"].IsSequence()) {
+                    addError(ctx + ": range must be a sequence of numbers");
+                    ok = false;
+                } else {
+                    std::string s;
+                    for (size_t i = 0; i < props["range"].size(); ++i) {
+                        double v = 0.0;
+                        if (!yamlStrictDouble(props["range"][i], v, err)) {
+                            addError(ctx + ": range[" + std::to_string(i) + "]: " + err);
+                            ok = false;
+                            break;
+                        }
+                        if (i) s += ",";
+                        s += std::to_string(v);
+                    }
+                    if (ok) res.options["range"] = s;
+                }
+            }
+            // Custom 模型: paramNames(参数名列表) 和 expr(表达式)（旧名 params 兼容）
+            YAML::Node pnames = props["paramNames"] ? props["paramNames"]
+                                                    : props["params"];
+            if (pnames) {
+                if (!pnames.IsSequence()) {
+                    addError(ctx + ": paramNames/params must be a sequence of strings");
+                    ok = false;
+                } else {
+                    std::string s;
+                    bool pok = true;
+                    for (size_t i = 0; i < pnames.size(); ++i) {
+                        std::string pn;
+                        if (!yamlScalarToString(pnames[i], pn)) {
+                            addError(ctx + ": paramNames[" + std::to_string(i) +
+                                     "] must be a string");
+                            pok = false;
+                            break;
+                        }
+                        if (i) s += ",";
+                        s += pn;
+                    }
+                    if (pok) res.options["params"] = s;
+                    else ok = false;
+                }
+            }
+            copyScalarOption("expr", "expr");
+
+            // 解析 channels 字段（仅 Flatte / GS 使用）
+            if (props["channels"]) {
+                if (!props["channels"].IsSequence()) {
+                    addError(ctx + ": channels must be a sequence of [m_a, m_b] lists");
+                    ok = false;
+                } else {
+                    for (size_t ci = 0; ci < props["channels"].size(); ++ci) {
+                        const YAML::Node &ch = props["channels"][ci];
+                        if (!ch.IsSequence()) {
+                            addError(ctx + ": channels[" + std::to_string(ci) +
+                                     "] must be a sequence of numbers");
+                            ok = false;
+                            continue;
+                        }
+                        std::vector<double> row;
+                        bool rok = true;
+                        for (size_t k = 0; k < ch.size(); ++k) {
+                            double v = 0.0;
+                            if (!yamlStrictDouble(ch[k], v, err)) {
+                                addError(ctx + ": channels[" + std::to_string(ci) +
+                                         "][" + std::to_string(k) + "]: " + err);
+                                rok = false;
+                                break;
+                            }
+                            row.push_back(v);
+                        }
+                        if (rok) res.channels.push_back(std::move(row));
+                        else ok = false;
+                    }
+                }
+            }
+
+            // 处理tex字段，可能是字符串或字符串数组；缺失时默认用共振态名字
+            if (props["tex"]) {
+                if (props["tex"].IsSequence()) {
+                    for (const auto &tex_part : props["tex"]) {
+                        std::string t;
+                        if (!yamlScalarToString(tex_part, t)) {
+                            addError(ctx + ": tex entries must be strings");
+                            ok = false;
+                            continue;
+                        }
+                        res.tex.push_back(t);
+                    }
+                } else {
+                    std::string t;
+                    if (!yamlScalarToString(props["tex"], t)) {
+                        addError(ctx + ": tex must be a string or a list of strings");
+                        ok = false;
+                    } else {
+                        res.tex.push_back(t);
+                    }
+                }
+            } else {
+                res.tex.push_back(name);   // 默认: 用共振态名字显示
+            }
+
+            // 解析free字段: [0,1] 扫params[0]和params[1]; [-1] 全扫
+            if (props["free"]) {
+                if (!props["free"].IsSequence()) {
+                    addError(ctx + ": free must be a sequence of parameter indices");
+                    ok = false;
+                } else {
+                    for (size_t fi = 0; fi < props["free"].size(); ++fi) {
+                        int idx = 0;
+                        if (!yamlStrictInt(props["free"][fi], idx, err)) {
+                            addError(ctx + ": free[" + std::to_string(fi) + "]: " + err);
+                            ok = false;
+                            continue;
+                        }
+                        if (idx < -1) {
+                            addError(ctx + ": free[" + std::to_string(fi) +
+                                     "] must be -1 or a non-negative parameter index");
+                            ok = false;
+                            continue;
+                        }
+                        if (idx >= 0 &&
+                            static_cast<size_t>(idx) >= res.parameters.size()) {
+                            addError(ctx + ": free index " + std::to_string(idx) +
+                                     " out of range for " +
+                                     std::to_string(res.parameters.size()) +
+                                     " parameters");
+                            ok = false;
+                            continue;
+                        }
+                        res.free.push_back(idx);
+                    }
+                }
+            }
+
+            // 势垒因子（此共振态作为中间态时）: has_bf / bf_d
+            if (props["has_bf"]) {
+                bool hb = true;
+                if (!yamlStrictBool(props["has_bf"], hb, err)) {
+                    addError(ctx + ": has_bf: " + err);
+                    ok = false;
+                } else {
+                    res.has_bf = hb;
+                    res.has_bf_explicit = true;
+                }
+            }
+            if (props["bf_d"]) {
+                double bd = 0.0;
+                if (!yamlStrictDouble(props["bf_d"], bd, err) || bd < 0.0) {
+                    addError(ctx + ": bf_d must be a non-negative number");
+                    ok = false;
+                } else {
+                    res.bf_d = bd;
+                }
+            }
+
+            // 解析free_range: 每个free参数对应的 [lower, upper]
+            if (props["free_range"]) {
+                if (!props["free_range"].IsSequence()) {
+                    addError(ctx + ": free_range must be a sequence of [lower, upper] lists");
+                    ok = false;
+                } else {
+                    for (size_t ri = 0; ri < props["free_range"].size(); ++ri) {
+                        const YAML::Node &range_node = props["free_range"][ri];
+                        if (!range_node.IsSequence() || range_node.size() < 2) {
+                            addError(ctx + ": free_range[" + std::to_string(ri) +
+                                     "] must be [lower, upper]");
+                            ok = false;
+                            continue;
+                        }
+                        std::vector<double> row;
+                        bool rok = true;
+                        for (size_t k = 0; k < range_node.size(); ++k) {
+                            double v = 0.0;
+                            if (!yamlStrictDouble(range_node[k], v, err)) {
+                                addError(ctx + ": free_range[" + std::to_string(ri) +
+                                         "]: " + err);
+                                rok = false;
+                                break;
+                            }
+                            row.push_back(v);
+                        }
+                        if (rok) res.free_range.push_back(std::move(row));
+                        else ok = false;
+                    }
+                }
+            }
+
+            if (ok) resonances_[name] = res;
+        } catch (const std::exception &e) {
+            addError(ctx + ": " + e.what());
+        }
     }
 }
 
@@ -1582,136 +3047,274 @@ void ConfigParser::parseConstraints(const YAML::Node &node)
 
     // 解析全局 maxL
     if (node["maxL"]) {
-        global_maxL_ = node["maxL"].as<int>();
+        int v = 0;
+        std::string err;
+        if (!yamlStrictInt(node["maxL"], v, err) || v < -1) {
+            addError("Constraints.maxL must be an integer >= -1 (-1 = no limit)");
+        } else {
+            global_maxL_ = v;
+        }
     }
 
     // 解析全局 barrier factor d
     if (node["bf_d"]) {
-        global_bf_d_ = node["bf_d"].as<double>();
+        double v = 0.0;
+        std::string err;
+        if (!yamlStrictDouble(node["bf_d"], v, err) || v < 0.0) {
+            addError("Constraints.bf_d must be a non-negative number");
+        } else {
+            global_bf_d_ = v;
+        }
     }
 
     // 解析全局势垒开关 has_bf（默认开启）
     if (node["has_bf"]) {
-        global_has_bf_ = node["has_bf"].as<bool>();
+        bool v = true;
+        std::string err;
+        if (!yamlStrictBool(node["has_bf"], v, err)) {
+            addError("Constraints.has_bf: " + err);
+        } else {
+            global_has_bf_ = v;
+        }
     }
 
     // ---- 命名变量约束（theta 参数，按 "resName_paramName" 匹配）----
     // fix_var: {rho_770_mass: 0.775, ...} — 固定参数值
     if (node["fix_var"]) {
-        for (const auto& kv : node["fix_var"]) {
-            fix_var_[kv.first.as<std::string>()] = kv.second.as<double>();
+        if (!node["fix_var"].IsMap()) {
+            addError("Constraints.fix_var must be a mapping of name -> fixed value");
+        } else {
+            for (const auto& kv : node["fix_var"]) {
+                std::string name;
+                double val = 0.0;
+                std::string err;
+                if (!yamlScalarToString(kv.first, name) || trimStr(name).empty()) {
+                    addError("Constraints.fix_var: parameter name must be a non-empty string");
+                    continue;
+                }
+                if (!yamlStrictDouble(kv.second, val, err)) {
+                    addError("Constraints.fix_var." + name + ": " + err);
+                    continue;
+                }
+                fix_var_[trimStr(name)] = val;
+            }
         }
     }
     // free_var: [name, ...] — 取消 fix_var 的固定
     if (node["free_var"]) {
-        for (const auto& nm : node["free_var"]) {
-            free_var_.insert(nm.as<std::string>());
+        if (!node["free_var"].IsSequence()) {
+            addError("Constraints.free_var must be a sequence of parameter names");
+        } else {
+            for (size_t i = 0; i < node["free_var"].size(); ++i) {
+                std::string nm;
+                if (!yamlScalarToString(node["free_var"][i], nm) || trimStr(nm).empty()) {
+                    addError("Constraints.free_var[" + std::to_string(i) +
+                             "] must be a non-empty string");
+                    continue;
+                }
+                free_var_.insert(trimStr(nm));
+            }
         }
     }
     // var_range: {name: [lower, upper], ...} — 覆盖拟合范围
     if (node["var_range"]) {
-        for (const auto& kv : node["var_range"]) {
-            const auto& range = kv.second;
-            if (range.IsSequence() && range.size() >= 2) {
-                var_range_[kv.first.as<std::string>()] =
-                    { range[0].as<double>(), range[1].as<double>() };
-            } else {
-                std::cerr << "Warning: var_range 项 \"" << kv.first.as<std::string>()
-                          << "\" 应为 [lower, upper]，已忽略" << std::endl;
+        if (!node["var_range"].IsMap()) {
+            addError("Constraints.var_range must be a mapping of name -> [lower, upper]");
+        } else {
+            for (const auto& kv : node["var_range"]) {
+                std::string name;
+                std::string err;
+                if (!yamlScalarToString(kv.first, name) || trimStr(name).empty()) {
+                    addError("Constraints.var_range: parameter name must be a non-empty string");
+                    continue;
+                }
+                name = trimStr(name);
+                const YAML::Node &range = kv.second;
+                double lo = 0.0, hi = 0.0;
+                if (!range.IsSequence() || range.size() < 2 ||
+                    !yamlStrictDouble(range[0], lo, err) ||
+                    !yamlStrictDouble(range[1], hi, err)) {
+                    addError("Constraints.var_range." + name +
+                             " must be [lower, upper] with numeric bounds");
+                    continue;
+                }
+                if (lo > hi) {
+                    addError("Constraints.var_range." + name +
+                             ": lower bound must be <= upper bound");
+                    continue;
+                }
+                var_range_[name] = {lo, hi};
             }
         }
     }
     // var_equal: [[n1, n2, ...], ...] — 一组参数共享（owner = 组内第一个有槽的名字）
     if (node["var_equal"]) {
-        for (const auto& group : node["var_equal"]) {
-            std::vector<std::string> names;
-            for (const auto& nm : group) names.push_back(nm.as<std::string>());
-            if (names.size() >= 2) var_equal_.push_back(std::move(names));
+        if (!node["var_equal"].IsSequence()) {
+            addError("Constraints.var_equal must be a sequence of parameter-name groups");
+        } else {
+            for (size_t gi = 0; gi < node["var_equal"].size(); ++gi) {
+                const YAML::Node &group = node["var_equal"][gi];
+                if (!group.IsSequence() || group.size() < 2) {
+                    addError("Constraints.var_equal[" + std::to_string(gi) +
+                             "] must be a sequence of at least 2 parameter names");
+                    continue;
+                }
+                std::vector<std::string> names;
+                bool ok = true;
+                for (const auto& nm : group) {
+                    std::string s;
+                    if (!yamlScalarToString(nm, s) || trimStr(s).empty()) {
+                        addError("Constraints.var_equal[" + std::to_string(gi) +
+                                 "] entries must be non-empty strings");
+                        ok = false;
+                        break;
+                    }
+                    names.push_back(trimStr(s));
+                }
+                if (ok) var_equal_.push_back(std::move(names));
+            }
         }
     }
     // gauss_constr: {name: sigma, ...} — 高斯罚项 Σ(x-μ)²/(2σ²)，μ = 初始值
     if (node["gauss_constr"]) {
-        for (const auto& kv : node["gauss_constr"]) {
-            gauss_constr_[kv.first.as<std::string>()] = kv.second.as<double>();
+        if (!node["gauss_constr"].IsMap()) {
+            addError("Constraints.gauss_constr must be a mapping of name -> sigma");
+        } else {
+            for (const auto& kv : node["gauss_constr"]) {
+                std::string name;
+                double sigma = 0.0;
+                std::string err;
+                if (!yamlScalarToString(kv.first, name) || trimStr(name).empty()) {
+                    addError("Constraints.gauss_constr: parameter name must be a non-empty string");
+                    continue;
+                }
+                name = trimStr(name);
+                if (!yamlStrictDouble(kv.second, sigma, err)) {
+                    addError("Constraints.gauss_constr." + name + ": " + err);
+                    continue;
+                }
+                if (sigma <= 0.0) {
+                    addError("Constraints.gauss_constr." + name +
+                             ": sigma must be > 0");
+                    continue;
+                }
+                gauss_constr_[name] = sigma;
+            }
         }
     }
 
     // free_phsp_amplitudes: true/false — phsp 振幅不驻留（流式），仅固定质量/宽度时生效
     if (node["free_phsp_amplitudes"]) {
-        free_phsp_amplitudes_ = node["free_phsp_amplitudes"].as<bool>();
-        std::cout << "Constraints.free_phsp_amplitudes = "
-                  << (free_phsp_amplitudes_ ? "true" : "false") << std::endl;
-    }
-
-    // 解析全同粒子分组: identical: [[pi01, pi02], [Ks1, Ks2]]
-    if (node["identical"]) {
-        int group_idx = 1;
-        for (const auto& group : node["identical"]) {
-            auto names = group.as<std::vector<std::string>>();
-            std::string group_name = "identical" + std::to_string(group_idx++);
-            for (auto& p : particles_) {
-                for (const auto& name : names) {
-                    if (p.name == name) {
-                        p.identical_group = group_name;
-                    }
-                }
-            }
-        }
-        // 验证: 同一分组内粒子自旋一致
-        auto groups = getIdenticalGroups();
-        for (const auto& [gname, pnames] : groups) {
-            int ref_spin = -1;
-            for (const auto& p : particles_) {
-                if (p.name == pnames[0]) { ref_spin = p.spin; break; }
-            }
-            for (const auto& nm : pnames) {
-                for (const auto& p : particles_) {
-                    if (p.name == nm && p.spin != ref_spin) {
-                        std::cerr << "Warning: identical group \"" << gname
-                                  << "\" contains particles with different spins" << std::endl;
-                    }
-                }
-            }
+        bool v = false;
+        std::string err;
+        if (!yamlStrictBool(node["free_phsp_amplitudes"], v, err)) {
+            addError("Constraints.free_phsp_amplitudes: " + err);
+        } else {
+            free_phsp_amplitudes_ = v;
+            std::cout << "Constraints.free_phsp_amplitudes = "
+                      << (free_phsp_amplitudes_ ? "true" : "false") << std::endl;
         }
     }
+    // identical 已在构造阶段（DecayChains 之前）由 parseIdenticalGroups 解析；
+    // 这里不重复解析，避免重复报错/重复赋值。
 
     // 解析 trans 约束 — 三种格式:
     //   矩阵:  - [A, B]: [[-1, -1]]           → 复数矩阵
     //   列表:  - [A, B]: [1]  或  [-1]       → 实数标量列表
     //   标量:  - [A, B]: 1    或  -1          → 单个实数
     if (node["trans"]) {
-        for (const auto &constraint_list : node["trans"]) {
-            for (const auto &pair : constraint_list) {
-                ConstraintConfig constraint;
-                constraint.type = "trans";
-                constraint.names = pair.first.as<std::vector<std::string>>();
-                const YAML::Node &values = pair.second;
+        if (!node["trans"].IsSequence()) {
+            addError("Constraints.trans must be a sequence of constraint mappings");
+        } else {
+            for (size_t ti = 0; ti < node["trans"].size(); ++ti) {
+                const YAML::Node &constraint_list = node["trans"][ti];
+                const std::string tctx = "Constraints.trans[" + std::to_string(ti) + "]";
+                if (!constraint_list.IsMap()) {
+                    addError(tctx + " must be a mapping of [names] -> values");
+                    continue;
+                }
+                for (const auto &pair : constraint_list) {
+                    const YAML::Node &names_node = pair.first;
+                    const YAML::Node &values = pair.second;
+                    if (!names_node.IsSequence() || names_node.size() == 0) {
+                        addError(tctx + ": constraint key must be a non-empty "
+                                 "sequence of names");
+                        continue;
+                    }
+                    ConstraintConfig constraint;
+                    constraint.type = "trans";
+                    bool ok = true;
+                    for (size_t ni = 0; ni < names_node.size(); ++ni) {
+                        std::string nm;
+                        if (!yamlScalarToString(names_node[ni], nm) ||
+                            trimStr(nm).empty()) {
+                            addError(tctx + ": name at index " + std::to_string(ni) +
+                                     " must be a non-empty string");
+                            ok = false;
+                            break;
+                        }
+                        constraint.names.push_back(trimStr(nm));
+                    }
+                    if (!ok) continue;
 
-                if (values.IsSequence()) {
-                    if (values.size() > 0 && values[0].IsSequence()) {
-                        // Matrix format: [[-1, -1], [0, 1], ...]
-                        for (const auto &row : values) {
-                            if (row.IsSequence() && row.size() >= 2) {
+                    std::string err;
+                    if (values.IsSequence()) {
+                        if (values.size() == 0) {
+                            addError(tctx + ": trans value sequence is empty");
+                            continue;
+                        }
+                        if (values[0].IsSequence()) {
+                            // Matrix format: [[-1, -1], [0, 1], ...]
+                            for (size_t ri = 0; ri < values.size(); ++ri) {
+                                const YAML::Node &row = values[ri];
+                                if (!row.IsSequence() || row.size() < 2) {
+                                    addError(tctx + ": matrix row " +
+                                             std::to_string(ri) + " must be [re, im]");
+                                    ok = false;
+                                    continue;
+                                }
+                                double re = 0.0, im = 0.0;
+                                if (!yamlStrictDouble(row[0], re, err) ||
+                                    !yamlStrictDouble(row[1], im, err)) {
+                                    addError(tctx + ": matrix row " +
+                                             std::to_string(ri) +
+                                             " must contain numbers");
+                                    ok = false;
+                                    continue;
+                                }
                                 constraint.values.push_back(
-                                    std::complex<double>(
-                                        row[0].as<double>(),
-                                        row[1].as<double>()));
+                                    std::complex<double>(re, im));
+                            }
+                        } else {
+                            // Simple list format: [1] or [-1, 1, ...]
+                            for (size_t vi = 0; vi < values.size(); ++vi) {
+                                double v = 0.0;
+                                if (!yamlStrictDouble(values[vi], v, err)) {
+                                    addError(tctx + ": value[" +
+                                             std::to_string(vi) + "]: " + err);
+                                    ok = false;
+                                    continue;
+                                }
+                                constraint.values.push_back(
+                                    std::complex<double>(v, 0.0));
                             }
                         }
-                    } else {
-                        // Simple list format: [1] or [-1, 1, ...]
-                        for (const auto &v : values) {
+                    } else if (values.IsScalar()) {
+                        // Scalar format: 1 or -1
+                        double v = 0.0;
+                        if (!yamlStrictDouble(values, v, err)) {
+                            addError(tctx + ": trans value: " + err);
+                            ok = false;
+                        } else {
                             constraint.values.push_back(
-                                std::complex<double>(v.as<double>(), 0.0));
+                                std::complex<double>(v, 0.0));
                         }
+                    } else {
+                        addError(tctx + ": trans value must be a scalar, list, or matrix");
+                        ok = false;
                     }
-                } else if (values.IsScalar()) {
-                    // Scalar format: 1 or -1
-                    constraint.values.push_back(
-                        std::complex<double>(values.as<double>(), 0.0));
+                    if (ok) constraints_.push_back(std::move(constraint));
                 }
-
-                constraints_.push_back(constraint);
             }
         }
     }
@@ -1721,6 +3324,67 @@ void ConfigParser::parsePlotConfig(const YAML::Node &node)
 {
     plot_configs_.clear();
 
+    std::set<std::string> particle_names;
+    for (const auto &p : particles_) particle_names.insert(p.name);
+
+    auto checkObsParticles = [&](const ObsSpec &spec, const std::string &ctx) -> bool {
+        bool ok = true;
+        auto checkList = [&](const std::vector<std::string> &names, const char *role) {
+            for (const auto &nm : names) {
+                if (!particle_names.count(nm)) {
+                    addError(ctx + ": " + role + " references unknown particle '" +
+                             nm + "' (not defined in Particles)");
+                    ok = false;
+                }
+            }
+        };
+        checkList(spec.args, "argument");
+        checkList(spec.boost, "boost frame");
+        checkList(spec.axis, "axis");
+        return ok;
+    };
+
+    auto parseDisplayField = [&](const YAML::Node &dn, const std::string &ctx,
+                                 std::vector<std::string> &out) -> bool {
+        out.clear();
+        if (!dn) return true;
+        if (!dn.IsSequence()) {
+            addError(ctx + ": display must be a sequence of strings");
+            return false;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < dn.size(); ++i) {
+            std::string s;
+            if (!yamlScalarToString(dn[i], s)) {
+                addError(ctx + ": display[" + std::to_string(i) + "] must be a string");
+                ok = false;
+                continue;
+            }
+            out.push_back(s);
+        }
+        return ok;
+    };
+
+    auto parseObsRange = [&](const YAML::Node &r, std::vector<double> &dst,
+                             const std::string &ctx) -> bool {
+        if (!r.IsSequence() || r.size() != 2) {
+            addError(ctx + ": range must be [lower, upper] (exactly 2 numbers)");
+            return false;
+        }
+        double lo = 0.0, hi = 0.0;
+        std::string err;
+        if (!yamlStrictDouble(r[0], lo, err) || !yamlStrictDouble(r[1], hi, err)) {
+            addError(ctx + ": range bounds must be numbers");
+            return false;
+        }
+        if (lo >= hi) {
+            addError(ctx + ": range lower bound must be < upper bound");
+            return false;
+        }
+        dst = {lo, hi};
+        return true;
+    };
+
     // ---- 统一形式: Plot 直接是观测列表（1d=一个 expr 字符串, 2d=两个字符串）----
     // 例:
     //   Plot:
@@ -1729,188 +3393,381 @@ void ConfigParser::parsePlotConfig(const YAML::Node &node)
     //     - expr: ["M(p,pbar)", "CosAngle(p; [p,pbar])"]
     //       bins: [60, 50]; ranges: [[1.8, 3.0], [-1, 1]]
     if (node.IsSequence()) {
-        int idx = 0;
-        for (const auto &plot_item : node) {
+        int obs_idx = 0;
+        for (size_t item_no = 0; item_no < node.size(); ++item_no) {
+            const std::string ctx = "Plot[" + std::to_string(item_no) + "]";
+            const YAML::Node &plot_item = node[item_no];
+            if (!plot_item || !plot_item.IsMap()) {
+                addError(ctx + " must be a mapping");
+                continue;
+            }
             PlotConfig config;
             config.type = "obs";
-            if (plot_item["name"])
-                config.name = plot_item["name"].as<std::string>();
-
-            const YAML::Node &expr_node = plot_item["expr"]
-                ? plot_item["expr"] : plot_item["expression"];  // expression 为别名(与 Custom 一致)
-            std::vector<std::string> exprs;
-            if (!expr_node) {
-                std::cerr << "Warning: Plot 项缺少 expr/expression, 跳过" << std::endl;
-                continue;
-            }
-            if (expr_node.IsScalar())
-                exprs.push_back(expr_node.as<std::string>());
-            else
-                exprs = expr_node.as<std::vector<std::string>>();
-            for (const auto &e : exprs)
-                config.obs.push_back(parseObsExpr(e));
-            if (config.obs.empty() || config.obs.size() > 2) {
-                std::cerr << "Warning: expr 需要 1 (1d) 或 2 (2d) 个表达式, 实际 "
-                          << config.obs.size() << ", 跳过" << std::endl;
-                continue;
-            }
-
-            if (plot_item["bins"].IsScalar())
-                config.bins = { plot_item["bins"].as<int>() };
-            else
-                config.bins = plot_item["bins"].as<std::vector<int>>();
-            if (config.bins.size() != config.obs.size()) {
-                std::cerr << "Warning: bins 数量(" << config.bins.size()
-                          << ") != 维度(" << config.obs.size()
-                          << "), 补到一样长" << std::endl;
-                while ((int)config.bins.size() < (int)config.obs.size())
-                    config.bins.push_back(config.bins.back());
-            }
-
-            if (plot_item["ranges"]) {
-                for (const auto &r : plot_item["ranges"])
-                    config.ranges.push_back(r.as<std::vector<double>>());
-            } else if (plot_item["range"]) {   // 单数 range 为别名 (与旧格式一致)
-                const auto &rn = plot_item["range"];
-                if (rn.IsSequence() && rn[0].IsSequence()) {
-                    for (const auto &r : rn)
-                        config.ranges.push_back(r.as<std::vector<double>>());
-                } else {
-                    config.ranges.push_back(rn.as<std::vector<double>>());
+            bool ok = true;
+            if (plot_item["name"]) {
+                if (!yamlScalarToString(plot_item["name"], config.name)) {
+                    addError(ctx + ": name must be a string");
+                    ok = false;
                 }
             }
-            if (config.ranges.empty()) {
-                std::cerr << "Warning: Plot 项 '"
-                          << (config.name.empty() ? "obs" + std::to_string(idx) : config.name)
-                          << "' 缺少 range/ranges (检查拼写 rages?), 跳过" << std::endl;
-                continue;
+
+            const YAML::Node expr_node = plot_item["expr"]
+                ? plot_item["expr"] : plot_item["expression"];  // expression 为别名(与 Custom 一致)
+            if (!expr_node) {
+                addError(ctx + ": missing expr/expression");
+                ok = false;
+            } else {
+                std::vector<std::string> exprs;
+                if (expr_node.IsScalar()) {
+                    std::string e;
+                    if (!yamlScalarToString(expr_node, e)) {
+                        addError(ctx + ": expr must be a string");
+                        ok = false;
+                    } else {
+                        exprs.push_back(e);
+                    }
+                } else if (expr_node.IsSequence()) {
+                    for (size_t ei = 0; ei < expr_node.size(); ++ei) {
+                        std::string e;
+                        if (!yamlScalarToString(expr_node[ei], e)) {
+                            addError(ctx + ": expr[" + std::to_string(ei) +
+                                     "] must be a string");
+                            ok = false;
+                            continue;
+                        }
+                        exprs.push_back(e);
+                    }
+                } else {
+                    addError(ctx + ": expr must be a string or a sequence of 1-2 strings");
+                    ok = false;
+                }
+                if (ok) {
+                    if (exprs.empty() || exprs.size() > 2) {
+                        addError(ctx + ": expr needs 1 (1d) or 2 (2d) expressions, got " +
+                                 std::to_string(exprs.size()));
+                        ok = false;
+                    } else {
+                        for (size_t ei = 0; ei < exprs.size(); ++ei) {
+                            ObsSpec spec;
+                            std::string perr;
+                            if (!parseObsExpr(exprs[ei], spec, perr)) {
+                                addError(ctx + ": expr[" + std::to_string(ei) + "]: " + perr);
+                                ok = false;
+                                continue;
+                            }
+                            if (!checkObsParticles(spec, ctx)) ok = false;
+                            config.obs.push_back(std::move(spec));
+                        }
+                    }
+                }
             }
-            if ((int)config.ranges.size() != (int)config.obs.size()) {
-                std::cerr << "Warning: Plot 项 '"
-                          << (config.name.empty() ? "obs" + std::to_string(idx) : config.name)
-                          << "' ranges 数量(" << config.ranges.size()
-                          << ") != 维度(" << config.obs.size() << "), 跳过" << std::endl;
-                continue;
+
+            // bins：必须与观测维度一致
+            if (ok) {
+                const YAML::Node bn = plot_item["bins"];
+                const size_t dim = config.obs.size();
+                if (!bn) {
+                    addError(ctx + ": missing bins");
+                    ok = false;
+                } else if (bn.IsScalar()) {
+                    int b = 0;
+                    std::string err;
+                    if (!yamlStrictInt(bn, b, err) || b <= 0) {
+                        addError(ctx + ": bins must be a positive integer");
+                        ok = false;
+                    } else if (dim != 1) {
+                        addError(ctx + ": bins must be a sequence matching the " +
+                                 std::to_string(dim) + "D observation");
+                        ok = false;
+                    } else {
+                        config.bins = {b};
+                    }
+                } else if (bn.IsSequence()) {
+                    for (size_t bi = 0; bi < bn.size(); ++bi) {
+                        int b = 0;
+                        std::string err;
+                        if (!yamlStrictInt(bn[bi], b, err) || b <= 0) {
+                            addError(ctx + ": bins[" + std::to_string(bi) +
+                                     "] must be a positive integer");
+                            ok = false;
+                            break;
+                        }
+                        config.bins.push_back(b);
+                    }
+                    if (ok && config.bins.size() != dim) {
+                        addError(ctx + ": bins count(" +
+                                 std::to_string(config.bins.size()) +
+                                 ") != observation dimension(" + std::to_string(dim) + ")");
+                        ok = false;
+                    }
+                } else {
+                    addError(ctx + ": bins must be a positive integer or sequence");
+                    ok = false;
+                }
             }
-            if (plot_item["display"])
-                config.display =
-                    plot_item["display"].as<std::vector<std::string>>();
+
+            // ranges（或单数 range 别名）
+            if (ok) {
+                const YAML::Node rn = plot_item["ranges"] ? plot_item["ranges"]
+                                                          : plot_item["range"];
+                const size_t dim = config.obs.size();
+                if (!rn) {
+                    addError(ctx + ": missing range/ranges");
+                    ok = false;
+                } else if (!rn.IsSequence() || rn.size() == 0) {
+                    addError(ctx + ": ranges must be a non-empty sequence of [lo, hi]");
+                    ok = false;
+                } else if (rn[0].IsSequence()) {
+                    for (size_t ri = 0; ri < rn.size(); ++ri) {
+                        std::vector<double> row;
+                        if (!parseObsRange(rn[ri], row,
+                                           ctx + ".ranges[" + std::to_string(ri) + "]")) {
+                            ok = false;
+                            break;
+                        }
+                        config.ranges.push_back(std::move(row));
+                    }
+                    if (ok && config.ranges.size() != dim) {
+                        addError(ctx + ": ranges count(" +
+                                 std::to_string(config.ranges.size()) +
+                                 ") != observation dimension(" + std::to_string(dim) + ")");
+                        ok = false;
+                    }
+                } else {
+                    std::vector<double> row;
+                    if (!parseObsRange(rn, row, ctx + ".range")) {
+                        ok = false;
+                    } else if (dim != 1) {
+                        addError(ctx + ": range must be a sequence of " +
+                                 std::to_string(dim) + " ranges for a " +
+                                 std::to_string(dim) + "D observation");
+                        ok = false;
+                    } else {
+                        config.ranges.push_back(std::move(row));
+                    }
+                }
+            }
+
+            if (ok && !parseDisplayField(plot_item["display"], ctx, config.display))
+                ok = false;
+            if (!ok) continue;
             if (config.name.empty())
-                config.name = "obs" + std::to_string(idx);
-            ++idx;
-            plot_configs_.push_back(config);
+                config.name = "obs" + std::to_string(obs_idx);
+            ++obs_idx;
+            plot_configs_.push_back(std::move(config));
         }
         return;
     }
 
-    // 解析mass图配置
-    if (node["mass"]) {
-        for (const auto &plot_item : node["mass"]) {
-            PlotConfig config;
-            config.type = "mass";
+    // ---- legacy 格式: mass / cosbeta / dalitz（继续接受；只校验显式项合法性）----
+    if (!node.IsMap()) {
+        addError("Plot must be a list of observation items or a legacy mapping "
+                 "(mass/cosbeta/dalitz)");
+        return;
+    }
 
-            // 解析particles
+    auto parseLegacyGroups = [&](const YAML::Node &in, bool require_groups,
+                                 const std::string &ctx,
+                                 std::vector<std::vector<std::string>> &out) -> bool {
+        out.clear();
+        if (!in) return true;
+        if (!in.IsSequence()) {
+            addError(ctx + ": input must be a sequence of particle names/groups");
+            return false;
+        }
+        if (require_groups) {
+            for (size_t gi = 0; gi < in.size(); ++gi) {
+                if (!in[gi].IsSequence()) {
+                    addError(ctx + ": input[" + std::to_string(gi) +
+                             "] must be a sequence of particle names");
+                    return false;
+                }
+                std::vector<std::string> group;
+                for (const auto &nm_node : in[gi]) {
+                    std::string nm;
+                    if (!yamlScalarToString(nm_node, nm) || trimStr(nm).empty()) {
+                        addError(ctx + ": input particle names must be non-empty strings");
+                        return false;
+                    }
+                    group.push_back(trimStr(nm));
+                }
+                out.push_back(std::move(group));
+            }
+            return true;
+        }
+        // mass: 一维则包成单组；二维按多组
+        bool is_2d = false;
+        for (const auto &elem : in) {
+            if (elem.IsSequence()) { is_2d = true; break; }
+        }
+        if (is_2d) {
+            for (size_t gi = 0; gi < in.size(); ++gi) {
+                if (!in[gi].IsSequence()) {
+                    addError(ctx + ": input groups must be sequences of particle names");
+                    return false;
+                }
+                std::vector<std::string> group;
+                for (const auto &nm_node : in[gi]) {
+                    std::string nm;
+                    if (!yamlScalarToString(nm_node, nm) || trimStr(nm).empty()) {
+                        addError(ctx + ": input particle names must be non-empty strings");
+                        return false;
+                    }
+                    group.push_back(trimStr(nm));
+                }
+                out.push_back(std::move(group));
+            }
+        } else {
+            std::vector<std::string> group;
+            for (const auto &nm_node : in) {
+                std::string nm;
+                if (!yamlScalarToString(nm_node, nm) || trimStr(nm).empty()) {
+                    addError(ctx + ": input particle names must be non-empty strings");
+                    return false;
+                }
+                group.push_back(trimStr(nm));
+            }
+            out.push_back(std::move(group));
+        }
+        return true;
+    };
+
+    auto parseLegacyRangeList = [&](const YAML::Node &rn, const std::string &ctx,
+                                    std::vector<std::vector<double>> &out) -> bool {
+        if (!rn) {
+            addError(ctx + ": missing range");
+            return false;
+        }
+        if (!rn.IsSequence()) {
+            addError(ctx + ": range must be a sequence");
+            return false;
+        }
+        if (rn.size() > 0 && rn[0].IsSequence()) {
+            for (size_t ri = 0; ri < rn.size(); ++ri) {
+                std::vector<double> row;
+                if (!parseObsRange(rn[ri], row,
+                                   ctx + ".range[" + std::to_string(ri) + "]"))
+                    return false;
+                out.push_back(std::move(row));
+            }
+            return true;
+        }
+        std::vector<double> row;
+        if (!parseObsRange(rn, row, ctx + ".range")) return false;
+        out.push_back(std::move(row));
+        return true;
+    };
+
+    auto parseLegacyDisplay = [&](const YAML::Node &dn, const std::string &ctx,
+                                  std::vector<std::string> &out) -> bool {
+        if (!dn) {
+            addError(ctx + ": missing display");
+            return false;
+        }
+        return parseDisplayField(dn, ctx, out);
+    };
+
+    std::set<std::string> legacy_keys = {"mass", "cosbeta", "dalitz"};
+    bool saw_any = false;
+    for (const auto &kv : node) {
+        std::string key;
+        if (!yamlScalarToString(kv.first, key)) {
+            addError("Plot: mapping key must be a string");
+            continue;
+        }
+        key = trimStr(key);
+        if (!legacy_keys.count(key)) {
+            addError("Plot: unknown key '" + key +
+                     "' (use the list form or legacy mass/cosbeta/dalitz)");
+            continue;
+        }
+        saw_any = true;
+        const YAML::Node &section = kv.second;
+        if (!section.IsSequence()) {
+            addError("Plot." + key + " must be a sequence of plot items");
+            continue;
+        }
+        for (size_t i = 0; i < section.size(); ++i) {
+            const std::string ctx = "Plot." + key + "[" + std::to_string(i) + "]";
+            const YAML::Node &plot_item = section[i];
+            if (!plot_item.IsMap()) {
+                addError(ctx + " must be a mapping");
+                continue;
+            }
+            PlotConfig config;
+            config.type = key;
+            bool ok = true;
+
             if (plot_item["input"]) {
-                const YAML::Node &particles_node = plot_item["input"];
-                if (particles_node.IsSequence()) {
-                    // 检查是否是一维序列
-                    bool is_2d = false;
-                    for (const auto &elem : particles_node) {
-                        if (elem.IsSequence()) {
-                            is_2d = true;
+                if (!parseLegacyGroups(plot_item["input"], key != "mass", ctx,
+                                       config.particles))
+                    ok = false;
+            }
+            if (key == "mass" || key == "cosbeta") {
+                int b = 0;
+                std::string err;
+                if (!plot_item["bins"] || !yamlStrictInt(plot_item["bins"], b, err) ||
+                    b <= 0) {
+                    addError(ctx + ": bins must be a positive integer");
+                    ok = false;
+                } else {
+                    config.bins = {b};
+                }
+                if (ok) {
+                    std::vector<std::vector<double>> ranges;
+                    if (!parseLegacyRangeList(plot_item["range"], ctx, ranges) ||
+                        ranges.size() != 1) {
+                        if (ranges.size() != 1)
+                            addError(ctx + ": range must be a single [lo, hi]");
+                        ok = false;
+                    } else {
+                        config.ranges = std::move(ranges);
+                    }
+                }
+            } else { // dalitz
+                const YAML::Node bn = plot_item["bins"];
+                if (!bn || !bn.IsSequence() || bn.size() == 0) {
+                    addError(ctx + ": bins must be a non-empty sequence of positive integers");
+                    ok = false;
+                } else {
+                    for (size_t bi = 0; bi < bn.size(); ++bi) {
+                        int b = 0;
+                        std::string err;
+                        if (!yamlStrictInt(bn[bi], b, err) || b <= 0) {
+                            addError(ctx + ": bins[" + std::to_string(bi) +
+                                     "] must be a positive integer");
+                            ok = false;
                             break;
                         }
+                        config.bins.push_back(b);
                     }
-                    if (is_2d) {
-                        // 二维序列
-                        for (const auto &group : particles_node) {
-                            config.particles.push_back(
-                                group.as<std::vector<std::string>>());
-                        }
+                }
+                if (ok) {
+                    const YAML::Node rn = plot_item["range"];
+                    if (!rn || !rn.IsSequence() || rn.size() == 0 ||
+                        !rn[0].IsSequence()) {
+                        addError(ctx + ": range must be a sequence of [lo, hi] ranges");
+                        ok = false;
                     } else {
-                        // 一维序列，包装成二维
-                        config.particles.push_back(
-                            particles_node.as<std::vector<std::string>>());
+                        for (size_t ri = 0; ri < rn.size(); ++ri) {
+                            std::vector<double> row;
+                            if (!parseObsRange(rn[ri], row,
+                                               ctx + ".range[" + std::to_string(ri) + "]")) {
+                                ok = false;
+                                break;
+                            }
+                            config.ranges.push_back(std::move(row));
+                        }
                     }
                 }
             }
-
-            // bins: 单个整数
-            config.bins = {plot_item["bins"].as<int>()};
-
-            // range: 一维数组，转换为二维数组
-            std::vector<double> range =
-                plot_item["range"].as<std::vector<double>>();
-            config.ranges = {range};
-
-            // display: 一维数组（两个字符串）
-            config.display =
-                plot_item["display"].as<std::vector<std::string>>();
-
-            plot_configs_.push_back(config);
+            if (ok && !parseLegacyDisplay(plot_item["display"], ctx, config.display))
+                ok = false;
+            if (!ok) continue;
+            plot_configs_.push_back(std::move(config));
         }
     }
-
-    // 解析cosbeta图配置
-    if (node["cosbeta"]) {
-        for (const auto &plot_item : node["cosbeta"]) {
-            PlotConfig config;
-            config.type = "cosbeta";
-
-            // 解析particles（二维列表）
-            if (plot_item["input"]) {
-                const YAML::Node &particles_node = plot_item["input"];
-                for (const auto &group : particles_node) {
-                    config.particles.push_back(
-                        group.as<std::vector<std::string>>());
-                }
-            }
-
-            // bins: 单个整数
-            config.bins = {plot_item["bins"].as<int>()};
-
-            // range: 一维数组，转换为二维数组
-            std::vector<double> range =
-                plot_item["range"].as<std::vector<double>>();
-            config.ranges = {range};
-
-            // display: 一维数组（两个字符串）
-            config.display =
-                plot_item["display"].as<std::vector<std::string>>();
-
-            plot_configs_.push_back(config);
-        }
-    }
-
-    // 解析dalitz图配置
-    if (node["dalitz"]) {
-        for (const auto &plot_item : node["dalitz"]) {
-            PlotConfig config;
-            config.type = "dalitz";
-
-            // 解析particles（二维列表，包含两个粒子组）
-            if (plot_item["input"]) {
-                const YAML::Node &particles_node = plot_item["input"];
-                for (const auto &group : particles_node) {
-                    config.particles.push_back(
-                        group.as<std::vector<std::string>>());
-                }
-            }
-
-            // bins: 二维数组（两个整数）
-            config.bins = plot_item["bins"].as<std::vector<int>>();
-
-            // range: 二维数组
-            const YAML::Node &range_node = plot_item["range"];
-            for (const auto &range : range_node) {
-                config.ranges.push_back(range.as<std::vector<double>>());
-            }
-
-            // display: 一维数组（两个字符串）
-            config.display =
-                plot_item["display"].as<std::vector<std::string>>();
-
-            plot_configs_.push_back(config);
-        }
+    if (!saw_any) {
+        addError("Plot mapping has no recognized legacy keys (mass/cosbeta/dalitz)");
     }
 }

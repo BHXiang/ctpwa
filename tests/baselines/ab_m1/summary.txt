@@ -1,0 +1,110 @@
+CTPWA M1 clean-parent A/B summary
+generated_at_utc: 2026-12-17T16:37:06Z
+parent: <parent_worktree>/ctpwa/__init__.py build={'backend': 'cpu', 'precision': 'double', 'complex_bytes': 16, 'git_revision': 'b901672', 'build_time': '2026-12-17T16:08:11Z', 'has_cuda': False}
+head  : <repo>/ctpwa/__init__.py build={'backend': 'cpu', 'precision': 'double', 'complex_bytes': 16, 'git_revision': '60d3296-dirty', 'build_time': '2026-12-17T16:34:18Z', 'has_cuda': False}
+head_note: final: CPU .so rebuilt 2026-12-17T16:34:18Z (60d3296 + host-model/small-fixes working tree; build log build/m1_foundation_cpu_build.log)
+
+== fingerprint (parent vs head) ==
+  flatte       nll: max|d|=0.000e+00 bad=0; grad: max|d|=1.091e-11 bad=0; hess: max|d|=0.000e+00 bad=0
+  gs           nll: max|d|=0.000e+00 bad=0; grad: max|d|=5.457e-12 bad=0; hess: max|d|=0.000e+00 bad=0
+  ident2       nll: max|d|=0.000e+00 bad=0; grad: max|d|=2.092e-11 bad=0; hess: max|d|=0.000e+00 bad=0
+  ident3       nll: max|d|=0.000e+00 bad=0; grad: max|d|=1.683e-11 bad=0; hess: max|d|=0.000e+00 bad=0
+  interp       nll: max|d|=0.000e+00 bad=0; grad: max|d|=9.861e-32 bad=0; hess: max|d|=2.274e-13 bad=0
+  simple       nll: max|d|=0.000e+00 bad=0; grad: max|d|=1.819e-11 bad=0; hess: max|d|=0.000e+00 bad=0
+  with_trans   nll: max|d|=0.000e+00 bad=0; grad: max|d|=5.002e-12 bad=0; hess: max|d|=0.000e+00 bad=0
+  status=ok bad_total=0 compare_exit=0
+
+== static/print (17 configs) ==
+  simple               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  with_trans           expected_diff  expected=7 unexpected=0
+      [expected] field resonanceParamNames: B2 theta 修正：旧版把 trans 重复的 K1_1410 theta 各列两次；HEAD 去重为 4 项
+      [expected] print print_0: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_1: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_2: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_3: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print summary: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print printParamNames: B2 theta 修正导致的计数/列表行变化（预期）
+  no_trans             expected_diff  expected=7 unexpected=0
+      [expected] field resonanceParamNames: B2 theta 修正：旧版把同名共振态 theta 各列两次；HEAD 去重为 4 项
+      [expected] print print_0: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_1: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_2: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_3: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print summary: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print printParamNames: B2 theta 修正导致的计数/列表行变化（预期）
+  custom               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  constraints_fix      expected_diff  expected=7 unexpected=0
+      [expected] field resonanceParamNames: B2 theta 修正：旧版把 fix_var 固定的 r1_mass 仍列为自由 theta；HEAD 不再列出
+      [expected] print print_0: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_1: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_2: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_3: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print summary: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print printParamNames: B2 theta 修正导致的计数/列表行变化（预期）
+  constraints_equal    expected_diff  expected=7 unexpected=0
+      [expected] field resonanceParamNames: B2 theta 修正：旧版把 var_equal 的 ghost r2_mass 仍列为自由 theta；HEAD 不再列出
+      [expected] print print_0: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_1: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_2: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print print_3: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print summary: B2 theta 修正导致的计数/列表行变化（预期）
+      [expected] print printParamNames: B2 theta 修正导致的计数/列表行变化（预期）
+  constraints_range    expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  trans_multi          expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  trans_multi_step     expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  flatte               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  interp               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  ident2               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  ident3               expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  dupjp                expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  free_phsp            expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  nested_free          expected_diff  expected=1 unexpected=0
+      [expected] print print_3: M1 print(3) 末尾新增 Theta params 段（预期）
+  example              expected_diff  expected=17 unexpected=0
+      [expected] construct_stderr : parent 对 example 的 R_Keta_0/1 未匹配链给出警告；HEAD 恢复 K1_1410 后无此警告（预期）
+      [expected] field nAmplitudes: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field nFreeParams: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field amplitudeNames: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field resonanceNames: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field paramNames: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field resonanceParamNames: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field amplitudes: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] field chains: example K1_1410 恢复（M1 严格校验 + 取消注释）：amps 3→5、R_Keta 链 waves 0→1、theta 7→9
+      [expected] print print_0: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print print_1: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print print_2: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print print_3: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print summary: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print printParamNames: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print chain_1_print: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+      [expected] print chain_2_print: example K1_1410 恢复导致的计数/链/theta 行变化（预期）
+  summary={'configs_total': 17, 'identical': 0, 'expected_diff': 17, 'unexpected': 0, 'expected_items': 57, 'unexpected_items': 0, 'expected_rule_keys': ['construct_stderr', 'field', 'print']}
+
+== ROOT writeResult A/B ==
+  simple               identical params_equal=True
+      writeResult_0: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+      writeResult_sw: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), saved_weight(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+  with_trans           identical params_equal=True
+      writeResult_0: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+      writeResult_sw: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), saved_weight(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+  constraints_equal    identical params_equal=True
+      writeResult_0: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+      writeResult_sw: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), saved_weight(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+  custom               identical params_equal=True
+      writeResult_0: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+      writeResult_sw: keys_equal=True objects_equal=True | legends(TTree, equal=True, max|d|=0.000e+00), saved_weight(TTree, equal=True, max|d|=0.000e+00), interference_rec(TMatrixT<double>, equal=True, max|d|=0.000e+00), integrals(TTree, equal=True, max|d|=0.000e+00)
+  summary={'configs_total': 4, 'identical': 4, 'unexpected': 0, 'unexpected_items': 0, 'rtol': 1e-09, 'atol': 1e-12}
+
+overall: PASS (expected differences only)
+unexpected_problems: none

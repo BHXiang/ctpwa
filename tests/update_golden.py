@@ -13,17 +13,21 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from conftest import TESTS_DIR, save_golden, make_params
+from support.golden import save_golden
+from support.params import make_params
+from support.paths import TESTS_DIR
 
 def main():
     os.chdir(TESTS_DIR)
     import ctpwa
 
     ana = ctpwa.analysis(str(TESTS_DIR / "configs" / "simple.yml"))
-    params = make_params(ana, torch.device("cuda")).requires_grad_(True)
+    dev = torch.device("cuda:0") if ctpwa.backend() == "cuda" else torch.device("cpu")
+    params = make_params(ana, dev).requires_grad_(True)
 
     nll = ana.getNLL(params).item()
     grad = torch.autograd.grad(ana.getNLL(params), params)[0].detach().cpu().double()

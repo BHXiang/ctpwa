@@ -1,34 +1,22 @@
 // PhaseSpace.cu — native n-body phase-space generator (GENBOD).
 //
-// This file is included by src/main.cu (same inline pattern as Config.cu /
-// Analysis.cu) because it needs ConfigParser's definitions, which live in
-// Config.cu.  Do not add it to setup.py as a separate translation unit.
+// 独立翻译单元（setup.py SOURCES_CORE）。写出逻辑已抽出到 src/io/EventWriter.cu；
+// Phase 3 增加 stateful-RNG 入口 generateFlatWithRng/generateWeightedWithRng，供
+// GenbodPhaseSpaceSource 在批次间持续推进 RNG；legacy generate/generateWeighted 委托
+// 到同一实现，保持逐位行为不变。
 
 #include <PhaseSpace.cuh>
 
+#include <EventWriter.h>
+
 #include <algorithm>
-#include <cctype>
 #include <cmath>
-#include <fstream>
-#include <iomanip>
 #include <set>
 #include <stdexcept>
 #include <string>
 
-#include <TFile.h>
-#include <TLorentzVector.h>
-#include <TTree.h>
-
 namespace {
 constexpr double kPi = 3.14159265358979323846;
-
-std::string lower_ext(const std::string& s)
-{
-    std::string t = s;
-    std::transform(t.begin(), t.end(), t.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return t;
-}
 } // namespace
 
 // ============================================================
@@ -52,6 +40,13 @@ void PhaseSpaceGenerator::initialize(const ConfigParser& parser,
     const std::string& mother)
 {
     parser_ = parser;
+    // P1.1：ConfigParser 解析/显式外部文件错误显式失败，不留下半配置。
+    if (!parser_.isValid()) {
+        std::string msg = "PhaseSpaceGenerator: invalid config";
+        for (const auto& e : parser_.errors())
+            msg += "\n  - " + e;
+        throw std::runtime_error(msg);
+    }
 
     final_states_ = parser_.getDataOrder();
     if (final_states_.empty()) {
@@ -269,6 +264,13 @@ void PhaseSpaceGenerator::generateOne(std::mt19937_64& rng,
 
 torch::Tensor PhaseSpaceGenerator::generate(int64_t n, uint64_t seed)
 {
+    std::mt19937_64 rng(seed);
+    return generateFlatWithRng(n, rng);
+}
+
+torch::Tensor PhaseSpaceGenerator::generateFlatWithRng(int64_t n,
+    std::mt19937_64& rng)
+{
     if (n < 0)
         throw std::runtime_error("PhaseSpaceGenerator::generate: n < 0");
 
@@ -278,7 +280,6 @@ torch::Tensor PhaseSpaceGenerator::generate(int64_t n, uint64_t seed)
         return torch::empty({ 0, nf, 4 }, opts);
 
     std::vector<double> out(static_cast<size_t>(n) * nf * 4, 0.0);
-    std::mt19937_64 rng(seed);
     std::uniform_real_distribution<double> unif(0.0, 1.0);
     std::vector<LorentzVector> mom;
 
@@ -307,6 +308,14 @@ torch::Tensor PhaseSpaceGenerator::generate(int64_t n, uint64_t seed)
 std::pair<torch::Tensor, torch::Tensor>
 PhaseSpaceGenerator::generateWeighted(int64_t n, uint64_t seed)
 {
+    std::mt19937_64 rng(seed);
+    return generateWeightedWithRng(n, rng);
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+PhaseSpaceGenerator::generateWeightedWithRng(int64_t n,
+    std::mt19937_64& rng)
+{
     if (n < 0)
         throw std::runtime_error(
             "PhaseSpaceGenerator::generateWeighted: n < 0");
@@ -319,7 +328,6 @@ PhaseSpaceGenerator::generateWeighted(int64_t n, uint64_t seed)
 
     std::vector<double> out(static_cast<size_t>(n) * nf * 4, 0.0);
     std::vector<double> weights(static_cast<size_t>(n), 0.0);
-    std::mt19937_64 rng(seed);
     std::vector<LorentzVector> mom;
 
     for (int64_t i = 0; i < n; ++i) {
@@ -347,83 +355,5 @@ PhaseSpaceGenerator::generateWeighted(int64_t n, uint64_t seed)
 void PhaseSpaceGenerator::write(const torch::Tensor& events,
     const std::string& filename, const torch::Tensor& weights) const
 {
-    TORCH_CHECK(events.defined(), "PhaseSpaceGenerator::write: events is undefined");
-    torch::Tensor ev = events.detach().to(torch::kCPU).contiguous();
-    TORCH_CHECK(ev.scalar_type() == torch::kFloat64,
-        "PhaseSpaceGenerator::write: events must be float64");
-    TORCH_CHECK(ev.dim() == 3 && ev.size(1) == nFinal() && ev.size(2) == 4,
-        "PhaseSpaceGenerator::write: events must have shape [n, ",
-        nFinal(), ", 4] (E, px, py, pz)");
-
-    torch::Tensor w;
-    bool has_w = false;
-    if (weights.defined() && weights.numel() > 0) {
-        w = weights.detach().to(torch::kCPU).contiguous();
-        TORCH_CHECK(w.scalar_type() == torch::kFloat64 && w.dim() == 1 &&
-                w.numel() == ev.size(0),
-            "PhaseSpaceGenerator::write: weights must be float64 [n]");
-        has_w = true;
-    }
-
-    auto acc = ev.accessor<double, 3>();
-    const int64_t n = ev.size(0);
-    const int nf = nFinal();
-
-    const std::string lower = lower_ext(filename);
-    const bool is_root =
-        lower.size() >= 5 && lower.substr(lower.size() - 5) == ".root";
-
-    if (!is_root) {
-        TORCH_CHECK(!has_w,
-            "PhaseSpaceGenerator::write: DAT output does not support "
-            "per-event weights; use a .root filename or drop weights");
-        std::ofstream out(filename);
-        if (!out)
-            throw std::runtime_error(
-                "PhaseSpaceGenerator::write: cannot open " + filename);
-        out << std::setprecision(17);
-        for (int64_t i = 0; i < n; ++i)
-            for (int a = 0; a < nf; ++a)
-                out << acc[i][a][0] << ' ' << acc[i][a][1] << ' '
-                    << acc[i][a][2] << ' ' << acc[i][a][3] << '\n';
-        out.close();
-        return;
-    }
-
-    TFile file(filename.c_str(), "RECREATE");
-    if (file.IsZombie())
-        throw std::runtime_error(
-            "PhaseSpaceGenerator::write: cannot create ROOT file " + filename);
-
-    TTree tree("mc", "ctpwa DIYMC phase-space sample");
-    std::vector<TLorentzVector> lv(nf);
-    std::vector<TLorentzVector*> lvp(nf);
-    for (int a = 0; a < nf; ++a) {
-        lvp[a] = &lv[a];
-        tree.Branch(final_states_[a].c_str(), "TLorentzVector", &lvp[a]);
-    }
-
-    double weight = 1.0;
-    if (has_w) tree.Branch("weight", &weight, "weight/D");
-
-    if (has_w) {
-        auto wacc = w.accessor<double, 1>();
-        for (int64_t i = 0; i < n; ++i) {
-            for (int a = 0; a < nf; ++a)
-                lv[a].SetPxPyPzE(acc[i][a][1], acc[i][a][2], acc[i][a][3],
-                    acc[i][a][0]);
-            weight = wacc[i];
-            tree.Fill();
-        }
-    } else {
-        for (int64_t i = 0; i < n; ++i) {
-            for (int a = 0; a < nf; ++a)
-                lv[a].SetPxPyPzE(acc[i][a][1], acc[i][a][2], acc[i][a][3],
-                    acc[i][a][0]);
-            tree.Fill();
-        }
-    }
-
-    tree.Write();
-    file.Close();
+    ctpwa::writeEventFile(final_states_, events, filename, weights);
 }

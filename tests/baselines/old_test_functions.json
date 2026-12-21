@@ -1,0 +1,717 @@
+{
+ "tests/test_all_configs.py": [
+  "test_zero_sl_combination_config_constructs"
+ ],
+ "tests/test_architecture_boundaries.py": [
+  "test_result_builder_does_not_include_analysis_header",
+  "test_phsp_gram_build_does_not_include_analysis_header",
+  "test_support_headers_are_independent_and_hold_moved_helpers",
+  "test_model_layer_does_not_depend_on_analysis_or_app",
+  "test_decay_info_public_header_uses_opaque_immutable_pimpl",
+  "test_public_model_api_surface",
+  "test_analysis_get_decay_info_exposes_same_static_model"
+ ],
+ "tests/test_barrier.py": [
+  "test_bf_defaults_unchanged",
+  "test_has_bf_false_equals_bf_d_zero",
+  "test_resonance_overrides_global",
+  "test_step_overrides_resonance",
+  "test_intermediate_name_indirection",
+  "test_has_bf_resonance_and_step_levels",
+  "test_barrier_really_applies_by_default"
+ ],
+ "tests/test_chains_exact.py": [
+  "test_chain_exact_preserves_trans_grouping",
+  "test_chain_exact_subset_no_cartesian_product"
+ ],
+ "tests/test_config_validation.py": [
+  "test_valid_config_with_missing_data_files_is_host_only_valid",
+  "test_minimal_phasespace_config_parses_but_is_not_a_model",
+  "test_zero_mass_particle_allowed",
+  "test_external_resonance_fragment_is_not_standalone_config",
+  "test_existing_configs_compat_scan",
+  "test_custom_p33_is_structurally_valid_but_rejected_by_model_limit",
+  "test_missing_config_file_fails",
+  "test_yaml_syntax_error_fails",
+  "test_root_not_mapping_fails",
+  "test_empty_file_fails",
+  "test_invalid_particles_fail",
+  "test_invalid_data_section_fails",
+  "test_data_order_unknown_particle_fails",
+  "test_late_constraints_type_errors_fail",
+  "test_decaychains_wrong_type_fails",
+  "test_resonances_missing_model_fails",
+  "test_resonances_bad_free_type_fails",
+  "test_invalid_constraints_fields_fail",
+  "test_invalid_precision_fails",
+  "test_valid_precision_values_accepted",
+  "test_external_resonances_missing_fails",
+  "test_external_resonances_yaml_error_fails",
+  "test_external_resonances_empty_or_nonmap_fails",
+  "test_external_resonances_valid",
+  "test_external_chains_filter_missing_or_empty_fails",
+  "test_external_chains_filter_valid_and_no_match",
+  "test_external_chains_exact_files_fail",
+  "test_external_chains_exact_valid_and_no_match",
+  "test_chains_filter_selects_nothing_model_invalid",
+  "test_chains_exact_selects_nothing_model_invalid",
+  "test_no_decaychains_model_invalid",
+  "test_empty_decaychains_model_invalid",
+  "test_chain_without_decay_steps_invalid",
+  "test_malformed_decaychains_structure_fails",
+  "test_unknown_resonance_in_intermediates_model_invalid",
+  "test_unknown_resonance_in_one_chain_rejects_whole_model",
+  "test_unknown_intermediate_in_decay_step_model_invalid",
+  "test_resonance_jp_mismatch_model_invalid",
+  "test_auto_detect_unknown_resonance_fails",
+  "test_auto_detect_requires_resonance_jp",
+  "test_explicit_jp_with_resonance_without_jp_valid",
+  "test_invalid_plot_items_fail",
+  "test_legacy_plot_map_still_accepted",
+  "test_analysis_raises_runtime_error_on_invalid_configs"
+ ],
+ "tests/test_constraints.py": [
+  "test_constraints_baseline",
+  "test_fix_var_reduces_free",
+  "test_free_var_cancels_fix",
+  "test_var_range_override",
+  "test_var_equal_reduces_free",
+  "test_var_equal_shared_value",
+  "test_var_equal_recalc_amp",
+  "test_gauss_penalty_zero_at_mu",
+  "test_gauss_penalty_quadratic",
+  "test_gauss_gradient_penalty",
+  "test_gauss_hessian_diag"
+ ],
+ "tests/test_cpu_api.py": [
+  "test_public_facade_is_minimal_and_internal_namespace_forwards_backend",
+  "test_documented_api_present",
+  "test_decay_info_usable",
+  "test_backend_string",
+  "test_build_info_dict",
+  "test_cpu_tensor_accepted",
+  "test_cuda_tensor_rejected",
+  "test_extended_vector",
+  "test_precision_float_accepted_as_double",
+  "test_phase_space_generator_cpu"
+ ],
+ "tests/test_cpu_backend.py": [
+  "test_construct_and_nll_finite",
+  "test_nll_is_negative_free",
+  "test_golden_nll_simple",
+  "test_repeatable_bitwise",
+  "test_independent_of_omp_threads",
+  "test_hessian_repeatable_bitwise",
+  "test_backend_is_cpu",
+  "test_build_info"
+ ],
+ "tests/test_cpu_numerics.py": [
+  "test_gradient_matches_fd",
+  "test_hessian_symmetric",
+  "test_hessian_full_matches_fd",
+  "test_hessian_theta_block_matches_fd",
+  "test_hessian_shape",
+  "test_hessian_eigenvalues_real",
+  "test_bkg_sign_in_coupling_hessian",
+  "test_phsp_weights_nll_grad_hessian",
+  "test_data_weights_nll_grad_hessian"
+ ],
+ "tests/test_custom.py": [
+  "test_custom_config_loads",
+  "test_custom_param_names",
+  "test_custom_param_bounds",
+  "test_custom_equals_bw",
+  "test_custom_gradient_equals_bw",
+  "test_custom_nll_reproducible",
+  "test_custom_nll_finite",
+  "test_custom_gradient_vs_fd",
+  "test_custom_hessian_symmetric",
+  "test_custom_hessian_finite",
+  "test_custom_hessian_vs_fd",
+  "test_custom_hessian_vtheta_vs_fd"
+ ],
+ "tests/test_custom_models.py": [
+  "test_dsl_model_matches_builtin",
+  "test_custom_q0_func_gradient_vs_fd"
+ ],
+ "tests/test_custom_q0.py": [
+  "test_custom_q0_config_loads",
+  "test_custom_q0_gradient_vs_fd",
+  "test_custom_q0_hessian_symmetric"
+ ],
+ "tests/test_data_weights_write.py": [
+  "test_plot_obs_hdata_uses_data_weights",
+  "test_legacy_mass_angle_dalitz_removed"
+ ],
+ "tests/test_deep_chains.py": [
+  "test_deep_4pi0_symmetric_and_3level_chains",
+  "test_ppbar_two_pairings_exactly",
+  "test_ppbar_analysis_builds_valid_waves"
+ ],
+ "tests/test_device_leak.py": [
+  "test_get_nll_does_not_leak",
+  "test_get_hessian_does_not_leak",
+  "test_get_intensity_does_not_leak",
+  "test_generate_mc_does_not_leak",
+  "test_write_result_does_not_leak",
+  "test_write_result_helper_exception_frees_partial_momenta",
+  "test_write_interf_result_does_not_leak",
+  "test_write_interf_result_streaming_does_not_leak",
+  "test_release_frees_analysis_owned_workspaces"
+ ],
+ "tests/test_efficiency.py": [
+  "test_efficiency_same_file_center_is_one",
+  "test_efficiency_missing_phsp_truth_returns_empty",
+  "test_efficiency_double_arg_overload",
+  "test_fit_fractions_accepts_backend_hessian",
+  "test_fit_fractions_missing_phsp_truth_early_return",
+  "test_truth_weights_uniform_equals_unweighted",
+  "test_phsp_weights_uniform_equals_unweighted",
+  "test_truth_weights_equal_repeated_events",
+  "test_truth_weights_bad_file_raises",
+  "test_truth_weights_root_matches_dat",
+  "test_fit_fraction_matrix_matches_api_and_total",
+  "test_fit_fraction_matrix_empty_without_truth",
+  "test_fit_fraction_matrix_phsp_sample_matches_truth",
+  "test_write_result_interference_equals_matrix",
+  "test_efficiency_equals_matrix_ratio"
+ ],
+ "tests/test_endtoend.py": [
+  "test_fit_nll_decreases",
+  "test_fit_no_nan",
+  "test_write_result",
+  "test_write_result_with_trans",
+  "test_recalc_amp_changes_nll",
+  "test_real_data_smoke",
+  "test_real_fit_benchmark"
+ ],
+ "tests/test_fd_utils.py": [
+  "test_fd_hessian_is_exact_for_quadratic",
+  "test_fd_hessian_subset_restricts_rows_and_columns",
+  "test_verdict_pass_when_consistent",
+  "test_verdict_fail_on_significant_entry_and_reports_it",
+  "test_insignificant_entry_perturbation_is_ignored",
+  "test_noisy_fd_never_reported_as_fail",
+  "test_eig_min_report_resolvability",
+  "test_free_idx_drops_two_reference_coords"
+ ],
+ "tests/test_fit_mode.py": [
+  "test_default_fit_mode_is_zero",
+  "test_vspace_changes_parameterization",
+  "test_post_construction_setfitmode_same_mode_is_noop",
+  "test_post_construction_setfitmode_different_mode_raises",
+  "test_post_construction_setfitmode_invalid_value_raises",
+  "test_fit_mode_fail_fast_contract_in_binding_and_readme"
+ ],
+ "tests/test_fit_state_purity.py": [
+  "test_nll_function_has_no_internal_amplitude_recompute",
+  "test_full_hessian_has_no_internal_recompute_or_gram_rebuild",
+  "test_caller_ensure_precondition_is_documented",
+  "test_nll_autograd_signature_and_return_arity_unchanged",
+  "test_interleaved_nll_gradient_and_hessian_do_not_mix_theta"
+ ],
+ "tests/test_float_mode.py": [
+  "test_float_fixed_theta_matches_double",
+  "test_float_free_theta_matches",
+  "test_float_hessian_matches",
+  "test_float_fixed_theta_write_result"
+ ],
+ "tests/test_forward_ad.py": [
+  "test_default_ad_matches_bytecode",
+  "test_custom_p32_finite",
+  "test_custom_p33_rejected",
+  "test_custom_p32_gradient_fd",
+  "test_custom_p17_hessian_rejected",
+  "test_flatte_multi_channel_hessian"
+ ],
+ "tests/test_free_phsp.py": [
+  "test_free_phsp_nll_matches_baseline",
+  "test_free_phsp_gradient_vs_fd",
+  "test_free_phsp_write_result",
+  "test_free_phsp_getPhspTensor_raises",
+  "test_free_phsp_flag_ignored_with_free_params"
+ ],
+ "tests/test_free_phsp_matrix.py": [
+  "test_free_phsp_matrix_matches_resident",
+  "test_free_phsp_weighted_matrix_matches_resident"
+ ],
+ "tests/test_hessian_bwr_spec.py": [
+  "test_bwr_spec_matches_bytecode"
+ ],
+ "tests/test_hessian_diagnostics.py": [
+  "test_active_bound_hides_outward_negative_curvature",
+  "test_boundary_with_inward_gradient_is_not_active",
+  "test_fixed_reference_rows_are_ignored",
+  "test_all_directions_active_is_trivially_pd",
+  "test_kkt_projection_uses_bounds",
+  "test_nonfinite_hessian_is_reported_not_silently_pd",
+  "test_summary_lists_active_parameter_names",
+  "test_error_mapping_uses_grouped_layout_not_interleaved",
+  "test_error_mapping_marks_active_parameters_nan"
+ ],
+ "tests/test_identical.py": [
+  "test_nll_symmetric_under_swap",
+  "test_model_hist_matches_weights",
+  "test_model_intensity_symmetric",
+  "test_gradient_vs_fd",
+  "test_hessian_symmetric_finite"
+ ],
+ "tests/test_interference.py": [
+  "test_write_result_interference_is_normalized",
+  "test_write_result_interference_rec_gen",
+  "test_write_result_skips_raw_matrices_via_env"
+ ],
+ "tests/test_interp.py": [
+  "test_interp_table_enters_amplitude",
+  "test_interp_options_nested_and_direct_agree",
+  "test_interp_reproduces_bw_shape"
+ ],
+ "tests/test_legends.py": [
+  "test_legends_three_rows",
+  "test_legends_multi_mode_intermediate",
+  "test_legends_rules_match_intermediate_not_list_order",
+  "test_deep_intermediate_avoids_chain_particles",
+  "test_chain_filter_by_resonance"
+ ],
+ "tests/test_m2_boundaries.py": [
+  "test_public_namespace_does_not_export_state_or_result_types",
+  "test_pybind_does_not_expose_state_snapshot_or_result_types",
+  "test_public_analysis_api_surface_preserved",
+  "test_output_layer_does_not_include_state_or_analysis_headers",
+  "test_fit_result_is_host_only",
+  "test_root_result_writer_consumes_only_host_fit_result",
+  "test_analysis_write_delegates_writing_to_output_layer",
+  "test_fit_snapshot_is_call_scoped_non_owning_and_non_copyable",
+  "test_analysis_h_single_runtime_and_state_ownership",
+  "test_app_layer_has_no_model_reexpansion_or_extra_runtime",
+  "test_analysis_h_has_no_long_lived_snapshot_or_fit_result",
+  "test_analysis_state_owns_no_weights_momenta_or_data",
+  "test_event_data_is_read_only_with_no_writable_setters",
+  "test_state_headers_do_not_include_analysis_and_fit_does_not_reverse_include_state",
+  "test_phase_2c_removed_fit_allocation_adapter_and_memory_layout",
+  "test_write_interf_result_marked_deprecated_cpp",
+  "test_write_interf_result_marked_deprecated_python_docstring",
+  "test_cpp_state_contract_test_source_present_and_covers_contract",
+  "test_phase_2c_hardening_boundary_contracts"
+ ],
+ "tests/test_m2_state_protocol.py": [
+  "test_state_entry_validation_errors_leave_state_intact",
+  "test_two_instances_state_isolated",
+  "test_get_intensity_does_not_touch_recorded_theta_or_state",
+  "test_get_intensity_contract_and_write_result_ratio",
+  "test_generate_mc_still_works_and_preserves_state"
+ ],
+ "tests/test_m2_write_interf.py": [
+  "test_write_interf_result_available_and_same_caliber",
+  "test_write_interf_result_errors_then_recover",
+  "test_write_result_streaming_chunks_preserve_resident_layout",
+  "test_write_result_free_phsp_streaming_keeps_state",
+  "test_write_result_errors_then_recover",
+  "test_write_result_matrix_errors_and_no_hessian_state",
+  "test_write_paths_close_snapshot_before_writer",
+  "test_write_paths_use_raii_device_buffers",
+  "test_write_full_output_buffers_planned_peak_and_legacy_window",
+  "test_write_interf_result_compute_failure_is_exception_safe",
+  "test_write_interf_result_streaming_failure_is_exception_safe",
+  "test_output_full_peak_matches_plan_eff2_chunked",
+  "test_output_full_streaming_free_phsp_paths",
+  "test_write_result_compute_failure_is_exception_safe"
+ ],
+ "tests/test_matrix_errors.py": [
+  "test_error_matrices_match_independent_fd",
+  "test_error_scales_with_covariance",
+  "test_errors_written_to_root",
+  "test_non_pd_hessian_returns_empty",
+  "test_theta_only_non_pd_hessian_returns_empty",
+  "test_errors_do_not_leave_theta_perturbed",
+  "test_error_matrix_with_multi_ls_partials"
+ ],
+ "tests/test_matrix_validation.py": [
+  "test_matrix_invariants",
+  "test_matrix_gauge_invariance",
+  "test_rec_equals_gen_for_identical_samples",
+  "test_rec_diagonal_matches_saved_weight_tree",
+  "test_error_by_toy_monte_carlo"
+ ],
+ "tests/test_mc.py": [
+  "test_metadata",
+  "test_conservation_and_mass_shell",
+  "test_multibody_conservation",
+  "test_set_mother_mass",
+  "test_seed_reproducibility",
+  "test_two_body_weight_is_one",
+  "test_flat_dalitz_inner_region",
+  "test_dat_roundtrip",
+  "test_root_write_exists",
+  "test_dat_rejects_weights",
+  "test_threshold_error",
+  "test_mother_in_final_states_error"
+ ],
+ "tests/test_mc_amplitude.py": [
+  "test_get_intensity_matches_write_result",
+  "test_get_intensity_theta_dependence",
+  "test_get_intensity_isolated",
+  "test_generate_mc_unweighted",
+  "test_generate_mc_weighted",
+  "test_generate_mc_seed_reproducible",
+  "test_generate_mc_max_trials",
+  "test_generate_mc_distribution_vs_weighted",
+  "test_write_mc_roundtrip"
+ ],
+ "tests/test_memory_monitor.py": [
+  "test_memory_monitor"
+ ],
+ "tests/test_mod_kernel_local_mem.py": [
+  "test_no_export_buckets_have_small_local_frame",
+  "test_export_bucket_is_bounded",
+  "test_pair_export_limit_documented"
+ ],
+ "tests/test_model_host_only.py": [
+  "test_decay_info_is_host_only_with_missing_data",
+  "test_analysis_fails_fast_when_declared_data_missing",
+  "test_print_default_freeparams_semantics",
+  "test_print_corrected_theta_bindings"
+ ],
+ "tests/test_native_float.py": [
+  "test_native_float_upcast_paths",
+  "test_native_float_free_phsp_matrix"
+ ],
+ "tests/test_nested_resonances.py": [
+  "test_theta_gradient_matches_fd",
+  "test_hessian_theta_block_matches_fd"
+ ],
+ "tests/test_numerical.py": [
+  "test_nll_reproducible",
+  "test_nll_finite",
+  "test_nll_finite_with_deep_trans",
+  "test_baryon_cp_shared_params",
+  "test_baryon_cp_shuffle_order",
+  "test_nll_autograd_tensor",
+  "test_gradient_vs_fd",
+  "test_hessian_symmetric",
+  "test_hessian_finite",
+  "test_hessian_fd_report_mult_factor",
+  "test_hessian_vs_finite_difference",
+  "test_hessian_vs_finite_difference_mult_factor",
+  "test_phsp_hessian_large_n_fallback",
+  "test_nll_coupling_zero_protection",
+  "test_nll_large_coupling_finite",
+  "test_golden_nll",
+  "test_golden_gradient"
+ ],
+ "tests/test_ownership.py": [
+  "test_release_and_destroy_repeatedly",
+  "test_destructor_without_explicit_release"
+ ],
+ "tests/test_p2c_allocation_audit.py": [
+  "test_init_real_peak_within_plan_and_release_clean",
+  "test_get_hessian_real_transient_peak_and_no_leak",
+  "test_get_fit_fractions_real_peak_and_alloc_count_bounded",
+  "test_get_intensity_batch_api_real_peak_and_ledger",
+  "test_large_aux_tail_scan_real_peak_and_no_leak",
+  "test_runtime_context_construction_failure_releases_ampcalc"
+ ],
+ "tests/test_p2c_execution_plan.py": [
+  "test_initialize_orders_events_plan_precheck_runtime_alloc",
+  "test_no_second_chunk_or_free_memory_formula_in_app_and_fit",
+  "test_result_builder_and_write_chunks_come_from_plan",
+  "test_batch_integrals_takes_chunk_from_ctx_no_env_no_free_query",
+  "test_backend_query_and_peer_primitives_used_by_migrated_modules",
+  "test_ledger_recording_and_verify_wired",
+  "test_b3_device_manager_plan_precheck_no_total_memory_fallback",
+  "test_phase_2c_deleted_adapter_and_memory_layout",
+  "test_plan_and_ledger_simple",
+  "test_plan_with_trans_and_constraints_fix",
+  "test_fix_var_keep_decision_comes_from_parameter_plan",
+  "test_plan_free_phsp_streaming_and_write",
+  "test_ledger_refreshes_after_nll_hessian_write",
+  "test_env_chunk_overrides_reflected_in_plan_and_write",
+  "test_hessian_chunk_env_overrides_reflected_in_plan_policy_and_ledger",
+  "test_release_clears_plan_and_ledger"
+ ],
+ "tests/test_p2c_hardening.py": [
+  "test_peak_members_and_ledger_19_regions_wiring_static",
+  "test_batch_integrals_workspace_raii_and_peak_report_static",
+  "test_skip_mem_check_only_allows_known_insufficient_capacity_static",
+  "test_new_plan_fields_mirrored_in_fit_plan_dict_static",
+  "test_plan_new_fields_and_init_ledger_general",
+  "test_output_full_resident_under_forced_write_chunking",
+  "test_free_phsp_streaming_peaks_recorded",
+  "test_tail_batch_scan_peaks_recorded",
+  "test_env_freeze_after_construction",
+  "test_jit_enabled_before_construction_fails_fast",
+  "test_skip_mem_check_env_does_not_mask_missing_device_static_and_behavior",
+  "test_getamps_transient_eliminated_and_offset_in_plan_static",
+  "test_offset_cache_always_counted_even_n_theta_zero",
+  "test_batch_api_lazy_build_and_ledger",
+  "test_batch_api_chunking_equivalence_and_generate_mc",
+  "test_batch_scan_tail_coexistence",
+  "test_large_aux_tail_scan_and_batch_api"
+ ],
+ "tests/test_parameter_plan.py": [
+  "test_parameterization_spec_enum_and_defaults",
+  "test_parameter_plan_is_immutable_and_consistent",
+  "test_decay_info_paramNames_default_compat",
+  "test_theta_bindings_expected_structure",
+  "test_profile_expected_counts",
+  "test_coupling_map_expected_freeparams_mapping",
+  "test_explicit_free_range_bounds_from_example_config",
+  "test_example_config_r_keta_chain_and_k1_1410",
+  "test_fit_level_gauss_constr_not_in_parameter_plan",
+  "test_plan_matches_analysis",
+  "test_vspace_does_not_reexpand_physical_model",
+  "test_vspace_param_names_match_old_owner_semantics",
+  "test_chains_exact_and_trans_plan_equals_base",
+  "test_custom_free_semantics_unified",
+  "test_analysis_default_mode_equivalence_and_vspace",
+  "test_analysis_invalid_fit_mode_raises"
+ ],
+ "tests/test_phase3_toymc.py": [
+  "test_phase3_public_bindings_exist",
+  "test_phase3_io_does_not_depend_on_analysis_or_data_reader",
+  "test_phase3_metadata_validation_wiring_static",
+  "test_toymc_works_without_analysis_or_data_files",
+  "test_genbod_source_batch_contract_and_stateful_rng",
+  "test_tgen_source_weights_repro_and_grandom_restore",
+  "test_tgen_rejects_more_than_18_final_states",
+  "test_weighted_mode_weights_equal_base_weight_times_intensity",
+  "test_tgen_vs_genbod_weight_and_distribution_consistency",
+  "test_genbod_flat_unweighted_vs_weighted_distribution",
+  "test_toymc_parameterization_matches_runtime_and_analysis",
+  "test_toymc_vspace_and_freeparams_same_physics_counts",
+  "test_toymc_source_order_mismatch_raises",
+  "test_toymc_seed_reset_and_continuation_semantics",
+  "test_analysis_generate_mc_matches_independent_toymc",
+  "test_write_mc_outputs_compatible_with_old_analysis_write",
+  "test_toymc_constructor_forms_and_generate_options",
+  "test_toymc_intensity_input_forms_and_params_device"
+ ],
+ "tests/test_phase4_fit_driver.py": [
+  "test_fit_driver_default_objective_matches_baseline",
+  "test_fit_driver_all_optimizer_kinds_use_objective",
+  "test_fit_driver_mixed_nll_plus_constraints",
+  "test_fit_driver_synthetic_objective_only",
+  "test_fit_driver_polish_first_step_exact",
+  "test_fit_driver_detached_value_uses_analytic_gradient",
+  "test_fit_driver_legacy_adapter_and_default_getObjective",
+  "test_fit_driver_rejects_nuisance_and_mismatch",
+  "test_fit_py_target_calls_go_through_objective_static"
+ ],
+ "tests/test_phase4_objective.py": [
+  "test_objective_baseline_matches_analysis",
+  "test_objective_value_is_differentiable",
+  "test_objective_module_constructor_and_vspace",
+  "test_objective_param_names_multi_coupling_order_and_coordinates",
+  "test_objective_keep_alive_analysis_lifetime",
+  "test_synthetic_terms_only_and_replacement",
+  "test_objective_gradient_matches_fd",
+  "test_objective_nuisance_layout_and_constraints",
+  "test_objective_nuisance_without_nll_synthetic",
+  "test_mixed_objective_does_not_change_analysis_or_plan",
+  "test_write_result_compatible_before_after_objective",
+  "test_objective_layering_static",
+  "test_public_objective_via_analysis_only"
+ ],
+ "tests/test_phsp_weights_write.py": [
+  "test_phsp_weights_enter_saved_weight_and_plot"
+ ],
+ "tests/test_plot_obs.py": [
+  "test_plot_obs_dirs_have_hdata_hfit",
+  "test_plot_obs_2d_is_th2f_nonempty",
+  "test_plot_obs_1d_full_coverage_counts",
+  "test_plot_obs_2d_counts_and_obs3_dir",
+  "test_write_result_batched_matches_unbatched"
+ ],
+ "tests/test_precision.py": [
+  "test_auto_default_is_hybrid_float",
+  "test_nll_parity",
+  "test_gradient_parity",
+  "test_hessian_parity",
+  "test_fit_fractions_parity",
+  "test_efficiency_parity",
+  "test_write_result_smoke"
+ ],
+ "tests/test_pure_host_model.py": [
+  "test_pure_host_include_closure_has_no_device_or_runtime_deps",
+  "test_custom_expr_host_compile_needs_only_cstdint_fix",
+  "test_info_cu_is_pure_host_and_uses_host_sl_derivation",
+  "test_info_cuh_drops_parameters_include",
+  "test_parameter_plan_header_is_host_only_and_comment_fixed",
+  "test_resonance_header_has_no_device_complex_dependency",
+  "test_coupling_matrix_split_and_parameters_compat",
+  "test_decay_desc_sl_combinations_host_and_ampcas_delegates",
+  "test_model_host_single_derivation_and_ampprogram_reads_chaininfo",
+  "test_runtime_consumes_precomputed_sl_and_perm_topology",
+  "test_setup_py_adds_new_host_sources_only",
+  "test_build_and_run_pure_host_target_avoids_torch_cuda",
+  "test_pure_host_cpp_target_builds_runs_and_has_no_torch_cuda_deps"
+ ],
+ "tests/test_read_interference_example.py": [
+  "test_per_wave_efficiency_matches_get_efficiency"
+ ],
+ "tests/test_reparam.py": [
+  "test_roundtrip_coupling_and_res",
+  "test_bounds_respected",
+  "test_nc_one_and_nres_zero",
+  "test_gradcheck"
+ ],
+ "tests/test_runtime_boundaries.py": [
+  "test_runtime_headers_do_not_depend_on_analysis_app_or_data_io",
+  "test_runtime_sources_do_not_depend_on_analysis_or_data_io",
+  "test_runtime_sources_consume_batch_execution_plan",
+  "test_workspace_layout_has_single_plan_source_no_runtime_formula",
+  "test_fit_plan_layer_and_memory_ledger_are_host_only",
+  "test_device_manager_b3_query_failure_never_falls_back_to_total_memory",
+  "test_runtime_spec_fit_plan_wiring_and_reports",
+  "test_model_layer_does_not_depend_on_runtime_or_analysis",
+  "test_result_builder_and_phsp_gram_build_do_not_depend_on_runtime",
+  "test_runtime_headers_do_not_expose_device_or_workspace_handles",
+  "test_runtime_headers_and_sources_have_no_singleton_or_global_registry",
+  "test_python_runtime_api_surface_is_narrow",
+  "test_internal_runtime_api_is_marked_unstable_in_python_docs",
+  "test_runtime_builder_is_not_a_singleton_and_instances_are_independent",
+  "test_decay_info_shared_by_multiple_runtimes_is_immutable",
+  "test_runtime_consumes_precomputed_sl_and_perm_topology",
+  "test_runtime_spec_modes_toymc_plan_and_fitresident_guard",
+  "test_device_manager_free_memory_known_and_capacity_b3"
+ ],
+ "tests/test_runtime_core.py": [
+  "test_last_plan_before_any_evaluation_is_zero_event_plan",
+  "test_amplitude_derivatives_var_equal_ghost_mapping",
+  "test_empty_batch_semantics_and_validation",
+  "test_cross_batch_reuse_matches_fresh_evaluator_var_equal",
+  "test_batch_size_cap_with_empty_batch_and_recovery",
+  "test_zero_theta_workspace_is_vector_region_only"
+ ],
+ "tests/test_runtime_evaluator.py": [
+  "test_runtime_spec_defaults_and_attribute_aliases",
+  "test_runtime_spec_rejects_invalid_strings",
+  "test_runtime_spec_rejects_invalid_types",
+  "test_runtime_spec_rejects_invalid_resource_values",
+  "test_runtime_builds_and_evaluates_without_data_files",
+  "test_runtime_spec_resolution_matches_build_backend",
+  "test_runtime_spec_precision_resolution",
+  "test_runtime_spec_rejects_unsupported_combinations",
+  "test_runtime_builder_program_summary_matches_plan",
+  "test_runtime_builder_accepts_all_plan_argument_forms",
+  "test_intensity_parity_with_analysis",
+  "test_theta_variation_changes_intensity_and_keeps_parity",
+  "test_last_plan_reflects_actual_batch",
+  "test_runtime_batch_size_limit_and_empty_batch",
+  "test_amplitude_runtime_internal_interface",
+  "test_amp_evaluator_is_move_only_owning_narrow_facade",
+  "test_runtime_intensity_input_contract_errors"
+ ],
+ "tests/test_runtime_isolation.py": [
+  "test_two_evaluators_from_same_builder_are_independent",
+  "test_two_amplitude_runtime_instances_interleaved",
+  "test_two_independent_builders_and_models_do_not_share",
+  "test_destroying_one_evaluator_keeps_other_usable",
+  "test_evaluator_and_runtime_survive_builder_and_decay_info_destruction",
+  "test_batch_plan_isolation_across_batch_sizes"
+ ],
+ "tests/test_runtime_program.py": [
+  "test_program_summary_matches_model_and_plan",
+  "test_plan_argument_forms_are_equivalent",
+  "test_program_builds_without_data_files",
+  "test_invalid_model_and_foreign_plan_are_rejected",
+  "test_missing_data_order_is_rejected_as_missing_metadata",
+  "test_ampprogram_consumes_chaininfo_without_reexpansion"
+ ],
+ "tests/test_sampling_math.py": [
+  "test_get_intensity_single_wave_analytic_properties",
+  "test_get_intensity_two_wave_parallelogram",
+  "test_phase_space_generator_flat_and_weighted_semantics",
+  "test_generate_mc_weighted_weights_equal_intensity",
+  "test_generate_mc_unweighted_acceptance_semantics",
+  "test_base_weight_times_intensity_semantics_stub"
+ ],
+ "tests/test_state_interleaving.py": [
+  "test_interleaved_nll_hessian_outputs_are_reproducible",
+  "test_recalc_amp_and_nll_theta_sync",
+  "test_two_instances_keep_theta_state_isolated",
+  "test_get_hessian_synchronizes_recorded_theta",
+  "test_gram_staleness_regressions",
+  "test_efficiency_tracks_current_theta"
+ ],
+ "tests/test_static_budget.py": [
+  "test_static_budget_matches_full_path",
+  "test_static_factor_gradient_vs_fd"
+ ],
+ "tests/test_static_model_baseline.py": [
+  "test_golden_schema_and_explicit_config_coverage",
+  "test_decay_info_golden_all_configs",
+  "test_analysis_golden_fast_configs",
+  "test_vspace_golden_and_physical_model_invariance",
+  "test_b2_decayinfo_theta_matches_ampcalc_slots",
+  "test_custom_free_declarations_follow_uniform_free_semantics",
+  "test_constraints_slots_and_bounds_baseline",
+  "test_chains_exact_with_trans_preserves_parameter_plan",
+  "test_coupling_map_kind_and_linearity",
+  "test_analysis_golden_slow_configs_opt_in"
+ ],
+ "tests/test_structure.py": [
+  "test_config_loads",
+  "test_external_resonance_equivalent",
+  "test_same_jp_blocks_merge",
+  "test_ls_filter_reduces_waves",
+  "test_chain_filter_file",
+  "test_config_load_nonexistent_fails",
+  "test_n_params_consistency",
+  "test_param_names_count_matches",
+  "test_param_names_unique_with_trans",
+  "test_no_folded_names_in_params",
+  "test_trans_folding_reduces_n_free",
+  "test_trans_folding_exact_count",
+  "test_deep_trans_folding_exact_count",
+  "test_detect_has_devices",
+  "test_device_info_fields",
+  "test_estimate_positive",
+  "test_estimate_uses_runtime_amplitude_bytes",
+  "test_complex_precision",
+  "test_capacity_small_fits",
+  "test_capacity_large_fails",
+  "test_free_res_params"
+ ],
+ "tests/test_theta_propagation.py": [
+  "test_theta_propagates_single_chain",
+  "test_theta_propagates_multichain_trans",
+  "test_theta_propagates_var_equal",
+  "test_fit_fractions_follow_theta",
+  "test_theta_from_nll_reaches_fractions",
+  "test_write_result_raw_matrices_use_current_theta"
+ ],
+ "tests/test_toymc_state.py": [
+  "test_generate_mc_preserves_fit_state",
+  "test_generate_mc_seed_is_reproducible",
+  "test_generate_mc_weighted_weights_finite",
+  "test_generate_mc_after_mc_nll_still_matches"
+ ],
+ "tests/test_trans_host.py": [
+  "test_shipped_trans_counts_host",
+  "test_multi_trans_folds_all_charge_channels",
+  "test_pairwise_two_name_ratio_still_works",
+  "test_transitive_constraints_chain_fold",
+  "test_chain_fragment_names_pair",
+  "test_chain_fragment_names_partial_scope",
+  "test_chain_fragment_names_with_step_params",
+  "test_trans_cycle_is_broken_safely",
+  "test_one_mass_optional_and_any_value"
+ ],
+ "tests/test_workspace_isolation.py": [
+  "test_interleaved_analyses_do_not_interfere"
+ ],
+ "tests/test_write_leaves_state.py": [
+  "test_write_result_does_not_disturb_nll"
+ ],
+ "tests/test_write_result_robustness.py": [
+  "test_bad_hessian_then_recover",
+  "test_wrong_hessian_shape_then_recover",
+  "test_empty_truth_writes_rec_and_skips_gen",
+  "test_truth_batch_smaller_than_gpu_count",
+  "test_recalc_amp_restores_primary_device",
+  "test_empty_phsp_skips_rec_errors",
+  "test_release_is_idempotent_and_marks_invalid",
+  "test_sequential_analyses_restore_primary_device"
+ ]
+}

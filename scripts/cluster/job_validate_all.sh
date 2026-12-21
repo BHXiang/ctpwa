@@ -5,14 +5,22 @@
 #   cd $CTPWA_ROOT && git pull          # 同步
 #   export CONFIG=<真实分析 config.yml> # 可选: 追加真实分析单步 NLL
 #   sbatch scripts/cluster/job_validate_all.sh
+# 排队提示：gpu 分区的 V100 队列可能长期 100+ pending；同一集群的 gpupwa
+# 分区有空闲 A100-40GB 时，可在命令行覆盖分区/QoS/卡型（脚本其余流程不变）：
+#   sbatch --partition=gpupwa --qos=pwadedicate --gres=gpu:a100:2 \
+#          scripts/cluster/job_validate_all.sh
 # 输出 ./log_validate_all.out（sbatch 时 cwd）
 #SBATCH --partition=gpu
 #SBATCH --qos=pwanormal
 #SBATCH --account=gpupwa
 #SBATCH --job-name=ctpwa-valall
 #SBATCH --output=./log_validate_all.out
-#SBATCH --ntasks=1
-#SBATCH --mem-per-cpu=50000
+# 资源：16 CPU + 50GB 内存。不要用 --mem-per-cpu=50000 --ntasks=1：
+# 在 MaxMemPerCPU=40960 下实际只分到 2 个 CPU，CUDA 构建会慢到不可用
+# （A100 实测 9 分钟只编到 8/62；改 --cpus-per-task=16 --mem=50000 后约 11 分钟编完）。
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=50000
 #SBATCH --gres=gpu:v100:2
 
 set -uo pipefail
@@ -21,6 +29,9 @@ CTPWA_ROOT=/hpcfs/bes/gpupwa/bhxiang/pwatest/ctpwa
 PY=/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/envs/ctpwa/bin/python3
 export LD_LIBRARY_PATH=/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/envs/ctpwa/lib:/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/envs/ctpwa/lib/python3.12/site-packages/torch/lib:/usr/local/cuda-12.9/lib64:/usr/local/cuda-13.2/lib64:/usr/lib64/root:/besfs10/groups/jpsi/jpsigroup/user/bhxiang/miniconda3/lib
 export PYTHONPATH="$CTPWA_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+RUNID="${CTPWA_ARTIFACT_RUN:-$(date +%Y%m%d-%H%M%S)}"
+ART_DIR="$CTPWA_ROOT/build/pytest-artifacts"
+mkdir -p "$ART_DIR"
 
 # probe 脚本在 repo scripts/cluster/；cd tests 后须显式指回。
 # 注意: SLURM 会把 sbatch 脚本复制到 /var/spool/slurm/... 执行，$0 指向 spool
@@ -32,25 +43,34 @@ echo "=== 开始: $(date) ==="
 # 避免拿几个月前的 _cuda.so 验证新修复。
 cd "$CTPWA_ROOT"
 echo "===== 0) 构建 CUDA 后端 ====="
-CTPWA_BACKEND=cuda MAX_JOBS=4 "$PY" setup.py build_ext --inplace
+CTPWA_BACKEND=cuda MAX_JOBS=8 "$PY" setup.py build_ext --inplace
 BUILD_RC=$?
 if [ $BUILD_RC -ne 0 ]; then
   echo "!!! CUDA 构建失败 (rc=$BUILD_RC)"
   exit $BUILD_RC
 fi
 
-cd "$CTPWA_ROOT/tests"
 echo "--- package _cuda.so: $(ls -l --time-style=+%F\ %T $CTPWA_ROOT/ctpwa/_cuda.so | awk '{print $6, $7}')"
 $PY -c 'import ctpwa; print("--- loaded backend:", ctpwa.__file__, ctpwa.build_info())'
 nvidia-smi --query-gpu=index,name --format=csv
 
 echo; echo "===== 1) 全量 pytest ====="
-$PY -m pytest . -q --tb=short 2>&1
+# 报告写到 build/pytest-artifacts/（保留收集/执行/skip 清单与 perf 三态）；
+# 聚合脚本显式输出 skip 原因与 NOT_EVALUATED 条目，避免"全绿"掩盖未验证项。
+FULL_REPORT="$ART_DIR/validate-all-$RUNID-full.json"
+CTPWA_REPORT_JSON="$FULL_REPORT" $PY -m pytest tests -q --tb=short -ra 2>&1
+FULL_RC=$?
+echo "--- 全量 pytest rc=$FULL_RC（报告 $FULL_REPORT）"
+if [ -f "$CTPWA_ROOT/scripts/aggregate_test_reports.py" ] && [ -f "$FULL_REPORT" ]; then
+  $PY "$CTPWA_ROOT/scripts/aggregate_test_reports.py" --report "$FULL_REPORT" \
+      --label "validate-all" --out "$ART_DIR/validate-all-$RUNID-summary.json" 2>&1 || true
+fi
 
 echo; echo "===== 2) 三档数值一致性（simple free-θ + interp fixed-θ）====="
-$PY -m pytest test_float_mode.py -q --tb=short 2>&1
+$PY -m pytest tests/functional/test_precision_modes.py -q --tb=short 2>&1
 
 echo; echo "===== 3) 显存: 三档 mem_probe（auto/hybrid 缺省、float、double）====="
+cd "$CTPWA_ROOT/tests"
 # simple: 每档一次（Float 档跳过 hessian 段; hybrid/double 跑全流程）
 for tag in auto float double; do
   cfg="configs/simple.yml"
@@ -70,13 +90,13 @@ if [ -n "${CONFIG:-}" ]; then
   for tag in float double; do
     printf "precision: %s\n" "$tag" > _gen_real_$tag.yml
     cat "$CONFIG" >> _gen_real_$tag.yml
-    $PY - <<EOF
+$PY - <<EOF
 import torch, sys
 sys.path.insert(0, ".")
-from conftest import make_params
+from support.params import make_params
 import ctpwa
 ana = ctpwa.analysis("_gen_real_$tag.yml")
-p = make_params(ana, torch.device("cuda:0"))
+p = make_params(ana, torch.device("cuda:0") if ctpwa.backend() == "cuda" else torch.device("cpu"))
 nll = float(ana.getNLL(p))
 print(f"[$tag] 真实分析 NLL = {nll:.6f}")
 EOF
@@ -85,7 +105,7 @@ fi
 
 # 多卡一致性必须跨进程：pytest 在进程内跑，改不了 CUDA_VISIBLE_DEVICES。
 # 覆盖 per-GPU 分支：事件切分后的 d_static / d_prop6 / d_dF 行数、σ 置换表副本。
-# 注: 上面 `pytest .` 已在 2 卡上跑过，所以 per-GPU 代码路径本身有覆盖；
+# 注: 上面 `pytest tests` 已在 2 卡上跑过，所以 per-GPU 代码路径本身有覆盖；
 #     这一步补的是"1 卡 与 N 卡给出同一 NLL/梯度"的**断言**。
 #     (只有 configs/static_nodes.yml 会真的建静态表，其余 config 的 static=0)
 echo; echo "===== 5) 多卡一致性（1 卡 vs N 卡，NLL + 全梯度）====="

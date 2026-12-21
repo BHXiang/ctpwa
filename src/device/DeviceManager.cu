@@ -7,8 +7,8 @@
 //   包装而非直接调用 cudaSetDevice。
 
 #include <DeviceManager.cuh>
-#include <ComplexType.h>
 #include <Backend.h>
+#include <runtime/ExecutionPlan.h>
 
 #if defined(CTPWA_HAS_CUDA)
 #include <cuda_runtime.h>
@@ -37,7 +37,117 @@ std::string formatBytes(double bytes)
     return buf;
 }
 
+// 一条设备需求（供旧 checkCapacity 与 evaluate_plan_capacity 共用）。
+struct DeviceDemand {
+    int device = -1;
+    double bytes = 0.0;
+    std::vector<std::pair<std::string, double>> breakdown;
+};
+
+// 容量判据公共实现（B3：free 查询未知/free==0/设备不可用/缺失一律显式 FAIL，
+// 不回退 total_memory）。只检查 demands 涉及的设备；其余设备 usage 记 0。
+// Phase 2C v2.1（CTPWA_SKIP_MEM_CHECK 语义）：
+//   * capacity_known=false：任一所需设备容量未知（缺失/不可用/free 查询失败/
+//     free==0/无设备）；此时 skip_allowed=false（不得被 CTPWA_SKIP_MEM_CHECK 绕过）；
+//   * skip_allowed=true：仅当全部所需设备容量已知且 overall==FAIL（need>free）时；
+//   * OK/WARN：capacity_known=true、skip_allowed=false。
+DeviceManager::CapacityResult evaluate_demands(
+    const std::vector<DeviceDemand>& demands,
+    const std::vector<DeviceInfo>& devices,
+    double warn_fraction,
+    std::vector<double>* usage_out)
+{
+    DeviceManager::CapacityResult result;
+    if (usage_out) usage_out->assign(devices.size(), 0.0);
+    if (devices.empty()) {
+        result.overall = DeviceManager::CapacityStatus::FAIL;
+        result.failing_device = -1;
+        result.failing_buffer = "(no devices)";
+        result.capacity_known = false;
+        result.skip_allowed = false;
+        return result;
+    }
+    // 任一所需设备容量未知 → 整体不可安全跳过（即使另一张卡是已知 OOM）。
+    bool any_unknown = false;
+
+    auto record_fail = [&result](int dev, const std::string& buffer, double need,
+                                 double avail,
+                                 const std::vector<std::pair<std::string, double>>& bd) {
+        if (result.overall == DeviceManager::CapacityStatus::FAIL) return;
+        result.overall = DeviceManager::CapacityStatus::FAIL;
+        result.failing_device = dev;
+        result.failing_buffer = buffer;
+        result.required_bytes = need;
+        result.available_bytes = avail;
+        result.breakdown = bd;
+    };
+
+    for (const DeviceDemand& demand : demands) {
+        const int i = demand.device;
+        if (i < 0 || i >= static_cast<int>(devices.size())) {
+            record_fail(i, "(device missing)", demand.bytes, 0.0, demand.breakdown);
+            any_unknown = true;
+            continue;
+        }
+        if (usage_out) (*usage_out)[static_cast<std::size_t>(i)] = demand.bytes;
+
+        const DeviceInfo& d = devices[static_cast<std::size_t>(i)];
+        if (!d.available) {
+            record_fail(i, "(device unavailable)", demand.bytes, 0.0,
+                        demand.breakdown);
+            any_unknown = true;
+            continue;
+        }
+        // B3：查询失败（unknown）或 free==0 都是显式失败，不再用 total_memory 兜底。
+        if (!d.free_memory_known || d.free_memory == 0) {
+            record_fail(i, "(free memory query failed)", demand.bytes, 0.0,
+                        demand.breakdown);
+            any_unknown = true;
+            continue;
+        }
+        const double avail = static_cast<double>(d.free_memory);
+        if (demand.bytes > avail) {
+            const char* worst = "(unknown)";
+            double worst_need = 0.0;
+            for (const auto& [name, bytes] : demand.breakdown) {
+                if (bytes > worst_need) {
+                    worst_need = bytes;
+                    worst = name.c_str();
+                }
+            }
+            record_fail(i, worst, demand.bytes, avail, demand.breakdown);
+        } else if (demand.bytes > avail * warn_fraction &&
+                   result.overall == DeviceManager::CapacityStatus::OK) {
+            result.overall = DeviceManager::CapacityStatus::WARN;
+        }
+    }
+    if (any_unknown) {
+        result.capacity_known = false;
+        result.skip_allowed = false;
+    } else {
+        result.capacity_known = true;
+        result.skip_allowed = (result.overall == DeviceManager::CapacityStatus::FAIL);
+    }
+    return result;
+}
+
+std::vector<std::pair<std::string, double>> plan_breakdown(
+    const ctpwa::GpuMemoryPlan& gpu)
+{
+    std::vector<std::pair<std::string, double>> out;
+    out.reserve(gpu.regions.size());
+    for (const ctpwa::RegionBudget& r : gpu.regions)
+        out.emplace_back(r.name, static_cast<double>(r.bytes));
+    return out;
+}
+
 }  // namespace
+
+bool capacity_skip_allowed(const DeviceManager::CapacityResult& result)
+{
+    return result.overall == DeviceManager::CapacityStatus::FAIL &&
+           result.capacity_known && result.skip_allowed;
+}
 
 // ============================================================
 // 设备检测
@@ -69,8 +179,13 @@ void DeviceManager::detect()
     }
     d.cc_major = 0;
     d.cc_minor = 0;
-    d.total_memory = ctpwa::total_memory();
-    d.free_memory = ctpwa::available_memory();
+    {
+        std::size_t free_b = 0, total_b = 0;
+        const bool ok = ctpwa::query_device_memory(0, &free_b, &total_b);
+        d.total_memory = ok ? total_b : 0;
+        d.free_memory = ok ? free_b : 0;
+        d.free_memory_known = ok;
+    }
     devices_.push_back(d);
     return;
 #else
@@ -96,6 +211,10 @@ void DeviceManager::detect()
             d.index = i;
             d.name = "(unavailable)";
             d.available = false;
+            d.total_memory = 0;
+            d.free_memory = 0;
+            d.free_memory_known = false;
+            d.type = DeviceType::GPU;
             devices_.push_back(d);
             continue;
         }
@@ -117,10 +236,16 @@ void DeviceManager::detect()
         }
 
         size_t free_mem = 0, total_mem = 0;
-        if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess)
+        const bool mem_ok = ctpwa::query_device_memory(i, &free_mem, &total_mem);
+        if (mem_ok) {
             d.free_memory = free_mem;
-        else
+            if (perr != cudaSuccess && d.total_memory == 0)
+                d.total_memory = total_mem;
+            d.free_memory_known = true;
+        } else {
             d.free_memory = 0;
+            d.free_memory_known = false;
+        }
 
         devices_.push_back(d);
     }
@@ -184,9 +309,14 @@ int DeviceManager::currentDevice() const
 
 size_t DeviceManager::complexSize() const
 {
-    // 编译时精度决定（ctComplex = cuComplex 8B / cuDoubleComplex 16B），
-    // ComplexPrecision 枚举保留为运行时查询接口
-    return sizeof(ctComplex);
+    // 编译时精度决定（ctComplex = cuComplex 8B / cuDoubleComplex 16B）。
+    // 与 ComplexType.h 的 ctIsFloatComplex 同口径；不 include ComplexType.h，
+    // 以保持本 TU 可纯 host 编译（容量预检/账本测试不依赖 torch）。
+#if defined(CTPWA_HAS_CUDA) && !defined(CTPWA_DOUBLE_COMPLEX)
+    return 8;
+#else
+    return 16;
+#endif
 }
 
 // ============================================================
@@ -233,73 +363,33 @@ DeviceManager::MemEstimate DeviceManager::estimate(
     int n_polar, int n_slcombs, int n_particles,
     bool has_bkg, int n_theta) const
 {
+    // 旧式标量估算（公式与旧 MemoryLayout 预检口径逐项一致；不依赖已删除的
+    // MemoryLayout.h）。注意：这是 Phase 2A/2B 的预检口径，不含 runtime cache /
+    // NLL / Hessian / Output workspace 等 Phase 2C 项；Fit/Resident 预检请用
+    // FitExecutionPlan + evaluate_plan_capacity/checkCapacity(plan)。
     MemEstimate m;
     m.total_bytes_gpu = 0.0;
     m.total_bytes_other = 0.0;
 
-    const double ne = (double)n_events_per_gpu;
-    const double cs = (double)complexSize();       // complex 值大小 (8/16)
-    const double amp_cs = (double)amplitudeBytes(); // A 的运行时存储大小
-    const double sl = 16.0;                        // thrust::complex<double> 固定 16B
-    const double db = 8.0;                         // double
-
-    auto add = [&](const char* name, double bytes) {
-        m.breakdown.emplace_back(name, bytes);
-    };
-
-    // ---- 事件相关（per GPU）：A 用本卡全部常驻事件，其他临时缓冲以此作保守上界 ----
-    double amp = ne * n_amplitudes * n_polar * amp_cs;   // d_all_amplitudes（运行时档位）
-    double slamp = ne * n_polar * n_slcombs * sl;        // d_slamps
-    double mom = ne * n_particles * 32.0;                // d_momenta (LorentzVector = 4×double)
-    double T = ne * n_polar * cs;                        // d_T
-    double w_data = ne * n_polar * cs;                   // data w buffer
-    double w_bkg = has_bkg ? ne * n_polar * cs : 0.0;    // bkg w buffer
-    double weights = ne * db * 3.0;                      // data/phsp/bkg 权重
-
-    add("d_all_amplitudes", amp);
-    add("d_slamps", slamp);
-    add("d_momenta", mom);
-    add("d_T", T);
-    add("data w buffer", w_data);
-    if (has_bkg) add("bkg w buffer", w_bkg);
-    add("weights x3", weights);
-
-    m.total_bytes_gpu = amp + slamp + mom + T + w_data + w_bkg + weights;
-
-    // ---- 固定部分（每 GPU 一份的小 buffer + 主 GPU 独有）----
-    double grad_buf = n_amplitudes * cs;                 // d_grad_global / d_grad_buf
-    double grad_res = n_theta * db;                      // d_grad_res
-    add("grad buffers", grad_buf + grad_res);
-    m.total_bytes_gpu += grad_buf + grad_res;
-
-    // ---- 仅主 GPU（跨 GPU 分配）----
-    double phsp_mat = (double)n_amplitudes * n_amplitudes * cs;  // d_phsp_matrix
-    add("d_phsp_matrix (主 GPU)", phsp_mat);
-    m.total_bytes_other = phsp_mat;
-
-    return m;
-}
-
-DeviceManager::MemEstimate DeviceManager::estimate(
-    const ctpwa::MemoryLayout& layout, int gpu, bool has_bkg, int n_theta) const
-{
-    MemEstimate m;
-    m.total_bytes_gpu = 0.0;
-    m.total_bytes_other = 0.0;
-
-    const double ne = (double)layout.residentEvents((std::size_t)gpu);
-    const double cs = (double)layout.complex_element_bytes;
-    const double db = 8.0;
     auto add = [&](const char* name, double bytes) { m.breakdown.emplace_back(name, bytes); };
 
-    // A/SL 来自统一布局，其他临时 buffer 保持旧预检的保守上界。
-    const double amp = (double)layout.amplitudeBytes((std::size_t)gpu);
-    const double slamp = (double)layout.slTableBytes((std::size_t)gpu);
-    const double mom = ne * layout.n_particles * 32.0;
-    const double T = ne * layout.n_polar * cs;
-    const double w_data = ne * layout.n_polar * cs;
-    const double w_bkg = has_bkg ? ne * layout.n_polar * cs : 0.0;
-    const double weights = ne * db * 3.0;
+    const double n_ev = static_cast<double>(n_events_per_gpu);
+    const double amp = n_ev * static_cast<double>(n_amplitudes) *
+                       static_cast<double>(n_polar) *
+                       static_cast<double>(amplitudeBytes());
+    const double slamp = n_ev * static_cast<double>(n_polar) *
+                         static_cast<double>(n_slcombs) * 16.0;
+    const double mom = n_ev * static_cast<double>(n_particles) * 4.0 * 8.0;
+    const double T = n_ev * static_cast<double>(n_polar) *
+                     static_cast<double>(complexSize());
+    const double w_data = n_ev * static_cast<double>(n_polar) *
+                          static_cast<double>(complexSize());
+    const double w_bkg = has_bkg ? w_data : 0.0;
+    const double weights = n_ev * 3.0 * 8.0;
+    const double grad = static_cast<double>(n_amplitudes) *
+                            static_cast<double>(complexSize()) +
+                        static_cast<double>(n_theta) * 8.0;
+    const double workspace = mom + T + w_data + w_bkg + weights + grad;
 
     add("d_all_amplitudes", amp);
     add("d_slamps", slamp);
@@ -308,14 +398,13 @@ DeviceManager::MemEstimate DeviceManager::estimate(
     add("data w buffer", w_data);
     if (has_bkg) add("bkg w buffer", w_bkg);
     add("weights x3", weights);
-    m.total_bytes_gpu = amp + slamp + mom + T + w_data + w_bkg + weights;
+    m.total_bytes_gpu = amp + slamp + workspace;
 
-    const double grad_buf = layout.n_amplitudes * cs;
-    const double grad_res = n_theta * db;
-    add("grad buffers", grad_buf + grad_res);
-    m.total_bytes_gpu += grad_buf + grad_res;
+    add("grad buffers", grad);
 
-    const double phsp_mat = (double)layout.n_amplitudes * layout.n_amplitudes * cs;
+    const double phsp_mat = static_cast<double>(n_amplitudes) *
+                            static_cast<double>(n_amplitudes) *
+                            static_cast<double>(complexSize());
     add("d_phsp_matrix (主 GPU)", phsp_mat);
     m.total_bytes_other = phsp_mat;
     return m;
@@ -326,96 +415,54 @@ DeviceManager::CapacityResult DeviceManager::checkCapacity(
     int n_amplitudes, int n_polar, int n_slcombs, int n_particles,
     bool has_bkg, int n_theta, double warn_fraction) const
 {
-    CapacityResult result;
-
-    if (devices_.empty()) {
-        result.overall = CapacityStatus::FAIL;
-        result.failing_device = -1;
-        result.failing_buffer = "(no devices)";
-        return result;
-    }
-
-    // 记录每 GPU 预计占用（与 devices_ 同下标; 无事件分布信息时记 0）。
-    // 注意: 连同 unavailable 设备一起找平, 保证 print() 下标对应。
-    estimated_usage_.assign(devices_.size(), 0.0);
-
-    // 每个 GPU 的事件数用 data/phsp 的最大者估算峰值内存
-    // （调用方传入的是"该 GPU 分配到的最大样本事件数"）
-    for (size_t i = 0; i < devices_.size() && i < events_per_gpu.size(); ++i) {
-        const DeviceInfo& d = devices_[i];
-        if (!d.available) continue;
-
+    std::vector<DeviceDemand> demands;
+    demands.reserve(events_per_gpu.size());
+    for (std::size_t i = 0; i < events_per_gpu.size(); ++i) {
+        // 每个 GPU 的事件数用 data/phsp 的最大者估算峰值内存
+        // （调用方传入的是"该 GPU 分配到的最大样本事件数"）。
         MemEstimate m = estimate(events_per_gpu[i], n_amplitudes, n_polar,
                                  n_slcombs, n_particles, has_bkg, n_theta);
-        double need = m.total_bytes_gpu + m.total_bytes_other;
-        estimated_usage_[i] = need;
-
-        // 可用显存：detect 时的空闲快照。若快照为 0（未知），用总显存兜底
-        double avail = (d.free_memory > 0) ? (double)d.free_memory
-                                           : (double)d.total_memory;
-
-        if (need > avail) {
-            // 记录第一张失败卡，但继续估算其余 GPU：
-            // 否则 print() 会把后续 GPU 显示成 0 B，看起来像没有被使用。
-            if (result.overall != CapacityStatus::FAIL) {
-                const char* worst = "";
-                double worst_need = 0.0;
-                for (const auto& [name, bytes] : m.breakdown) {
-                    if (bytes > worst_need) { worst_need = bytes; worst = name.c_str(); }
-                }
-                result.overall = CapacityStatus::FAIL;
-                result.failing_device = (int)i;
-                result.failing_buffer = worst;
-                result.required_bytes = need;
-                result.available_bytes = avail;
-                result.breakdown = m.breakdown;
-            }
-        } else if (need > avail * warn_fraction &&
-                   result.overall == CapacityStatus::OK) {
-            result.overall = CapacityStatus::WARN;
-        }
+        DeviceDemand d;
+        d.device = static_cast<int>(i);
+        d.bytes = m.total_bytes_gpu + m.total_bytes_other;
+        d.breakdown = std::move(m.breakdown);
+        demands.push_back(std::move(d));
     }
-
-    return result;
+    return evaluate_demands(demands, devices_, warn_fraction, &estimated_usage_);
 }
 
 DeviceManager::CapacityResult DeviceManager::checkCapacity(
-    const ctpwa::MemoryLayout& layout, bool has_bkg, int n_theta, double warn_fraction) const
+    const ctpwa::FitExecutionPlan& plan, double warn_fraction) const
 {
-    CapacityResult result;
-    if (devices_.empty()) {
-        result.overall = CapacityStatus::FAIL;
-        result.failing_device = -1;
-        result.failing_buffer = "(no devices)";
-        return result;
+    // plan 的放置/账本自洽先校验；不合法直接抛（而不是静默按坏计划预检）。
+    plan.validate();
+    std::vector<DeviceDemand> demands;
+    demands.reserve(plan.per_gpu.size());
+    for (const ctpwa::GpuMemoryPlan& gpu : plan.per_gpu) {
+        DeviceDemand d;
+        d.device = gpu.device;
+        d.bytes = static_cast<double>(gpu.total_bytes());
+        d.breakdown = plan_breakdown(gpu);
+        demands.push_back(std::move(d));
     }
+    return evaluate_demands(demands, devices_, warn_fraction, &estimated_usage_);
+}
 
-    estimated_usage_.assign(devices_.size(), 0.0);
-    for (size_t i = 0; i < devices_.size() && i < layout.gpuCount(); ++i) {
-        const DeviceInfo& d = devices_[i];
-        if (!d.available) continue;
-        MemEstimate m = estimate(layout, (int)i, has_bkg, n_theta);
-        const double need = m.total_bytes_gpu + m.total_bytes_other;
-        estimated_usage_[i] = need;
-        const double avail = (d.free_memory > 0) ? (double)d.free_memory
-                                                 : (double)d.total_memory;
-        if (need > avail) {
-            if (result.overall != CapacityStatus::FAIL) {
-                const char* worst = "";
-                double worst_need = 0.0;
-                for (const auto& [name, bytes] : m.breakdown) {
-                    if (bytes > worst_need) { worst_need = bytes; worst = name.c_str(); }
-                }
-                result.overall = CapacityStatus::FAIL;
-                result.failing_device = (int)i;
-                result.failing_buffer = worst;
-                result.required_bytes = need;
-                result.available_bytes = avail;
-                result.breakdown = m.breakdown;
-            }
-        } else if (need > avail * warn_fraction && result.overall == CapacityStatus::OK) {
-            result.overall = CapacityStatus::WARN;
-        }
+DeviceManager::CapacityResult evaluate_plan_capacity(
+    const ctpwa::FitExecutionPlan& plan,
+    const std::vector<DeviceInfo>& devices,
+    double warn_fraction)
+{
+    // plan.validate() 已由调用方按需执行；这里直接按 plan.per_gpu 的放置生成需求
+    // （gram 已在 gram_device 的 total 中）。
+    std::vector<DeviceDemand> demands;
+    demands.reserve(plan.per_gpu.size());
+    for (const ctpwa::GpuMemoryPlan& gpu : plan.per_gpu) {
+        DeviceDemand d;
+        d.device = gpu.device;
+        d.bytes = static_cast<double>(gpu.total_bytes());
+        d.breakdown = plan_breakdown(gpu);
+        demands.push_back(std::move(d));
     }
-    return result;
+    return evaluate_demands(demands, devices, warn_fraction, nullptr);
 }

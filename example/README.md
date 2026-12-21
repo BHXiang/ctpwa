@@ -81,6 +81,13 @@ python -u fit.py --optimizer reparam --amp-max 1000 --amp-lambda 1e-3  # 可选�
     Hessian** 的耦合块（θ 边际化）；流式 `phsp` 的 Gram 归一化修正。
   具体安装版本用 `python -c "import ctpwa; print(ctpwa.__version__)"` 查看；`≥ 0.3.27` 另附带
   双卡内存预检、大 n Hessian、大模型 SL 峰值与 BWR `q0=0` 的稳定性修复，推荐使用。
+  - **公共 Python API 精简（2026-12-19 晚；2026-12-20 设备管理器更名）**：顶层公共仅
+    `ctpwa.decayinfo`/`dev`/`analysis`/`toymc` + `ctpwa.backend()`/`ctpwa.build_info()`
+    （设备管理器 `ctpwa.devicemanager` 已更名为 `ctpwa.dev`；`_internal` 保留
+    `DeviceManager`/`devicemanager` 别名）；`BACKEND`/`FALLBACK_REASON`、`PhaseSpaceGenerator`、
+    `Objective` 及 term 类等移入 `ctpwa._internal`（非公共，测试/高级/调试）。本仓库 `fit.py`
+    已改用 `ctpwa.dev()`、`gen_phsp_mc.py` 已改用
+    `ctpwa._internal.PhaseSpaceGenerator`；详见仓库根 `README.md` 与 `CHANGELOG.md` 顶部条目。
 - **从源码编译**：`setup.py` 与上游一致（`-std=c++17` + 可选的 `CTPWA_GLIBCXX_ASSERTIONS=1`）。
   ⚠ 若用 torch ≥ 2.13 编译，其 C++ 头文件需要 C++20——此时需**在本机编译目录**临时把三处
   `-std=c++17` 改成 `-std=c++20`（不要提交）。
@@ -456,6 +463,16 @@ FIT_OPT_LEGACY_SIGN  FIT_OPT_POLISH_STEPS
 7. **`--warm-start auto` / `FIT_WARM` 按 `--output-dir` 找 `best_params.pt`**（不是固定 `results/`）。
 8. **输出约定**：`print` 输出结果（配置/进度/结果表/落盘提示/可复现 tag），
    `log`（含 `-v/-q` 级别控制）输出内部诊断（`[pLBFGS]`/`[polish]` 迭代与统计）。
+9. **示例配置 `example/config.yml` 的 `K1_1410` 命名（物理确认）**：
+   `R_Keta → K + η` 的两个末态都是赝标量（`0^-`），要求 `P = (-1)^L`、`J = L`，
+   所以 `J = 1` 只能 `L = 1 → P = -1`；即 `R_Keta` 必须是 `1^-`，`1^+` 的 K1(1400)
+   不能衰变到 `K η`。该参数 `[1.414, 0.232]` 与 `1^-` 的 K*(1410)-like 态一致，
+   `J/ψ(1^-) → K(0^-) + R_Keta(1^-)`（L=1, S=1）与 `R_Keta(1^-) → K + η`
+   （L=1, S=0）两顶点 J^P 均可达。`K1_1410` / `tex "K_{1}(1410)"` 是历史命名，
+   为参数名/输出名兼容保留（勿改名或改参数）。旧版该 BW 定义被注释，导致 R_Keta
+   链被静默丢弃；M1 严格校验后有意恢复（属预期恢复，详见 `example/config.yml`
+   注释与 `tests/functional/test_parameter_plan.py::test_example_config_r_keta_chain_and_k1_1410`
+   及 `tests/scenarios/test_parameter_plan_analysis.py` 的 example 回归用例）。
 
 ---
 
@@ -474,7 +491,10 @@ FIT_OPT_LEGACY_SIGN  FIT_OPT_POLISH_STEPS
 python -u fit.py --fit-mode 1 --runs 5 --niter 500
 ```
 
-⚠ `fit_mode` **只能在 `ctpwa.analysis()` 构造期决定**（构造后 `setFitMode` 改不了参数化）。
+⚠ `fit_mode` **只能在 `ctpwa.analysis()` 构造期决定**（参数化由构造期 `ParameterPlan`
+一次性固定）。构造后调用 `setFitMode(mode)`：传入与构造期相同的模式是 no-op；传入不同
+模式或非法值会**抛 `RuntimeError`**（不再 warning 后只改 `getFitMode()`）；`getFitMode()`
+始终返回构造期固定值。
 `fit.py` 因此在 **import 期**用 `_fit_mode_from_argv()` 从 argv / `FIT_MODE` 取出该值与
 `--config` 一起传给 `ctpwa.analysis()`；需要 `ctpwa ≥ 0.3.10`。
 
@@ -556,14 +576,15 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 其它相关接口/环境变量：
 
 - `ctpwa.backend()` → `'cuda'` / `'cpu'`；`ctpwa.build_info()` →
-  `{'backend','precision','complex_bytes','has_cuda'}`；`ctpwa.BACKEND`、
-  `ctpwa.FALLBACK_REASON`（auto 模式下的回退原因）。
+  `{'backend','precision','complex_bytes','has_cuda','git_revision','build_time'}`；
+  `ctpwa._internal.BACKEND`、`ctpwa._internal.FALLBACK_REASON`（auto 模式下的回退原因）。
 - `CTPWA_QUIET=1` 抑制导入期的提示（不影响 `ctpwa.backend()` 的返回值）。
-- `fit.py` 启动 dump 会打印 `backend=… precision=… complex_bytes=… has_cuda=…`；
+- `fit.py` 启动 dump 会打印 `ctpwa=<加载的 .so 路径>`、
+  `backend=… precision=… complex_bytes=… has_cuda=… revision=… build_time=…`；
   非 `cuda` 时额外 `log.warning`，方便在 `.log` 里一眼看出是否跑错后端。
 - **dtype**：`getFitFractions`/`getEfficiency` 的 C++ 入口要求 vector 的复数 dtype 与
   `.so` 编译精度一致，`fit.py` 按 `build_info()['complex_bytes']`（16→complex128 /
-  8→complex64）选，探测不到再用 `DeviceManager().compiledPrecision()` / params 精度兜底。
+  8→complex64）选，探测不到再用 `dev().compiledPrecision()` / params 精度兜底。
 - ⚠ 仓库根有上游自带的 `ctpwa/` 门面**源码**目录（没有 `.so`），在 `python -m pytest` /
   `python -c`（cwd 进 `sys.path`）时会**遮蔽**已安装的 wheel → 报“没有可用的 ctpwa 后端”。
   跑在各自作业目录不受影响。
@@ -577,7 +598,9 @@ python -u fit.py --config config.yml --cpu --runs 1 --niter 100   # 小样本/�
 本章四个脚本都**自包含**（不 import 本仓库其它文件，可单独拷到任何目录运行）：§10.1 画图、
 §10.2–§10.3 生成 MC、§10.4 读 `weight_best.root` 里的干涉矩阵。后两个 MC 生成
 脚本基于上游 DIYMC（`ctpwa ≥ 0.3.15`）的 `PhaseSpaceGenerator` / `generateMC` / `getIntensity` /
-`writeMC`，产物与 `fit.py` 的读取约定一致：`.dat` **每事件 n_final 行**、每行 `E px py pz`
+`writeMC`（公共 API 精简后：`gen_phsp_mc.py` 经 `ctpwa._internal.PhaseSpaceGenerator`；
+`gen_toy_mc.py` 用公共 `ctpwa.analysis`；模块级 `writeMC` 位于 `ctpwa._internal`），产物与
+`fit.py` 的读取约定一致：`.dat` **每事件 n_final 行**、每行 `E px py pz`
 （12 位小数、空格分隔），末态顺序 = config 的 `Data.order`；也支持 `.root`
 （`TTree "mc"`，TLorentzVector 分支）与 `.npy`（`(n, n_final, 4)`）。
 

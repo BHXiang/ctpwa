@@ -1,18 +1,50 @@
-// src/Initialize.cu — analysis 的初始化与强度原语（P4：从 Analysis.h 内联定义搬出）
+// src/Initialize.cu — analysis 的初始化与强度原语（M2 / Phase 2B 状态与 Phase 2C 计划接入）
 //
-// 零风险迁出：只把"类内定义"改成"类内声明 + 这里的 analysis:: 定义"，
-// 方法体一字未改，接口未动。
+// Phase 2B（P2B.1–P2B.3/P2B.7）后：
+//   * 数据侧（四动量/权重/Σw/resident 布局/几何）归不可变 EventData（EventDataBuilder）；
+//   * 常驻 A / phsp Gram / θ 归 AnalysisState（ensureAmplitudes/ensureGram 唯一入口）；
+//   * 模型只在 analysis 独占的 fit runtime（makeFitRuntime）里展开一次；
+//   * getIntensity 改走 fit runtime 的独立 batch 上下文（不碰 state/EventData layout）。
+//
+// Phase 2C（P2C.2/P2C.4；INV-05）后：
+//   * 初始化顺序：事件分卡（splitEventsAcrossGpus）→ 先建 EventData → 由 EventData
+//     构造 RuntimeEventLayout → RuntimeBuilder(program) → buildFitExecutionPlan →
+//     DeviceManager 预检（checkCapacity(plan)）→ makeFitRuntime(plan) → 按计划分配
+//     resident A / Gram（ExecutionPlanApply）→ 物化/构建 → AnalysisState::adoptCaches；
+//   * 所有尺寸/分块/放置/预算来自 FitExecutionPlan（ExecutionPlan.cu 唯一派生）；
+//     analysis 不另算布局公式、不查空闲显存；MemoryLedger 记录实际分配并 verify；
+//   * Phase 2B TEMPORARY 的 FitAllocationAdapter / MemoryLayout 已删除。
 #include <Analysis.h>
 #include <EventCounts.h>
-#include <IntensityEvaluator.h>
 #include <PhspGramBuild.h>
+
+#include <cmath>
+#include <cstring>
+#include <fstream>
+
+namespace {
+
+// 必需动量文件的显式存在性检查（ConfigParser 阶段只解析路径，不读数据文件；
+// 这里在运行期读取前 fail-fast，避免缺失文件被当成 0 事例继续跑）。
+void requireMomentaFile(const std::vector<std::string>& spec, const char* what)
+{
+    if (spec.size() < 2 || spec[1].empty()) {
+        throw std::runtime_error(
+            std::string("analysis: Data.") + what + " file spec is missing or invalid");
+    }
+    std::ifstream probe(spec[1]);
+    if (!probe.is_open()) {
+        throw std::runtime_error(
+            std::string("analysis: cannot open ") + what + " file \"" + spec[1] + "\"");
+    }
+}
+
+}  // namespace
 
 void analysis::initialize(std::string config_file)
 {
 
         // 读取配置文件
-        // std::string config_file = "config.yml";
-        // config_parser_(config_file);
         std::cout << "Reading config file: " << config_file << std::endl;
         std::cout << "Particles: " << config_parser_.getParticles().size()
             << std::endl;
@@ -23,34 +55,45 @@ void analysis::initialize(std::string config_file)
         std::cout << "Constraints: " << config_parser_.getConstraints().size()
             << std::endl;
 
-        // 主设备统一固定为 cuda:0。amplitudes_.d_phsp_matrix、耦合表和统一参数向量都
-        // 先放在主卡，再显式复制到其他卡；不能继承前一个多卡调用残留的
-        // current device=1，否则后续 make_params(cuda:0) 与主卡定义冲突。
+        // 主设备统一固定为 cuda:0。phsp Gram、耦合表和统一参数向量都先放在主卡，
+        // 再显式复制到其他卡；不能继承前一个多卡调用残留的 current device=1，
+        // 否则后续 make_params(cuda:0) 与主卡定义冲突。
         primary_dev_ = 0;
         ctpwa::ensure_device(primary_dev_);
         params_.setPrimaryDevice(primary_dev_);
 
         // 初始化粒子信息
         initializeParticles();
-        // 初始化极化状态
-        initializePolarization();
-        // 初始化衰变链
-        initializeDecayChains();
+        // 初始化极化状态 → 只读几何（AmplitudeLayout）
+        ctpwa::AmplitudeLayout geometry;
+        initializePolarization(geometry);
+        // 初始化衰变链（静态模型/参数计划；模型展开在 runtime 内唯一）
+        initializeDecayChains(geometry);
 
-        // // 获取配置信息
-        // const auto &config_parser = calculator.getConfigParser();
+        // 获取配置信息
         const auto& data_files = config_parser_.getDataFiles();
         const auto& data_order = config_parser_.getDataOrder();
+        if (data_order.empty()) {
+            throw std::runtime_error("analysis: Data.order is empty (required)");
+        }
+        if (data_files.find("data") == data_files.end()) {
+            throw std::runtime_error("analysis: Data.data is required");
+        }
+        if (data_files.find("phsp") == data_files.end()) {
+            throw std::runtime_error("analysis: Data.phsp is required");
+        }
+        requireMomentaFile(data_files.at("data"), "data");
+        requireMomentaFile(data_files.at("phsp"), "phsp");
+        if (data_files.count("bkg") > 0)
+            requireMomentaFile(data_files.at("bkg"), "bkg");
 
         legends_ = config_parser_.getLegends();
-        n_gls_ = amplitudes_.n_amplitudes;
 
         std::vector<std::string> particles_names;
         for (const auto& particle : particles_)
         {
             particles_names.push_back(particle.name);
         }
-        // event_layout_.events.clear();
         std::vector<int> init_events;
         init_events.clear();
 
@@ -82,17 +125,28 @@ void analysis::initialize(std::string config_file)
 
         // 设备检测：枚举 GPU 属性/显存，替换散落的 cudaGetDeviceCount
         device_mgr_.detect();
-        event_layout_.n_gpus = device_mgr_.numDevices();
+        const int n_gpus = device_mgr_.numDevices();
+        if (n_gpus == 0) {
+            std::cerr << "ERROR: 无可用 CUDA 设备。ctpwa 当前仅支持 GPU 计算"
+                         "（CPU 后端尚未实现），无法继续。" << std::endl;
+            throw std::runtime_error("no CUDA devices available");
+        }
 
         // 精度解析（运行期档位; .so 编译 double 为默认产物）:
         //   precision:double → PrecMode::Double 全 double（16B 全表 + double 计算）
-        //   precision:hybrid / auto（缺省）→ 旧 float-A 混合: A 存 float2(8B),
-        //     核心计算仍 double（NLL 相对 double 漂移 ~1e-8）——大统计量默认省显存档
-        //   precision:float   → PrecMode::Float 全 float 档（模板化双实例路线,
-        //     存储与计算均 float; 逐批接线, 未接线入口显式报错）
+        //   precision:hybrid / auto（缺省）→ float-A 混合: A 存 float2(8B),
+        //     核心计算仍 double（NLL 相对 double 漂移 ~1e-8）——大统计量默认省显存
+        //   precision:float   → PrecMode::Float 全 float 档（double .so 上 A/dF 均
+        //     float2；原生 float .so 上同档）
         //   .so 编译 float:  precision:float/hybrid/auto → 原生 float 行为;
         //                    precision:double → 报错（float .so 无法提精度）
+        //
+        // M2/2B：同一套映射写入 geometry.float_amps / d_f_float；M2/2C 起由
+        // buildFitExecutionPlan 用同一 resolveRuntimeSpec 解析并回填 plan.resolved，
+        // 随后与这里的期望逐项校验。
         std::string req = config_parser_.getPrecision();
+        bool float_amps = false;
+        bool d_f_float = false;
         {
             if (req != "auto" && req != "hybrid" && req != "float" && req != "double") {
                 std::cerr << "ERROR: 配置 precision=\"" << req
@@ -110,7 +164,8 @@ void analysis::initialize(std::string config_file)
                           << " 已按 double 运行（float 档位仅用于省显存）" << std::endl;
             }
             fit_state_.prec_mode = PrecMode::Double;
-            amplitudes_.float_amps = false;
+            float_amps = false;
+            d_f_float = false;
 #else
             if (req == "double") {
                 if (!double_so) {
@@ -119,66 +174,47 @@ void analysis::initialize(std::string config_file)
                               << std::endl;
                     throw std::runtime_error("double requested on float build");
                 }
+                // 全 double：A 16B / dF double
             } else if (!double_so) {
                 // float .so: float/hybrid/auto 均原生 float（编译期已定），档位记 Float
                 fit_state_.prec_mode = PrecMode::Float;
-                amplitudes_.float_amps = true;
+                float_amps = true;
+                d_f_float = true;
             } else if (req == "float") {
-                // double .so 上的"全 float 档"（模板化双实例；接线中）
+                // double .so 上的"全 float 档"：A 存 float2、dF 也存 float2
                 fit_state_.prec_mode = PrecMode::Float;
-                amplitudes_.float_amps = true;   // A 等大表先按 float2 存储（hybrid 同款布局）
+                float_amps = true;
+                d_f_float = true;
             } else {
                 // double .so 上 hybrid / auto: A float2 + double 核心（默认体验）
                 fit_state_.prec_mode = PrecMode::Double;
-                amplitudes_.float_amps = true;
+                float_amps = true;
+                d_f_float = false;
             }
 #endif  // CTPWA_BACKEND_CPU
-            // 精度档位 banner 注释掉（真实分析每次 ctor 刷屏）:
-            // 精度信息由 DeviceManager.print() 的 "complex precision" 行提供。
-            // if (fit_state_.prec_mode == PrecMode::Float) {
-            //     std::cout << "[ctpwa] 全 float 档（precision:float）: 存储/计算 float;"
-            //                  " 尚未接线的入口会显式报错，请先用 precision:hybrid/double" << std::endl;
-            // } else if (amplitudes_.float_amps) {
-            //     std::cout << "[ctpwa] 混合精度模式: A 存 float（省显存）, 核心计算 double";
-            //     if (req == "auto" || req == "hybrid")
-            //         std::cout << "（precision:" << req << " 默认; 需全 double 请在 config 写 precision: double）";
-            //     std::cout << std::endl;
-            // }
-            amp_calc_.setFloatOutput(amplitudes_.float_amps);
-            // d_dF 表存储档位: 仅全 float 档存 float2（hybrid 保持 double 语义）
-            amp_calc_.setDFloat(fit_state_.prec_mode == PrecMode::Float);
-            // 容量预检必须使用 A 的运行时存储档位：double .so + auto/hybrid
-            // 实际是 float2(8B)，不能再按 sizeof(ctComplex)=16B 高估一倍。
-            device_mgr_.setAmplitudeBytes(amplitudes_.float_amps ? sizeof(float2) : sizeof(ctComplex));
-        }
-        if (event_layout_.n_gpus == 0) {
-            std::cerr << "ERROR: 无可用 CUDA 设备。ctpwa 当前仅支持 GPU 计算"
-                         "（CPU 后端尚未实现），无法继续。" << std::endl;
-            throw std::runtime_error("no CUDA devices available");
+            geometry.float_amps = float_amps;
         }
         // 运行时存储档位（打印在 DeviceManager 的 complex 编译精度行之后）:
         //   auto/hybrid: A float2(8B) + dF double2(16B) + double 核心
         //   float:       A/dF float2(8B) + float 核心（Hessian 走 double 上转）
         //   double:      全 double2(16B)
         {
-            const char* a_st = amplitudes_.float_amps ? "float2 (8B)" : "double2 (16B)";
-            const char* d_st = (fit_state_.prec_mode == PrecMode::Float) ? "float2 (8B)"
-                                                               : "double2 (16B)";
+            const char* a_st = float_amps ? "float2 (8B)" : "double2 (16B)";
+            const char* d_st = d_f_float ? "float2 (8B)" : "double2 (16B)";
             const char* core =
                 (fit_state_.prec_mode == PrecMode::Float) ? "float" : "double";
             std::string note = std::string("A ") + a_st + " | dF " + d_st +
                                " | 核心 " + core + " (precision: " + req + ")";
             device_mgr_.setStorageNote(note);
         }
-        // DeviceManager 设备列表延迟到内存预检之后打印——那时 checkCapacity
-        // 已把每 GPU 预计占用写入 estimated_usage_, memory 字段显示"预计/总量"
-        // 而非"空闲/总量"。需设备信息本身时仍可调 ctpwa.DeviceManager().print()。
 
-        initializeMultiGPUs(init_events);
+        // ---- 冻结的参数计划（模型只展开一次；FREEPARAMS/VSPACE 已由 DecayInfo 派生）----
+        const auto& plan = decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
 
         // ---- Constraints.free_phsp_amplitudes: phsp 流式（不驻留）模式判定 ----
         // 仅当所有共振态都没有 free 参数（质量/宽度全固定）时生效；
         // fix_var 只会移除、不会新增自由参数，故 config 层判定是保守且安全的。
+        // 必须在 EventData 之前确定：EventData 按 streaming 计算 resident amp_offsets。
         bool phsp_streamed = config_parser_.getFreePhspAmplitudes();
         if (phsp_streamed) {
             bool any_free_declared = false;
@@ -193,171 +229,278 @@ void analysis::initialize(std::string config_file)
                 phsp_streamed = false;
             }
         }
+        geometry.phsp_freed = phsp_streamed;
+        if (phsp_streamed && plan.nTheta() > 0) {
+            throw std::runtime_error(
+                "free_phsp_amplitudes 与自由共振态参数检测不一致"
+                "（不应发生：free 参数只来自 Resonances.free）");
+        }
 
-        // 内存预检：输入数据能否被设备集承载（含每 GPU 事件分布）
+        // ---- 事件分卡（均分规则集中在 ExecutionPlan.cu::splitEventsAcrossGpus）----
+        std::vector<std::vector<int>> events = initializeMultiGPUs(init_events);
+        if (static_cast<int>(events.size()) != n_gpus) {
+            throw std::runtime_error(
+                "analysis: event split produced " + std::to_string(events.size()) +
+                " GPU rows, expected " + std::to_string(n_gpus));
+        }
+
+        // ---- 构造不可变 EventData（四动量 + 权重所有权 + Σw + resident 布局）----
+        // 权重在 A 物化前读取；EventDataBuilder 接管所有权（build 失败时 builder
+        // 析构负责释放，避免异常路径泄漏）。
         {
-            // 常驻振幅表按该 GPU 的 phsp+data+bkg 总事件数分配，不能用单个
-            // 样本的最大值估；其他临时 buffer 用它作上界是可接受的保守估计。
-            // phsp 流式模式下 phsp 不驻留，只统计 data/bkg。
-            // 阶段 4.3：每卡常驻事件数下沉到 EventCounts（纯 host）
-            std::vector<int> resident_events =
-                ctpwa::residentEventsPerGpu(event_layout_.events, phsp_streamed);
-            bool has_bkg = (init_events.size() > 2 && init_events[2] > 0);
-            // SL 表按独立的 chain×JP 级联组合分配，同一 JP 下的全部共振态组合
-            // 共享一张表。无 trans/var_equal 时，固定 JP 的表在 A 物化后立即释放；
-            // 此时构造期峰值 = max(此前自由 JP 的保留表 + 当前 JP 表)，而不是全表求和。
-            const bool early_sl_release = earlyStaticSLReleaseEnabled();
-            const auto& config_res = config_parser_.getResonances();
-            memory_layout_ = ctpwa::MemoryLayout{};
-            memory_layout_.n_amplitudes = amplitudes_.n_amplitudes;
-            memory_layout_.n_polar = amplitudes_.n_polar;
-            memory_layout_.n_particles = static_cast<int>(particles_.size());
-            memory_layout_.amplitude_element_bytes = device_mgr_.amplitudeBytes();
-            memory_layout_.complex_element_bytes = device_mgr_.complexSize();
-            memory_layout_.resident_events = resident_events;
-            int n_slcombs_total = 0;
-            int n_slcombs_retained = 0;
-            for (const auto& chain_info : chains_info_) {
-                TORCH_CHECK(chain_info.slcombs_per_jp.size() == chain_info.intermediate_combs.size(),
-                    "ChainInfo ", chain_info.name, " 的 SL 计数与 JP 组合数不一致");
-                for (size_t ci = 0; ci < chain_info.intermediate_combs.size(); ++ci) {
-                    const int nsl = chain_info.slcombs_per_jp[ci];
-                    memory_layout_.slcombs_per_jp.push_back(nsl);
-                    memory_layout_.nsigma_per_jp.push_back(1);  // 现有预检尚未展开 σ；精确分配仍由 AmpGen 检查
-                    if (!early_sl_release) {
-                        n_slcombs_total += nsl;
-                        continue;
-                    }
-                    // 同一 cas 下只要有一个共振态组合含自由参数，整张 SL 表都要保留。
-                    // fix_var 可能进一步把它固定，因此这里的保留估计只会偏保守。
-                    bool keep_cas = false;
-                    for (const auto& particle : chain_info.intermediate_combs[ci]) {
-                        const auto key = std::make_pair(particle.name,
-                            std::vector<int>{particle.spin, particle.parity});
-                        const auto ri = chain_info.intermediate_resonance_map.find(key);
-                        if (ri == chain_info.intermediate_resonance_map.end()) continue;
-                        for (const auto& res : ri->second) {
-                            const auto cfg = config_res.find(res.getName());
-                            if (cfg != config_res.end() && !cfg->second.free.empty())
-                                keep_cas = true;
-                        }
-                    }
-                    n_slcombs_total = std::max(n_slcombs_total, n_slcombs_retained + nsl);
-                    if (keep_cas) n_slcombs_retained += nsl;
-                }
-            }
-            memory_layout_.sl_peak_count = n_slcombs_total;
-            auto cap = device_mgr_.checkCapacity(
-                memory_layout_, has_bkg, params_.nFreeTheta());
-            // 预检后打印设备列表（含每 GPU 预计占用）
-            device_mgr_.print();
-            if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
-                std::cerr << "ERROR: 内存预检失败——GPU " << cap.failing_device
-                          << " 无法承载数据: " << cap.failing_buffer
-                          << " 预计总计 " << cap.required_bytes / 1e6
-                          << " MiB，可用 " << cap.available_bytes / 1e6
-                          << " MiB（事件数 " << resident_events[cap.failing_device]
-                          << "）。请减少事件数或使用多 GPU。" << std::endl;
-                for (const auto& [name, bytes] : cap.breakdown) {
-                    std::cerr << "    - " << name << ": "
-                              << bytes / 1048576.0 << " MiB" << std::endl;
-                }
-                if (std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr) {
-                    std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，跳过预检；"
-                                 "若实际显存不足会在 cudaMalloc 处报错。" << std::endl;
+            std::vector<double*> w_data;
+            std::vector<double*> w_phsp;
+            std::vector<double*> w_bkg;
+            try {
+                if (data_files.count("data_weights") > 0) {
+                    std::vector<int> data_events_per_gpu;
+                    for (size_t i = 0; i < events.size(); ++i)
+                        data_events_per_gpu.push_back(events[i][1]);
+                    w_data = readWeightsFromFile(data_files.at("data_weights"),
+                                                 data_events_per_gpu);
                 } else {
-                    throw std::runtime_error("input data exceeds device memory");
+                    w_data = ctpwa::absentWeights(events.size());
                 }
-            } else if (cap.overall == DeviceManager::CapacityStatus::WARN) {
-                std::cerr << "WARNING: 内存占用超过可用显存的 80%，"
-                             "建议减少事件数或增加 GPU。" << std::endl;
-            } else {
-                std::cout << "Memory check passed." << std::endl;
+                if (data_files.count("phsp_weights") > 0) {
+                    std::vector<int> phsp_events_per_gpu;
+                    for (size_t i = 0; i < events.size(); ++i)
+                        phsp_events_per_gpu.push_back(events[i][0]);
+                    w_phsp = readWeightsFromFile(data_files.at("phsp_weights"),
+                                                 phsp_events_per_gpu);
+                } else {
+                    for (size_t i = 0; i < events.size(); ++i) w_phsp.push_back(nullptr);
+                }
+                if (data_files.count("bkg_weights") > 0 && data_files.count("bkg") > 0) {
+                    std::vector<int> bkg_events_per_gpu;
+                    for (size_t i = 0; i < events.size(); ++i)
+                        bkg_events_per_gpu.push_back(events[i][2]);
+                    w_bkg = readWeightsFromFile(data_files.at("bkg_weights"),
+                                                bkg_events_per_gpu);
+                } else {
+                    w_bkg = ctpwa::absentWeights(events.size());
+                }
+            } catch (...) {
+                auto free_ptrs = [](std::vector<double*>& v) {
+                    for (size_t g = 0; g < v.size(); ++g) {
+                        if (!v[g]) continue;
+                        ctpwa::ensure_device(static_cast<int>(g));
+                        ctpwa::dealloc(v[g]);
+                    }
+                    v.clear();
+                };
+                free_ptrs(w_data);
+                free_ptrs(w_phsp);
+                free_ptrs(w_bkg);
+                throw;
             }
+            // 合并各类样本 → 每卡全量四动量（含 phsp 全样本；流式模式也保留）。
+            auto Vp4_all = mergeMaps(Vp4_to_merge, events);
+            Vp4_to_merge.clear();
+            ctpwa::EventDataBuilder ed_builder(config_parser_);
+            ed_builder.setLayout(geometry, events);
+            ed_builder.setWeights(std::move(w_data), std::move(w_phsp), std::move(w_bkg));
+            ed_builder.setMomenta(std::move(Vp4_all));
+            event_data_ = ed_builder.build();
         }
 
-        std::cout << "Calculating amplitudes..." << std::endl;
-        Vp4_all_ = mergeMaps(Vp4_to_merge, event_layout_.events);
-        event_layout_.events_offsets.clear();
-        event_layout_.amp_offsets.clear();
-        for (size_t i = 0; i < event_layout_.events.size(); ++i)
+        // ---- RuntimeEventLayout：由 EventData 的 resident 布局构造（唯一来源）----
+        ctpwa::RuntimeEventLayout layout;
+        layout.events = event_data_.events();
+        layout.events_offsets = event_data_.eventsOffsets();
+        layout.amp_offsets = event_data_.ampOffsets();
+        layout.n_gpus = event_data_.nGpus();
+        if (layout.n_gpus != n_gpus || static_cast<int>(layout.events.size()) != n_gpus) {
+            throw std::runtime_error(
+                "analysis: EventData layout GPU count mismatch (event_data=" +
+                std::to_string(layout.n_gpus) + ", expected=" +
+                std::to_string(n_gpus) + ")");
+        }
+
+        // ---- Fit/Resident ExecutionPlan（唯一尺寸/布局来源）----
+        // 模型在此构建一次（AmpProgram 不可变；runtime 随后从同一 builder 创建）。
         {
-            std::vector<int> ev_offsets;
-            std::vector<int> amp_offsets;
-            int ev_sum = 0;
-            int amp_sum = 0;
-            ev_offsets.push_back(ev_sum);
-            amp_offsets.push_back(amp_sum);
-            for (size_t j = 0; j < event_layout_.events[i].size(); ++j)
-            {
-                // std::cout << "Events in dataset " << i << ", type " << j << ": " << event_layout_.events[i][j] << std::endl;
-                ev_sum += event_layout_.events[i][j];
-                amp_sum += event_layout_.events[i][j] * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                ev_offsets.push_back(ev_sum);
-                amp_offsets.push_back(amp_sum);
-                // std::cout << "  Cumulative events: " << ev_sum << ", Cumulative amplitudes: " << amp_sum << std::endl;
+            ctpwa::RuntimeBuilder builder(decay_info_, plan);
+            const ctpwa::AmpProgram& prog = builder.program();
+
+            ctpwa::RuntimePrecision req_precision = ctpwa::RuntimePrecision::AUTO;
+            if (!ctpwa::runtimePrecisionFromString(req, &req_precision)) {
+                throw std::runtime_error(
+                    "analysis: invalid precision in config (internal): " + req);
             }
-            event_layout_.events_offsets.push_back(ev_offsets);
-            event_layout_.amp_offsets.push_back(amp_offsets);
+            ctpwa::RuntimeSpec fit_spec;
+            fit_spec.backend = ctpwa::RuntimeBackend::AUTO;
+            fit_spec.precision = req_precision;
+            fit_spec.device = primary_dev_;
+            fit_spec.n_gpus = n_gpus;
+            fit_spec.mode = ctpwa::RuntimeMode::FitResident;
+            fit_spec.streaming = phsp_streamed;
+            fit_spec.event_layout = layout;
+
+            fit_plan_ = ctpwa::buildFitExecutionPlan(fit_spec, prog, layout);
+            TORCH_CHECK(fit_plan_.n_gpus == n_gpus &&
+                            fit_plan_.n_amplitudes == geometry.n_amplitudes &&
+                            fit_plan_.n_polar == geometry.n_polar &&
+                            fit_plan_.n_theta == plan.nTheta(),
+                "analysis: FitExecutionPlan geometry mismatch (n_gpus=",
+                fit_plan_.n_gpus, ", n_amplitudes=", fit_plan_.n_amplitudes,
+                ", n_polar=", fit_plan_.n_polar, ", n_theta=", fit_plan_.n_theta,
+                ")");
+            TORCH_CHECK(fit_plan_.phsp_freed == phsp_streamed,
+                "analysis: FitExecutionPlan streaming mismatch (plan=",
+                fit_plan_.phsp_freed, ", expected=", phsp_streamed, ")");
+            TORCH_CHECK(fit_plan_.resolved.float_amps == float_amps &&
+                            fit_plan_.resolved.d_f_float == d_f_float,
+                "analysis: FitExecutionPlan resolved precision mismatch (resolved "
+                "float_amps=", fit_plan_.resolved.float_amps, ", d_f_float=",
+                fit_plan_.resolved.d_f_float, ", expected float_amps=", float_amps,
+                ", d_f_float=", d_f_float, ", precision=", req, ")");
+            memory_ledger_.reset(fit_plan_);
+            // Phase 2C 复审加固：各路径实际工作区峰值记账向量按 GPU 初始化为 0
+            // （随后由 Gram 构建 / Hessian / 写出 / 批扫描写入者取 max 更新；
+            // release 时清空）。未执行路径保持 0 → ledger region 记录 0 且
+            // verify 0 <= budget。
+            const std::size_t n_plan_gpus = static_cast<std::size_t>(fit_plan_.n_gpus);
+            output_full_peak_bytes_.assign(n_plan_gpus, 0);
+            gram_workspace_peak_bytes_.assign(n_plan_gpus, 0);
+            hessian_transient_peak_bytes_.assign(n_plan_gpus, 0);
+            scan_workspace_peak_bytes_.assign(n_plan_gpus, 0);
+            batch_a_peak_bytes_.assign(n_plan_gpus, 0);
+
+            // ---- 内存预检（B3）：用 plan per-GPU total 对比空闲显存；查询失败显式 FAIL ----
+            {
+                auto cap = device_mgr_.checkCapacity(fit_plan_);
+                // 预检后打印设备列表（含每 GPU 预计占用）
+                device_mgr_.print();
+                if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
+                    const int fd = cap.failing_device;
+                    const ctpwa::GpuMemoryPlan* fd_plan =
+                        (fd >= 0 && static_cast<std::size_t>(fd) < fit_plan_.per_gpu.size())
+                            ? &fit_plan_.per_gpu[static_cast<std::size_t>(fd)]
+                            : nullptr;
+                    const std::size_t fd_total =
+                        fd_plan ? fd_plan->total_bytes() : 0u;
+                    const int fd_events = fd_plan ? fd_plan->n_resident : 0;
+                    std::cerr << "ERROR: 内存预检失败——GPU " << fd
+                              << " 无法承载数据: " << cap.failing_buffer
+                              << " 预计总计 " << fd_total / 1e6
+                              << " MiB，可用 " << cap.available_bytes / 1e6
+                              << " MiB（事件数 " << fd_events
+                              << "）。请减少事件数或使用多 GPU。" << std::endl;
+                    for (const auto& [name, bytes] : cap.breakdown) {
+                        std::cerr << "    - " << name << ": "
+                                  << bytes / 1048576.0 << " MiB" << std::endl;
+                    }
+                    // B3 / 复审 3.4：CTPWA_SKIP_MEM_CHECK 只放行**已知容量不足**
+                    // （need > free 且 free 来自成功查询）；查询失败 / 容量未知 /
+                    // 设备不可用或缺失（capacity_known=false）时必须显式抛错，
+                    // SKIP 不得绕过 query failure。
+                    const bool skip_requested =
+                        std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr;
+                    // 唯一放行判据来自 DeviceManager::CapacityResult：显式要求
+                    // capacity_known && skip_allowed 且 helper 复核，env 单独不构成许可。
+                    const bool known_insufficient =
+                        cap.capacity_known && cap.skip_allowed &&
+                        capacity_skip_allowed(cap);
+                    if (known_insufficient && skip_requested) {
+                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，且预检失败为"
+                                     "已知容量不足；跳过预检（若实际显存不足会在 "
+                                     "cudaMalloc 处报错）。" << std::endl;
+                    } else if (!known_insufficient) {
+                        throw std::runtime_error(
+                            "memory precheck failed for an unknown/unavailable capacity "
+                            "condition (" + cap.failing_buffer +
+                            "): CTPWA_SKIP_MEM_CHECK only allows skipping a known "
+                            "insufficient-capacity failure and cannot bypass a failed/"
+                            "unknown device-memory query, unavailable or missing device");
+                    } else {
+                        throw std::runtime_error("input data exceeds device memory");
+                    }
+                } else if (cap.overall == DeviceManager::CapacityStatus::WARN) {
+                    std::cerr << "WARNING: 内存占用超过可用显存的 80%，"
+                                 "建议减少事件数或增加 GPU。" << std::endl;
+                } else {
+                    std::cout << "Memory check passed." << std::endl;
+                }
+            }
+
+            // ---- 本 analysis 唯一的 fit runtime（用同一 plan 构建；不重读 env/chunk）----
+            runtime_ = builder.makeFitRuntime(fit_plan_);
+            TORCH_CHECK(runtime_ != nullptr, "analysis: makeFitRuntime returned null");
+            TORCH_CHECK(runtime_->fitMode() && runtime_->fitNGpus() == n_gpus,
+                "analysis: fit runtime topology mismatch (fitMode=",
+                runtime_->fitMode(), ", fitNGpus=", runtime_->fitNGpus(),
+                ", expected n_gpus=", n_gpus, ")");
+            TORCH_CHECK(runtime_->hasFitPlan(),
+                "analysis: fit runtime did not retain FitExecutionPlan");
+            {
+                const auto& rp = runtime_->fitPlan();
+                TORCH_CHECK(rp.n_gpus == fit_plan_.n_gpus &&
+                                rp.n_amplitudes == fit_plan_.n_amplitudes &&
+                                rp.n_polar == fit_plan_.n_polar &&
+                                rp.n_theta == fit_plan_.n_theta &&
+                                rp.phsp_freed == fit_plan_.phsp_freed &&
+                                rp.total_bytes() == fit_plan_.total_bytes(),
+                    "analysis: runtime FitExecutionPlan mismatch (runtime n_gpus=",
+                    rp.n_gpus, ", total_bytes=", rp.total_bytes(), ", plan n_gpus=",
+                    fit_plan_.n_gpus, ", total_bytes=", fit_plan_.total_bytes(), ")");
+            }
+            const auto& resolved = runtime_->resolvedSpec();
+            TORCH_CHECK(resolved.float_amps == float_amps && resolved.d_f_float == d_f_float,
+                "analysis: runtime resolved precision mismatch (resolved float_amps=",
+                resolved.float_amps, ", d_f_float=", resolved.d_f_float,
+                ", expected float_amps=", float_amps, ", d_f_float=", d_f_float,
+                ", precision=", req, ")");
+            TORCH_CHECK(runtime_->nTheta() == plan.nTheta(),
+                "analysis: runtime nTheta mismatch (runtime=", runtime_->nTheta(),
+                ", plan=", plan.nTheta(), ")");
         }
 
-        if (phsp_streamed) {
-            // ---- phsp 流式模式：常驻表只含 data+bkg ----
-            // 常驻表布局 [data | bkg]：data 在偏移 0，bkg 在 event_layout_.events[gpu][1]·PA。
-            // 消费端统一用 event_layout_.amp_offsets[gpu][1]/[2] 取 data/bkg 基址：
-            //   freed:  event_layout_.amp_offsets = {0, 0, N_data·PA, (N_data+N_bkg)·PA} → data=0, bkg=N_data·PA
-            //   非 freed: event_layout_.amp_offsets = {0, N_phsp·PA, (N_phsp+N_data)·PA, ...}（虚拟，含 phsp）
-            // 因此下面把成员 event_layout_.amp_offsets 改写为主表相对约定（data=0）。
-            std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_db(event_layout_.n_gpus);
-            for (size_t g = 0; g < (size_t)event_layout_.n_gpus; ++g) {
-                int nP = event_layout_.events[g][0];
-                int nD = event_layout_.events[g][1];
-                int nB = (event_layout_.events[g].size() > 2) ? event_layout_.events[g][2] : 0;
-                for (const auto& [k, v] : Vp4_all_[g]) {
-                    auto& dst = Vp4_db[g][k];
-                    dst.assign(v.begin() + nP, v.begin() + nP + nD + nB);
-                }
-                event_layout_.events_offsets[g] = {0, nD, nD + nB};
-                event_layout_.amp_offsets[g] = {0, nD * amplitudes_.n_polar * amplitudes_.n_amplitudes,
-                                   (nD + nB) * amplitudes_.n_polar * amplitudes_.n_amplitudes};
+        // ---- resident A 分配（ExecutionPlanApply::allocateResidentAmplitudes，exact）----
+        // 分配字节严格取 plan.per_gpu[g].resident_a_bytes；A 缓存由 state 拥有。
+        std::cout << "Calculating amplitudes..." << std::endl;
+        ctpwa::AmplitudeCache amps_cache;
+        ctpwa::ExecutionPlanApply::allocateResidentAmplitudes(
+            amps_cache, event_data_, fit_plan_);
+        ctpwa::ledgerRecordPerGpu(
+            memory_ledger_, "resident_a",
+            ctpwa::ExecutionPlanApply::residentAmpBytes(amps_cache, fit_plan_),
+            fit_plan_.n_gpus);
+        {
+            std::vector<ctComplex*> a_ptrs = amps_cache.d_all_amplitudes.data();
+            if (geometry.phsp_freed) {
+                // 流式：常驻表只含 data+bkg；momentum/offsets 用相对布局（与旧
+                // Initialize 的 Vp4_db 口径逐项一致）。
+                auto storage = makeFreedResidentBatch();
+                ctpwa::ResidentMomentaBatchView view{
+                    &storage.momenta, &storage.events_offsets, &storage.amp_offsets};
+                runtime_->evaluateResidentAmplitudes(view, a_ptrs);
+            } else {
+                // 非流式：零拷贝 view 直接指向 EventData 的不可变四动量与 resident 偏移。
+                const auto& ed_layout = event_data_.layout();
+                ctpwa::ResidentMomentaBatchView view{
+                    &event_data_.momenta(), &ed_layout.events_offsets,
+                    &ed_layout.amp_offsets};
+                runtime_->evaluateResidentAmplitudes(view, a_ptrs);
             }
-            amplitudes_.d_all_amplitudes = calculateAmplitudes(Vp4_db, &amp_calc_);
-            // 防御: config 层判定（无 free 声明）应与实际自由参数数一致
-            if (amp_calc_.nFreeResParams() > 0) {
-                throw std::runtime_error(
-                    "free_phsp_amplitudes 与自由共振态参数检测不一致"
-                    "（不应发生：free 参数只来自 Resonances.free）");
-            }
-            // 恢复事件偏移（虚拟布局，四动量索引用）；振幅偏移改写为主表相对约定
-            for (size_t g = 0; g < (size_t)event_layout_.n_gpus; ++g) {
-                std::vector<int> ev_off = {0};
-                int cum = 0;
-                for (size_t j = 0; j < event_layout_.events[g].size(); ++j) {
-                    cum += event_layout_.events[g][j];
-                    ev_off.push_back(cum);
-                }
-                event_layout_.events_offsets[g] = ev_off;
-                std::vector<int> amp_off = {0, 0};
-                int amp_cum = 0;
-                for (size_t j = 1; j < event_layout_.events[g].size(); ++j) {
-                    amp_cum += event_layout_.events[g][j] * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                    amp_off.push_back(amp_cum);
-                }
-                event_layout_.amp_offsets[g] = amp_off;   // {0, 0, N_data·PA, (N_data+N_bkg)·PA}
-            }
-            amplitudes_.phsp_freed = true;
-        } else {
-            amplitudes_.d_all_amplitudes = calculateAmplitudes(Vp4_all_, &amp_calc_);
+            runtime_resident_ok_ = true;
         }
+
+        // ---- 物化后刷新账本：runtime 报告 SL 表/aux/cache/scratch 峰值 + 权重 ----
+        // （Gram/θ 尚未分配 → 对应 budget 尚未记录，verify 跳过未记录 budget；exact
+        // resident_a 已记录并校验相等。）
+        refreshMemoryLedger();
 
 #if defined(CTPWA_BACKEND_CPU)
         // 诊断：CPU 后端振幅表填充检查（CTPWA_CPU_DEBUG=1）
-        if (getenv("CTPWA_CPU_DEBUG") && !amplitudes_.d_all_amplitudes.empty()) {
-            for (size_t g = 0; g < amplitudes_.d_all_amplitudes.size(); ++g) {
-                const long long n = (long long)event_layout_.amp_offsets[g].back();
-                if (n <= 0 || amplitudes_.d_all_amplitudes[g] == nullptr) continue;
+        if (getenv("CTPWA_CPU_DEBUG")) {
+            for (size_t g = 0; g < event_data_.nGpus(); ++g) {
+                const long long n = event_data_.ampOffsets().empty() ||
+                                            event_data_.ampOffsets()[g].empty()
+                                        ? 0
+                                        : (long long)event_data_.ampOffsets()[g].back();
+                if (n <= 0 || amps_cache.d_all_amplitudes[g] == nullptr) continue;
                 std::vector<ctComplex> h((size_t)n);
-                cudaMemcpy(h.data(), amplitudes_.d_all_amplitudes[g],
+                cudaMemcpy(h.data(), amps_cache.d_all_amplitudes[g],
                            (size_t)n * sizeof(ctComplex), cudaMemcpyDeviceToHost);
                 long long n_nan = 0, n_zero = 0;
                 double vmin = 1e300, vmax = -1e300, amax = 0.0;
@@ -380,24 +523,166 @@ void analysis::initialize(std::string config_file)
         }
 #endif
 
-        // 设置共振态自由参数个数（calculateAmplitudes 内部已应用 var_equal 槽合并）
-        if (!amp_calc_.empty()) {
-            params_.setNFreeTheta(amp_calc_.nFreeResParams());
-            // fix_var/var_equal 移除了部分槽: 用实际槽名重建 theta 参数名段，
-            // 保证参数名与自由参数一一对应（getParamNames 长度不变量）
-            const auto& slots = amp_calc_.slots();
-            auto names = params_.paramNames();
-            if (static_cast<int>(names.size()) >= n_coupling_names_) {
-                names.resize(n_coupling_names_);
-                for (const auto& s : slots) names.push_back(s.name);
-                params_.setParamNames(names);
+        // ---- phsp Gram：按计划分配（ExecutionPlanApply::allocateGram）→ 从 phsp 段构建 ----
+        // 常驻 B̄ = Σ (w/W_total) A A^H，分块构建以压峰值显存；流式模式下按批重算
+        // phsp 振幅并同时累加 float32 + double 两份矩阵（与旧 Initialize 同序）。
+        // 分块大小来自 plan.phsp_stream_batch_events / phsp_gram_batch_events
+        // （不再查空闲显存）。
+        ctpwa::GramCache gram_cache;
+        ctpwa::ExecutionPlanApply::allocateGram(gram_cache, fit_plan_);
+        ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram", fit_plan_.gram_device,
+                                     gram_cache.d_phsp_matrix.bytes());
+        ctpwa::ledgerRecordIfPresent(memory_ledger_, "gram_double",
+                                     fit_plan_.gram_device,
+                                     gram_cache.d_phsp_matrix_double.bytes());
+        ctpwa::ensure_device(primary_dev_);
+        cudaMemset(gram_cache.d_phsp_matrix.data(), 0,
+            (size_t)geometry.n_amplitudes * geometry.n_amplitudes * sizeof(ctComplex));
+        if (geometry.phsp_freed) {
+            cudaMemset(gram_cache.d_phsp_matrix_double.data(), 0,
+                (size_t)geometry.n_amplitudes * geometry.n_amplitudes * sizeof(cuDoubleComplex));
+        }
+        double W_total = event_data_.phspTotalWeight();
+        if (W_total <= 0.0) W_total = 1.0;
+
+        if (geometry.phsp_freed) {
+            const int batch_cap = fit_plan_.phsp_stream_batch_events;
+            TORCH_CHECK(batch_cap > 0,
+                "analysis: phsp_stream_batch_events must be > 0 (FitExecutionPlan)");
+            std::cout << "[ctpwa] phsp 流式模式: 分块构建 phsp 矩阵 (batch="
+                      << batch_cap << " 事件/批)..." << std::endl;
+            // 局部 EventLayout 副本：buildPhspGramStreaming 会临时改写其 offsets；
+            // 回调读取同一份局部副本，EventData 的 resident 布局保持不可变。
+            ctpwa::EventLayout local_layout = event_data_.layout();
+            ctpwa::PhspGramStreamCtx sg_ctx;
+            sg_ctx.layout = &local_layout;
+            sg_ctx.Vp4_all = &event_data_.momenta();
+            sg_ctx.n_amplitudes = geometry.n_amplitudes;
+            sg_ctx.n_polar = geometry.n_polar;
+            sg_ctx.primary_dev = primary_dev_;
+            sg_ctx.float_amps = geometry.float_amps;
+            sg_ctx.W_total = W_total;
+            sg_ctx.phsp_weights = &event_data_.phspWeights();
+            sg_ctx.d_phsp_matrix = &gram_cache.d_phsp_matrix;
+            sg_ctx.d_phsp_matrix_double = &gram_cache.d_phsp_matrix_double;
+            sg_ctx.calculate_amplitudes =
+                [this, &local_layout](
+                    const std::vector<std::map<std::string, std::vector<LorentzVector>>>& v) {
+                    return evaluateBatchStorage(
+                        v, local_layout.events_offsets, local_layout.amp_offsets, nullptr);
+                };
+            ctpwa::buildPhspGramStreaming(
+                sg_ctx, batch_cap, event_data_.phspWeights(),
+                &gram_workspace_peak_bytes_);
+            std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
+                      << std::endl;
+        } else {
+            ctpwa::PhspGramBuildCtx pg_ctx;
+            pg_ctx.events = &event_data_.events();
+            pg_ctx.n_amplitudes = geometry.n_amplitudes;
+            pg_ctx.n_polar = geometry.n_polar;
+            pg_ctx.primary_dev = primary_dev_;
+            pg_ctx.float_amps = geometry.float_amps;
+            pg_ctx.W_total = W_total;
+            pg_ctx.phsp_weights = &event_data_.phspWeights();
+            pg_ctx.d_all_amplitudes = &amps_cache.d_all_amplitudes;
+            pg_ctx.d_phsp_matrix = &gram_cache.d_phsp_matrix;
+            pg_ctx.batch_events = [this]() { return phspGramBatchEvents(); };
+            ctpwa::buildPhspGramResident(pg_ctx, &gram_workspace_peak_bytes_);
+        }
+
+        // ---- 初始 θ（= 参数计划初值；A 已按配置初值物化，二者严格同一点）----
+        const auto& init_plan = decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
+        const int n_theta_init = init_plan.nTheta();
+        torch::Tensor initial_theta_dev;
+        if (n_theta_init > 0) {
+            std::vector<double> h_theta((size_t)n_theta_init);
+            for (int i = 0; i < n_theta_init; ++i)
+                h_theta[(size_t)i] = init_plan.theta.slots[(size_t)i].init_value;
+            initial_theta_dev = torch::tensor(
+                h_theta, torch::TensorOptions().dtype(torch::kFloat64)
+                             .device(ctpwa_dev(primary_dev_)));
+        }
+
+        // ---- 把 A/Gram 缓存与初始 θ 交给 AnalysisState（统一同步协议）----
+        ctpwa::FitAmplitudeOps ops;
+        ops.n_theta = runtime_->nTheta();
+        ops.recompute_resident =
+            [this, n_theta_init](const torch::Tensor& theta_dev,
+                                 ctpwa::AmplitudeCache& out) {
+                TORCH_CHECK(runtime_ != nullptr,
+                            "analysis: runtime unavailable in recompute_resident");
+                const auto& layout = event_data_.amplitudeLayout();
+                const auto& edl = event_data_.layout();
+                std::vector<ctComplex*> a_ptrs = out.d_all_amplitudes.data();
+                auto rematerialize = [&]() {
+                    if (layout.phsp_freed) {
+                        auto storage = makeFreedResidentBatch();
+                        ctpwa::ResidentMomentaBatchView view{
+                            &storage.momenta, &storage.events_offsets,
+                            &storage.amp_offsets};
+                        runtime_->evaluateResidentAmplitudes(view, a_ptrs);
+                    } else {
+                        ctpwa::ResidentMomentaBatchView view{
+                            &event_data_.momenta(), &edl.events_offsets,
+                            &edl.amp_offsets};
+                        runtime_->evaluateResidentAmplitudes(view, a_ptrs);
+                    }
+                };
+                if (layout.phsp_freed || n_theta_init == 0) {
+                    // 无自由 θ：A 失效恢复 = 重新物化 resident A（不建 ∂A/∂θ 表）。
+                    try {
+                        rematerialize();
+                        runtime_resident_ok_ = true;
+                    } catch (...) {
+                        runtime_resident_ok_ = false;
+                        throw;
+                    }
+                    return;
+                }
+                TORCH_CHECK(theta_dev.defined() && theta_dev.scalar_type() == torch::kFloat64 &&
+                                theta_dev.numel() == n_theta_init,
+                            "analysis: recompute_resident expects float64 theta[", n_theta_init, "]");
+                TORCH_CHECK(ctpwa_on_primary(theta_dev, primary_dev_),
+                            "analysis: recompute_resident theta must be on primary device");
+                try {
+                    if (!runtime_resident_ok_) {
+                        rematerialize();
+                        runtime_resident_ok_ = true;
+                    }
+                    // 只按当前 θ 重算 A 与 fit 上下文 ∂A/∂θ 表；不重建 SL 表。
+                    runtime_->recomputeResidentTheta(
+                        theta_dev.data_ptr<double>(), a_ptrs, edl.events_offsets,
+                        edl.amp_offsets);
+                } catch (...) {
+                    runtime_resident_ok_ = false;
+                    throw;
+                }
+            };
+        ops.rebuild_gram =
+            [this](const ctpwa::AmplitudeCache& amps, ctpwa::GramCache& gram) {
+                rebuildResidentGram(amps, gram);
+            };
+        state_.adoptCaches(std::move(amps_cache), std::move(gram_cache),
+                           initial_theta_dev, std::move(ops));
+
+        // 计划/运行期一致性（runtime 构造期已校验 slots；这里再做顶层计数核对）。
+        {
+            const auto& slots = runtime_->ampCalc().slots();
+            if (!runtime_->ampCalc().empty()) {
+                if (static_cast<int>(slots.size()) != init_plan.nTheta()) {
+                    throw std::runtime_error(
+                        "analysis: parameter plan mismatch: runtime AmpCalc has " +
+                        std::to_string(slots.size()) + " theta slots, ParameterPlan has " +
+                        std::to_string(init_plan.nTheta()));
+                }
             }
         }
 
         // Constraints.gauss_constr: name → theta 下标映射（μ 默认取 slot 初值）
-        if (!amp_calc_.empty() && !config_parser_.getGaussConstr().empty()) {
+        if (!config_parser_.getGaussConstr().empty()) {
             const auto& gc = config_parser_.getGaussConstr();
-            const auto& slots = amp_calc_.slots();
+            const auto& slots = init_plan.theta.slots;
             std::map<std::string, int> name_to_idx;
             std::map<std::string, double> sigma, mu;
             for (size_t s = 0; s < slots.size(); ++s) {
@@ -411,340 +696,58 @@ void analysis::initialize(std::string config_file)
             params_.setGaussConstr(name_to_idx, sigma, mu);
         }
 
-        // 输出d_all_amplitudes_[0]所有内容:
-        // int Ntotal = 0;
-        // for (size_t j = 0; j < event_layout_.events[0].size(); ++j)
-        // {
-        //     Ntotal += event_layout_.events[0][j];
-        // }
-        // ctComplex* h_amp = new ctComplex[Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes];
-        // cudaMemcpy(h_amp, amplitudes_.d_all_amplitudes[0], Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes * sizeof(ctComplex), cudaMemcpyDeviceToHost);
-        // for (int i = 0; i < Ntotal * amplitudes_.n_polar * amplitudes_.n_amplitudes; ++i)
-        // {
-        //     std::cout << "Amplitude[" << i << "] = " << h_amp[i].x << " + " << h_amp[i].y << "i" << std::endl;
-        // }
-        // delete[] h_amp;
+        // ---- 最终账本对账：全部已记录 exact/budget 必须满足计划 ----
+        refreshMemoryLedger();
+        memory_ledger_.verify();
 
-        // data_weights_
-        data_total_weight_ = 0.0;
-        if (data_files.count("data_weights") > 0)
-        {
-            std::vector<int> data_events_per_gpu;
-            for (size_t i = 0; i < event_layout_.events.size(); ++i)
-                data_events_per_gpu.push_back(event_layout_.events[i][1]);
-            data_weights_ = readWeightsFromFile(data_files.at("data_weights"), data_events_per_gpu);
-            // Σ data 权重（phsp 归一化 N_eff 用；无权重 GPU 按事件数计）
-            data_total_weight_ = ctpwa::totalWeightSum(event_layout_.events, data_weights_, 1);
-        }
-        else
-        {
-            data_weights_ = ctpwa::absentWeights(event_layout_.events.size());
-            data_total_weight_ = ctpwa::totalWeightSum(event_layout_.events, data_weights_, 1);
-        }
-
-        // phsp_weights_
-        if (data_files.count("phsp_weights") > 0)
-        {
-            std::vector<int> phsp_events_per_gpu;
-            for (size_t i = 0; i < event_layout_.events.size(); ++i)
-                phsp_events_per_gpu.push_back(event_layout_.events[i][0]);
-            phsp_weights_ = readWeightsFromFile(data_files.at("phsp_weights"), phsp_events_per_gpu);
-        }
-        else
-        {
-            for (size_t i = 0; i < event_layout_.events.size(); ++i)
-                phsp_weights_.push_back(nullptr);
-        }
-
-        // bkg_weights_
-        if (data_files.count("bkg_weights") > 0 && data_files.count("bkg") > 0)
-        {
-            std::vector<int> bkg_events_per_gpu;
-            for (size_t i = 0; i < event_layout_.events.size(); ++i)
-                bkg_events_per_gpu.push_back(event_layout_.events[i][2]);
-            bkg_weights_ = readWeightsFromFile(data_files.at("bkg_weights"), bkg_events_per_gpu);
-
-            // bkg_weights 求和（跨卡归约下沉到 EventCounts）
-            bkg_integral_ = ctpwa::totalWeightSum(event_layout_.events, bkg_weights_, 2);
-        }
-        else
-        {
-            bkg_weights_ = ctpwa::absentWeights(event_layout_.events.size());
-            bkg_integral_ = ctpwa::totalWeightSum(event_layout_.events, bkg_weights_, 2);
-        }
-
-        // // 打印d_all_amplitudes_[0]的所有元素，验证数据正确加载
-        // ctComplex* h_amp = new ctComplex[amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1])];
-        // cudaMemcpy(h_amp, amplitudes_.d_all_amplitudes[0], amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1]) * sizeof(ctComplex), cudaMemcpyDeviceToHost);
-        // std::cout << "First amplitudes on GPU 0:" << std::endl;
-        // for (int i = 0; i < amplitudes_.n_amplitudes * amplitudes_.n_polar * (init_events[0] + init_events[1]); ++i)
-        // {
-        //     std::cout << "  Amplitude[" << i << "] = " << h_amp[i].x << " + " << h_amp[i].y << "i" << std::endl;
-        // }
-        // delete[] h_amp;
-
-        // phsp*phsp^T矩阵: A^H diag(w) A / (Σ w)，加权或均匀
-        // Pre-compute total phsp weight for correct global normalization
-        // 阶段 4.3：跨卡 Σw 归约下沉到 ctpwa::totalPhspWeight
-        double W_total = ctpwa::totalPhspWeight(event_layout_.events, phsp_weights_);
-        if (W_total <= 0.0) W_total = 1.0;
-
-        amplitudes_.d_phsp_matrix.allocate_bytes(primary_dev_,
-            (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
-        TORCH_CHECK(amplitudes_.d_phsp_matrix, "phsp Gram 矩阵分配失败");
-        ctpwa::ensure_device(primary_dev_);  // allocate 的 guard 会把 current device 还原到前一张卡
-        cudaMemset(amplitudes_.d_phsp_matrix.data(), 0, amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(ctComplex));
-
-        if (amplitudes_.phsp_freed) {
-            // ---- phsp 流式（不驻留）: 分块算 phsp 振幅 → 累加 float32 + double 矩阵 ----
-            // 每批: calculateAmplitudes(单批 Vp4) → 批振幅临时缓冲 → 累加矩阵 → 释放。
-            // 峰值 = 常驻 data/bkg 表 + 一批振幅，与 phsp 总量无关。
-            amplitudes_.d_phsp_matrix_double.allocate_bytes(primary_dev_,
-                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
-            TORCH_CHECK(amplitudes_.d_phsp_matrix_double, "double phsp Gram 矩阵分配失败");
-            ctpwa::ensure_device(primary_dev_);
-            cudaMemset(amplitudes_.d_phsp_matrix_double.data(), 0,
-                (size_t)amplitudes_.n_amplitudes * amplitudes_.n_amplitudes * sizeof(cuDoubleComplex));
-            const int PHSP_BATCH = 100000;
-            long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
-            int batch_cap = PHSP_BATCH;
-            if (per_ev_bytes > 0) {
-                long long cap = 200LL * 1024 * 1024 / per_ev_bytes;  // ≤ ~200MB/批
-                if (cap < 2000) cap = 2000;
-                if (cap < batch_cap) batch_cap = (int)cap;
-            }
-            std::cout << "[ctpwa] phsp 流式模式: 分块构建 phsp 矩阵 (batch="
-                      << batch_cap << " 事件/批)..." << std::endl;
-            // 阶段 4.3：流式模式的 B̄ 构建下沉到 ctpwa::buildPhspGramStreaming
-            ctpwa::PhspGramStreamCtx sg_ctx;
-            sg_ctx.layout = &event_layout_;
-            sg_ctx.Vp4_all = &Vp4_all_;
-            sg_ctx.n_amplitudes = amplitudes_.n_amplitudes;
-            sg_ctx.n_polar = amplitudes_.n_polar;
-            sg_ctx.primary_dev = primary_dev_;
-            sg_ctx.float_amps = amplitudes_.float_amps;
-            sg_ctx.W_total = W_total;
-            sg_ctx.phsp_weights = &phsp_weights_;
-            sg_ctx.d_phsp_matrix = &amplitudes_.d_phsp_matrix;
-            sg_ctx.d_phsp_matrix_double = &amplitudes_.d_phsp_matrix_double;
-            sg_ctx.calculate_amplitudes =
-                [this](const std::vector<std::map<std::string, std::vector<LorentzVector>>>& v) {
-                    return calculateAmplitudes(v);
-                };
-            ctpwa::buildPhspGramStreaming(sg_ctx, batch_cap, phsp_weights_);
-            std::cout << "[ctpwa] phsp 矩阵（float32+double）构建完成，phsp 振幅不驻留。"
-                      << std::endl;
-        } else {
-            // 阶段 4.3：常驻模式的 B̄ 构建下沉到 ctpwa::buildPhspGramResident
-            ctpwa::PhspGramBuildCtx pg_ctx;
-            pg_ctx.events = &event_layout_.events;
-            pg_ctx.n_amplitudes = amplitudes_.n_amplitudes;
-            pg_ctx.n_polar = amplitudes_.n_polar;
-            pg_ctx.primary_dev = primary_dev_;
-            pg_ctx.float_amps = amplitudes_.float_amps;
-            pg_ctx.W_total = W_total;
-            pg_ctx.phsp_weights = &phsp_weights_;
-            pg_ctx.d_all_amplitudes = &amplitudes_.d_all_amplitudes;
-            pg_ctx.d_phsp_matrix = &amplitudes_.d_phsp_matrix;
-            pg_ctx.batch_events = [this]() { return phspGramBatchEvents(); };
-            ctpwa::buildPhspGramResident(pg_ctx);
-        }
-        // // cudaFree(d_phsp);
-        // // 打印矩阵d_phsp
-        // ctComplex* h_phsp = new ctComplex[amplitudes_.n_amplitudes * amplitudes_.n_amplitudes];
-        // cudaMemcpy(h_phsp, amplitudes_.d_phsp_matrix, amplitudes_.n_amplitudes* amplitudes_.n_amplitudes * sizeof(ctComplex), cudaMemcpyDeviceToHost);
-        // std::cout << "Phase space matrix (phsp*phsp^T):" << std::endl;
-        // for (int i = 0; i < amplitudes_.n_amplitudes; ++i) {
-        //     for (int j = 0; j < amplitudes_.n_amplitudes; ++j) {
-        //         std::cout << "  [" << i << "][" << j << "] = " << h_phsp[i * amplitudes_.n_amplitudes + j].x << " + " << h_phsp[i * amplitudes_.n_amplitudes + j].y << "j" << std::endl;
-        //     }
-        // }
-        // delete[] h_phsp;
-
-        // 静态 SL 缩减：仅保留含自由参数（含 trans/var_equal 关联）链组合的 slamp，
-        // 固定链组合的 A 已在构造期物化 → 释放其 slamp（大样本可省数 GB/卡）。
-        // 逃生阀 CTPWA_KEEP_SLAMP=1 可关闭。
-        if (!amp_calc_.empty()) amp_calc_.releaseStaticCasData();
-
-        std::cout << "Number of GPUs available: " << event_layout_.n_gpus << std::endl;
+        // 静态 SL 缩减：固定链组合的 SL 表已在 evaluateResidentAmplitudes 结束时
+        // 统一释放（含 trans/var_equal 的保留规则；CTPWA_KEEP_SLAMP=1 可关闭）。
+        std::cout << "Number of GPUs available: " << event_data_.nGpus() << std::endl;
         // n_gls_ 是 SL 振幅条数（= 进入 cublas 的列数），不是分波数：多 SL 的链上
         // 两者差别很大（如 51 个分波 → 105 条 SL 振幅），而 writeResult 的模板桶/
-        // 局部内存是按**分波数** amplitudes_.nSLvectors.size() 选的，所以两个都打出来。
-        std::cout << "Number of partial waves: " << amplitudes_.nSLvectors.size()
-                  << " (SL amplitudes: " << n_gls_ << ")" << std::endl;
+        // 局部内存是按**分波数** geometry.nSLvectors.size() 选的。
+        std::cout << "Number of partial waves: " << geometry.nSLvectors.size()
+                  << " (SL amplitudes: " << geometry.n_amplitudes << ")" << std::endl;
         std::cout << "Number of res parameters: " << params_.nFreeTheta() << std::endl;
         std::cout << "Initialization complete." << std::endl;
 
-        // 恢复主设备为当前设备：构造期大量 per-GPU 循环（SL 表/振幅/权重上传/
-        // resident B̄ 构建）会把 raw current device 留在最后一张卡。torch 的
-        // current-device 缓存在其首次 CUDA 调用时从 raw device 懒初始化——
-        // 漏掉此恢复会让随后的 torch.device('cuda')/tensor 落到非主 GPU
-        // （getNLL/getHessian 的 params 位置检查触发，测试套件双卡实测必现）。
+        // 恢复主设备为当前设备（构造期 per-GPU 循环会把 raw current device 留在
+        // 最后一张卡；torch 的 current-device 缓存懒初始化，漏掉恢复会让随后
+        // torch.device('cuda')/tensor 落到非主 GPU，测试套件双卡必现）。
         ctpwa::ensure_device(primary_dev_);
-    
 }
 
-void analysis::initializeDecayChains()
+void analysis::initializeDecayChains(ctpwa::AmplitudeLayout& geometry)
 {
+        // 静态模型（DecayInfo）只展开一次；这里只取模型视图与参数计划。
+        amplitude_names_ = decay_info_.amplitudeNames();
+        resonance_names_ = decay_info_.resonanceNames();
+        chains_info_ = decay_info_.chainInfos();
+        geometry.n_amplitudes = decay_info_.nAmplitudes();
+        geometry.nSLvectors = decay_info_.nSLvectors();
 
-        // Use DecayInfo to build coupling matrix from config
-        DecayInfo info(config_parser_);
-        if (!info.isValid()) return;
-
-        // Copy data from DecayInfo
-        amplitude_names_   = info.amplitudeNames();
-        resonance_names_   = info.resonanceNames();
-        chains_info_       = info.chainInfos();
-        amplitudes_.n_amplitudes      = info.nAmplitudes();
-        amplitudes_.nSLvectors        = info.nSLvectors();
-
-        // Set coupling matrix + param names on Parameters
-        if (info.hasCouplingMatrix()) {
-            params_.setCouplingMatrix(info.couplingMatrix());
-            auto all_names = info.paramNames();
-            const auto& rnames = info.resonanceParamNames();
-            all_names.insert(all_names.end(), rnames.begin(), rnames.end());
-            params_.setParamNames(all_names);
-            // 耦合参数名段长度（theta 段重建时保留）
-            n_coupling_names_ = static_cast<int>(info.paramNames().size());
-
-            // std::cout << "Coupling matrix: " << info.couplingMatrix().n_amps
-            //           << " amplitudes → " << info.couplingMatrix().n_free
-            //           << " free coupling params ("
-            //           << info.couplingMatrix().n_chain_free << " chain + "
-            //           << info.couplingMatrix().n_step_free << " step)" << std::endl;
-        } else {
-            // Legacy constraint mode
-            auto constraints = config_parser_.getConstraints();
-            std::vector<std::vector<int>> con_trans_id;
-            std::vector<std::vector<std::complex<double>>> con_trans_values;
-            for (const auto& constraint : constraints) {
-                std::vector<std::vector<int>> amp_ids_con;
-                for (const auto& amp_name : constraint.names) {
-                    std::vector<int> amp_ids;
-                    for (int i = 0; i < (int)amplitude_names_.size(); ++i)
-                        if (amplitude_names_[i].find(amp_name) != std::string::npos)
-                            amp_ids.push_back(i);
-                    amp_ids_con.push_back(amp_ids);
-                }
-                if (amp_ids_con.empty() || amp_ids_con[0].empty()) continue;
-                for (size_t i = 0; i < amp_ids_con[0].size(); ++i) {
-                    std::vector<int> combination;
-                    for (size_t j = 0; j < amp_ids_con.size(); ++j)
-                        combination.push_back(amp_ids_con[j][i]);
-                    con_trans_id.push_back(combination);
-                    std::vector<std::complex<double>> values = {std::complex<double>(1.0, 1.0)};
-                    for (const auto& val : constraint.values) values.push_back(val);
-                    con_trans_values.push_back(values);
-                }
-            }
-            params_.initialize(amplitudes_.n_amplitudes - static_cast<int>(con_trans_id.size()),
-                               con_trans_id, con_trans_values);
+        const auto& plan =
+            decay_info_.parameterPlan(fit_state_.frozen_fit_mode);
+        if (!decay_info_.hasCouplingMatrix()) {
+            throw std::runtime_error(
+                "analysis: static model has no coupling map (no amplitudes?)");
         }
+        // 参数向量布局（耦合映射 + 名字 + theta 数）全部来自 ParameterPlan；
+        // FREEPARAMS/VSPACE 的差异已在 DecayInfo 内派生完成，analysis 不再重算。
+        params_.setCouplingMatrix(plan.coupling.matrix);
+        params_.setParamNames(plan.paramNames());
+        params_.setNFreeTheta(plan.nTheta());
+}
 
-        // vspace mode: direct amplitude mapping, preserving trans folding
-        if (fit_state_.fit_mode == 1) {
-            const auto& cm = info.couplingMatrix();
-
-            CouplingMatrixResult id;
-            id.n_amps = amplitudes_.n_amplitudes;
-            id.n_step_free = 0;
-            id.amp_step_params.resize(amplitudes_.n_amplitudes);
-            id.amp_chain.resize(amplitudes_.n_amplitudes);
-            // 保留 buildWithTrans 计算的 trans ratio（非折叠=1.0，折叠=-1.0 等）
-            id.amp_chain_ratio = cm.amp_chain_ratio;
-
-            // 判断是否需要"拆分"：检查是否有 active chain 包含多个 owner 振幅
-            // 这发生在同一共振态有多个 SL 组合时
-            std::map<int, std::vector<int>> chain_owners;
-            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
-                if (cm.amp_chain[ai] < 0) continue;   // 不按 ratio 过滤: trans 值可为 1.0
-                chain_owners[cm.amp_chain[ai]].push_back(ai);
-            }
-
-            bool needs_split = false;
-            for (const auto& [ci, owners] : chain_owners) {
-                if (owners.size() > 1) { needs_split = true; break; }
-            }
-
-            // free param → 组代表链振幅名(折叠链共享参数时显示代表链)
-            std::map<int, std::string> free_idx_to_name;
-
-            if (!needs_split) {
-                // 简单情况：每个 active chain 恰好 1 个 owner 振幅
-                // buildWithTrans 的结果可直接用于 vspace
-                id.amp_chain = cm.amp_chain;
-                id.chain_names = cm.chain_names;
-                id.n_chain_free = cm.n_chain_free;
-                id.n_free = id.n_chain_free;
-            } else {
-                // 复杂情况：同一共振态有多个 SL 组合，需要拆分 chain param
-                // 使用 amp_map 恢复原始 chain 归属和链内排序
-                std::map<std::string, std::vector<int>> orig_chain_amps;
-                for (const auto& am : cm.amp_map) {
-                    orig_chain_amps[am.chain_key].push_back(am.amp_idx);
-                }
-                for (auto& [ck, amps] : orig_chain_amps) {
-                    std::sort(amps.begin(), amps.end());
-                }
-
-                // 折叠判定: 映射到同一 active index 的多条原链共享参数。
-                // 注意不能用 ratio ≠ 1 判定 —— trans 约束值本身可为 1.0,
-                // 折叠链的 ratio(=约束值) 与「每条链一个参数」时的 ratio 都是 1.0。
-                // 组内第一条原链(按字符串序, 即展开顺序)的振幅分配独立参数,
-                // 同组其余原链按位置对齐到组代表的对应参数。
-                int next_free = 0;
-                std::map<int, std::map<std::string, std::vector<int>>> groups; // ac → ck → amps
-                for (const auto& [ck, amps] : orig_chain_amps) {
-                    if (amps.empty() || cm.amp_chain[amps[0]] < 0) continue;
-                    groups[cm.amp_chain[amps[0]]][ck] = amps;
-                }
-                // active_chain → 组代表(第一条原链)各位置对应的 free param index
-                std::map<int, std::vector<int>> ac_free_indices;
-
-                for (const auto& [ac, ck_amps] : groups) {
-                    for (const auto& [ck, amps] : ck_amps) {
-                        bool is_owner = (ck == ck_amps.begin()->first);
-                        const std::vector<int>& owner_amps = ck_amps.begin()->second;
-                        if (is_owner) {
-                            for (int ai : amps) {
-                                id.amp_chain[ai] = next_free;
-                                ac_free_indices[ac].push_back(next_free);
-                                next_free++;
-                            }
-                        } else {
-                            const auto& free_indices = ac_free_indices[ac];
-                            for (size_t pos = 0; pos < amps.size()
-                                 && pos < free_indices.size() && pos < owner_amps.size(); ++pos) {
-                                id.amp_chain[amps[pos]] = free_indices[pos];
-                            }
-                        }
-                    }
-                }
-
-                id.n_chain_free = next_free;
-                id.n_free = next_free;
-            }
-
-            params_.setCouplingMatrix(id);
-
-            // 参数名 = 最后一个映射到该 free param 的振幅名（与历史行为一致：
-            // 折叠链共享参数时均指向同一个 index, 后写覆盖 = 展开序靠后者）
-            for (int ai = 0; ai < amplitudes_.n_amplitudes; ++ai) {
-                int f = id.amp_chain[ai];
-                if (f < 0) continue;
-                free_idx_to_name[f] = amplitude_names_[ai];
-            }
-            std::vector<std::string> vspace_names;
-            for (int idx = 0; idx < id.n_chain_free; ++idx) {
-                auto it = free_idx_to_name.find(idx);
-                vspace_names.push_back(it != free_idx_to_name.end() ? it->second : "");
-            }
-            const auto& rnames = info.resonanceParamNames();
-            vspace_names.insert(vspace_names.end(), rnames.begin(), rnames.end());
-            params_.setParamNames(vspace_names);
-        }
-    
+std::vector<std::vector<int>> analysis::initializeMultiGPUs(std::vector<int> init_events)
+{
+        // 根据 GPU 个数均分事件（前 remainder 张卡各多 1 个）；规则集中在
+        // ExecutionPlan.cu::splitEventsAcrossGpus（FitAllocationAdapter 已删除）。
+        if (device_mgr_.numDevices() > 0)
+            return ctpwa::splitEventsAcrossGpus(
+                init_events, device_mgr_.numDevices());
+        std::cerr << "No GPUs available. Running on CPU." << std::endl;
+        return {};
 }
 
 torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params)
@@ -753,71 +756,48 @@ torch::Tensor analysis::getIntensity(torch::Tensor momenta, torch::Tensor params
     TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
         "getIntensity: params 必须位于主设备 (primary=" +
         std::to_string(primary_dev_) + ")");
-    TORCH_CHECK(params.numel() == getNParams(),
+    TORCH_CHECK(params.dtype() == torch::kFloat64,
+        "getIntensity: params must be float64");
+    TORCH_CHECK(params.dim() == 1 && params.numel() == getNParams(),
         "getIntensity: params size mismatch: got ", params.numel(),
         ", expected ", getNParams());
+    TORCH_CHECK(runtime_ != nullptr, "getIntensity: runtime not initialized");
 
-    // 阶段 6.2：强度计算下沉到 ctpwa::evaluateIntensity；这里只把 analysis 特有的
-    // 三件事包成回调——临时 AmpCalc 的生命周期、偏移设置、按 θ 重算。
-    ctpwa::IntensityCtx ictx;
-    ictx.data_order = config_parser_.getDataOrder();
-    ictx.params = &params_;
-    ictx.n_amplitudes = amplitudes_.n_amplitudes;
-    ictx.n_polar = amplitudes_.n_polar;
-    ictx.primary_dev = primary_dev_;
-    ictx.float_amps = amplitudes_.float_amps;
-    ictx.n_gpus = event_layout_.n_gpus;
+    // 输入契约：momenta CPU float64 [N, n_final, 4]，末态顺序 = Data.order。
+    TORCH_CHECK(momenta.defined() && momenta.dim() == 3 && momenta.size(2) == 4,
+        "getIntensity: momenta 必须是 [N, n_final, 4]");
+    TORCH_CHECK(momenta.scalar_type() == torch::kFloat64,
+        "getIntensity: momenta 必须是 float64");
+    TORCH_CHECK(momenta.device().is_cpu(),
+        "getIntensity: momenta 必须在 CPU 上（组装后按卡分发）");
+    const auto& data_order = event_data_.dataOrder();
+    TORCH_CHECK(static_cast<int64_t>(data_order.size()) == momenta.size(1),
+        "getIntensity: 末态粒子数 ", momenta.size(1),
+        " 与 Data.order 长度 ", data_order.size(), " 不一致");
 
-    // 临时 AmpCalc 与振幅表必须活到 evaluateIntensity 返回之后（它只用回调期间的指针），
-    // 所以把它们放在这一层的 shared_ptr 里，由 lambda 捕获。
-    auto tmp = std::make_shared<AmpCalc>();
-    auto amps = std::make_shared<ctpwa::MultiGpuStorage<ctComplex>>();
-    auto saved_ev = std::make_shared<std::vector<std::vector<int>>>(event_layout_.events_offsets);
-    auto saved_amp = std::make_shared<std::vector<std::vector<int>>>(event_layout_.amp_offsets);
-    auto released = std::make_shared<bool>(false);
+    const int64_t N = momenta.size(0);
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU);
+    if (N == 0) return torch::empty({0}, opts);
 
-    auto restore = [this, tmp, amps, saved_ev, saved_amp, released]() {
-        amps->clear();
-        if (!*released) { tmp->release(); *released = true; }
-        event_layout_.events_offsets = *saved_ev;
-        event_layout_.amp_offsets = *saved_amp;
-        ctpwa::ensure_device(primary_dev_);
-    };
+    // [N, n_final, 4] 行主序 == MomentaBatch 的（事件 × 末态 × 4）连续布局。
+    torch::Tensor m_cpu = momenta.detach().to(torch::kCPU).contiguous();
+    ctpwa::MomentaBatch batch;
+    batch.n_events = static_cast<int>(N);
+    batch.n_final = static_cast<int>(data_order.size());
+    batch.data.resize(static_cast<size_t>(N) * data_order.size() * 4);
+    std::memcpy(batch.data.data(), m_cpu.data_ptr<double>(),
+                batch.data.size() * sizeof(double));
 
-    ictx.build_amplitudes =
-        [this, tmp, amps](const ctpwa::IntensityCtx::Vp4Tables& Vp4, int n_gpu) {
-            event_layout_.events_offsets.assign((size_t)n_gpu, std::vector<int>{});
-            event_layout_.amp_offsets.assign((size_t)n_gpu, std::vector<int>{});
-            for (int g = 0; g < n_gpu; ++g) {
-                const int ng = (int)Vp4[(size_t)g].begin()->second.size();
-                event_layout_.events_offsets[(size_t)g] = { 0, ng };
-                event_layout_.amp_offsets[(size_t)g] =
-                    { 0, ng * amplitudes_.n_polar * amplitudes_.n_amplitudes };
-            }
-            // 存储档位必须与 analysis 一致，否则会把 double 写进 float2 表（实测全 NaN）
-            tmp->setFloatOutput(amplitudes_.float_amps);
-            tmp->setDFloat(fit_state_.prec_mode == PrecMode::Float);
-            *amps = calculateAmplitudes(Vp4, tmp.get(), n_gpu);
-            std::vector<ctComplex*> ptrs;
-            ptrs.reserve((size_t)n_gpu);
-            for (int g = 0; g < n_gpu; ++g) ptrs.push_back((*amps)[(size_t)g]);
-            return ptrs;
-        };
-    ictx.n_free_res = amp_calc_.nFreeResParams();
-    ictx.recompute_amplitudes = [this, tmp, amps](const double* d_theta) {
-        ctpwa::ensure_device(primary_dev_);
-        tmp->reComputeAmps(amps->data(), d_theta, amplitudes_.n_amplitudes,
-                           event_layout_.events_offsets, event_layout_.amp_offsets,
-                           amplitudes_.n_polar, primary_dev_);
-    };
+    torch::Tensor p_cpu = params.detach().to(torch::kCPU).contiguous();
+    std::vector<double> p_vec(p_cpu.data_ptr<double>(),
+                              p_cpu.data_ptr<double>() + p_cpu.numel());
 
-    try {
-        torch::Tensor out = ctpwa::evaluateIntensity(ictx, momenta, params);
-        restore();
-        return out;
-    } catch (...) {
-        restore();
-        throw;
-    }
+    // 走 fit runtime 的独立 batch 上下文（不碰 resident A / ∂A/∂θ / state / EventData
+    // layout；不创建第二套模型）。输出 CPU float64 [N]。
+    std::vector<double> out = runtime_->intensity(batch, p_vec);
+    ctpwa::ensure_device(primary_dev_);
+    // Phase 2C v2.2：fit runtime 的 batch API 上下文懒建（首次调用）；刷新账本把
+    // batch_api_cache 峰值入账并 verify（构造后未调用前为 0）。
+    refreshMemoryLedger();
+    return torch::tensor(out, opts);
 }
-

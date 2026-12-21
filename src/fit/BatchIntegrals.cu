@@ -1,9 +1,11 @@
 // src/BatchIntegrals.cu — 见 include/BatchIntegrals.h
 #include <BatchIntegrals.h>
 
+#include "Backend.h"
 #include "BackendHelpers.h"
 #include "DataReader.h"
 #include "DeviceGuard.h"
+#include "DevBuffer.h"
 #include "MixedPrecision.h"
 #include "TruthIntegrals.h"
 
@@ -119,15 +121,14 @@ double computeFileBatchIntegrals(
             std::cout << "[" << file_key << "] theta override (n_free="
                       << h_theta.size() << ")" << std::endl;
 
-        // Batched accumulation（CTPWA_TRUTH_BATCH 可覆盖批大小: 小显存/极大数据集调优，
-        // 也是 batching 路径的回归开关）
-        int batch_size = 100000;
-        if (const char* env = std::getenv("CTPWA_TRUTH_BATCH")) {
-            const int v = std::atoi(env);
-            if (v > 0) batch_size = v;
+        // Batched accumulation：chunk 大小来自 FitExecutionPlan::batch_scan_events
+        // （由 analysis 经 ctx.batch_size 传入；CTPWA_TRUTH_BATCH 已在
+        // buildFitExecutionPlan 构造期读取，本层不再读 env / 查空闲显存）。
+        // ctx.batch_size==0（非 analysis 调用方）回退 100000（原静态默认值）。
+        const int batch_size = ctx.batch_size > 0 ? ctx.batch_size : 100000;
+        if (std::getenv("CTPWA_VERBOSE"))
             std::cout << "[" << file_key << "] batch_size = " << batch_size
-                      << " (CTPWA_TRUTH_BATCH)" << std::endl;
-        }
+                      << " (plan batch_scan_events)" << std::endl;
         auto saved_ev = (*ctx.events_offsets), saved_amp = (*ctx.amp_offsets);
         // 批扫描会临时改写 (*ctx.events_offsets)/(*ctx.amp_offsets)；任何异常（文件缺失、
         // cudaMalloc 失败、kernel 报错）都必须还原，否则 analysis 对象后续的
@@ -143,28 +144,33 @@ double computeFileBatchIntegrals(
         // → nullptr 进 kernel → illegal memory access（issue #3 ①）。
         auto memprobe = [&](const char* tag, int start) {
             if (std::getenv("CTPWA_MEMPROBE") == nullptr) return;
-            size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
-            printf("[memprobe] %-22s start=%7d free=%.1f MiB\n", tag, start,
-                   (double)mf / 1048576.0);
+            size_t mf = 0, mt = 0;
+            // Phase 2C（P2C.3）：统一走后端查询原语；仅 memprobe 诊断打印，查询
+            // 失败时标注"未知"（不参与分配/分块决策，也不回退 total）。
+            if (ctpwa::query_device_memory(ctx.primary_dev, &mf, &mt))
+                printf("[memprobe] %-22s start=%7d free=%.1f MiB\n", tag, start,
+                       (double)mf / 1048576.0);
+            else
+                printf("[memprobe] %-22s start=%7d free=未知(query_device_memory 失败)\n",
+                       tag, start);
         };
         memprobe("enter", -1);
         const size_t ws_cplx = (size_t)batch_size * (size_t)std::max(1, ctx.n_polar);
         const size_t ws_mat  = (size_t)std::max(1, ctx.n_amplitudes) * ws_cplx;
+        // Phase 2C 复审加固：workspace 由 DevBuffer 统一 RAII 持有（构造即分配、
+        // 析构即释放）；分配到一半失败（OOM）/后续 kernel 抛异常时，已分配的缓冲
+        // 由 vector 析构自动回收，不再依赖手写 ws_guard。数值/尺寸不变。
+        std::vector<ctpwa::DevBuffer<ctComplex>> ws_complex_buf(ctx.n_gpus);
+        std::vector<ctpwa::DevBuffer<ctComplex>> ws_matrix_buf(ctx.n_gpus);
+        std::vector<ctpwa::DevBuffer<ctComplex>> ws_upcast_buf(ctx.n_gpus);
+        std::vector<ctpwa::DevBuffer<double>> ws_weights_buf(ctx.n_gpus);
+        // 传给 computeTruthIntegrals 的裸指针视图（不含所有权）。
         std::vector<ctComplex*> ws_complex(ctx.n_gpus, nullptr);
         std::vector<ctComplex*> ws_matrix(ctx.n_gpus, nullptr);
         std::vector<ctComplex*> ws_upcast(ctx.n_gpus, nullptr);
         std::vector<double*> ws_weights(ctx.n_gpus, nullptr);   // 仅加权时分配
-        // 分配到一半失败（OOM）时也要释放已分配的部分；正常路径在末尾置空。
-        auto ws_guard = makeScopeExit([&]() {
-            for (int g = 0; g < ctx.n_gpus; ++g) {
-                ctpwa::ensure_device(g);
-                if (ws_complex[g]) cudaFree(ws_complex[g]);
-                if (ws_matrix[g])  cudaFree(ws_matrix[g]);
-                if (ws_upcast[g])  cudaFree(ws_upcast[g]);
-                if (ws_weights[g]) cudaFree(ws_weights[g]);
-            }
-            ctpwa::ensure_device(ctx.primary_dev);
-        });
+        const bool need_upcast = ctx.float_amps && !ctIsFloatComplex;
+        const bool need_weights = !h_weights.empty();
         // 当前批的 A 表；异常（kernel 报错等）时也要释放。
         MultiGpuStorage<ctComplex> d_batch_amps;
         auto batch_guard = makeScopeExit([&]() {
@@ -172,22 +178,45 @@ double computeFileBatchIntegrals(
             ctpwa::ensure_device(ctx.primary_dev);
         });
         for (int g = 0; g < ctx.n_gpus; ++g) {
-            ctpwa::ensure_device(g);
-            TORCH_CHECK(cudaMalloc(&ws_complex[g], ws_cplx * sizeof(ctComplex)) == cudaSuccess,
-                "[", file_key, "] workspace cudaMalloc 失败 (",
-                ws_cplx * sizeof(ctComplex), " B)");
-            TORCH_CHECK(cudaMalloc(&ws_matrix[g], ws_mat * sizeof(ctComplex)) == cudaSuccess,
-                "[", file_key, "] workspace cudaMalloc 失败 (",
-                ws_mat * sizeof(ctComplex), " B)");
-            if (ctx.float_amps && !ctIsFloatComplex) {
-                TORCH_CHECK(cudaMalloc(&ws_upcast[g], ws_mat * sizeof(cuDoubleComplex)) == cudaSuccess,
-                    "[", file_key, "] upcast workspace cudaMalloc 失败 (",
-                    ws_mat * sizeof(cuDoubleComplex), " B)");
+            ws_complex_buf[g].allocate(g, ws_cplx);
+            TORCH_CHECK(static_cast<bool>(ws_complex_buf[g]),
+                "[", file_key, "] workspace 分配失败 (", ws_cplx * sizeof(ctComplex), " B)");
+            ws_matrix_buf[g].allocate(g, ws_mat);
+            TORCH_CHECK(static_cast<bool>(ws_matrix_buf[g]),
+                "[", file_key, "] workspace 分配失败 (", ws_mat * sizeof(ctComplex), " B)");
+            if (need_upcast) {
+                ws_upcast_buf[g].allocate(g, ws_mat);
+                TORCH_CHECK(static_cast<bool>(ws_upcast_buf[g]),
+                    "[", file_key, "] upcast workspace 分配失败 (",
+                    ws_mat * sizeof(ctComplex), " B)");
             }
-            if (!h_weights.empty()) {
-                TORCH_CHECK(cudaMalloc(&ws_weights[g], batch_size * sizeof(double)) == cudaSuccess,
-                    "[", file_key, "_weights] workspace cudaMalloc 失败 (",
+            if (need_weights) {
+                ws_weights_buf[g].allocate(g, (size_t)batch_size);
+                TORCH_CHECK(static_cast<bool>(ws_weights_buf[g]),
+                    "[", file_key, "_weights] workspace 分配失败 (",
                     batch_size * sizeof(double), " B)");
+            }
+            ws_complex[g] = ws_complex_buf[g].data();
+            ws_matrix[g] = ws_matrix_buf[g].data();
+            ws_upcast[g] = need_upcast ? ws_upcast_buf[g].data() : nullptr;
+            ws_weights[g] = need_weights ? ws_weights_buf[g].data() : nullptr;
+        }
+        // Phase 2C 复审加固：按 GPU 记录本次实际 workspace 峰值（给 analysis 的
+        // ledger region scan_workspace 对账；取历次 max；不参与分配/分块决策）。
+        // 口径 = ws_complex + ws_matrix + (upcast?) + (weights?) 同时存活字节，
+        // 与 FitExecutionPlan 的 scan_workspace 公式逐项对应（weights 按实际有无
+        // 计入，<= 计划的保守上界）。theta_dev 由调用方 computeFileBatchIntegralsAtTheta
+        // 单独加到 primary 峰值（计划 primary scan_workspace 含 n_theta*8）。
+        if (ctx.workspace_peak_bytes != nullptr) {
+            std::vector<std::size_t>& peak = *ctx.workspace_peak_bytes;
+            if (peak.size() < static_cast<std::size_t>(ctx.n_gpus))
+                peak.resize(static_cast<std::size_t>(ctx.n_gpus), 0);
+            for (int g = 0; g < ctx.n_gpus; ++g) {
+                const std::size_t bytes =
+                    ws_complex_buf[g].bytes() + ws_matrix_buf[g].bytes() +
+                    ws_upcast_buf[g].bytes() + ws_weights_buf[g].bytes();
+                if (bytes > peak[static_cast<std::size_t>(g)])
+                    peak[static_cast<std::size_t>(g)] = bytes;
             }
         }
 
@@ -270,14 +299,15 @@ double computeFileBatchIntegrals(
             d_batch_amps.clear();
             memprobe("after-amp-free", start);
         }
-        // 统一释放 workspace（单次分配 → 单次释放，不再有上千次 alloc/free）
+        // 统一释放 workspace（单次分配 → 单次释放；DevBuffer 析构也会兜底）。
+        // 显式 reset 以保持 memprobe 的 "after ws free" 观测点语义。
         for (int g = 0; g < ctx.n_gpus; ++g) {
-            ctpwa::ensure_device(g);
-            if (ws_complex[g]) { cudaFree(ws_complex[g]); ws_complex[g] = nullptr; }
-            if (ws_matrix[g])  { cudaFree(ws_matrix[g]);  ws_matrix[g] = nullptr; }
-            if (ws_upcast[g])  { cudaFree(ws_upcast[g]);  ws_upcast[g] = nullptr; }
-            if (ws_weights[g]) { cudaFree(ws_weights[g]); ws_weights[g] = nullptr; }
+            ws_complex_buf[g].reset();
+            ws_matrix_buf[g].reset();
+            ws_upcast_buf[g].reset();
+            ws_weights_buf[g].reset();
         }
+        ctpwa::ensure_device(ctx.primary_dev);
         memprobe("exit(after ws free)", -1);
         (*ctx.events_offsets) = saved_ev; (*ctx.amp_offsets) = saved_amp;
         ctpwa::ensure_device(ctx.primary_dev);   // 恢复主设备（内部多 GPU 循环后 raw 停在最后卡）

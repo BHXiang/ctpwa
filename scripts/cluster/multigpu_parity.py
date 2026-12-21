@@ -36,7 +36,7 @@ DEFAULT_CONFIGS = ["static_nodes", "with_trans", "ident4"]
 
 def _params(ana, device):
     """tests/ 的规范初值（与 pytest 同源，GPU 后端上 v 的随机数固定 seed）。"""
-    from conftest import make_params
+    from support.params import make_params
     return make_params(ana, device)
 
 

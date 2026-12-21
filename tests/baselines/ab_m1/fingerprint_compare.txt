@@ -1,0 +1,27 @@
+$ python3 <repo>/scripts/ab_fingerprint.py --compare <ab_artifacts>/fingerprint_parent.json <ab_artifacts>/fingerprint_head.json
+
+config       field       max|Δ|     max rel     坏点数  状态
+flatte       nll      0.000e+00   0.000e+00       0  ok
+flatte       grad     1.091e-11   5.427e-15       0  ok  (跳过 grad[0])
+flatte       hess     0.000e+00   0.000e+00       0  ok
+gs           nll      0.000e+00   0.000e+00       0  ok
+gs           grad     5.457e-12   3.132e-15       0  ok  (跳过 grad[0])
+gs           hess     0.000e+00   0.000e+00       0  ok
+ident2       nll      0.000e+00   0.000e+00       0  ok
+ident2       grad     2.092e-11   8.097e-15       0  ok  (跳过 grad[0])
+ident2       hess     0.000e+00   0.000e+00       0  ok
+ident3       nll      0.000e+00   0.000e+00       0  ok
+ident3       grad     1.683e-11   6.879e-15       0  ok  (跳过 grad[0])
+ident3       hess     0.000e+00   0.000e+00       0  ok
+interp       nll      0.000e+00   0.000e+00       0  ok
+interp       grad     9.861e-32   3.481e-16       0  ok  (跳过 grad[0])
+interp       hess     2.274e-13   6.667e-02       0  ok
+simple       nll      0.000e+00   0.000e+00       0  ok
+simple       grad     1.819e-11   3.088e-15       0  ok  (跳过 grad[0])
+simple       hess     0.000e+00   0.000e+00       0  ok
+with_trans   nll      0.000e+00   0.000e+00       0  ok
+with_trans   grad     5.002e-12   1.317e-14       0  ok
+with_trans   hess     0.000e+00   0.000e+00       0  ok
+
+判据: 逐元素 |Δ| <= max(1e-08·‖v‖∞, 1e-10) + 1e-07·max(|a|,|b|)
+结论: 全部一致

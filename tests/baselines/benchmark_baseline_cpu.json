@@ -1,0 +1,734 @@
+{
+  "schema_version": 1,
+  "benchmark": "phase0-m1-baseline",
+  "captured_at_utc": "2026-12-17T11:23:29Z",
+  "backend": "cpu",
+  "build_info": {
+    "backend": "cpu",
+    "precision": "double",
+    "complex_bytes": 16,
+    "git_revision": "b901672-dirty",
+    "build_time": "2026-12-17T11:09:57Z",
+    "has_cuda": false
+  },
+  "environment": {
+    "platform": "Linux-6.18.33.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "python": "3.12.13",
+    "torch": "2.12.0+cu132",
+    "cpu_count": 16,
+    "omp_num_threads_env": null,
+    "torch_num_threads": 8,
+    "devices": {
+      "num_devices": 1,
+      "names": [
+        "CPU (16 threads)"
+      ],
+      "compute_capability": [
+        [
+          0,
+          0
+        ]
+      ],
+      "memory_total": [
+        16682471424
+      ],
+      "memory_free": [
+        10672484352
+      ]
+    }
+  },
+  "method": {
+    "configs": [
+      "simple",
+      "with_trans",
+      "eff2",
+      "ident4"
+    ],
+    "configs_default": [
+      "simple",
+      "with_trans",
+      "eff2",
+      "ident4"
+    ],
+    "configs_heavy": [
+      "with_deep_trans",
+      "trans_multi_step",
+      "trans_multi",
+      "no_trans"
+    ],
+    "repeats_nll": 5,
+    "repeats_grad": 5,
+    "repeats_hessian": 3,
+    "params_seed": 20240917,
+    "single_process_per_config": true,
+    "note": "CPU baseline is machine/load-dependent. One child process per config isolates RSS/timing; GPU launch config needs a GPU host + profiler."
+  },
+  "multi_gpu_boundary": {
+    "num_devices": 1,
+    "backend": "cpu",
+    "gpu_path_tested": false,
+    "multi_gpu_tested": false,
+    "note": "Only single-device CPU pseudo-device verified in this environment. Multi-GPU must be run on a real multi-card host; do not claim multi-GPU coverage from this file."
+  },
+  "configs": {
+    "simple": {
+      "config": "tests/configs/simple.yml",
+      "event_counts": {
+        "phsp": 10000,
+        "phsp_truth": null,
+        "data": 1000,
+        "bkg": 100,
+        "n_final": 3,
+        "total": 11100
+      },
+      "model": {
+        "n_amplitudes": 1,
+        "n_polarizations": 3,
+        "n_vector": 1,
+        "n_free_theta": 2,
+        "n_params": 4,
+        "sl_vectors": [
+          1
+        ],
+        "n_sl_groups": 1,
+        "n_sigma_max_from_free_blocks": 1
+      },
+      "amplitude_kernel_launch_estimate": {
+        "derived_from_source": "src/amplitude/AmpGen.cu (blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto)",
+        "python_exposes_only_free_blocks": true,
+        "note": "CPU backend: amplitude kernels are host loops, no CUDA launch is executed. On a GPU host, confirm the full per-cas launch list with a profiler.",
+        "per_free_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "nSL": 1,
+            "nEv": 11100,
+            "nPolar": 3,
+            "nSigma": 1,
+            "gridDim": 44,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          }
+        ]
+      },
+      "free_block_slots_initial": [
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ]
+      ],
+      "free_block_slots_after_fit": [
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ]
+      ],
+      "estimate_memory": {
+        "args": {
+          "n_events": 11100,
+          "n_amps": 1,
+          "n_pol": 3,
+          "n_sl": 1,
+          "n_part": 3,
+          "has_bkg": true
+        },
+        "total_bytes_gpu": 3996016.0,
+        "total_bytes_other": 16.0
+      },
+      "check_capacity": {
+        "overall": 0,
+        "failing_device": -1,
+        "failing_buffer": "",
+        "required_bytes": 0.0,
+        "available_bytes": 0.0
+      },
+      "timings_ms": {
+        "init": 806.1884940034361,
+        "nll": {
+          "median_ms": 1.4067759984754957,
+          "min_ms": 1.2752780021401122,
+          "mean_ms": 1.3837354010320269,
+          "samples_ms": [
+            1.4067759984754957,
+            1.470900999265723,
+            1.4649240038124844,
+            1.2752780021401122,
+            1.300798001466319
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "grad": {
+          "median_ms": 1.556293005705811,
+          "min_ms": 1.4930319957784377,
+          "mean_ms": 1.5711372005171143,
+          "samples_ms": [
+            1.5277380007319152,
+            1.4930319957784377,
+            1.556293005705811,
+            1.6542000012123026,
+            1.6244229991571046
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "hessian": {
+          "median_ms": 18.21898599882843,
+          "min_ms": 18.040647999441717,
+          "mean_ms": 18.29748399904929,
+          "samples_ms": [
+            18.21898599882843,
+            18.040647999441717,
+            18.632817998877726
+          ],
+          "repeats": 3,
+          "warmup": 1
+        },
+        "fit_fractions": null,
+        "write_result": {
+          "median_ms": 194.43186299758963,
+          "min_ms": 194.43186299758963,
+          "mean_ms": 194.43186299758963,
+          "samples_ms": [
+            194.43186299758963
+          ],
+          "repeats": 1,
+          "warmup": 0
+        }
+      },
+      "shapes": {
+        "hessian": [
+          4,
+          4
+        ],
+        "fit_fractions": null
+      },
+      "values": {
+        "nll": 1195.6211628598448,
+        "grad_l2_norm": 5896.945011513773
+      },
+      "memory": {
+        "rss_baseline_mb": 536.92578125,
+        "rss_after_init_mb": 581.08984375,
+        "rss_peak_mb": 850.7578125,
+        "rss_delta_peak_mb": 313.83203125,
+        "cuda_peak_allocated_bytes": null,
+        "note": "RSS includes the Python/torch/ROOT process baseline; compare deltas and absolute values only across identical environments."
+      }
+    },
+    "with_trans": {
+      "config": "tests/configs/with_trans.yml",
+      "event_counts": {
+        "phsp": 10000,
+        "phsp_truth": null,
+        "data": 1000,
+        "bkg": 100,
+        "n_final": 3,
+        "total": 11100
+      },
+      "model": {
+        "n_amplitudes": 6,
+        "n_polarizations": 3,
+        "n_vector": 4,
+        "n_free_theta": 4,
+        "n_params": 12,
+        "sl_vectors": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "n_sl_groups": 6,
+        "n_sigma_max_from_free_blocks": 1
+      },
+      "amplitude_kernel_launch_estimate": {
+        "derived_from_source": "src/amplitude/AmpGen.cu (blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto)",
+        "python_exposes_only_free_blocks": true,
+        "note": "CPU backend: amplitude kernels are host loops, no CUDA launch is executed. On a GPU host, confirm the full per-cas launch list with a profiler.",
+        "per_free_block": [
+          {
+            "cas_idx": 0,
+            "site": 1,
+            "nSL": 1,
+            "nEv": 11100,
+            "nPolar": 3,
+            "nSigma": 1,
+            "gridDim": 44,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          },
+          {
+            "cas_idx": 1,
+            "site": 2,
+            "nSL": 1,
+            "nEv": 11100,
+            "nPolar": 3,
+            "nSigma": 1,
+            "gridDim": 44,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          }
+        ]
+      },
+      "free_block_slots_initial": [
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ],
+        [
+          "K1_1410_mass",
+          "K1_1410_width"
+        ]
+      ],
+      "free_block_slots_after_fit": [
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ],
+        [
+          "K1_1410_mass",
+          "K1_1410_width"
+        ],
+        []
+      ],
+      "estimate_memory": {
+        "args": {
+          "n_events": 11100,
+          "n_amps": 6,
+          "n_pol": 3,
+          "n_sl": 6,
+          "n_part": 3,
+          "has_bkg": true
+        },
+        "total_bytes_gpu": 9324096.0,
+        "total_bytes_other": 576.0
+      },
+      "check_capacity": {
+        "overall": 0,
+        "failing_device": -1,
+        "failing_buffer": "",
+        "required_bytes": 0.0,
+        "available_bytes": 0.0
+      },
+      "timings_ms": {
+        "init": 4267.746122997778,
+        "nll": {
+          "median_ms": 2.843007998308167,
+          "min_ms": 2.8313149960013106,
+          "mean_ms": 2.979598200181499,
+          "samples_ms": [
+            3.369156998815015,
+            3.012054003193043,
+            2.84245700458996,
+            2.843007998308167,
+            2.8313149960013106
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "grad": {
+          "median_ms": 3.0068679989199154,
+          "min_ms": 2.971077003167011,
+          "mean_ms": 3.0023646002518944,
+          "samples_ms": [
+            3.0150219972711056,
+            3.0068679989199154,
+            2.971077003167011,
+            3.026318001502659,
+            2.992538000398781
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "hessian": {
+          "median_ms": 64.04900599591201,
+          "min_ms": 57.32201699720463,
+          "mean_ms": 63.30568399910893,
+          "samples_ms": [
+            57.32201699720463,
+            68.54602900421014,
+            64.04900599591201
+          ],
+          "repeats": 3,
+          "warmup": 1
+        },
+        "fit_fractions": null,
+        "write_result": {
+          "median_ms": 196.35634499718435,
+          "min_ms": 196.35634499718435,
+          "mean_ms": 196.35634499718435,
+          "samples_ms": [
+            196.35634499718435
+          ],
+          "repeats": 1,
+          "warmup": 0
+        }
+      },
+      "shapes": {
+        "hessian": [
+          12,
+          12
+        ],
+        "fit_fractions": null
+      },
+      "values": {
+        "nll": 302.87899807260965,
+        "grad_l2_norm": 3004.3962916434234
+      },
+      "memory": {
+        "rss_baseline_mb": 537.0234375,
+        "rss_after_init_mb": 595.296875,
+        "rss_peak_mb": 870.77734375,
+        "rss_delta_peak_mb": 333.75390625,
+        "cuda_peak_allocated_bytes": null,
+        "note": "RSS includes the Python/torch/ROOT process baseline; compare deltas and absolute values only across identical environments."
+      }
+    },
+    "eff2": {
+      "config": "tests/configs/eff2.yml",
+      "event_counts": {
+        "phsp": 10000,
+        "phsp_truth": 10000,
+        "data": 1000,
+        "bkg": 100,
+        "n_final": 3,
+        "total": 21100
+      },
+      "model": {
+        "n_amplitudes": 2,
+        "n_polarizations": 3,
+        "n_vector": 2,
+        "n_free_theta": 4,
+        "n_params": 8,
+        "sl_vectors": [
+          1,
+          1
+        ],
+        "n_sl_groups": 2,
+        "n_sigma_max_from_free_blocks": 1
+      },
+      "amplitude_kernel_launch_estimate": {
+        "derived_from_source": "src/amplitude/AmpGen.cu (blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto)",
+        "python_exposes_only_free_blocks": true,
+        "note": "CPU backend: amplitude kernels are host loops, no CUDA launch is executed. On a GPU host, confirm the full per-cas launch list with a profiler.",
+        "per_free_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "nSL": 1,
+            "nEv": 11100,
+            "nPolar": 3,
+            "nSigma": 1,
+            "gridDim": 44,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          },
+          {
+            "cas_idx": 0,
+            "site": 1,
+            "nSL": 1,
+            "nEv": 11100,
+            "nPolar": 3,
+            "nSigma": 1,
+            "gridDim": 44,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          }
+        ]
+      },
+      "free_block_slots_initial": [
+        [
+          "phi1020_mass",
+          "phi1020_width"
+        ],
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ]
+      ],
+      "free_block_slots_after_fit": [
+        [
+          "phi1020_mass",
+          "phi1020_width"
+        ],
+        [
+          "phi1680_mass",
+          "phi1680_width"
+        ]
+      ],
+      "estimate_memory": {
+        "args": {
+          "n_events": 21100,
+          "n_amps": 2,
+          "n_pol": 3,
+          "n_sl": 2,
+          "n_part": 3,
+          "has_bkg": true
+        },
+        "total_bytes_gpu": 9621632.0,
+        "total_bytes_other": 64.0
+      },
+      "check_capacity": {
+        "overall": 0,
+        "failing_device": -1,
+        "failing_buffer": "",
+        "required_bytes": 0.0,
+        "available_bytes": 0.0
+      },
+      "timings_ms": {
+        "init": 1321.4586900066934,
+        "nll": {
+          "median_ms": 2.1079810030641966,
+          "min_ms": 2.0102480048080906,
+          "mean_ms": 2.154880602029152,
+          "samples_ms": [
+            2.0102480048080906,
+            2.0258949953131378,
+            2.3480040035792626,
+            2.2822750033810735,
+            2.1079810030641966
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "grad": {
+          "median_ms": 2.191437997680623,
+          "min_ms": 2.0599429990397766,
+          "mean_ms": 2.250865199312102,
+          "samples_ms": [
+            2.5942209977074526,
+            2.2745580063201487,
+            2.191437997680623,
+            2.134165995812509,
+            2.0599429990397766
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "hessian": {
+          "median_ms": 33.53744099877076,
+          "min_ms": 33.512130998133216,
+          "mean_ms": 34.26998099894263,
+          "samples_ms": [
+            33.512130998133216,
+            33.53744099877076,
+            35.76037099992391
+          ],
+          "repeats": 3,
+          "warmup": 1
+        },
+        "fit_fractions": {
+          "median_ms": 107.7874479960883,
+          "min_ms": 106.05174899683334,
+          "mean_ms": 107.7874479960883,
+          "samples_ms": [
+            109.52314699534327,
+            106.05174899683334
+          ],
+          "repeats": 2,
+          "warmup": 1
+        },
+        "write_result": {
+          "median_ms": 232.06792699784273,
+          "min_ms": 232.06792699784273,
+          "mean_ms": 232.06792699784273,
+          "samples_ms": [
+            232.06792699784273
+          ],
+          "repeats": 1,
+          "warmup": 0
+        }
+      },
+      "shapes": {
+        "hessian": [
+          8,
+          8
+        ],
+        "fit_fractions": [
+          2,
+          2
+        ]
+      },
+      "values": {
+        "nll": 741.8892205190114,
+        "grad_l2_norm": 15616.605798705303
+      },
+      "memory": {
+        "rss_baseline_mb": 536.921875,
+        "rss_after_init_mb": 582.34375,
+        "rss_peak_mb": 877.70703125,
+        "rss_delta_peak_mb": 340.78515625,
+        "cuda_peak_allocated_bytes": null,
+        "note": "RSS includes the Python/torch/ROOT process baseline; compare deltas and absolute values only across identical environments."
+      }
+    },
+    "ident4": {
+      "config": "tests/configs/ident4.yml",
+      "event_counts": {
+        "phsp": 10000,
+        "phsp_truth": null,
+        "data": 800,
+        "bkg": 100,
+        "n_final": 3,
+        "total": 10900
+      },
+      "model": {
+        "n_amplitudes": 6,
+        "n_polarizations": 9,
+        "n_vector": 5,
+        "n_free_theta": 4,
+        "n_params": 14,
+        "sl_vectors": [
+          2,
+          4
+        ],
+        "n_sl_groups": 2,
+        "n_sigma_max_from_free_blocks": 2
+      },
+      "amplitude_kernel_launch_estimate": {
+        "derived_from_source": "src/amplitude/AmpGen.cu (blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto)",
+        "python_exposes_only_free_blocks": true,
+        "note": "CPU backend: amplitude kernels are host loops, no CUDA launch is executed. On a GPU host, confirm the full per-cas launch list with a profiler.",
+        "per_free_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "nSL": 2,
+            "nEv": 10900,
+            "nPolar": 9,
+            "nSigma": 2,
+            "gridDim": 86,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          },
+          {
+            "cas_idx": 1,
+            "site": 2,
+            "nSL": 4,
+            "nEv": 10900,
+            "nPolar": 9,
+            "nSigma": 2,
+            "gridDim": 171,
+            "blockDim": 256,
+            "pol_mode": "A256"
+          }
+        ]
+      },
+      "free_block_slots_initial": [
+        [
+          "f0_1710_mass",
+          "f0_1710_width"
+        ],
+        [
+          "K1_1270_mass",
+          "K1_1270_width"
+        ]
+      ],
+      "free_block_slots_after_fit": [
+        [
+          "f0_1710_mass",
+          "f0_1710_width"
+        ],
+        [
+          "K1_1270_mass",
+          "K1_1270_width"
+        ]
+      ],
+      "estimate_memory": {
+        "args": {
+          "n_events": 10900,
+          "n_amps": 6,
+          "n_pol": 9,
+          "n_sl": 2,
+          "n_part": 3,
+          "has_bkg": true
+        },
+        "total_bytes_gpu": 18573696.0,
+        "total_bytes_other": 576.0
+      },
+      "check_capacity": {
+        "overall": 0,
+        "failing_device": -1,
+        "failing_buffer": "",
+        "required_bytes": 0.0,
+        "available_bytes": 0.0
+      },
+      "timings_ms": {
+        "init": 1071.7050780003774,
+        "nll": {
+          "median_ms": 5.321881995769218,
+          "min_ms": 5.2543050042004324,
+          "mean_ms": 5.3025715998956,
+          "samples_ms": [
+            5.321881995769218,
+            5.339115996321198,
+            5.324292003933806,
+            5.2543050042004324,
+            5.2732629992533475
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "grad": {
+          "median_ms": 5.3979899967089295,
+          "min_ms": 5.212850002862979,
+          "mean_ms": 5.354416201589629,
+          "samples_ms": [
+            5.445710005005822,
+            5.30758000240894,
+            5.407951000961475,
+            5.212850002862979,
+            5.3979899967089295
+          ],
+          "repeats": 5,
+          "warmup": 1
+        },
+        "hessian": {
+          "median_ms": 137.33201599825406,
+          "min_ms": 135.32139300514245,
+          "mean_ms": 141.4132140004464,
+          "samples_ms": [
+            151.58623299794272,
+            137.33201599825406,
+            135.32139300514245
+          ],
+          "repeats": 3,
+          "warmup": 1
+        },
+        "fit_fractions": null,
+        "write_result": {
+          "median_ms": 178.12731100275414,
+          "min_ms": 178.12731100275414,
+          "mean_ms": 178.12731100275414,
+          "samples_ms": [
+            178.12731100275414
+          ],
+          "repeats": 1,
+          "warmup": 0
+        }
+      },
+      "shapes": {
+        "hessian": [
+          14,
+          14
+        ],
+        "fit_fractions": null
+      },
+      "values": {
+        "nll": 643.4357980200839,
+        "grad_l2_norm": 4088.542843798219
+      },
+      "memory": {
+        "rss_baseline_mb": 536.921875,
+        "rss_after_init_mb": 622.015625,
+        "rss_peak_mb": 897.703125,
+        "rss_delta_peak_mb": 360.78125,
+        "cuda_peak_allocated_bytes": null,
+        "note": "RSS includes the Python/torch/ROOT process baseline; compare deltas and absolute values only across identical environments."
+      }
+    }
+  }
+}

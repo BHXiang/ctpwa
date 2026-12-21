@@ -1,0 +1,96 @@
+# trans × fit fraction / 非均匀效率 config（Track B）：with_trans + 独立 phsp_truth。
+#
+# 与 with_trans.yml 的唯一区别是 Data 段增加 phsp_truth，并把 phsp 指向 cut 子集：
+#   phsp       = tests/data/test_phsp_cut.dat   (M(Kp,Km) < 1.3 GeV)
+#   phsp_truth = tests/data/test_phsp.dat       (完整 10000 事例)
+#
+# 结构：J/ψ → η + R_KK / Kp + R_Keta / Km + R_Keta；trans 约束
+# [R_Keta_0, R_Keta_1]: -1 把两条 K1 电荷道折叠成 4 个自由链耦合（R_Keta_1 折叠），
+# 但部分波仍是 6 个（R_Keta_0 与 R_Keta_1 各 2 个共振态）→ getFitFractions /
+# getEfficiency / interference 矩阵的行数 = 6，nVector = 4。
+# 非均匀效率下 6 个 ε_i 全部远离 1（cut 富集低 M(Kp,Km) 区）。
+Particles:
+  Jpsi:
+    J: 1
+    P: -1
+    mass: 3.0969
+    tex: ['J/\\psi']
+  eta:
+    J: 0
+    P: -1
+    mass: 0.5478
+    tex: ['\eta']
+  Kp:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{+}']
+  Km:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{-}']
+
+Data:
+  order: [Kp, Km, eta]
+  data: [dat, "./data/test_data.dat"]
+  phsp: [dat, "./data/test_phsp_cut.dat"]
+  phsp_truth: [dat, "./data/test_phsp.dat"]
+  bkg:  [dat, "./data/test_sideband.dat"]
+
+DecayChains:
+  decay1:
+    Jpsi:
+      - [eta, R_KK]
+      - [Kp, R_Keta]
+      - [Km, R_Keta]
+    R_KK: [Kp, Km]
+    R_Keta:
+      - [Km, eta]
+      - [Kp, eta]
+
+    intermediates:
+      R_KK:
+        - [J: 1, P: -1]: [phi1020, phi1680]
+      R_Keta:
+        - [J: 1, P: -1]: [K1_1410, K1_1680]
+
+    legends:
+      - ['R_KK', 'eta']
+      - ['R_Keta', "^{-}", 'Kp']
+      - ['R_Keta', "^{+}", 'Km']
+
+Constraints:
+  trans:
+    - [R_Keta_0, R_Keta_1]: -1
+
+Resonances:
+  phi1020:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.0195, 0.0045]
+    tex: ["\\phi(1020)"]
+
+  phi1680:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.66, 0.125]
+    free: [0, 1]
+    tex: ["\\phi(1680)"]
+
+  K1_1410:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.402, 0.149]
+    free: [0, 1]
+    tex: ["K_{1}", "(1410)"]
+
+  K1_1680:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.6665, 0.2961]
+    tex: ["K_{1}", "(1680)"]

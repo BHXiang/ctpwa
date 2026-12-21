@@ -1,52 +1,46 @@
-// src/ResultWriter.cu — analysis 的结果写出（P4：从 Analysis.h 内联定义搬出）
+// src/AnalysisWrite.cu — analysis 的结果写出（M2 / Phase 2B：snapshot + 局部视图）
 //
-// 为什么要单独成 TU：这两个方法合计 ~1836 行，是 god class 里最大的一块**写文件**
-// 逻辑。第 8 轮把 class analysis 搬进头文件之后，"类内内联定义 → 类内声明 + 本 TU 定义"
-// 就是纯搬家：不改一行方法体、不动任何接口，却让头文件小三分之一。
-//
-// 这也是 P4 之后所有方法迁出的通用手法（比"改成自由函数 + ctx"省事得多，
-// 只在真要把方法变成模块接口时才需要那一步）。
+// Phase 2B（P2B.4/P2B.5）后的写出协议：
+//   * 入口先校验 params / hessian_in（错误发生在任何状态/文件变更之前）；
+//   * 把 AnalysisState 的 A/Gram 对齐到 params θ（已有 θ 则跳过重算；无 H 且会写
+//     误差时先 getHessian(params)，它自己 ensure 并停在 params θ）；
+//   * FitSnapshot snap = state_.snapshot(event_data_)（调用作用域只读；不进入
+//     Writer/pybind）；计算阶段（buildFitResult / MatrixIntegrator / MatrixErrors）
+//     只读 snap/EventData；ResultBuilder 仍消费 AnalysisContext，但传入的是**局部**
+//     EventLayout 副本 + 非 owning AmplitudeStore 视图（MultiGpuStorage::set_views /
+//     DevBuffer::view）+ 局部权重/粒子副本，因此其流式分支对 offsets 的改写只落在
+//     局部副本上，EventData 保持不可变；
+//   * 计算完成、snapshot 作用域结束后才打开 RootResultWriter 并写出 host FitResult；
+//     异常路径由 RAII 关闭文件（或从未创建），state 仍停在 params θ（A/Gram 一致）。
+//   * Phase 2C：输出/流式分块大小全部取 FitExecutionPlan 的 write_result_batch_events
+//     / phsp_stream_batch_events（不再查空闲显存或写第二套公式）；写出后刷新
+//     MemoryLedger（output_workspace / runtime 峰值等）并 verify。
+//   * Phase 2C 复审加固：写出全量设备缓冲（最终结果 / partial / 四动量 /
+//     writeInterfResult 的 total+partial+interf+全量上转）按 FitExecutionPlan 的
+//     output_* 字节分配（经纯 host 的 WriteMemoryPlan 注入 ResultBuilder），
+//     实测每卡 full 峰值高水位写入 output_full_peak_bytes_ → ledger output_full；
+//     计划缺失/布局不一致显式抛 std::runtime_error。
 #include <Analysis.h>
 #include <EventCounts.h>
 #include <FitResult.h>
+#include <FitSnapshot.h>
 #include <RootResultWriter.h>
 #include <OutputWorkspace.h>
 
-// ---------------------------------------------------------------------------
-// phsp_weights: 逐事例权重进入写出的逐事件结果
-//
-// NLL 的归一化/梯度/Hessian 从一开始就用 phsp_weights，但 writeResult 的
-// computeResults 只算 |A|^2。于是带权 phsp（效率修正/加权 MC）时：
-//   * 模型直方图 hfit / h_<分波> 的**形状**是无权的；
-//   * h_phsp_integral 也是无权的，normFactor 虽仍把总面积归一到达 dataIntegral，
-//     但各 bin 的比例是错的；
-//   * saved_weight 树的 totalweight / weight_i 同样缺权。
-// 这里把权重乘进逐事件 total/partial（与 NLL 的 Σ w|A|² 同口径），后续
-// host 拷贝、saved_weight 树和 Plot 直方图都自动带权。
-// ---------------------------------------------------------------------------
-static CTPWA_KERNEL void applyPhspWeightToResultsKernel(
-    double* __restrict__ total, double* __restrict__ partials,
-    const double* __restrict__ weights, int n_events, int npartials)
-{
-    const int ev = CTPWA_TID();
-    if (ev >= n_events) return;
-    const double w = weights[ev];
-    if (total != nullptr) total[ev] *= w;
-    if (partials != nullptr) {
-        for (int p = 0; p < npartials; ++p)
-            partials[(size_t)p * (size_t)n_events + (size_t)ev] *= w;
-    }
-}
+#include <ResultBuilder.h>
+#include <MatrixIntegrator.h>
+#include <AmplitudeStore.h>   // 局部非 owning 视图（ResultBuilder 兼容）
+#include <EventLayout.h>
+#include <DevBuffer.h>        // writeInterfResult 的 RAII 设备缓冲
+#include <WriteMemoryPlan.h>  // Phase 2C：全量写出缓冲计划视图（output_full）
 
-static void applyPhspWeightToResults(double* d_total, double* d_partial,
-                                     const double* d_weights,
-                                     int n_events, int npartials)
-{
-    if (n_events <= 0 || d_weights == nullptr) return;
-    const int grid = (n_events + 255) / 256;
-    CTPWA_LAUNCH(applyPhspWeightToResultsKernel, grid, 256, 0,
-                 d_total, d_partial, d_weights, n_events, npartials);
-}
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 // 把每卡 phsp 权重拷到 host（按全局 phsp 事件顺序拼接；无权重卡按 1.0）。
 // 空数组 = 没有配置 phsp_weights（调用方按"全部 w=1"处理）。
@@ -72,379 +66,387 @@ static std::vector<double> loadPhspWeightsToHost(
     return host;
 }
 
+namespace {
+
+// 窄测试故障注入（仅测试设置；默认零行为）：在写出计算期指定 stage 抛
+// std::runtime_error，用于验证异常路径不泄漏设备缓冲、可恢复、状态一致。
+// 生产环境不设置 CTPWA_TEST_FAIL_WRITE_INTERF / CTPWA_TEST_FAIL_WRITE_RESULT 时
+// 本函数只做一次 getenv，不改变任何行为。合法 stage 见各调用点与测试。
+void maybeFailTestStage(const char* env_name, const char* stage)
+{
+    const char* v = std::getenv(env_name);
+    if (v != nullptr && std::strcmp(v, stage) == 0) {
+        throw std::runtime_error(std::string("injected test failure: ") +
+                                 env_name + "=" + stage);
+    }
+}
+
+// Phase 2C 复审加固：writeInterfResult 全量缓冲计划 vs 实际布局不一致时的错误文本。
+std::string interfPlanMismatch(std::size_t gpu, const char* what,
+                               std::size_t plan, std::size_t layout)
+{
+    return "writeInterfResult: output plan mismatch on gpu " +
+           std::to_string(gpu) + " for " + what + " (plan=" +
+           std::to_string(plan) + ", layout=" + std::to_string(layout) +
+           "); FitExecutionPlan output_interf_* fields are stale or mismatched";
+}
+
+// 把 params 完整 host 拷贝进 FitResult（统一参数布局 [Re(v), Im(v), θ]）。
+// 正常路径为 float64 [2*nVector + nTheta]；legacy 复向量路径按 [Re..., Im...] 展开。
+void fillFitParameters(ctpwa::FitResult& out, const torch::Tensor& params,
+                       const std::vector<std::string>& names, int n_vector,
+                       int n_theta)
+{
+    out.parameters.names = names;
+    out.parameters.n_vector = n_vector;
+    out.parameters.n_theta = n_theta;
+    out.parameters.values.clear();
+    if (!params.defined() || params.numel() == 0) return;
+    torch::Tensor host = params.detach().to(torch::kCPU).contiguous();
+    if (host.scalar_type() == torch::kFloat64) {
+        const double* p = host.data_ptr<double>();
+        out.parameters.values.assign(p, p + host.numel());
+    } else if (host.is_complex()) {
+        auto vr = torch::view_as_real(host);   // [n, 2] interleaved
+        auto re = vr.select(1, 0).to(torch::kFloat64).contiguous();
+        auto im = vr.select(1, 1).to(torch::kFloat64).contiguous();
+        const double* pr = re.data_ptr<double>();
+        const double* pi = im.data_ptr<double>();
+        out.parameters.values.reserve((size_t)(re.numel() + im.numel()));
+        out.parameters.values.insert(out.parameters.values.end(), pr, pr + re.numel());
+        out.parameters.values.insert(out.parameters.values.end(), pi, pi + im.numel());
+    } else {
+        out.parameters.values.clear();
+    }
+}
+
+// 把设备上的 n×n 误差张量摊平成 host 行主序块（旧 writeResult 的写出格式）。
+ctpwa::FitResult::FitMatrixBlock matrixBlockFromTensor(
+    const std::string& name, const torch::Tensor& E, int n)
+{
+    ctpwa::FitResult::FitMatrixBlock block;
+    block.name = name;
+    block.n = n;
+    block.values.assign((size_t)n * (size_t)n, 0.0);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            block.values[(size_t)i * (size_t)n + (size_t)j] = E[i][j].item<double>();
+    return block;
+}
+
+// 把 params 展开成 extended_vector（[Re_v, Im_v, θ] 的 complex v 部分）。
+// 校验 params 形状/长度/设备与 θ 数一致；legacy（无耦合矩阵）只允许 nθ==0。
+torch::Tensor extendVectorChecked(Parameters& params_mgr,
+                                  int n_theta, const torch::Tensor& params,
+                                  torch::Device dev)
+{
+    torch::Tensor extended_vector;
+    if (params_mgr.hasCouplingMatrix()) {
+        TORCH_CHECK(params.dtype() == torch::kFloat64,
+                    "params must be float64 with coupling matrix");
+        const auto& cm = params_mgr.couplingMatrix();
+        const int ncf = cm.n_free;
+        const int na = cm.n_amps;
+        TORCH_CHECK(params.numel() == 2 * ncf + n_theta,
+            "params size mismatch: got ", params.numel(),
+            ", expected ", 2 * ncf + n_theta);
+        const int nt = n_theta;
+        auto ext = torch::empty({2 * na + nt},
+            torch::TensorOptions().dtype(torch::kFloat64).device(dev));
+        params_mgr.extendCouplingParams(
+            params.data_ptr<double>(), ext.data_ptr<double>(), ncf, nt);
+        extended_vector = torch::complex(
+            ext.slice(0, 0, na).to(TORCH_FLOAT),
+            ext.slice(0, na, 2 * na).to(TORCH_FLOAT));
+    } else {
+        TORCH_CHECK(params.dtype() == TORCH_COMPLEX,
+                    "params must be complex128 in legacy mode");
+        TORCH_CHECK(n_theta == 0,
+                    "legacy complex params cannot carry free theta (nTheta=",
+                    n_theta, ")");
+        extended_vector = params_mgr.extendVector(params, dev);
+    }
+    return extended_vector;
+}
+
+}  // namespace
+
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
                            const int is_saved_weight,
                            const std::vector<int>& waves,
                            torch::Tensor hessian_in)
 {
         ctpwa::ensure_device(primary_dev_);   // 入口恢复主设备
-        TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
+        auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "writeResult: analysis not initialized");
+        TORCH_CHECK(fit_plan_.n_gpus > 0,
+            "writeResult: FitExecutionPlan unavailable (released?)");
+        TORCH_CHECK(ctpwa_is_cuda_like(params),
+            "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
+        TORCH_CHECK(params.defined() && params.dim() == 1,
+            "writeResult: params must be 1-dimensional");
+        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+            "writeResult: params 必须位于主设备 (primary=" +
+            std::to_string(primary_dev_) + ")");
 
-        // 流式 phsp 分支会临时改写 offsets；异常时也要还原。
-        auto wr_ev0 = event_layout_.events_offsets, wr_amp0 = event_layout_.amp_offsets;
-        auto wr_guard = makeScopeExit([this, wr_ev0, wr_amp0]() {
-            event_layout_.events_offsets = wr_ev0;
-            event_layout_.amp_offsets = wr_amp0;
-            ctpwa::ensure_device(primary_dev_);
-        });
-
-        int npartials_all = (int)amplitudes_.nSLvectors.size();
-        std::vector<int> wave_mask_host(npartials_all, 0);
+        const auto& layout = event_data_.amplitudeLayout();
+        const int npartials = (int)layout.nSLvectors.size();
+        std::vector<int> wave_mask_host((size_t)npartials, 0);
         bool has_waves = !waves.empty();
         if (has_waves) {
             for (int w : waves) {
-                TORCH_CHECK(w >= 0 && w < npartials_all,
-                    "waves 下标越界: ", w, " (partials = ", npartials_all, ")");
-                wave_mask_host[w] = 1;
+                TORCH_CHECK(w >= 0 && w < npartials,
+                    "waves 下标越界: ", w, " (partials = ", npartials, ")");
+                wave_mask_host[(size_t)w] = 1;
             }
+        }
+
+        // ---- 1) 输入校验（错误发生在任何状态/文件变更之前）----
+        if (hessian_in.defined() && hessian_in.numel() > 0) {
+            TORCH_CHECK(hessian_in.dtype() == torch::kFloat64,
+                "hessian 必须是 float64");
+            TORCH_CHECK(ctpwa_on_primary(hessian_in, primary_dev_),
+                "hessian 必须位于主设备 (primary=" + std::to_string(primary_dev_) + ")");
+            TORCH_CHECK(hessian_in.dim() == 2 &&
+                        hessian_in.size(0) == getNParams() &&
+                        hessian_in.size(1) == getNParams(),
+                "hessian 维度与 params 不一致: ", hessian_in.dim() == 2 ? hessian_in.size(0) : -1,
+                "x", hessian_in.dim() == 2 ? hessian_in.size(1) : -1,
+                " vs ", getNParams(), "x", getNParams());
         }
 
         torch::Device dev = params.device();
-        torch::Tensor extended_vector;
+        torch::Tensor extended_vector =
+            extendVectorChecked(params_, state_.nTheta(), params, dev);
 
-        if (params_.hasCouplingMatrix()) {
-            TORCH_CHECK(params.dtype() == torch::kFloat64, "params must be float64 with coupling matrix");
-            const auto& cm = params_.couplingMatrix();
-            int ncf = cm.n_free;
-            int na  = cm.n_amps;
-            int nt  = static_cast<int>(params.size(0)) - 2 * ncf;
+        // ---- 2) 状态对齐到 params θ（A/Gram 就绪；已同步则冷路径跳过重算）----
+        const auto& wr_data_files = config_parser_.getDataFiles();
+        const bool want_raw = (std::getenv("CTPWA_WR_NO_INTEGRALS") == nullptr);
+        const bool has_phsp = wr_data_files.count("phsp") > 0;
+        const bool has_truth = wr_data_files.count("phsp_truth") > 0;
+        const bool want_error_block = params_.hasCouplingMatrix() &&
+                                      params.dtype() == torch::kFloat64 &&
+                                      std::getenv("CTPWA_WR_NO_ERR") == nullptr;
+        // integrateInterferenceMatrices 在 want_raw && has_phsp && npartials>0 时
+        // 一定产出非空 P_diag（即使 phsp 为空文件，也是长度 npartials 的零向量）；
+        // 与旧 writeResult 的 `!P_diag.empty()` 误差块条件等价。
+        const bool want_errors = want_error_block && want_raw && has_phsp && npartials > 0;
 
-            // Extend: [Re_p, Im_p, θ] → [Re_v, Im_v, θ]
-            auto ext = torch::empty({2 * na + nt},
-                torch::TensorOptions().dtype(torch::kFloat64).device(dev));
-            params_.extendCouplingParams(
-                params.data_ptr<double>(), ext.data_ptr<double>(), ncf, nt);
-
-            // Build complex vector from extended format
-            extended_vector = torch::complex(
-                ext.slice(0, 0, na).to(TORCH_FLOAT),
-                ext.slice(0, na, 2 * na).to(TORCH_FLOAT));
-
-            // Recompute amplitudes if theta params present
-            if (nt > 0) {
-                auto theta = params.slice(0, 2 * ncf, params.size(0));
-                fit_state_.theta = theta.detach().clone();
-                amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
-                    reinterpret_cast<const double*>(theta.data_ptr()),
-                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
-                    dev.index());
-                // θ 变了：常驻 B̄ 同步刷新（否则再算矩阵还是旧 θ 的）
-                if (!amplitudes_.phsp_freed) rebuildPhspGram();
-            }
+        torch::Tensor effective_hessian = hessian_in;
+        const bool have_explicit_h = hessian_in.defined() && hessian_in.numel() > 0;
+        if (want_errors && !have_explicit_h) {
+            // 无 H 且会写误差：先算统一 Hessian（它自己 ensure A/Gram 并停在 params θ）。
+            effective_hessian = getHessian(params);
         } else {
-            TORCH_CHECK(params.dtype() == TORCH_COMPLEX, "params must be complex128 in legacy mode");
-            extended_vector = params_.extendVector(params, dev);
+            prepareStateAtTheta(params, /*need_gram=*/true, /*allow_skip=*/true);
         }
 
-        // 将extended_vector分配到多个GPU
-        std::vector<torch::Tensor> extended_vec_per_gpu;
-        for (int i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i) {
-            extended_vec_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
-        }
-
-        const int target_dev = dev.index();
-
-        int npartials = amplitudes_.nSLvectors.size();
-        // 每个GPU在自己的设备上分配输出缓冲区
-        std::vector<double*> d_final_result_vec;
-        std::vector<double*> d_partial_result_vec;
-        for (int i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i) {
-            ctpwa::ensure_device(i);
-            double* d_final_result;
-            cudaMalloc(&d_final_result, event_layout_.events[i][0] * sizeof(double));
-            d_final_result_vec.push_back(d_final_result);
-            double* d_partial_result;
-            cudaMalloc(&d_partial_result, event_layout_.events[i][0] * npartials * sizeof(double));
-            // ⚠️ 必须清零: kernel 对 partial 用 += 累加（总权重是 = 赋值），
-            // 不清零 = 垃圾内存 → weight_<i> 分支一直是错的（守恒校验发掘）
-            cudaMemset(d_partial_result, 0,
-                event_layout_.events[i][0] * npartials * sizeof(double));
-            d_partial_result_vec.push_back(d_partial_result);
-        }
-        ctpwa::ensure_device(target_dev);
-
-        // 分配nSLvectors_的设备内存
-        // int* d_nSLvectors;
-        // cudaMalloc(&d_nSLvectors, amplitudes_.nSLvectors.size() * sizeof(int));
-        // cudaMemcpy(d_nSLvectors, amplitudes_.nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
-
-        // 分配干涉矩阵和事件干涉项的设备内存
-        // 干涉矩阵不再由 computeResults 累加（改由 computeFileBatchIntegrals 出
-        // interference_rec/gen），这里传 nullptr 省掉每事例 n² 次原子操作。
-
-        // 阶段 4.3：跨卡计数走 ctpwa::countEvents（纯 host，不再在 app 层写 per-GPU 循环）
-        const ctpwa::EventCounts counts = ctpwa::countEvents(event_layout_.events);
-        const int N_phsp = counts.phsp;
-        const int N_data = counts.data;
-        const int N_bkg = counts.bkg;
-
-        double h_phsp_integral = 0.0;
-        // 阶段 4.4：逐事件结果收进 FitResult（std::vector 自动释放，
-        // 不再需要 h_guard 手工 delete[]；大样本下 N_phsp×npartials×8B 可达 GB 级）
+        // ---- 3) snapshot 作用域内只做纯计算（ResultBuilder + 矩阵 + 误差）----
+        // 参数/干涉矩阵/误差矩阵/integrals 全部在 snapshot 内填进 host FitResult；
+        // 作用域结束后 Writer 只消费 FitResult（不再旁路接收 mi/err_tensors）。
         ctpwa::FitResult fit_result;
-        fit_result.resize(N_phsp, npartials);
-        fit_result.legends = legends_;
-        int ev_cumulative = 0;  // 多GPU累加偏移
-        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-            ctpwa::ensure_device(gpu);
-            int* d_nSLvectors;
-            cudaMalloc(&d_nSLvectors, amplitudes_.nSLvectors.size() * sizeof(int));
-            cudaMemcpy(d_nSLvectors, amplitudes_.nSLvectors.data(), npartials * sizeof(int), cudaMemcpyHostToDevice);
-            // 单个GPU integral
-            double* d_total_integral_gpu;
-            cudaMalloc(&d_total_integral_gpu, sizeof(double));
-            cudaMemset(d_total_integral_gpu, 0, sizeof(double));
-            // 单个GPU event interference（本函数不用, 传 nullptr; writeInterfResult 使用）
-            // 子集选择（waves 非空时）: mask + 子集积分缓冲
-            int* d_wave_mask_gpu = nullptr;
-            double* d_selected_integral_gpu = nullptr;
-            if (has_waves) {
-                cudaMalloc(&d_wave_mask_gpu, npartials * sizeof(int));
-                cudaMemcpy(d_wave_mask_gpu, wave_mask_host.data(),
-                    npartials * sizeof(int), cudaMemcpyHostToDevice);
-                cudaMalloc(&d_selected_integral_gpu, sizeof(double));
-                cudaMemset(d_selected_integral_gpu, 0, sizeof(double));
-            }
-
-            /////////////////////////
-            /////////////////////////
-            // 分块临时缓冲（两分支共用；按"够用就复用"分配）
-            // 每卡一份、按 analysis 持有：跨调用复用（批大小不变时零分配）
-            ctpwa::OutputWorkspace& outWs = outputWorkspace((int)gpu);
-
-            if (!amplitudes_.phsp_freed) {
-                // phsp 驻留模式: 逐批上转 + computeResults 累加。原实现整表
-                // upcast(double 副本) + computeResults 内部整段临时, 大 phsp 下
-                // 峰值 = 2×PA×nEv×16B(可达 7GB+), A100-40GB 实测 OOM →
-                // 改按批（峰值 ~批内 2×PA×16B, 默认 100k 事件 ≈ 0.3GB）。
-                int ne = event_layout_.events[gpu][0];
-                if (ne > 0) {
-                    // 批窗口：静态上限 200MB 与"当前空闲显存的 1/4"取小
-                    //（CTPWA_WR_BATCH 可覆盖；CTPWA_PROF 下打印来源）
-                    long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
-                    int batch_cap = ctpwa::writeResultWindowEvents(
-                        (int)gpu, per_ev_bytes, npartials);
-                    const ctComplex* d_amp_base = amplitudes_.d_all_amplitudes[gpu];
-                    for (int c0 = 0; c0 < ne; c0 += batch_cap) {
-                        int nch = std::min(batch_cap, ne - c0);
-                        const ctComplex* d_amp_seg = d_amp_base;
-                        if (amplitudes_.float_amps && !ctIsFloatComplex) {
-                            // 注意: A 表为 float2(8B) 存储而 d_amp_base 是
-                            // ctComplex*(16B 语义) —— 段偏移必须按 float2 算术,
-                            // 否则 c0>0 的批指针翻倍错位（分批后 hfit 全 nan）
-                            const float2* f2 =
-                                reinterpret_cast<const float2*>(d_amp_base)
-                                + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                            const std::size_t nElem =
-                                (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                            d_amp_seg = upcastAmpSegToDouble(
-                                reinterpret_cast<const ctComplex*>(f2), nElem,
-                                outWs.ampUpcast(nElem));
-                        } else {
-                            d_amp_seg =
-                                d_amp_base + (size_t)c0 * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                        }
-                        // 批缓冲由 OutputWorkspace 复用：批大小在一轮内恒定，
-                        // 因此只会在第一批真正分配（原来是每批 malloc 三块）。
-                        double* d_ct = outWs.chunkTotal((size_t)nch);
-                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
-                        cudaMemset(d_cp, 0,
-                                   (size_t)nch * npartials * sizeof(double));
-                        computeResults(d_amp_seg,
-                            reinterpret_cast<const ctComplex*>(
-                                extended_vec_per_gpu[gpu].data_ptr()),
-                            d_ct, d_total_integral_gpu, d_cp,
-                            nullptr, nullptr,
-                            d_wave_mask_gpu, d_selected_integral_gpu,
-                            d_ct,
-                            nullptr, 0,
-                            d_nSLvectors, npartials, nch, amplitudes_.n_amplitudes,
-                            amplitudes_.n_polar);
-                        // 批结果拷回全尺寸缓冲偏移（total 段 = 赋值, partial
-                        // 段 [p][ev] 主序）
-                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
-                                   (size_t)nch * sizeof(double),
-                                   cudaMemcpyDeviceToDevice);
-                        for (int p = 0; p < npartials; ++p)
-                            cudaMemcpy(d_partial_result_vec[gpu]
-                                           + (size_t)p * ne + c0,
-                                       d_cp + (size_t)p * nch,
-                                       (size_t)nch * sizeof(double),
-                                       cudaMemcpyDeviceToDevice);
-                    }
-                }
-            } else {
-                // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
-                int ne = event_layout_.events[gpu][0];
-                if (ne > 0) {
-                    const int PHSP_BATCH = 100000;
-                    long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
-                    int batch_cap = PHSP_BATCH;
-                    if (per_ev_bytes > 0) {
-                        long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
-                        if (cap < 2000) cap = 2000;
-                        if (cap < batch_cap) batch_cap = (int)cap;
-                    }
-                    auto saved_ev = event_layout_.events_offsets, saved_amp = event_layout_.amp_offsets;
-                    for (int c0 = 0; c0 < ne; c0 += batch_cap) {
-                        int nch = std::min(batch_cap, ne - c0);
-                        std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(event_layout_.n_gpus);
-                        for (int g = 0; g < event_layout_.n_gpus; ++g) {
-                            if (g == (int)gpu) {
-                                for (const auto& [k, v] : Vp4_all_[gpu])
-                                    Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
-                                event_layout_.events_offsets[g] = {0, nch};
-                                event_layout_.amp_offsets[g] = {0, nch * amplitudes_.n_polar * amplitudes_.n_amplitudes};
-                            } else {
-                                for (const auto& [k, v] : Vp4_all_[g])
-                                    Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
-                                event_layout_.events_offsets[g] = {0, 1};
-                                event_layout_.amp_offsets[g] = {0, amplitudes_.n_polar * amplitudes_.n_amplitudes};
-                            }
-                        }
-                        ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
-                        ctpwa::ensure_device(gpu);
-                        double* d_ct = outWs.chunkTotal((size_t)nch);
-                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
-                        cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
-                        {
-                        const ctComplex* d_chunk_res = d_chunk[gpu];
-                        if (amplitudes_.float_amps && !ctIsFloatComplex) {
-                            size_t nElem = (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                            d_chunk_res = upcastAmpSegToDouble(
-                                d_chunk_res, nElem, outWs.ampUpcast(nElem));
-                        }
-                        computeResults(d_chunk_res,
-                            reinterpret_cast<const ctComplex*>(extended_vec_per_gpu[gpu].data_ptr()),
-                            d_ct, d_total_integral_gpu, d_cp,
-                            nullptr, nullptr,
-                            d_wave_mask_gpu, d_selected_integral_gpu,
-                            d_ct,
-                            nullptr, 0,
-                            d_nSLvectors, npartials, nch, amplitudes_.n_amplitudes, amplitudes_.n_polar);
-                        }
-                        // 拷贝进全尺寸结果缓冲（chunk 结果 → 偏移 c0）
-                        cudaMemcpy(d_final_result_vec[gpu] + c0, d_ct,
-                                   nch * sizeof(double), cudaMemcpyDeviceToDevice);
-                        for (int p = 0; p < npartials; ++p)
-                            cudaMemcpy(d_partial_result_vec[gpu] + (size_t)p * ne + c0,
-                                       d_cp + (size_t)p * nch, nch * sizeof(double),
-                                       cudaMemcpyDeviceToDevice);
-                        d_chunk.clear();
-                        ctpwa::ensure_device(gpu);
-                    }
-                    event_layout_.events_offsets = saved_ev;
-                    event_layout_.amp_offsets = saved_amp;
-                }
-            }
-
-            // phsp_weights: 逐事件 total/partial 乘权（与 NLL 的 w·|A|² 同口径）。
-            // 必须在 host 拷贝与直方图填充之前，这样 saved_weight 树和 Plot 都带权。
-            if (gpu < phsp_weights_.size() && phsp_weights_[gpu] != nullptr) {
-                const int ne_w = event_layout_.events[gpu][0];
-                if (ne_w > 0)
-                    applyPhspWeightToResults(d_final_result_vec[gpu],
-                        d_partial_result_vec[gpu], phsp_weights_[gpu],
-                        ne_w, npartials);
-            }
-
-            // 将单个GPU的结果累加到全局结果
-            double* h_total_results_gpu = new double[event_layout_.events[gpu][0]];
-            cudaMemcpy(h_total_results_gpu, d_final_result_vec[gpu], event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            // 积分从 host 逐事件结果求和（带权；waves 子集已在 kernel 里覆盖 total）
-            for (int e = 0; e < event_layout_.events[gpu][0]; ++e)
-                h_phsp_integral += h_total_results_gpu[e];
-            fit_result.phsp_integral = h_phsp_integral;
-            std::copy(h_total_results_gpu, h_total_results_gpu + event_layout_.events[gpu][0],
-                      fit_result.total.begin() + ev_cumulative);
-            // 每 GPU 块是 [分量][事件]（p-major）→ 展开到全局 [分量][全事件] 布局
-            for (int p = 0; p < npartials; ++p)
-                cudaMemcpy(fit_result.partials.data() + (size_t)p * N_phsp + ev_cumulative,
-                    d_partial_result_vec[gpu] + (size_t)p * event_layout_.events[gpu][0],
-                    event_layout_.events[gpu][0] * sizeof(double), cudaMemcpyDeviceToHost);
-            ev_cumulative += event_layout_.events[gpu][0];
-            cudaFree(d_total_integral_gpu);
-            cudaFree(d_nSLvectors);
-            if (d_wave_mask_gpu) cudaFree(d_wave_mask_gpu);
-            if (d_selected_integral_gpu) cudaFree(d_selected_integral_gpu);
-            delete[] h_total_results_gpu;
-
-        }
-
-        // bkg weights积分
-        double h_bkg_integral = 0.0;
-        // if (bkg_weights_ != nullptr && bkg_length > 0)
-        if (!bkg_weights_.empty() && N_bkg > 0)
         {
-            h_bkg_integral = bkg_integral_;
-            // // thrust::device_ptr<double> d_ptr(bkg_weights_);
-            // // std::cout << "Calculating background integral with " << event_layout_.events[2] << " events..." << std::endl;
-            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + event_layout_.events[2]);
-            // // h_bkg_integral = thrust::reduce(d_ptr, d_ptr + bkg_length /
-            // // amplitudes_.n_polar, 0.0, thrust::plus<double>());
-            // for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-            //     ctpwa::ensure_device(gpu);
-            //     if (event_layout_.events[gpu][2] > 0) {
-            //         // double* d_bkg_weights_gpu;
-            //         // cudaMalloc(&d_bkg_weights_gpu, event_layout_.events[gpu][2] * sizeof(double));
-            //         // cudaMemcpy(d_bkg_weights_gpu, bkg_weights_[gpu], event_layout_.events[gpu][2] * sizeof(double), cudaMemcpyDeviceToDevice);
-            //         thrust::device_ptr<double> d_ptr_gpu(bkg_weights_[gpu]);
-            //         h_bkg_integral += thrust::reduce(d_ptr_gpu, d_ptr_gpu + event_layout_.events[gpu][2]);
-            //         // cudaFree(d_bkg_weights_gpu);
-            //     }
-            // }
-        }
+            ctpwa::FitSnapshot snap = state_.snapshot(event_data_);
+            const auto& snap_events = snap.events();
+            ctpwa::InterferenceMatrixResult mi;
+            std::vector<torch::Tensor> err_tensors;
 
-        // int dataIntegral = data_length / amplitudes_.n_polar;
-        // if (bkg_fix_ != nullptr && bkg_length > 0)
-        // data 加权时用总权重（无权重时 = 事件数），与 NLL 的 N_eff 一致
-        double dataIntegral = data_total_weight_;
-        if (N_bkg > 0)
-        {
-            if (h_bkg_integral > 0)
+            // ResultBuilder 兼容上下文：局部 EventLayout 副本 + 非 owning A 视图 +
+            // 局部权重/粒子副本；数据不可变（EventData）。
+            ctpwa::EventLayout local_layout = snap_events.layout();
+            ctpwa::AmplitudeStore amp_view;
             {
-                dataIntegral -= h_bkg_integral;
+                const auto& A = snap.amplitudes();
+                std::vector<ctComplex*> a_ptrs = A.d_all_amplitudes.data();
+                std::vector<std::size_t> counts;
+                counts.reserve((size_t)snap_events.nGpus());
+                for (int g = 0; g < snap_events.nGpus(); ++g) {
+                    const auto& off = snap_events.ampOffsets()[(size_t)g];
+                    counts.push_back(off.empty() ? 0 : (size_t)off.back());
+                }
+                amp_view.d_all_amplitudes.set_views(a_ptrs, counts);
+                amp_view.nSLvectors = layout.nSLvectors;
+                amp_view.n_amplitudes = layout.n_amplitudes;
+                amp_view.n_polar = layout.n_polar;
+                amp_view.n_polar_total = layout.n_polar_total;
+                amp_view.polarization_map = layout.polarization_map;
+                amp_view.float_amps = layout.float_amps;
+                amp_view.phsp_freed = layout.phsp_freed;
             }
-            else
-            {
-                dataIntegral -= N_bkg;
+            ctpwa::FitState local_fit_state = fit_state_;
+            std::vector<double*> data_w = snap_events.dataWeights();
+            std::vector<double*> phsp_w = snap_events.phspWeights();
+            std::vector<double*> bkg_w = snap_events.bkgWeights();
+            double data_total = snap_events.dataTotalWeight();
+            double bkg_int = snap_events.bkgIntegral();
+            std::vector<Particle> particles = snap_events.particles();
+
+            ctpwa::AnalysisContext actx;
+            actx.config = &config_parser_;
+            actx.params = &params_;
+            actx.device_mgr = &device_mgr_;
+            actx.amp_calc = &runtime_->ampCalc();
+            actx.amplitudes = &amp_view;
+            actx.event_layout = &local_layout;   // 局部副本：ResultBuilder 流式改写只落这里
+            actx.fit_state = &local_fit_state;
+            actx.primary_dev = primary_dev_;
+            actx.legends = &legends_;
+            actx.resonance_names = &resonance_names_;
+            actx.data_weights = &data_w;
+            actx.phsp_weights = &phsp_w;
+            actx.bkg_weights = &bkg_w;
+            actx.data_total_weight = &data_total;
+            actx.bkg_integral = &bkg_int;
+            actx.particles = &particles;
+            actx.Vp4_all = &snap_events.momenta();   // 只读四动量视图
+
+            // snapshot θ 的 device 指针（流式分支/批积分显式 θ；nθ==0 时为 nullptr）
+            const double* theta_dev_ptr = nullptr;
+            if (state_.nTheta() > 0) theta_dev_ptr = snap.theta().data_ptr<double>();
+
+            ctpwa::ResultBuilderOps rb_ops;
+            rb_ops.output_workspace = [this](int gpu) -> ctpwa::OutputWorkspace& {
+                return outputWorkspace(gpu);
+            };
+            rb_ops.calculate_amplitudes =
+                [this, &local_layout, theta_dev_ptr](
+                    const ctpwa::ResultBuilderOps::Vp4All& vp4) {
+                    // ResultBuilder 流式分支已把本批 offsets 写入局部 EventLayout
+                    // （同一副本）；这里用局部偏移 + 显式 θ 走 runtime batch eval。
+                    return evaluateBatchStorage(
+                        vp4, local_layout.events_offsets, local_layout.amp_offsets,
+                        theta_dev_ptr);
+                };
+            // Phase 2C：输出分块大小唯一来源 = FitExecutionPlan。
+            rb_ops.write_result_batch_events = fit_plan_.write_result_batch_events;
+            rb_ops.phsp_stream_batch_events = fit_plan_.phsp_stream_batch_events;
+            // Phase 2C 复审加固：全量写出缓冲（最终结果 / partial / 四动量）计划
+            // 与实测峰值指针；ResultBuilder 严格按计划字节分配并回写高水位。
+            rb_ops.write_memory_plan.clear();
+            rb_ops.write_memory_plan.reserve(fit_plan_.per_gpu.size());
+            const int n_pairs_max = npartials * (npartials - 1) / 2;
+            for (std::size_t gi = 0; gi < fit_plan_.per_gpu.size(); ++gi) {
+                const auto& gpu_plan = fit_plan_.per_gpu[gi];
+                ctpwa::WriteMemoryPlan wp;
+                wp.output_result_final_bytes =
+                    gpu_plan.output_result_final_bytes;
+                wp.output_result_partial_bytes =
+                    gpu_plan.output_result_partial_bytes;
+                wp.output_momenta_bytes = gpu_plan.output_momenta_bytes;
+                wp.output_interf_total_bytes = gpu_plan.output_interf_total_bytes;
+                wp.output_interf_partial_bytes =
+                    gpu_plan.output_interf_partial_bytes;
+                wp.output_interf_pairs_bytes = gpu_plan.output_interf_pairs_bytes;
+                wp.output_interf_upcast_bytes =
+                    gpu_plan.output_interf_upcast_bytes;
+                wp.output_misc_bytes = gpu_plan.output_misc_bytes;
+                wp.full_bytes = gpu_plan.output_full_bytes;
+                // 可选布局元数据：供 ResultBuilder 做计划 vs 布局交叉校验。
+                wp.n_phsp = gpu_plan.n_phsp;
+                wp.n_total_events = gpu_plan.n_phsp + gpu_plan.n_data +
+                                    gpu_plan.n_bkg;
+                if (gi < fit_plan_.event_layout.events_offsets.size() &&
+                    !fit_plan_.event_layout.events_offsets[gi].empty()) {
+                    wp.n_total_events =
+                        fit_plan_.event_layout.events_offsets[gi].back();
+                }
+                wp.n_partials = npartials;
+                wp.n_pairs_max = n_pairs_max;
+                wp.n_particles = gpu_plan.output_particles;
+                wp.upcast = (layout.float_amps && !ctIsFloatComplex);
+                rb_ops.write_memory_plan.push_back(wp);
             }
-        }
-        // 空 phsp（N_phsp=0）时 h_phsp_integral=0；inf 会把所有 plot 直方图
-        // scale 成 inf。没有 phsp 就没有可画的拟合分布，保持 1.0 即可。
-        double normFactor = (h_phsp_integral > 0.0)
-            ? static_cast<double>(dataIntegral) / h_phsp_integral : 1.0;
+            rb_ops.output_full_peak_bytes = &output_full_peak_bytes_;
+            fit_result = ctpwa::buildFitResult(
+                actx, rb_ops, extended_vector, wave_mask_host, has_waves);
+            fillFitParameters(fit_result, params, getParamNames(),
+                              getNVector(), state_.nTheta());
 
-        // 阶段 4.4：归一化量也进 FitResult（writer 只吃它，不再读局部变量）
-        fit_result.phsp_integral = h_phsp_integral;
-        fit_result.data_integral = static_cast<double>(dataIntegral);
-        fit_result.norm_factor = normFactor;
+            // 两张干涉矩阵：重建侧收缩 snapshot 的常驻 B̄；产生侧走显式 θ 批扫描。
+            ctpwa::MatrixIntegratorCtx mi_ctx;
+            mi_ctx.npartials = npartials;
+            mi_ctx.want_raw = want_raw;
+            mi_ctx.has_phsp = has_phsp;
+            mi_ctx.has_phsp_truth = has_truth;
+            ctpwa::MatrixIntegratorOps mi_ops;
+            mi_ops.phsp_matrix = [this](const torch::Tensor& v, double* W, double* N) {
+                return phspMatrixFromGram(v, W, N);
+            };
+            mi_ops.file_integrals =
+                [this, &snap](const std::string& key, const torch::Tensor& v,
+                              double* diag, double* off, int np) {
+                    return computeFileBatchIntegralsAtTheta(
+                        key, snap.thetaHost(), v,
+                        std::vector<torch::Tensor>{}, std::vector<torch::Tensor>{},
+                        diag, off, nullptr, nullptr, nullptr, nullptr, nullptr, np);
+                };
+            mi = ctpwa::integrateInterferenceMatrices(mi_ctx, mi_ops, extended_vector);
 
-        // 阶段 4.4b：ROOT 文件与 legends 树交给 RootResultWriter（析构保证关闭，
-        // 异常路径也不留半成品文件）
+            // 参数误差矩阵（只含拟合参数；显式 H；MatrixErrors 内部用局部 θ 镜像）。
+            if (want_errors && !mi.P_diag.empty()) {
+                err_tensors = computeMatrixErrors(params, effective_hessian);
+            }
+
+            // ---- 把干涉矩阵 / integrals / 误差矩阵收进 host FitResult ----
+            fit_result.have_rec = !mi.P_diag.empty();
+            fit_result.interference_rec.n_partials = npartials;
+            fit_result.interference_rec.diag = mi.P_diag;
+            fit_result.interference_rec.off = mi.P_off;
+            fit_result.interference_rec.N = mi.N_rec;
+            fit_result.interference_rec.W = mi.W_rec;
+
+            fit_result.have_truth = mi.have_truth;
+            fit_result.interference_gen.n_partials = npartials;
+            fit_result.interference_gen.diag = mi.T_diag;
+            fit_result.interference_gen.off = mi.T_off;
+            fit_result.interference_gen.N = mi.N_gen;
+            fit_result.interference_gen.W = mi.W_gen;
+
+            fit_result.integrals.N_rec = mi.N_rec;
+            fit_result.integrals.W_rec = mi.W_rec;
+            fit_result.integrals.N_gen = mi.N_gen;
+            fit_result.integrals.W_gen = mi.W_gen;
+            fit_result.integrals.n_partials = npartials;
+            fit_result.integrals.present = (!mi.P_diag.empty() || mi.have_truth);
+
+            if (want_errors && !mi.P_diag.empty() && err_tensors.size() == 2) {
+                // rec/gen 独立写：空 phsp 时 rec_err 为空但 gen_err 仍有效。
+                if (err_tensors[0].numel() > 0)
+                    fit_result.error_matrices.push_back(matrixBlockFromTensor(
+                        "interference_rec_err", err_tensors[0], npartials));
+                if (err_tensors[1].numel() > 0)
+                    fit_result.error_matrices.push_back(matrixBlockFromTensor(
+                        "interference_gen_err", err_tensors[1], npartials));
+            }
+        }   // snapshot 作用域结束：之后只写文件（writer 只消费 host FitResult）
+
+        // 窄测试故障注入：snapshot 已关闭、FitResult 已组装，但尚未打开 Writer。
+        maybeFailTestStage("CTPWA_TEST_FAIL_WRITE_RESULT", "before_writer");
+
+        // ---- 4) 打开 ROOT 文件并写出（writer 只吃 host FitResult）----
         ctpwa::RootResultWriter root_writer(filename);
-        TFile* rootFile = root_writer.file();
         root_writer.writeLegends(fit_result.legends);
-
 
         if (is_saved_weight == 1)
         {
             // 动量表按 phsp 事件展开（writer 只吃数据，不碰 analysis 状态）
             ctpwa::SavedWeightInputs sw;
-            if (!Vp4_all_.empty())
-                for (const auto& kv : Vp4_all_[0]) sw.mom_names.push_back(kv.first);
+            const auto& mom = event_data_.momenta();
+            if (!mom.empty())
+                for (const auto& kv : mom[0]) sw.mom_names.push_back(kv.first);
             sw.n_mom = static_cast<int>(sw.mom_names.size());
             sw.mom_host.assign((size_t)fit_result.n_phsp * (size_t)std::max(1, sw.n_mom),
                                LorentzVector{0, 0, 0, 0});
             {
                 int off = 0;
-                for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                    const int ne = event_layout_.events[gpu][0];
+                for (size_t gpu = 0; gpu < mom.size(); ++gpu) {
+                    const int ne = event_data_.events()[gpu][0];
                     for (int m = 0; m < sw.n_mom; ++m) {
-                        const auto& vec = Vp4_all_[gpu].at(sw.mom_names[(size_t)m]);
+                        const auto& vec = mom[gpu].at(sw.mom_names[(size_t)m]);
                         // 目标布局是 [事件][粒子]（stride = n_mom），不能整段 copy
                         for (int e = 0; e < ne; ++e)
-                            sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[e];
+                            sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[(size_t)e];
                     }
                     off += ne;
                 }
@@ -452,441 +454,76 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             root_writer.writeSavedWeight(fit_result, sw);
         }
 
-        auto plotconfig = config_parser_.getPlotConfigs();
-
-        // 四动量index
-        std::map<std::string, int> particleToIndex;
-        for (int i = 0; i < particles_.size(); ++i)
+        // 结果构建阶段只填 FitResult；ROOT 图对象由 writer 统一写出。
         {
-            particleToIndex[particles_[i].name] = i;
-        }
-
-        std::vector<LorentzVector*> device_momenta_list = convertToLorentzVectors(Vp4_all_, particleToIndex);
-        int n_particles = particleToIndex.size();
-
-        // 计算并保存data直方图
-        // data_weights_ 为空/该 GPU 无权重时返回 nullptr，填充 kernel 按权重 1 处理。
-        auto data_weights_for_gpu = [this](size_t gpu) -> double* {
-            return gpu < data_weights_.size() ? data_weights_[gpu] : nullptr;
-        };
-        // =====================================================================
-        // 统一观测直方图 (Plot 序列 form, type=="obs"): 1d/2d 自动区分
-        //   数据 hdata: data_weights_（无权重时按 1）;  模型 hfit: phsp 权重
-        //   d_final_result_vec (全模型或 waves 子集) × normFactor
-        // =====================================================================
-        {
-            std::vector<PlotConfig> obshists;
-            for (const auto& pc : plotconfig)
-                if (pc.type == "obs") obshists.push_back(pc);
-
-            // 阶段 4.4b：1D 观测直方图改成"计算侧填 bin 数组，writer 建 TH1F"。
-            // 2D 暂留原路径（下一轮再改）。
-            fit_result.plots.clear();
-            fit_result.plots.resize(obshists.size());
-            for (size_t j = 0; j < obshists.size(); ++j) {
-                auto& fp = fit_result.plots[j];
-                fp.name = obshists[j].name;
-                fp.is2d = (obshists[j].obs.size() == 2);
-                fp.nbins = obshists[j].bins[0];
-                fp.lo = obshists[j].ranges[0][0];
-                fp.hi = obshists[j].ranges[0][1];
-                if (fp.is2d) {
-                    fp.nbins_y = obshists[j].bins[1];
-                    fp.lo_y = obshists[j].ranges[1][0];
-                    fp.hi_y = obshists[j].ranges[1][1];
-                }
-                const size_t ncell = fp.nCells();
-                fp.data.assign(ncell, 0.0);
-                fp.bkg.assign(ncell, 0.0);
-                fp.fit.assign(ncell, 0.0);
-            }
-            // 从临时 TH1F/TH2F 把 bin 内容累加进向量（计算仍走原设备路径）
-            auto acc1d = [](std::vector<double>& dst, TH1F* src) {
-                if (!src) return;
-                for (int b = 0; b < (int)dst.size(); ++b)
-                    dst[(size_t)b] += src->GetBinContent(b + 1);
-            };
-            auto acc2d = [](std::vector<double>& dst, TH2F* src, int nb_y) {
-                if (!src) return;
-                const int nb_x = nb_y > 0 ? (int)(dst.size() / (size_t)nb_y) : 0;
-                for (int bx = 0; bx < nb_x; ++bx)
-                    for (int by = 0; by < nb_y; ++by)
-                        dst[(size_t)bx * (size_t)nb_y + (size_t)by] += src->GetBinContent(bx + 1, by + 1);
-            };
-            if (!obshists.empty()) {
-                // 防御: 过滤 bins/ranges 维度不足的项(正常解析不会发生; 兜底手写/旧 .so)
-                std::vector<PlotConfig> valid;
-                for (const auto& cfg : obshists) {
-                    bool ok = (int)cfg.bins.size() >= (int)cfg.obs.size()
-                           && (int)cfg.ranges.size() >= (int)cfg.obs.size();
-                    for (int d = 0; ok && d < (int)cfg.obs.size(); ++d)
-                        if (cfg.ranges[d].size() < 2) ok = false;
-                    if (ok) valid.push_back(cfg);
-                    else std::cerr << "Warning: 跳过格式不完整的 obs 项 '"
-                                   << cfg.name << "' (bins/ranges 维度不足)" << std::endl;
-                }
-                obshists.swap(valid);
-                // 顶层母粒子 index（Angle/CosAngle 的轴; 取第一个链的第一步母粒子）
-                int motherIdx = -1;
-                {
-                    const auto& chains = config_parser_.getDecayChains();
-                    if (!chains.empty() && !chains[0].decay_steps.empty()) {
-                        auto it = particleToIndex.find(chains[0].decay_steps[0].mother);
-                        if (it != particleToIndex.end()) motherIdx = it->second;
-                    }
-                }
-                for (const auto& cfg : obshists)
-                    root_writer.writePlotTitles(cfg.name, cfg.display);
-
-                // ---- 数据直方图（1D/2D 都直接累加进 FitPlot 的 bin 数组）----
-                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                    if (event_layout_.events[gpu][1] == 0) continue;
-                    ctpwa::ensure_device(gpu);
-                    std::vector<TH1F*> t1(obshists.size(), nullptr);
-                    std::vector<TH2F*> t2(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
-                    CalculateObsHist(
-                        device_momenta_list[gpu] + event_layout_.events_offsets[gpu][1] * n_particles,
-                        particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
-                        event_layout_.events[gpu][1], n_particles, motherIdx);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
-                        else acc1d(fit_result.plots[j].data, t1[j]);
-                    }
-                    for (auto* h : t1) if (h) delete h;
-                    for (auto* h : t2) if (h) delete h;
-                }
-                for (size_t j = 0; j < obshists.size(); ++j)
-                    root_writer.writePlotData(fit_result.plots[j]);
-
-                // ---- 本底直方图 hbkg (与旧格式一致: bkg 事件 × bkg_weights_, 不 Scale) ----
-                if (N_bkg > 0) {
-                    std::vector<TH1F*> obs1d_bkg(obshists.size(), nullptr);
-                    std::vector<TH2F*> obs2d_bkg(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            obs1d_bkg[j] = new TH1F((cfg.name + "_bkg").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            obs2d_bkg[j] = new TH2F((cfg.name + "_bkg").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
-                    for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                        if (event_layout_.events[gpu][2] == 0) continue;
-                        ctpwa::ensure_device(gpu);
-                        std::vector<TH1F*> t1(obshists.size(), nullptr);
-                        std::vector<TH2F*> t2(obshists.size(), nullptr);
-                        for (size_t j = 0; j < obshists.size(); ++j) {
-                            const auto& cfg = obshists[j];
-                            if (cfg.obs.size() == 1)
-                                t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                            else
-                                t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                        }
-                        CalculateObsHist(
-                            device_momenta_list[gpu] + event_layout_.events_offsets[gpu][2] * n_particles,
-                            particleToIndex, obshists, bkg_weights_[gpu], t1, t2,
-                            event_layout_.events[gpu][2], n_particles, motherIdx);
-                        for (size_t j = 0; j < obshists.size(); ++j) {
-                            if (fit_result.plots[j].nbins > 0)
-                                acc1d(fit_result.plots[j].bkg, t1[j]);
-                            if (fit_result.plots[j].is2d && t2[j])
-                                acc2d(fit_result.plots[j].bkg, t2[j], fit_result.plots[j].nbins_y);
-                            else if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
-                        }
-                        for (auto* h : t1) if (h) delete h;
-                        for (auto* h : t2) if (h) delete h;
-                    }
-                    for (size_t j = 0; j < obshists.size(); ++j)
-                        root_writer.writePlotBkg(fit_result.plots[j]);
-                }
-
-                // ---- 模型直方图（同样直接累加进 FitPlot）----
-                for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                    if (event_layout_.events[gpu][0] == 0) continue;
-                    ctpwa::ensure_device(gpu);
-                    std::vector<TH1F*> t1(obshists.size(), nullptr);
-                    std::vector<TH2F*> t2(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
-                    CalculateObsHist(device_momenta_list[gpu], particleToIndex,
-                        obshists, d_final_result_vec[gpu], t1, t2,
-                        event_layout_.events[gpu][0], n_particles, motherIdx);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
-                        else acc1d(fit_result.plots[j].fit, t1[j]);
-                    }
-                    for (auto* h : t1) if (h) delete h;
-                    for (auto* h : t2) if (h) delete h;
-                }
-                for (size_t j = 0; j < obshists.size(); ++j) {
-                    // 先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
-                    for (double& v : fit_result.plots[j].fit) v *= normFactor;
-                    root_writer.writePlotFit(fit_result.plots[j]);
-                }
-
-                // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> ----
-                // 阶段 4.4b：同样只填 bin 数组，writer 统一写（writePlotFit 里已有该路径）
-                for (size_t j = 0; j < obshists.size(); ++j) {
-                    auto& fp = fit_result.plots[j];
-                    if (fp.nbins <= 0) continue;
-                    const auto& cfg = obshists[j];
-                    const bool is2 = cfg.obs.size() == 2;
-                    const size_t ncell = fp.nCells();
-                    fp.partial_names.assign((size_t)npartials, std::string());
-                    fp.partials.assign((size_t)npartials, std::vector<double>(ncell, 0.0));
-                    for (int p = 0; p < npartials; ++p)
-                        fp.partial_names[(size_t)p] = sanitizeROOTName(resonance_names_[p]);
-
-                    for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
-                        if (event_layout_.events[gpu][0] == 0) continue;
-                        ctpwa::ensure_device(gpu);
-                        for (int p = 0; p < npartials; ++p) {
-                            std::vector<PlotConfig> one = {cfg};
-                            std::vector<TH1F*> t1(is2 ? 0 : 1, nullptr);
-                            std::vector<TH2F*> t2(is2 ? 1 : 0, nullptr);
-                            std::string tn = cfg.name + "_t" + std::to_string(p);
-                            if (is2)
-                                t2[0] = new TH2F(tn.c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                            else
-                                t1[0] = new TH1F(tn.c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                            double* partial_weight_ptr =
-                                d_partial_result_vec[gpu] + (size_t)p * event_layout_.events[gpu][0];
-                            CalculateObsHist(device_momenta_list[gpu], particleToIndex,
-                                one, partial_weight_ptr, t1, t2,
-                                event_layout_.events[gpu][0], n_particles, motherIdx);
-                            if (is2) acc2d(fp.partials[(size_t)p], t2[0], fp.nbins_y);
-                            else acc1d(fp.partials[(size_t)p], t1[0]);
-                            if (!t1.empty() && t1[0]) delete t1[0];
-                            if (!t2.empty() && t2[0]) delete t2[0];
-                        }
-                    }
-                    // 与原实现一致：分波形状按 normFactor 缩放后再写
-                    for (auto& pv : fp.partials)
-                        for (double& v : pv) v *= normFactor;
-                    root_writer.writePlotFit(fp);   // hfit 已在前面写过，这里补 h_<波名>
-                }
+            const ctpwa::EventCounts counts = event_data_.counts();
+            std::map<std::string, std::vector<std::string>> plot_display;
+            for (const auto& cfg : config_parser_.getPlotConfigs())
+                if (cfg.type == "obs") plot_display[cfg.name] = cfg.display;
+            for (const auto& fp : fit_result.plots) {
+                auto it = plot_display.find(fp.name);
+                if (it != plot_display.end())
+                    root_writer.writePlotTitles(fp.name, it->second);
+                root_writer.writePlotData(fp);
+                if (counts.bkg > 0) root_writer.writePlotBkg(fp);
+                root_writer.writePlotFit(fp);
             }
         }
 
-        // 直方图都写完之后，先释放逐事例设备缓冲，再跑矩阵/误差的全样本扫描。
-        // 大统计量下这些缓冲非常占显存（每卡）：
-        //   d_partial_result_vec = N_phsp × npartials × 8 B   （15M×20 → 2.4 GB）
-        //   d_final_result_vec   = N_phsp × 8 B
-        //   device_momenta_list  = N_phsp × n_final × sizeof(LorentzVector)
-        // 不先放掉，后面每张矩阵/每个误差方向都要再分配批 workspace → 多卡 OOM。
-        for (size_t i = 0; i < d_final_result_vec.size(); ++i)
-            if (d_final_result_vec[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(d_final_result_vec[i]);
-                d_final_result_vec[i] = nullptr;
-            }
-        for (size_t i = 0; i < d_partial_result_vec.size(); ++i)
-            if (d_partial_result_vec[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(d_partial_result_vec[i]);
-                d_partial_result_vec[i] = nullptr;
-            }
-        for (size_t i = 0; i < device_momenta_list.size(); ++i)
-            if (device_momenta_list[i]) {
-                ctpwa::ensure_device((int)i);
-                cudaFree(device_momenta_list[i]);
-                device_momenta_list[i] = nullptr;
-            }
-        ctpwa::ensure_device(target_dev);
-
-
         // =====================================================================
-        // 两张干涉矩阵（各自除以本样本的相干总额 W，因此元素是 O(1) 的份额）:
+        // 派生结果（干涉矩阵 / 误差矩阵 / integrals）统一由 writer 消费 host
+        // FitResult 写出；对象名、顺序与归一化口径（除以相干总额 W）与旧路径一致:
         //   interference_rec : P_ij / W_rec   （重建侧，带效率 MC）
         //   interference_gen : T_ij / W_gen   （产生侧 truth / 无效率 MC）
         // 定义（权重口径与拟合 NLL 一致，phsp_weights / phsp_truth_weights 生效）:
         //   M_ii = Σ_e w·|A_i|² ,  M_ij = Σ_e w·2Re(A_iA_j*)  (i≠j, 对称)
         //   W    = Σ_i M_ii + Σ_{i<j} M_ij  = Σ_e w·|Σ_i A_i|²
-        // 于是（与 doc/branching_fraction_recipe.md 一致）:
-        //   文献拟合分数 F_i = interference_gen[i][i]，干涉项 I_ij = interference_gen[i][j]
-        //   非相干份额   FF_i = diag / Σ diag           （本库 getFitFractions 的口径）
-        //   ε̄ = W_rec / W_gen（两样本同源产生时）;  ε_i = (P_ii/N_rec)/(T_ii/N_gen)
-        //   —— 需要"原始积分"时把矩阵乘回对应的 W（integrals 树里有 W_rec/W_gen）。
         // integrals 树给出 W_rec, W_gen, N_rec, N_gen（Σw）, npartials。
-        // 矩阵行列顺序 = 分波顺序（与 getFitFractions / writeResult 的 h_<n> 一致）。
         // CTPWA_WR_NO_INTEGRALS=1 可跳过这两趟全样本扫描（不写矩阵与 integrals）。
         // =====================================================================
-        const auto& wr_data_files = config_parser_.getDataFiles();
-        const bool want_raw = (std::getenv("CTPWA_WR_NO_INTEGRALS") == nullptr);
-        double N_rec_w = 0.0, N_gen_w = 0.0, W_rec_raw = 0.0, W_gen_raw = 0.0;
-        std::vector<double> P_diag, P_off, T_diag, T_off;
-        auto gramTotal = [npartials](const std::vector<double>& diag,
-                                     const std::vector<double>& off) {
-            double w = 0.0;
-            for (int i = 0; i < npartials; ++i) w += diag[i];
-            for (int i = 0; i < npartials; ++i)
-                for (int j = i + 1; j < npartials; ++j) w += off[i * npartials + j];
-            return w;
-        };
-        auto runIntegrals = [&](const std::string& key, std::vector<double>& diag,
-                                std::vector<double>& off) -> double {
-            diag.assign(npartials, 0.0);
-            off.assign((size_t)npartials * npartials, 0.0);
-            auto t0 = std::chrono::high_resolution_clock::now();
-            double wsum = computeFileBatchIntegrals(key, extended_vector,
-                std::vector<torch::Tensor>{}, std::vector<torch::Tensor>{},
-                diag.data(), off.data(), nullptr,
-                nullptr, nullptr, nullptr, nullptr, npartials);
-            auto t1 = std::chrono::high_resolution_clock::now();
-            if (std::getenv("CTPWA_VERBOSE"))
-                std::printf("%s 积分矩阵: %.1f ms\n", key.c_str(),
-                    std::chrono::duration<double, std::milli>(t1 - t0).count());
-            return wsum;
-        };
-        if (want_raw && wr_data_files.count("phsp")) {
-            {
-                // 重建侧：常驻 B̄ 收缩（不读文件）；Mg 只有 n×n，取完 diag/off 立即析构
-                double Wg = 0.0;
-                torch::Tensor Mg = phspMatrixFromGram(extended_vector, &Wg, &N_rec_w);
-                P_diag.assign(npartials, 0.0);
-                P_off.assign((size_t)npartials * npartials, 0.0);
-                for (int i = 0; i < npartials; ++i) {
-                    P_diag[i] = Mg[i][i].item<double>();
-                    for (int j = i + 1; j < npartials; ++j)
-                        P_off[(size_t)i * npartials + j] = Mg[i][j].item<double>();
-                }
-            }
+        root_writer.writeDerivedResults(fit_result);
 
-            W_rec_raw = gramTotal(P_diag, P_off);
+        // ---- 参数误差矩阵未写出的诊断（条件与旧路径一致）----
+        if (want_errors && !fit_result.interference_rec.diag.empty() &&
+            fit_result.error_matrices.empty()) {
+            std::cerr << "参数误差矩阵未写出（Hessian 非正定/缺失，或对应样本为空）"
+                      << std::endl;
         }
-        bool have_truth = false;
-        if (want_raw && wr_data_files.count("phsp_truth")) {
-            N_gen_w = runIntegrals("phsp_truth", T_diag, T_off);
-            W_gen_raw = gramTotal(T_diag, T_off);
-            have_truth = true;
-        }
-
-        // 创建 ROOT 文件
-
-        // 对称矩阵写出交给 RootResultWriter（只吃 host 数组）
-        if (!P_diag.empty() && W_rec_raw > 0.0)
-            root_writer.writeInterferenceMatrix("interference_rec", P_diag, P_off,
-                                                npartials, W_rec_raw);
-        if (have_truth && W_gen_raw > 0.0)
-            root_writer.writeInterferenceMatrix("interference_gen", T_diag, T_off,
-                                                npartials, W_gen_raw);
-
-        // ---- 参数误差矩阵（线性化传播；MC 统计误差不在这里，属系统项）----
-        // 需要统一参数 [Re p, Im p, θ]（legacy complex 模式没有 θ 布局，跳过）。
-        if (!P_diag.empty() && params_.hasCouplingMatrix()
-            && params.dtype() == torch::kFloat64
-            && std::getenv("CTPWA_WR_NO_ERR") == nullptr)
-        {
-            auto t0 = std::chrono::high_resolution_clock::now();
-            auto errs = computeMatrixErrors(params, hessian_in);
-            bool wrote_err = false;
-            if (errs.size() == 2) {
-                // 误差矩阵也交给 writer：先把张量摊平成 host 数组（行主序）
-                auto writeTensor = [&](const char* name, const torch::Tensor& E) {
-                    std::vector<double> flat((size_t)npartials * (size_t)npartials, 0.0);
-                    for (int i = 0; i < npartials; ++i)
-                        for (int j = 0; j < npartials; ++j)
-                            flat[(size_t)i * npartials + j] = E[i][j].item<double>();
-                    root_writer.writeMatrix(name, flat, npartials);
-                };
-                // rec/gen 独立写：空 phsp 时 rec_err 为空但 gen_err 仍有效。
-                if (errs[0].numel() > 0) {
-                    writeTensor("interference_rec_err", errs[0]);
-                    wrote_err = true;
-                }
-                if (errs[1].numel() > 0) {
-                    writeTensor("interference_gen_err", errs[1]);
-                    wrote_err = true;
-                }
-            }
-            if (wrote_err) {
-                auto t1 = std::chrono::high_resolution_clock::now();
-                if (std::getenv("CTPWA_VERBOSE"))
-                    std::printf("参数误差矩阵: %.1f ms\n",
-                        std::chrono::duration<double, std::milli>(t1 - t0).count());
-            } else {
-                std::cerr << "参数误差矩阵未写出（Hessian 非正定/缺失，或对应样本为空）"
-                          << std::endl;
-            }
-        }
-
-        // 归一化/换算要用的样本量（Σw）与相干总额（乘回去就是原始积分）
-        if (!P_diag.empty() || have_truth) {
-            ctpwa::RootResultWriter::IntegralsSummary is;
-            is.N_rec = N_rec_w; is.W_rec = W_rec_raw;
-            is.N_gen = N_gen_w; is.W_gen = W_gen_raw;
-            is.npartials = npartials;
-            root_writer.writeIntegrals(is);
-        }
-        // 阶段 4.4b：ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
+        // ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
         // 这里**不能**再手动 Close+delete —— 双重关闭会让析构拿到已释放的 TFile。
-
-        // std::cout << "Data written to ROOT file: " << filename << std::endl;
-
-        // 释放设备内存
-        // 释放每个GPU的final_result和partial_result
-        for (size_t i = 0; i < d_final_result_vec.size(); ++i) {
-            if (d_final_result_vec[i] != nullptr) {
-                ctpwa::ensure_device(i);
-                cudaFree(d_final_result_vec[i]);
-            }
-        }
-        for (size_t i = 0; i < d_partial_result_vec.size(); ++i) {
-            if (d_partial_result_vec[i] != nullptr) {
-                ctpwa::ensure_device(i);
-                cudaFree(d_partial_result_vec[i]);
-            }
-        }
-        // 释放四动量内存
-        for (size_t i = 0; i < device_momenta_list.size(); ++i) {
-            if (device_momenta_list[i] != nullptr) {
-                ctpwa::ensure_device(i);
-                cudaFree(device_momenta_list[i]);
-            }
-        }
-        ctpwa::ensure_device(target_dev);
-    
+        // Phase 2C：写出路径会分配 OutputWorkspace / 可能增长 runtime 峰值 → 刷新账本。
+        refreshMemoryLedger();
+        ctpwa::ensure_device(primary_dev_);
 }
 
+// ============================================================================
+// writeInterfResult [deprecated]：保留功能（统一 ensure A/Gram + FitSnapshot）
+// ============================================================================
+// 与 writeResult 同协议：校验 params → 对齐 A/Gram 到 params θ → snapshot 内
+// 只读 A/EventData 计算逐事例干涉形状并组装 host FitResult（参数/总权重/分波/
+// 干涉对）→ snapshot 作用域结束 → RootResultWriter 只消费 host FitResult。
+// 流式分支用局部 offsets + runtime batch eval（不再改写 EventData layout）；
+// Gram 也随 params θ 刷新（修复旧版只更新 A 不更新 B̄ 的陈旧路径 G3）。
+// 设备临时缓冲全部由 DevBuffer / OutputWorkspace / MultiGpuStorage RAII 管理：
+// 任何阶段抛异常都不会泄漏；计算期异常后 state 仍停在 params θ，可重试。
 void analysis::writeInterfResult(torch::Tensor params, const std::string& filename,
                            const std::vector<std::vector<int>>& pairs)
 {
-        TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
-        TORCH_CHECK(!pairs.empty(), "pairs 不能为空");
         ctpwa::ensure_device(primary_dev_);
-        auto wi_ev0 = event_layout_.events_offsets, wi_amp0 = event_layout_.amp_offsets;
-        auto wi_guard = makeScopeExit([this, wi_ev0, wi_amp0]() {
-            event_layout_.events_offsets = wi_ev0;
-            event_layout_.amp_offsets = wi_amp0;
-            ctpwa::ensure_device(primary_dev_);
-        });
-        int npartials = (int)amplitudes_.nSLvectors.size();
+        auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
+        TORCH_CHECK(fit_state_.initialized && state_.initialized(),
+            "writeInterfResult: analysis not initialized");
+        TORCH_CHECK(fit_plan_.n_gpus > 0,
+            "writeInterfResult: FitExecutionPlan unavailable (released?)");
+        TORCH_CHECK(ctpwa_is_cuda_like(params), "params 必须位于当前后端的设备上（CPU 构建用 CPU 张量）");
+        TORCH_CHECK(params.defined() && params.dim() == 1,
+            "writeInterfResult: params must be 1-dimensional");
+        TORCH_CHECK(ctpwa_on_primary(params, primary_dev_),
+            "writeInterfResult: params 必须位于主设备");
+        TORCH_CHECK(!pairs.empty(), "pairs 不能为空");
+
+        const auto& layout = event_data_.amplitudeLayout();
+        const int npartials = (int)layout.nSLvectors.size();
         std::vector<int> pair_list;
         std::vector<std::pair<int, int>> pair_named;
         for (const auto& pr : pairs) {
@@ -899,256 +536,384 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
             pair_named.emplace_back(i, j);
         }
         const int npairs = (int)pair_list.size();
+        const int npairs_max = npartials * (npartials - 1) / 2;
+        const bool interf_needs_upcast =
+            (layout.float_amps && !ctIsFloatComplex);
 
         torch::Device dev = params.device();
-        torch::Tensor extended_vector;
-        int nt = 0;
-        if (params_.hasCouplingMatrix()) {
-            TORCH_CHECK(params.dtype() == torch::kFloat64,
-                "params must be float64 with coupling matrix");
-            const auto& cm = params_.couplingMatrix();
-            int ncf = cm.n_free, na = cm.n_amps;
-            nt = (int)params.size(0) - 2 * ncf;
-            auto ext = torch::empty({2 * na + nt},
-                torch::TensorOptions().dtype(torch::kFloat64).device(dev));
-            params_.extendCouplingParams(params.data_ptr<double>(),
-                ext.data_ptr<double>(), ncf, nt);
-            extended_vector = torch::complex(
-                ext.slice(0, 0, na).to(TORCH_FLOAT),
-                ext.slice(0, na, 2 * na).to(TORCH_FLOAT));
-            if (nt > 0) {
-                auto theta = params.slice(0, 2 * ncf, params.size(0));
-                fit_state_.theta = theta.detach().clone();
-                amp_calc_.reComputeAmps(amplitudes_.d_all_amplitudes.data(),
-                    reinterpret_cast<const double*>(theta.data_ptr()),
-                    amplitudes_.n_amplitudes, event_layout_.events_offsets, event_layout_.amp_offsets, amplitudes_.n_polar,
-                    dev.index());
-            }
-        } else {
-            TORCH_CHECK(params.dtype() == TORCH_COMPLEX,
-                "params must be complex128 in legacy mode");
-            extended_vector = params_.extendVector(params, dev);
-        }
-        std::vector<torch::Tensor> ev_per_gpu;
-        for (size_t i = 0; i < amplitudes_.d_all_amplitudes.size(); ++i)
-            ev_per_gpu.push_back(extended_vector.to(ctpwa_dev(i)));
+        torch::Tensor extended_vector =
+            extendVectorChecked(params_, state_.nTheta(), params, dev);
 
+        // 统一状态协议：A/Gram 对齐到 params θ（G3 修复：Gram 也刷新）。
+        prepareStateAtTheta(params, /*need_gram=*/true, /*allow_skip=*/true);
+
+        ctpwa::FitResult fit_result;
         int N_phsp = 0;
-        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu)
-            N_phsp += event_layout_.events[gpu][0];
-        TORCH_CHECK(N_phsp > 0, "没有 phsp 事件");
-
-        double* h_total = new double[N_phsp];
-        double* h_partial = new double[(size_t)N_phsp * npartials];
-        double* h_interf = new double[(size_t)N_phsp * npairs];
-        auto h_guard = makeScopeExit([&]() {
-            delete[] h_total;
-            delete[] h_partial;
-            delete[] h_interf;
-        });
-
-        int ev_cum = 0;
-        for (size_t gpu = 0; gpu < amplitudes_.d_all_amplitudes.size(); ++gpu) {
-            int ne = event_layout_.events[gpu][0];
-            if (ne == 0) continue;
-            ctpwa::ensure_device(gpu);
-            // 每 GPU 自己的归约/索引缓冲：跨设备指针传给 computeResults 会非法访问。
-            double* d_total_integral = nullptr;
-            cudaMalloc(&d_total_integral, sizeof(double));
-            int* d_pair_list = nullptr;
-            cudaMalloc(&d_pair_list, npairs * sizeof(int));
-            cudaMemcpy(d_pair_list, pair_list.data(), npairs * sizeof(int),
-                cudaMemcpyHostToDevice);
-            int* d_nsl = nullptr;
-            cudaMalloc(&d_nsl, npartials * sizeof(int));
-            cudaMemcpy(d_nsl, amplitudes_.nSLvectors.data(), npartials * sizeof(int),
-                cudaMemcpyHostToDevice);
-            double* d_total = nullptr;
-            double* d_partial = nullptr;
-            double* d_intf = nullptr;
-            if (!amplitudes_.phsp_freed) {
-                // phsp 驻留模式: 每 GPU 全尺寸结果缓冲
-                cudaMalloc(&d_total, ne * sizeof(double));
-                cudaMalloc(&d_partial, (size_t)ne * npartials * sizeof(double));
-                cudaMemset(d_partial, 0, (size_t)ne * npartials * sizeof(double));
-                cudaMalloc(&d_intf, (size_t)ne * npairs * sizeof(double));
-            }
-            // 本函数只用逐事例干涉项（d_intf）与 partial，矩阵传 nullptr
-            cudaMemset(d_total_integral, 0, sizeof(double));
-
-            if (!amplitudes_.phsp_freed) {
-                const ctComplex* d_amp_res = amplitudes_.d_all_amplitudes[gpu];
-                ctComplex* d_amp_dbl = nullptr;
-                if (amplitudes_.float_amps && !ctIsFloatComplex) {
-                    size_t nElem = (size_t)ne * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                    d_amp_dbl = upcastAmpSegToDouble(d_amp_res, nElem);
-                    d_amp_res = d_amp_dbl;
-                }
-                computeResults(d_amp_res,
-                    reinterpret_cast<const ctComplex*>(ev_per_gpu[gpu].data_ptr()),
-                    d_total, d_total_integral, d_partial, nullptr, d_intf,
-                    nullptr, nullptr, nullptr,
-                    d_pair_list, npairs,
-                    d_nsl, npartials, ne, amplitudes_.n_amplitudes, amplitudes_.n_polar);
-                if (d_amp_dbl) cudaFree(d_amp_dbl);
-            } else {
-                // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加
-                const int PHSP_BATCH = 100000;
-                long long per_ev_bytes = (long long)amplitudes_.n_polar * amplitudes_.n_amplitudes * 8;
-                int batch_cap = PHSP_BATCH;
-                if (per_ev_bytes > 0) {
-                    long long cap = 200LL * 1024 * 1024 / per_ev_bytes;
-                    if (cap < 2000) cap = 2000;
-                    if (cap < batch_cap) batch_cap = (int)cap;
-                }
-                auto saved_ev = event_layout_.events_offsets, saved_amp = event_layout_.amp_offsets;
-                for (int c0 = 0; c0 < ne; c0 += batch_cap) {
-                    int nch = std::min(batch_cap, ne - c0);
-                    std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(event_layout_.n_gpus);
-                    for (int g = 0; g < event_layout_.n_gpus; ++g) {
-                        if (g == (int)gpu) {
-                            for (const auto& [k, v] : Vp4_all_[gpu])
-                                Vp4_chunk[g][k].assign(v.begin() + c0, v.begin() + c0 + nch);
-                            event_layout_.events_offsets[g] = {0, nch};
-                            event_layout_.amp_offsets[g] = {0, nch * amplitudes_.n_polar * amplitudes_.n_amplitudes};
-                        } else {
-                            for (const auto& [k, v] : Vp4_all_[g])
-                                Vp4_chunk[g][k].assign(v.begin(), v.begin() + 1);
-                            event_layout_.events_offsets[g] = {0, 1};
-                            event_layout_.amp_offsets[g] = {0, amplitudes_.n_polar * amplitudes_.n_amplitudes};
-                        }
-                    }
-                    ctpwa::MultiGpuStorage<ctComplex> d_chunk = calculateAmplitudes(Vp4_chunk);
-                    ctpwa::ensure_device(gpu);
-                    // 与 writeResult 共用同一套分块缓冲（够用就复用）
-                    ctpwa::OutputWorkspace& outWs = outputWorkspace((int)gpu);
-                    double* d_ct = outWs.chunkTotal((size_t)nch);
-                    double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
-                    cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
-                    double* d_cintf = outWs.chunkInterf((size_t)nch * npairs);
-                    {
-                    const ctComplex* d_chunk_res = d_chunk[gpu];
-                    if (amplitudes_.float_amps && !ctIsFloatComplex) {
-                        size_t nElem = (size_t)nch * amplitudes_.n_polar * amplitudes_.n_amplitudes;
-                        d_chunk_res = upcastAmpSegToDouble(
-                            d_chunk_res, nElem, outWs.ampUpcast(nElem));
-                    }
-                    computeResults(d_chunk_res,
-                        reinterpret_cast<const ctComplex*>(ev_per_gpu[gpu].data_ptr()),
-                        d_ct, d_total_integral, d_cp, nullptr, d_cintf,
-                        nullptr, nullptr, nullptr,
-                        d_pair_list, npairs,
-                        d_nsl, npartials, nch, amplitudes_.n_amplitudes, amplitudes_.n_polar);
-                    }
-                    cudaMemcpy(h_total + ev_cum + c0, d_ct, nch * sizeof(double),
-                        cudaMemcpyDeviceToHost);
-                    for (int p = 0; p < npartials; ++p)
-                        cudaMemcpy(h_partial + (size_t)p * N_phsp + ev_cum + c0,
-                            d_cp + (size_t)p * nch, nch * sizeof(double),
-                            cudaMemcpyDeviceToHost);
-                    for (int q = 0; q < npairs; ++q)
-                        cudaMemcpy(h_interf + (size_t)q * N_phsp + ev_cum + c0,
-                            d_cintf + (size_t)q * nch, nch * sizeof(double),
-                            cudaMemcpyDeviceToHost);
-                    for (int g = 0; g < event_layout_.n_gpus; ++g)
-                        if (d_chunk[g]) { ctpwa::ensure_device(g); cudaFree(d_chunk[g]); }
-                    ctpwa::ensure_device(gpu);
-                }
-                event_layout_.events_offsets = saved_ev;
-                event_layout_.amp_offsets = saved_amp;
-            }
-
-            if (!amplitudes_.phsp_freed) {
-                // phsp 驻留模式: 每 GPU 全尺寸结果缓冲 → 一次性拷到 host
-                cudaMemcpy(h_total + ev_cum, d_total, ne * sizeof(double),
-                    cudaMemcpyDeviceToHost);
-                for (int p = 0; p < npartials; ++p)
-                    cudaMemcpy(h_partial + (size_t)p * N_phsp + ev_cum,
-                        d_partial + (size_t)p * ne, ne * sizeof(double),
-                        cudaMemcpyDeviceToHost);
-                for (int q = 0; q < npairs; ++q)
-                    cudaMemcpy(h_interf + (size_t)q * N_phsp + ev_cum,
-                        d_intf + (size_t)q * ne, ne * sizeof(double),
-                        cudaMemcpyDeviceToHost);
-            }
-            // 流式模式: host 结果已在分块循环内逐批拷出
-            ev_cum += ne;
-            cudaFree(d_nsl);
-            cudaFree(d_total_integral);
-            cudaFree(d_pair_list);
-            if (d_total) cudaFree(d_total);
-            if (d_partial) cudaFree(d_partial);
-            if (d_intf) cudaFree(d_intf);
-        }
-        ctpwa::ensure_device(dev.index());
-
-        // 与 writeResult 同口径：phsp_weights 进入逐事件 total/partial/interf
-        // （saved_weight 树的总权重与逐分波权重都应带 phsp 权重）。
-        if (!phsp_weights_.empty()) {
-            const std::vector<double> w_host =
-                loadPhspWeightsToHost(phsp_weights_, event_layout_.events);
-            if (w_host.size() == (size_t)N_phsp) {
-                for (int i = 0; i < N_phsp; ++i) h_total[i] *= w_host[(size_t)i];
-                for (int p = 0; p < npartials; ++p)
-                    for (int i = 0; i < N_phsp; ++i)
-                        h_partial[(size_t)p * (size_t)N_phsp + (size_t)i] *=
-                            w_host[(size_t)i];
-                for (int q = 0; q < npairs; ++q)
-                    for (int i = 0; i < N_phsp; ++i)
-                        h_interf[(size_t)q * (size_t)N_phsp + (size_t)i] *=
-                            w_host[(size_t)i];
-            }
-            ctpwa::ensure_device(dev.index());
-        }
-
-        double h_phsp_integral = 0.0;
-        for (int i = 0; i < N_phsp; ++i) h_phsp_integral += h_total[i];
-        double dataIntegral = data_total_weight_ - bkg_integral_;
-        double normFactor = h_phsp_integral > 0
-            ? dataIntegral / h_phsp_integral : 1.0;
-
-        // 阶段 4.4b：树的写出交给 RootResultWriter（只吃 FitResult + 动量 + 干涉对）
         {
-            ctpwa::FitResult wr;
-            wr.resize(N_phsp, npartials);
-            wr.total.assign(h_total, h_total + N_phsp);
-            wr.partials.assign(h_partial, h_partial + (size_t)N_phsp * npartials);
-            wr.norm_factor = normFactor;
-            wr.data_integral = dataIntegral;
-            wr.phsp_integral = h_phsp_integral;
-
-            ctpwa::SavedWeightInputs sw;
-            if (!Vp4_all_.empty())
-                for (const auto& kv : Vp4_all_[0]) sw.mom_names.push_back(kv.first);
-            sw.n_mom = (int)sw.mom_names.size();
-            sw.mom_host.assign((size_t)N_phsp * (size_t)std::max(1, sw.n_mom),
-                               LorentzVector{0, 0, 0, 0});
-            {
-                int off = 0;
-                for (size_t gpu = 0; gpu < Vp4_all_.size(); ++gpu) {
-                    const int ne = event_layout_.events[gpu][0];
-                    for (int m = 0; m < sw.n_mom; ++m) {
-                        const auto& vec = Vp4_all_[gpu].at(sw.mom_names[(size_t)m]);
-                        for (int e = 0; e < ne; ++e)
-                            sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[e];
-                    }
-                    off += ne;
-                }
+            ctpwa::FitSnapshot snap = state_.snapshot(event_data_);
+            const auto& snap_events = snap.events();
+            if (fit_plan_.per_gpu.size() !=
+                static_cast<std::size_t>(snap_events.nGpus())) {
+                throw std::runtime_error(
+                    "writeInterfResult: FitExecutionPlan per_gpu size (" +
+                    std::to_string(fit_plan_.per_gpu.size()) +
+                    ") != n_gpus (" + std::to_string(snap_events.nGpus()) +
+                    "); output_interf_* plan missing/mismatched");
             }
-            std::vector<std::string> pnames;
-            for (int i = 0; i < npartials; ++i) pnames.push_back(resonance_names_[i]);
-            std::vector<std::string> pairnames;
-            for (int q = 0; q < npairs; ++q)
-                pairnames.push_back("interf_" + std::to_string(pair_named[q].first)
-                                    + "_" + std::to_string(pair_named[q].second));
-            std::vector<double> interf(h_interf, h_interf + (size_t)npairs * N_phsp);
+            const auto& events = snap_events.events();
+            const auto& A = snap.amplitudes();
+            const auto& gram = snap.gram();   // 保持 snapshot 一致（B̄ 已对应当前 θ）
+            (void)gram;
+            const double* theta_dev_ptr =
+                (state_.nTheta() > 0) ? snap.theta().data_ptr<double>() : nullptr;
 
-            ctpwa::RootResultWriter writer(filename);
-            writer.writeInterfWeights(wr, sw, pnames, pairnames, interf);
+            std::vector<torch::Tensor> ev_per_gpu;
+            for (size_t i = 0; i < (size_t)snap_events.nGpus(); ++i)
+                ev_per_gpu.push_back(extended_vector.to(ctpwa_dev((int)i)));
+
+            for (int gpu = 0; gpu < snap_events.nGpus(); ++gpu)
+                N_phsp += events[(size_t)gpu][0];
+            TORCH_CHECK(N_phsp > 0, "没有 phsp 事件");
+
+            // host 结果缓冲（std::vector RAII；异常路径自动释放）。
+            std::vector<double> h_total((size_t)N_phsp, 0.0);
+            std::vector<double> h_partial((size_t)N_phsp * (size_t)npartials, 0.0);
+            std::vector<double> h_interf((size_t)N_phsp * (size_t)npairs, 0.0);
+
+            int ev_cum = 0;
+            for (int gpu = 0; gpu < snap_events.nGpus(); ++gpu) {
+                int ne = events[(size_t)gpu][0];
+                if (ne == 0) continue;
+                ctpwa::ensure_device(gpu);
+                if ((std::size_t)gpu >= fit_plan_.per_gpu.size())
+                    throw std::runtime_error(
+                        "writeInterfResult: FitExecutionPlan per_gpu missing gpu " +
+                        std::to_string(gpu) + " (per_gpu=" +
+                        std::to_string(fit_plan_.per_gpu.size()) + ")");
+                const ctpwa::GpuMemoryPlan& gpu_plan =
+                    fit_plan_.per_gpu[(std::size_t)gpu];
+                // 每 GPU 自己的归约/索引/结果缓冲：DevBuffer RAII（异常路径自动释放）。
+                ctpwa::DevBuffer<double> d_total_integral((int)gpu, 1);
+                ctpwa::DevBuffer<int> d_pair_list((int)gpu, (size_t)npairs);
+                cudaMemcpy(d_pair_list.data(), pair_list.data(),
+                    (size_t)npairs * sizeof(int), cudaMemcpyHostToDevice);
+                ctpwa::DevBuffer<int> d_nsl((int)gpu, (size_t)npartials);
+                cudaMemcpy(d_nsl.data(), layout.nSLvectors.data(),
+                    (size_t)npartials * sizeof(int), cudaMemcpyHostToDevice);
+                ctpwa::DevBuffer<double> d_total;
+                ctpwa::DevBuffer<double> d_partial;
+                ctpwa::DevBuffer<double> d_intf;
+                if (!layout.phsp_freed) {
+                    // phsp 驻留模式: 每 GPU 全尺寸结果缓冲。Phase 2C 复审加固：
+                    // 严格按 FitExecutionPlan output_interf_* 计划字节分配并校验
+                    // layout；请求的 pairs 可为子集，但 d_intf 按计划上限
+                    // npairs_max 分配（实际峰值上报见下方）。
+                    const std::size_t exp_total =
+                        (std::size_t)ne * sizeof(double);
+                    const std::size_t exp_partial =
+                        (std::size_t)ne * (std::size_t)npartials * sizeof(double);
+                    const std::size_t exp_pairs =
+                        (std::size_t)ne * (std::size_t)npairs_max * sizeof(double);
+                    const std::size_t exp_upcast =
+                        interf_needs_upcast
+                            ? (std::size_t)ne * (std::size_t)layout.n_polar *
+                                  (std::size_t)layout.n_amplitudes * 16u
+                            : 0u;
+                    if (gpu_plan.output_interf_total_bytes != exp_total)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_total_bytes",
+                            gpu_plan.output_interf_total_bytes, exp_total));
+                    if (gpu_plan.output_interf_partial_bytes != exp_partial)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_partial_bytes",
+                            gpu_plan.output_interf_partial_bytes, exp_partial));
+                    if (gpu_plan.output_interf_pairs_bytes != exp_pairs)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_pairs_bytes",
+                            gpu_plan.output_interf_pairs_bytes, exp_pairs));
+                    if (gpu_plan.output_interf_upcast_bytes != exp_upcast)
+                        throw std::runtime_error(interfPlanMismatch(
+                            (std::size_t)gpu, "output_interf_upcast_bytes",
+                            gpu_plan.output_interf_upcast_bytes, exp_upcast));
+                    const std::size_t interf_misc_bytes =
+                        ctpwa::writeInterfObservedMiscBytes(
+                            npartials, npairs, layout.n_amplitudes);
+                    if (interf_misc_bytes > gpu_plan.output_misc_bytes) {
+                        throw std::runtime_error(
+                            "writeInterfResult: misc small-buffer bytes (" +
+                            std::to_string(interf_misc_bytes) +
+                            ") exceed plan output_misc_bytes (" +
+                            std::to_string(gpu_plan.output_misc_bytes) +
+                            ") on gpu " + std::to_string(gpu));
+                    }
+                    std::size_t plan_big = 0;
+                    {
+                        const std::size_t plan_result =
+                            gpu_plan.output_result_final_bytes +
+                            gpu_plan.output_result_partial_bytes +
+                            gpu_plan.output_momenta_bytes;
+                        const std::size_t plan_interf =
+                            gpu_plan.output_interf_total_bytes +
+                            gpu_plan.output_interf_partial_bytes +
+                            gpu_plan.output_interf_pairs_bytes +
+                            gpu_plan.output_interf_upcast_bytes;
+                        plan_big = std::max(plan_result, plan_interf);
+                    }
+                    if (gpu_plan.output_full_bytes !=
+                        plan_big + gpu_plan.output_misc_bytes) {
+                        throw std::runtime_error(
+                            "writeInterfResult: output plan full_bytes (" +
+                            std::to_string(gpu_plan.output_full_bytes) +
+                            ") != max(result,interf)+misc (" +
+                            std::to_string(plan_big +
+                                           gpu_plan.output_misc_bytes) +
+                            ") on gpu " + std::to_string(gpu));
+                    }
+                    if (exp_total > 0) {
+                        d_total.allocate(
+                            gpu, gpu_plan.output_interf_total_bytes / sizeof(double));
+                        if (d_total.bytes() != gpu_plan.output_interf_total_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_total_bytes",
+                                gpu_plan.output_interf_total_bytes,
+                                d_total.bytes()));
+                    }
+                    if (exp_partial > 0) {
+                        d_partial.allocate(
+                            gpu, gpu_plan.output_interf_partial_bytes / sizeof(double));
+                        if (d_partial.bytes() != gpu_plan.output_interf_partial_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_partial_bytes",
+                                gpu_plan.output_interf_partial_bytes,
+                                d_partial.bytes()));
+                        cudaMemset(d_partial.data(), 0,
+                            gpu_plan.output_interf_partial_bytes);
+                    }
+                    if (exp_pairs > 0) {
+                        d_intf.allocate(
+                            gpu, gpu_plan.output_interf_pairs_bytes / sizeof(double));
+                        if (d_intf.bytes() != gpu_plan.output_interf_pairs_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_pairs_bytes",
+                                gpu_plan.output_interf_pairs_bytes,
+                                d_intf.bytes()));
+                    }
+                }
+                // 本函数只用逐事例干涉项（d_intf）与 partial，矩阵传 nullptr
+                cudaMemset(d_total_integral.data(), 0, sizeof(double));
+
+                // 窄测试故障注入：首卡缓冲分配后（RAII 必须回收这些临时缓冲）。
+                maybeFailTestStage("CTPWA_TEST_FAIL_WRITE_INTERF", "after_buffers");
+
+                if (!layout.phsp_freed) {
+                    const ctComplex* d_amp_res = A.d_all_amplitudes[(size_t)gpu];
+                    ctpwa::DevBuffer<ctComplex> d_amp_dbl;
+                    if (interf_needs_upcast) {
+                        size_t nElem = (size_t)ne * layout.n_polar * layout.n_amplitudes;
+                        // 计划字节已在上方校验 == nElem*16；按计划字节分配
+                        // （计划为 0 时不得分配；needs_upcast 下计划必 > 0）。
+                        d_amp_dbl.allocate(
+                            gpu, gpu_plan.output_interf_upcast_bytes / sizeof(ctComplex));
+                        if (d_amp_dbl.bytes() != gpu_plan.output_interf_upcast_bytes)
+                            throw std::runtime_error(interfPlanMismatch(
+                                (std::size_t)gpu,
+                                "allocated output_interf_upcast_bytes",
+                                gpu_plan.output_interf_upcast_bytes,
+                                d_amp_dbl.bytes()));
+                        d_amp_res = upcastAmpSegToDouble(d_amp_res, nElem,
+                                                         d_amp_dbl.data());
+                    }
+                    // Phase 2C：此刻全尺寸输出缓冲（total/partial/intf/upcast +
+                    // 小缓冲）同时存活；上报本卡 output_full 高水位（max），由
+                    // refreshMemoryLedger 记入 ledger region output_full。
+                    const std::size_t interf_misc_bytes =
+                        ctpwa::writeInterfObservedMiscBytes(
+                            npartials, npairs, layout.n_amplitudes);
+                    const std::size_t observed_full =
+                        gpu_plan.output_interf_total_bytes +
+                        gpu_plan.output_interf_partial_bytes +
+                        gpu_plan.output_interf_pairs_bytes +
+                        gpu_plan.output_interf_upcast_bytes +
+                        interf_misc_bytes;
+                    ctpwa::updateObservedPeak(&output_full_peak_bytes_,
+                                              (std::size_t)gpu, observed_full);
+                    computeResults(d_amp_res,
+                        reinterpret_cast<const ctComplex*>(ev_per_gpu[(size_t)gpu].data_ptr()),
+                        d_total.data(), d_total_integral.data(), d_partial.data(), nullptr,
+                        d_intf.data(), nullptr, nullptr, nullptr,
+                        d_pair_list.data(), npairs,
+                        d_nsl.data(), npartials, ne,
+                        layout.n_amplitudes, layout.n_polar);
+                } else {
+                    // phsp 流式模式: 按批重算 phsp 振幅 → computeResults 逐批累加。
+                    // 局部 offsets（绝不改写 EventData resident 布局）。
+                    // Phase 2C：流式分块来自 FitExecutionPlan（与初始化流式 Gram 同源）。
+                    const int batch_cap = fit_plan_.phsp_stream_batch_events;
+                    TORCH_CHECK(batch_cap > 0,
+                        "writeInterfResult: phsp_stream_batch_events must be > 0 "
+                        "(FitExecutionPlan)");
+                    std::vector<std::vector<int>> local_ev_off((size_t)snap_events.nGpus());
+                    std::vector<std::vector<int>> local_amp_off((size_t)snap_events.nGpus());
+                    for (int c0 = 0; c0 < ne; c0 += batch_cap) {
+                        int nch = std::min(batch_cap, ne - c0);
+                        std::vector<std::map<std::string, std::vector<LorentzVector>>> Vp4_chunk(
+                            (size_t)snap_events.nGpus());
+                        for (int g = 0; g < snap_events.nGpus(); ++g) {
+                            if (g == gpu) {
+                                for (const auto& [k, v] : snap_events.momenta()[(size_t)gpu])
+                                    Vp4_chunk[(size_t)g][k].assign(v.begin() + c0,
+                                                                   v.begin() + c0 + nch);
+                                local_ev_off[(size_t)g] = {0, nch};
+                                local_amp_off[(size_t)g] = {0, nch * layout.n_polar * layout.n_amplitudes};
+                            } else {
+                                for (const auto& [k, v] : snap_events.momenta()[(size_t)g])
+                                    Vp4_chunk[(size_t)g][k].assign(v.begin(), v.begin() + 1);
+                                local_ev_off[(size_t)g] = {0, 1};
+                                local_amp_off[(size_t)g] = {0, layout.n_polar * layout.n_amplitudes};
+                            }
+                        }
+                        ctpwa::MultiGpuStorage<ctComplex> d_chunk = evaluateBatchStorage(
+                            Vp4_chunk, local_ev_off, local_amp_off, theta_dev_ptr);
+                        ctpwa::ensure_device(gpu);
+                        // 窄测试故障注入：流式批计算中（d_chunk 由 RAII 释放）。
+                        maybeFailTestStage("CTPWA_TEST_FAIL_WRITE_INTERF", "in_stream_chunk");
+                        // 与 writeResult 共用同一套分块缓冲（够用就复用）
+                        ctpwa::OutputWorkspace& outWs = outputWorkspace(gpu);
+                        double* d_ct = outWs.chunkTotal((size_t)nch);
+                        double* d_cp = outWs.chunkPartial((size_t)nch * npartials);
+                        cudaMemset(d_cp, 0, (size_t)nch * npartials * sizeof(double));
+                        double* d_cintf = outWs.chunkInterf((size_t)nch * npairs);
+                        {
+                        const ctComplex* d_chunk_res = d_chunk[(size_t)gpu];
+                        if (layout.float_amps && !ctIsFloatComplex) {
+                            size_t nElem = (size_t)nch * layout.n_polar * layout.n_amplitudes;
+                            d_chunk_res = upcastAmpSegToDouble(
+                                d_chunk_res, nElem, outWs.ampUpcast(nElem));
+                        }
+                        computeResults(d_chunk_res,
+                            reinterpret_cast<const ctComplex*>(ev_per_gpu[(size_t)gpu].data_ptr()),
+                            d_ct, d_total_integral.data(), d_cp, nullptr, d_cintf,
+                            nullptr, nullptr, nullptr,
+                            d_pair_list.data(), npairs,
+                            d_nsl.data(), npartials, nch,
+                            layout.n_amplitudes, layout.n_polar);
+                        }
+                        cudaMemcpy(h_total.data() + ev_cum + c0, d_ct, nch * sizeof(double),
+                            cudaMemcpyDeviceToHost);
+                        for (int p = 0; p < npartials; ++p)
+                            cudaMemcpy(h_partial.data() + (size_t)p * N_phsp + ev_cum + c0,
+                                d_cp + (size_t)p * nch, nch * sizeof(double),
+                                cudaMemcpyDeviceToHost);
+                        for (int q = 0; q < npairs; ++q)
+                            cudaMemcpy(h_interf.data() + (size_t)q * N_phsp + ev_cum + c0,
+                                d_cintf + (size_t)q * nch, nch * sizeof(double),
+                                cudaMemcpyDeviceToHost);
+                        d_chunk.clear();
+                        ctpwa::ensure_device(gpu);
+                    }
+                }
+
+                if (!layout.phsp_freed) {
+                    // phsp 驻留模式: 每 GPU 全尺寸结果缓冲 → 一次性拷到 host
+                    cudaMemcpy(h_total.data() + ev_cum, d_total.data(),
+                        ne * sizeof(double), cudaMemcpyDeviceToHost);
+                    for (int p = 0; p < npartials; ++p)
+                        cudaMemcpy(h_partial.data() + (size_t)p * N_phsp + ev_cum,
+                            d_partial.data() + (size_t)p * ne,
+                            ne * sizeof(double), cudaMemcpyDeviceToHost);
+                    for (int q = 0; q < npairs; ++q)
+                        cudaMemcpy(h_interf.data() + (size_t)q * N_phsp + ev_cum,
+                            d_intf.data() + (size_t)q * ne,
+                            ne * sizeof(double), cudaMemcpyDeviceToHost);
+                }
+                // 流式模式: host 结果已在分块循环内逐批拷出
+                ev_cum += ne;
+            } // 每 GPU 的 DevBuffer 在此析构释放
+            // CPU 张量的 dev.index() == -1（非法设备号）；恢复主设备用 primary_dev_。
+            ctpwa::ensure_device(primary_dev_);
+
+            // 与 writeResult 同口径：phsp_weights 进入逐事件 total/partial/interf
+            // （saved_weight 树的总权重与逐分波权重都应带 phsp 权重）。
+            if (!snap_events.phspWeights().empty()) {
+                const std::vector<double> w_host =
+                    loadPhspWeightsToHost(snap_events.phspWeights(), events);
+                if (w_host.size() == (size_t)N_phsp) {
+                    for (int i = 0; i < N_phsp; ++i) h_total[(size_t)i] *= w_host[(size_t)i];
+                    for (int p = 0; p < npartials; ++p)
+                        for (int i = 0; i < N_phsp; ++i)
+                            h_partial[(size_t)p * (size_t)N_phsp + (size_t)i] *=
+                                w_host[(size_t)i];
+                    for (int q = 0; q < npairs; ++q)
+                        for (int i = 0; i < N_phsp; ++i)
+                            h_interf[(size_t)q * (size_t)N_phsp + (size_t)i] *=
+                                w_host[(size_t)i];
+                }
+                ctpwa::ensure_device(primary_dev_);
+            }
+
+            double h_phsp_integral = 0.0;
+            for (int i = 0; i < N_phsp; ++i) h_phsp_integral += h_total[(size_t)i];
+            double dataIntegral = snap_events.dataTotalWeight() - snap_events.bkgIntegral();
+            double normFactor = h_phsp_integral > 0
+                ? dataIntegral / h_phsp_integral : 1.0;
+
+            // 阶段 4.4b：树的写出交给 RootResultWriter（只吃 FitResult + 动量）
+            fit_result.n_phsp = N_phsp;
+            fit_result.n_partials = npartials;
+            fit_result.total = std::move(h_total);
+            fit_result.partials = std::move(h_partial);
+            fit_result.norm_factor = normFactor;
+            fit_result.data_integral = dataIntegral;
+            fit_result.phsp_integral = h_phsp_integral;
+
+            // 参数与元信息（writeInterfResult 同样统一由 FitResult 承载）
+            fillFitParameters(fit_result, params, getParamNames(),
+                              getNVector(), state_.nTheta());
+
+            // 逐事件干涉对（原先旁路传给 writer 的 pnames/pairnames/interf）
+            fit_result.interf_weights.partial_names.clear();
+            for (int i = 0; i < npartials; ++i)
+                fit_result.interf_weights.partial_names.push_back(
+                    resonance_names_[(size_t)i]);
+            fit_result.interf_weights.pair_names.clear();
+            for (int q = 0; q < npairs; ++q)
+                fit_result.interf_weights.pair_names.push_back(
+                    "interf_" + std::to_string(pair_named[(size_t)q].first)
+                    + "_" + std::to_string(pair_named[(size_t)q].second));
+            fit_result.interf_weights.weights = std::move(h_interf);
+        }   // snapshot 作用域结束：之后只组装 host 输入并写出
+
+        // 窄测试故障注入：snapshot 已关闭、FitResult 已组装，但尚未打开 Writer。
+        maybeFailTestStage("CTPWA_TEST_FAIL_WRITE_INTERF", "before_writer");
+
+        // 动量表按 phsp 事件展开（host 拷贝；EventData 不可变，writer 只吃 host 数据）
+        ctpwa::SavedWeightInputs sw;
+        const auto& mom = event_data_.momenta();
+        if (!mom.empty())
+            for (const auto& kv : mom[0]) sw.mom_names.push_back(kv.first);
+        sw.n_mom = (int)sw.mom_names.size();
+        sw.mom_host.assign((size_t)N_phsp * (size_t)std::max(1, sw.n_mom),
+                           LorentzVector{0, 0, 0, 0});
+        {
+            int off = 0;
+            for (size_t gpu = 0; gpu < mom.size(); ++gpu) {
+                const int ne = event_data_.events()[gpu][0];
+                for (int m = 0; m < sw.n_mom; ++m) {
+                    const auto& vec = mom[gpu].at(sw.mom_names[(size_t)m]);
+                    for (int e = 0; e < ne; ++e)
+                        sw.mom_host[(size_t)(off + e) * sw.n_mom + m] = vec[(size_t)e];
+                }
+                off += ne;
+            }
         }
-        // h_* 由 h_guard 统一释放（含异常路径）。
+
+        ctpwa::RootResultWriter writer(filename);
+        writer.writeInterfWeights(fit_result, sw);
         std::cout << "writeInterfResult: " << filename
                   << " (pairs=" << npairs << ", events=" << N_phsp << ")" << std::endl;
-        return;
-    
+        // Phase 2C：写出后刷新 MemoryLedger（output_workspace / runtime 峰值等）并 verify。
+        refreshMemoryLedger();
 }

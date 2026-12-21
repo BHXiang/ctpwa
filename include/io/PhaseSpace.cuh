@@ -40,6 +40,8 @@ public:
     // Override the mother mass (e.g. for an off-shell / line-shape study).
     void setMotherMass(double mass);
     const std::vector<std::string>& finalStates() const { return final_states_; }
+    // Final-state masses in Data.order (GeV); aligned with finalStates().
+    const std::vector<double>& masses() const { return masses_; }
     int nFinal() const { return static_cast<int>(final_states_.size()); }
     // Maximum GENBOD weight after normalisation (<= 1).
     double weightMax() const { return wtmax_; }
@@ -55,6 +57,15 @@ public:
     // Events follow the GENBOD proposal density; use weights for dPhi.
     std::pair<torch::Tensor, torch::Tensor> generateWeighted(int64_t n,
                                                              uint64_t seed = 0);
+
+    // Phase 3 stateful-RNG variants (used by GenbodPhaseSpaceSource):
+    // consume/progress the caller-owned std::mt19937_64 in place.  Semantics and
+    // per-event output are identical to generate(n, seed) / generateWeighted(n,
+    // seed) for a freshly seeded rng; generate()/generateWeighted() delegate to
+    // these so the legacy bit-wise behavior is preserved.
+    torch::Tensor generateFlatWithRng(int64_t n, std::mt19937_64& rng);
+    std::pair<torch::Tensor, torch::Tensor> generateWeightedWithRng(
+        int64_t n, std::mt19937_64& rng);
 
     // Write events to .dat ("E px py pz" per line, Data.order) or .root
     // (TTree "mc" with one TLorentzVector branch per final state, optional

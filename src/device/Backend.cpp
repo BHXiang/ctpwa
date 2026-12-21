@@ -48,6 +48,8 @@ void* alloc(std::size_t bytes)
     if (bytes == 0)
         return nullptr;
     void* p = nullptr;
+    // CUDA 构建下记账由 AllocWrap.h 的 cudaMalloc 包装完成（仅 CTPWA_ALLOC_LEDGER=1）；
+    // 这里不能再调 noteAlloc，否则会与包装重复记账。
     cudaError_t err = cudaMalloc(&p, bytes);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[ctpwa] cudaMalloc(%zu) failed: %s\n", bytes,
@@ -59,6 +61,7 @@ void* alloc(std::size_t bytes)
 
 void dealloc(void* p)
 {
+    // CUDA 构建下记账由 AllocWrap.h 的 cudaFree 包装完成（仅 CTPWA_ALLOC_LEDGER=1）。
     if (p)
         cudaFree(p);
 }
@@ -122,20 +125,174 @@ void set_smem_bytes(const void* kernel, std::size_t bytes)
 
 const char* backend_name() { return "cuda"; }
 
+bool query_device_memory(int device, std::size_t* free_bytes,
+                         std::size_t* total_bytes)
+{
+    if (device < 0)
+        return false;
+    int saved = 0;
+    if (cudaGetDevice(&saved) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaSetDevice(device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    std::size_t free_b = 0, total_b = 0;
+    const cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+    if (err != cudaSuccess)
+        (void)cudaGetLastError();
+    if (saved >= 0)
+        (void)cudaSetDevice(saved);
+    if (err != cudaSuccess)
+        return false;
+    if (free_bytes) *free_bytes = free_b;
+    if (total_bytes) *total_bytes = total_b;
+    return true;
+}
+
 std::size_t available_memory()
 {
     std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
-        return 0;
-    return free_b;
+    return query_device_memory(current_device(), &free_b, &total_b) ? free_b : 0;
 }
 
 std::size_t total_memory()
 {
     std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
-        return 0;
-    return total_b;
+    return query_device_memory(current_device(), &free_b, &total_b) ? total_b : 0;
+}
+
+bool peer_copy(void* dst, int dst_device, const void* src, int src_device,
+               std::size_t bytes)
+{
+    if (bytes == 0)
+        return true;
+    if (!dst || !src) {
+        std::fprintf(stderr, "[ctpwa] peer_copy: null buffer (bytes=%zu)\n", bytes);
+        return false;
+    }
+    if (dst_device < 0 || src_device < 0) {
+        std::fprintf(stderr, "[ctpwa] peer_copy: invalid device (dst=%d, src=%d)\n",
+                     dst_device, src_device);
+        return false;
+    }
+    cudaError_t err = cudaSuccess;
+    if (dst_device == src_device) {
+        int saved = 0;
+        if (cudaGetDevice(&saved) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cudaSetDevice(dst_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        err = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
+        if (saved >= 0)
+            (void)cudaSetDevice(saved);
+    } else {
+        err = cudaMemcpyPeer(dst, dst_device, src, src_device, bytes);
+    }
+    if (err != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[ctpwa] peer_copy(dst_dev=%d, src_dev=%d, bytes=%zu) failed: %s\n",
+                     dst_device, src_device, bytes, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+// 在已切到 dst_device 的当前设备上做 dst += alpha * src。
+bool peer_local_add(void* dst, const void* src, std::size_t count,
+                    PeerElemType elem, double alpha)
+{
+    switch (elem) {
+        case PeerElemType::Double:
+            hw::daxpy(static_cast<hw::idx_t>(count), alpha,
+                      static_cast<const double*>(src),
+                      static_cast<double*>(dst));
+            return true;
+        case PeerElemType::ComplexDouble:
+            hw::axpy_z(static_cast<hw::idx_t>(count),
+                       make_cuDoubleComplex(alpha, 0.0),
+                       static_cast<const cuDoubleComplex*>(src),
+                       static_cast<cuDoubleComplex*>(dst));
+            return true;
+        case PeerElemType::ComplexFloat:
+            if (!ctIsFloatComplex) {
+                std::fprintf(stderr,
+                             "[ctpwa] peer_reduce_sum: ComplexFloat on a double build "
+                             "is not supported\n");
+                return false;
+            }
+            hw::axpy(static_cast<hw::idx_t>(count), ctMake(alpha, 0.0),
+                     static_cast<const ctComplex*>(src),
+                     static_cast<ctComplex*>(dst));
+            return true;
+        case PeerElemType::Float:
+            std::fprintf(stderr,
+                         "[ctpwa] peer_reduce_sum: Float elements are not supported on "
+                         "CUDA backend\n");
+            return false;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool peer_reduce_sum(void* dst, int dst_device, const void* src, int src_device,
+                     std::size_t count, PeerElemType elem, double alpha)
+{
+    if (count == 0)
+        return true;
+    if (!dst || !src) {
+        std::fprintf(stderr, "[ctpwa] peer_reduce_sum: null buffer (count=%zu)\n",
+                     count);
+        return false;
+    }
+    if (dst_device < 0 || src_device < 0) {
+        std::fprintf(stderr,
+                     "[ctpwa] peer_reduce_sum: invalid device (dst=%d, src=%d)\n",
+                     dst_device, src_device);
+        return false;
+    }
+    std::size_t esize = 0;
+    switch (elem) {
+        case PeerElemType::Double: esize = sizeof(double); break;
+        case PeerElemType::ComplexDouble: esize = sizeof(cuDoubleComplex); break;
+        case PeerElemType::Float: esize = sizeof(float); break;
+        case PeerElemType::ComplexFloat: esize = sizeof(cuComplex); break;
+        default: return false;
+    }
+    const std::size_t bytes = count * esize;
+    int saved = 0;
+    if (cudaGetDevice(&saved) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    // 归约在 dst 设备上进行：先把 src 拷到临时缓冲（同设备时 cudaMemcpyPeer 不适用，
+    // 直接走同设备 D2D），再本地累加。
+    if (cudaSetDevice(dst_device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    void* scratch = alloc(bytes);
+    if (!scratch) {
+        if (saved >= 0) (void)cudaSetDevice(saved);
+        return false;
+    }
+    bool ok = peer_copy(scratch, dst_device, src, src_device, bytes);
+    if (ok)
+        ok = peer_local_add(dst, scratch, count, elem, alpha);
+    dealloc(scratch);
+    if (saved >= 0)
+        (void)cudaSetDevice(saved);
+    return ok;
 }
 
 std::size_t max_resident_threads()
@@ -160,18 +317,19 @@ void* alloc(std::size_t bytes)
         std::fprintf(stderr, "[ctpwa] alloc(%zu) failed\n", bytes);
         return nullptr;
     }
-    // 分配台账（tests/test_device_leak.py）：CPU 后端所有分配都经过这里，
+    // 分配台账（tests/test_device_leak.py 及独立分配审计）：CPU 后端所有分配都经过这里，
     // 于是"漏释放"这种纯逻辑错误在**没有 GPU 的 CI 上同样能被 pytest 抓住**。
-    if (ctpwa::ledger::enabled())
-        ctpwa::ledger::noteAlloc(static_cast<std::int64_t>(bytes));
+    // 按指针记账（live_bytes / peak_live_bytes）；noteAlloc 内部检查 enabled（关闭时零开销）。
+    ctpwa::ledger::noteAlloc(p, static_cast<std::int64_t>(bytes));
     return p;
 }
 
 void dealloc(void* p)
 {
+    // 先注销再释放：按指针记账需要读到分配时的字节数，且避免 free 后地址被其它线程
+    // 复用时记账错位。nullptr 与未知指针由 noteFree 安全忽略。
+    ctpwa::ledger::noteFree(p);
     ::free(p);
-    if (p != nullptr && ctpwa::ledger::enabled())
-        ctpwa::ledger::noteFree();
 }
 
 void copy(void* dst, const void* src, std::size_t bytes, Dir /*dir*/)
@@ -219,29 +377,166 @@ void set_smem_bytes(const void* /*kernel*/, std::size_t /*bytes*/) {}
 
 const char* backend_name() { return "cpu"; }
 
-std::size_t available_memory()
+namespace {
+
+// 读 /proc/meminfo 的一行（如 MemAvailable/MemTotal），返回 kB。
+bool proc_meminfo_kb(const char* key, std::size_t* out_kb)
 {
-#ifdef _SC_AVPHYS_PAGES
-    long pages = sysconf(_SC_AVPHYS_PAGES);
-    long page_sz = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page_sz > 0)
-        return (std::size_t)pages * (std::size_t)page_sz;
-#endif
-    return 0;
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return false;
+    char line[256];
+    const std::size_t klen = std::strlen(key);
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) == 0) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line + klen, " %llu kB", &kb) == 1) {
+                if (out_kb) *out_kb = static_cast<std::size_t>(kb);
+                found = true;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
 }
 
-std::size_t max_resident_threads() { return 1; }
+// CPU 内存查询的原始实现；available_memory/total_memory/query_device_memory 共用，
+// 避免互相递归。返回 false 表示容量不可判定。
+//
+// 优先用 Linux /proc/meminfo 的 MemAvailable/MemTotal：sysconf(_SC_AVPHYS_PAGES)
+// 只对应 MemFree，而读数据/跑测试产生的可回收 page cache 会把它压到很低 → CPU
+// 内存预检把"还有十几 GiB 可用"误判成不足（并行门禁/大数据测试假失败）。
+// 非 Linux 或 /proc 不可读时退回 sysconf。
+bool cpu_meminfo(std::size_t* free_bytes, std::size_t* total_bytes)
+{
+    std::size_t free_b = 0, total_b = 0;
+    std::size_t kb = 0;
+    if (proc_meminfo_kb("MemAvailable:", &kb)) free_b = kb * 1024u;
+    if (proc_meminfo_kb("MemTotal:", &kb)) total_b = kb * 1024u;
+    if (free_b == 0) {
+#ifdef _SC_AVPHYS_PAGES
+        long pages = sysconf(_SC_AVPHYS_PAGES);
+        long page_sz = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && page_sz > 0)
+            free_b = (std::size_t)pages * (std::size_t)page_sz;
+#endif
+    }
+    if (total_b == 0) {
+#ifdef _SC_PHYS_PAGES
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long page_sz = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && page_sz > 0)
+            total_b = (std::size_t)pages * (std::size_t)page_sz;
+#endif
+    }
+    if (total_b == 0)
+        return false;
+    if (free_bytes) *free_bytes = free_b;
+    if (total_bytes) *total_bytes = total_b;
+    return true;
+}
+
+}  // namespace
+
+bool query_device_memory(int device, std::size_t* free_bytes,
+                         std::size_t* total_bytes)
+{
+    // CPU 后端只有一个伪设备（index 0）；与 set_device 的越界处理一致。
+    if (device != 0)
+        return false;
+    return cpu_meminfo(free_bytes, total_bytes);
+}
+
+std::size_t available_memory()
+{
+    std::size_t free_b = 0, total_b = 0;
+    if (!cpu_meminfo(&free_b, &total_b))
+        return 0;
+    return free_b;
+}
 
 std::size_t total_memory()
 {
-#ifdef _SC_PHYS_PAGES
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long page_sz = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page_sz > 0)
-        return (std::size_t)pages * (std::size_t)page_sz;
-#endif
-    return 0;
+    std::size_t free_b = 0, total_b = 0;
+    if (!cpu_meminfo(&free_b, &total_b))
+        return 0;
+    return total_b;
 }
+
+bool peer_copy(void* dst, int dst_device, const void* src, int src_device,
+               std::size_t bytes)
+{
+    if (bytes == 0)
+        return true;
+    if (!dst || !src) {
+        std::fprintf(stderr, "[ctpwa] peer_copy: null buffer (bytes=%zu)\n", bytes);
+        return false;
+    }
+    if (dst_device < 0 || src_device < 0) {
+        std::fprintf(stderr, "[ctpwa] peer_copy: invalid device (dst=%d, src=%d)\n",
+                     dst_device, src_device);
+        return false;
+    }
+    // CPU 后端同一地址空间；与 CPU shim 的 cudaMemcpyPeer 语义一致。
+    std::memmove(dst, src, bytes);
+    return true;
+}
+
+bool peer_reduce_sum(void* dst, int dst_device, const void* src, int src_device,
+                     std::size_t count, PeerElemType elem, double alpha)
+{
+    if (count == 0)
+        return true;
+    if (!dst || !src) {
+        std::fprintf(stderr, "[ctpwa] peer_reduce_sum: null buffer (count=%zu)\n",
+                     count);
+        return false;
+    }
+    if (dst_device < 0 || src_device < 0) {
+        std::fprintf(stderr,
+                     "[ctpwa] peer_reduce_sum: invalid device (dst=%d, src=%d)\n",
+                     dst_device, src_device);
+        return false;
+    }
+    switch (elem) {
+        case PeerElemType::Double: {
+            double* d = static_cast<double*>(dst);
+            const double* s = static_cast<const double*>(src);
+            for (std::size_t i = 0; i < count; ++i) d[i] += alpha * s[i];
+            return true;
+        }
+        case PeerElemType::Float: {
+            float* d = static_cast<float*>(dst);
+            const float* s = static_cast<const float*>(src);
+            const float a = static_cast<float>(alpha);
+            for (std::size_t i = 0; i < count; ++i) d[i] += a * s[i];
+            return true;
+        }
+        case PeerElemType::ComplexDouble: {
+            cuDoubleComplex* d = static_cast<cuDoubleComplex*>(dst);
+            const cuDoubleComplex* s = static_cast<const cuDoubleComplex*>(src);
+            for (std::size_t i = 0; i < count; ++i) {
+                d[i].x += alpha * s[i].x;
+                d[i].y += alpha * s[i].y;
+            }
+            return true;
+        }
+        case PeerElemType::ComplexFloat: {
+            cuComplex* d = static_cast<cuComplex*>(dst);
+            const cuComplex* s = static_cast<const cuComplex*>(src);
+            const float a = static_cast<float>(alpha);
+            for (std::size_t i = 0; i < count; ++i) {
+                d[i].x += a * s[i].x;
+                d[i].y += a * s[i].y;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t max_resident_threads() { return 1; }
 
 #endif  // CTPWA_HAS_CUDA
 
@@ -345,6 +640,17 @@ void dgmm_real(bool left, int m, int n, const ctComplex* A, int lda,
 void daxpy(idx_t n, double alpha, const double* x, double* y)
 {
     cublasDaxpy(handle(), (int)n, &alpha, x, 1, y, 1);
+}
+
+void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
+{
+    CUBLAS_CAXPY(handle(), (int)n, &alpha, x, 1, y, 1);
+}
+
+void axpy_z(idx_t n, cuDoubleComplex alpha, const cuDoubleComplex* x,
+            cuDoubleComplex* y)
+{
+    cublasZaxpy(handle(), (int)n, &alpha, x, 1, y, 1);
 }
 
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)
@@ -529,6 +835,36 @@ void daxpy(idx_t n, double alpha, const double* x, double* y)
 #endif
     for (idx_t i = 0; i < n; ++i)
         y[i] += alpha * x[i];
+}
+
+void axpy(idx_t n, ctComplex alpha, const ctComplex* x, ctComplex* y)
+{
+    if (alpha.x == 1.0 && alpha.y == 0.0) {
+#ifdef _OPENMP
+#      pragma omp parallel for schedule(static)
+#endif
+        for (idx_t i = 0; i < n; ++i)
+            y[i] = cadd(y[i], x[i]);
+        return;
+    }
+#ifdef _OPENMP
+#  pragma omp parallel for schedule(static)
+#endif
+    for (idx_t i = 0; i < n; ++i)
+        y[i] = cadd(y[i], cmul(alpha, x[i]));
+}
+
+void axpy_z(idx_t n, cuDoubleComplex alpha, const cuDoubleComplex* x,
+            cuDoubleComplex* y)
+{
+    // 不依赖 ctComplex 的编译档位（部分 host 单测不定义 CTPWA_DOUBLE_COMPLEX）。
+    for (idx_t i = 0; i < n; ++i) {
+        const double xr = x[i].x, xi = x[i].y;
+        const double yr = y[i].x, yi = y[i].y;
+        y[i] = make_cuDoubleComplex(
+            yr + alpha.x * xr - alpha.y * xi,
+            yi + alpha.x * xi + alpha.y * xr);
+    }
 }
 
 ctComplex dotc(idx_t n, const ctComplex* x, const ctComplex* y)

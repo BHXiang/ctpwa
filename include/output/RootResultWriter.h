@@ -4,8 +4,9 @@
 // `analysis` 把结果填进 `FitResult`，本类只吃 `FitResult const&` + 少量写所需输入
 // （动量表、观测量配置），**不持有任何 analysis 状态**。
 //
-// 目前迁入：legends 树、saved_weight 树。后续按同样的方式逐段搬入
-// （obs 直方图、干涉矩阵、integrals），每搬一段跑一次 write_result 相关用例。
+// 目前迁入：legends 树、saved_weight 树、观测直方图、干涉矩阵/误差矩阵/integrals、
+// writeInterfResult 的逐事件干涉权重。所有写入口都只消费 host `FitResult`（及 host
+// 动量输入 `SavedWeightInputs`），不持有/不引用任何拟合状态。
 #pragma once
 
 #include <FitResult.h>
@@ -44,13 +45,17 @@ public:
     // 逐事件的 total/partial 权重（saved_weight 树）
     void writeSavedWeight(const FitResult& result, const SavedWeightInputs& in);
 
-    // 逐事件的权重 + 干涉对（writeInterfResult 用；树名同为 saved_weight）
-    //   partial_names[i] : 第 i 个分波的分支名（weight_<name>）
-    //   interf[p*q + e]  : 第 q 对干涉、第 e 个事件的值
-    void writeInterfWeights(const FitResult& result, const SavedWeightInputs& in,
-                            const std::vector<std::string>& partial_names,
-                            const std::vector<std::string>& pair_names,
-                            const std::vector<double>& interf);
+    // 逐事件的权重 + 干涉对（writeInterfResult 用；树名同为 saved_weight）。
+    // 数据全部来自 FitResult：result.interf_weights（partial_names / pair_names /
+    // weights[pair*n_phsp + event]）。
+    void writeInterfWeights(const FitResult& result, const SavedWeightInputs& in);
+
+    // 派生结果统一写出（writeResult 用；只消费 host FitResult）：
+    //   1) interference_rec / interference_gen（按相干总额 W 归一化）
+    //   2) error_matrices（interference_rec_err / interference_gen_err，非空才写）
+    //   3) integrals 树（present=true 时）
+    // 对象名、写出顺序与数值口径与旧 writeResult 逐项一致。
+    void writeDerivedResults(const FitResult& result);
 
     // 干涉矩阵（对称）：元素 = 矩阵块 / 相干总额。
     //   diag[i]      = M_ii

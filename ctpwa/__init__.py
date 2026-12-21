@@ -1,7 +1,17 @@
 """ctpwa — 协变张量分波分析（CTPWA）。
 
 本包是**后端门面**：一个 wheel 里同时带 ``_cuda.so`` 与 ``_cpu.so``，
-``import ctpwa`` 时探测可用后端（GPU 优先），选中后把该后端的全部接口转发出来。
+``import ctpwa`` 时探测可用后端（GPU 优先），选中后只暴露精简的公共 API：
+
+  * ``ctpwa.decayinfo``     静态模型（配置解析/参数计划/模型视图）
+  * ``ctpwa.dev``            设备探测/精度与显存查询（设备管理器）
+  * ``ctpwa.analysis``      分析组合根（数据/NLL/Hessian/输出）
+  * ``ctpwa.toymc``         独立 ToyMC（不构造 analysis、不读数据文件）
+  * ``ctpwa.backend()`` / ``ctpwa.build_info()`` 后端与构建信息
+
+其余实现/测试/调试接口（RuntimeBuilder、AmpEvaluator、PhaseSpaceSource、
+Objective 及合成项类型等）**不是公共 API**，统一放在 ``ctpwa._internal``
+（下划线命名空间，可能随重构调整；仅测试/高级/调试用途）。
 
 设计约束
 --------
@@ -27,6 +37,8 @@
 >>> ctpwa.backend()
 'cuda'
 >>> ana = ctpwa.analysis("config.yml")
+>>> info = ctpwa.decayinfo("config.yml")
+>>> toy = ctpwa.toymc(info, source="genbod")
 
 注意
 ----
@@ -145,20 +157,44 @@ def _select():
 
 _impl, _FALLBACK_REASON = _select()
 
-# ---- 转发选中后端的**全部**公开接口 ----
-# 不能只列核心几个：扩展模块还把 DecayInfo / ChainView / DeviceManager 暴露为
-# 公开 API（历史上 ``import ctpwa`` 就能拿到）。0.3.15 只转发了 analysis /
-# PhaseSpaceGenerator / backend / build_info，导致这几个名字消失 → 0.3.16 修复。
+# ---- 公共 API（仅 4 个类 + 2 个必要函数） ----
+# 历史教训（0.3.15→0.3.16）是“漏转发”；现在反过来了：公共门面刻意保持精简，
+# 其余实现/测试/调试接口统一在 `_internal` 命名空间提供（见下）。
+decayinfo = _impl.decayinfo
+dev = _impl.dev
+analysis = _impl.analysis
+toymc = _impl.toymc
+backend = _impl.backend
+build_info = _impl.build_info
+
+#: 顶层公共名字；`dir(ctpwa)` 中非下划线的名字应与此一致（`__version__` 是包元数据）。
+__all__ = [
+    "decayinfo", "dev", "analysis", "toymc",
+    "backend", "build_info",
+]
+
+# ---- 内部/测试/调试接口（非公共 API；下划线命名空间） ----
+import types as _types
+
+_internal = _types.ModuleType(
+    f"{__name__}._internal",
+    "ctpwa 内部/测试/调试接口（非公共 API，可能随重构调整）。"
+    "公共 API 只有 decayinfo / dev / analysis / toymc + backend/build_info。",
+)
 for _name in dir(_impl):
     if not _name.startswith("_"):
-        globals()[_name] = getattr(_impl, _name)
-
-BACKEND = _impl.backend()          # 'cuda' / 'cpu'，便于脚本判断
-
-#: auto 模式下的回退原因（BACKEND == 'cpu' 且原本可用 GPU 判断时为非空）
-FALLBACK_REASON = _FALLBACK_REASON
-
-#: 顶层可用的全部名字 = 后端模块的公开名字 + 本门面新增的两个
-__all__ = sorted(n for n in dir(_impl) if not n.startswith("_")) + [
-    "BACKEND", "FALLBACK_REASON",
-]
+        setattr(_internal, _name, getattr(_impl, _name))
+# 内部/旧测试代码仍可用 CamelCase 名称别名（与公共小写类指向同一 pybind 类型）。
+for _old_name, _new_name in (
+    ("DecayInfo", "decayinfo"),
+    ("DeviceManager", "dev"),
+    ("devicemanager", "dev"),
+    ("ToyMC", "toymc"),
+):
+    setattr(_internal, _old_name, getattr(_impl, _new_name))
+_internal.BACKEND = _impl.backend()          # 'cuda' / 'cpu'
+_internal.FALLBACK_REASON = _FALLBACK_REASON  # auto 模式下的回退原因
+_internal.__all__ = sorted(
+    n for n in vars(_internal) if not n.startswith("_")
+)
+_sys.modules[f"{__name__}._internal"] = _internal

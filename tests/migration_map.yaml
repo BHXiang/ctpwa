@@ -1,0 +1,2018 @@
+# pytest 迁移 invariant 清单（guide §9.3）：73 个旧根测试文件 → 新三层目录目标。
+# 校验：python3 scripts/check_test_migration.py --strict --json；
+# 快速结构合同：tests/contracts/test_migration_invariants.py（不启动 pytest 子进程）。
+version: 1
+description: pytest 迁移 invariant 清单（guide §9.3）：73 个旧根测试文件 → 新目录目标；layer 取值为 debug/functional/scenario/contracts/hardware（跨层拆分时给 layers 列表）；old_files.tests
+  为 old_test_fn → [new_file::new_test_fn, ...]；replaced_by 为确无直接对应时的说明；new_invariants 为 Track B/迁移扩展新增覆盖。
+old_inventory:
+  source: tests/baselines/old_test_functions.json (git HEAD snapshot)
+  files: 73
+  tests: 569
+old_files:
+  tests/test_all_configs.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_deep_4pi0_smoke.py
+    tests:
+      test_zero_sl_combination_config_constructs:
+      - tests/debug/test_deep_4pi0_smoke.py::test_zero_sl_combination_config_constructs
+    notes: →debug/test_deep_4pi0_smoke.py；4/5 体深链流程覆盖见 scenarios/test_process_4body.py（Track B）。
+    backend: cpu+cuda
+  tests/test_architecture_boundaries.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_architecture.py
+    - tests/functional/test_public_api_contract.py
+    tests:
+      test_result_builder_does_not_include_analysis_header:
+      - tests/contracts/test_architecture.py::test_result_builder_does_not_include_analysis_header
+      test_phsp_gram_build_does_not_include_analysis_header:
+      - tests/contracts/test_architecture.py::test_phsp_gram_build_does_not_include_analysis_header
+      test_support_headers_are_independent_and_hold_moved_helpers:
+      - tests/contracts/test_architecture.py::test_support_headers_are_independent_and_hold_moved_helpers
+      test_model_layer_does_not_depend_on_analysis_or_app:
+      - tests/contracts/test_architecture.py::test_model_layer_does_not_depend_on_analysis_or_app
+      test_decay_info_public_header_uses_opaque_immutable_pimpl:
+      - tests/contracts/test_architecture.py::test_decay_info_public_header_uses_opaque_immutable_pimpl
+      test_public_model_api_surface:
+      - tests/functional/test_public_api_contract.py::test_public_model_api_surface
+      test_analysis_get_decay_info_exposes_same_static_model:
+      - tests/functional/test_public_api_contract.py::test_analysis_get_decay_info_exposes_same_static_model
+    layers:
+    - functional
+    - contracts
+    notes: 5 静态→contracts/test_architecture.py；2 API→functional/test_public_api_contract.py。
+    backend: cpu+cuda
+  tests/test_barrier.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_barrier.py
+    tests:
+      test_bf_defaults_unchanged:
+      - tests/functional/test_barrier.py::test_bf_defaults_unchanged
+      test_has_bf_false_equals_bf_d_zero:
+      - tests/functional/test_barrier.py::test_has_bf_false_equals_bf_d_zero
+      test_resonance_overrides_global:
+      - tests/functional/test_barrier.py::test_resonance_overrides_global
+      test_step_overrides_resonance:
+      - tests/functional/test_barrier.py::test_step_overrides_resonance
+      test_intermediate_name_indirection:
+      - tests/functional/test_barrier.py::test_intermediate_name_indirection
+      test_has_bf_resonance_and_step_levels:
+      - tests/functional/test_barrier.py::test_has_bf_resonance_and_step_levels
+      test_barrier_really_applies_by_default:
+      - tests/functional/test_barrier.py::test_barrier_really_applies_by_default
+    backend: cpu+cuda
+  tests/test_chains_exact.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_chains_exact.py
+    tests:
+      test_chain_exact_preserves_trans_grouping:
+      - tests/debug/test_chains_exact.py::test_chain_exact_preserves_trans_grouping
+      test_chain_exact_subset_no_cartesian_product:
+      - tests/debug/test_chains_exact.py::test_chain_exact_subset_no_cartesian_product
+    notes: 旧 host 2 例→debug/test_chains_exact.py；Track B analysis 级三类（等价选择/子集 vs 最小配置/真子集差异，trans_multi_step/trans_multi）在 scenarios/test_chains_exact.py（new_invariants）。
+    backend: cpu+cuda
+  tests/test_config_validation.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_config_validation.py
+    tests:
+      test_valid_config_with_missing_data_files_is_host_only_valid:
+      - tests/functional/test_config_validation.py::test_valid_config_with_missing_data_files_is_host_only_valid
+      test_minimal_phasespace_config_parses_but_is_not_a_model:
+      - tests/functional/test_config_validation.py::test_minimal_phasespace_config_parses_but_is_not_a_model
+      test_zero_mass_particle_allowed:
+      - tests/functional/test_config_validation.py::test_zero_mass_particle_allowed
+      test_external_resonance_fragment_is_not_standalone_config:
+      - tests/functional/test_config_validation.py::test_external_resonance_fragment_is_not_standalone_config
+      test_existing_configs_compat_scan:
+      - tests/functional/test_config_validation.py::test_existing_configs_compat_scan
+      test_custom_p33_is_structurally_valid_but_rejected_by_model_limit:
+      - tests/functional/test_config_validation.py::test_custom_p33_is_structurally_valid_but_rejected_by_model_limit
+      test_missing_config_file_fails:
+      - tests/functional/test_config_validation.py::test_missing_config_file_fails
+      test_yaml_syntax_error_fails:
+      - tests/functional/test_config_validation.py::test_yaml_syntax_error_fails
+      test_root_not_mapping_fails:
+      - tests/functional/test_config_validation.py::test_root_not_mapping_fails
+      test_empty_file_fails:
+      - tests/functional/test_config_validation.py::test_empty_file_fails
+      test_invalid_particles_fail:
+      - tests/functional/test_config_validation.py::test_invalid_particles_fail
+      test_invalid_data_section_fails:
+      - tests/functional/test_config_validation.py::test_invalid_data_section_fails
+      test_data_order_unknown_particle_fails:
+      - tests/functional/test_config_validation.py::test_data_order_unknown_particle_fails
+      test_late_constraints_type_errors_fail:
+      - tests/functional/test_config_validation.py::test_late_constraints_type_errors_fail
+      test_decaychains_wrong_type_fails:
+      - tests/functional/test_config_validation.py::test_decaychains_wrong_type_fails
+      test_resonances_missing_model_fails:
+      - tests/functional/test_config_validation.py::test_resonances_missing_model_fails
+      test_resonances_bad_free_type_fails:
+      - tests/functional/test_config_validation.py::test_resonances_bad_free_type_fails
+      test_invalid_constraints_fields_fail:
+      - tests/functional/test_config_validation.py::test_invalid_constraints_fields_fail
+      test_invalid_precision_fails:
+      - tests/functional/test_config_validation.py::test_invalid_precision_fails
+      test_valid_precision_values_accepted:
+      - tests/functional/test_config_validation.py::test_valid_precision_values_accepted
+      test_external_resonances_missing_fails:
+      - tests/functional/test_config_validation.py::test_external_resonances_missing_fails
+      test_external_resonances_yaml_error_fails:
+      - tests/functional/test_config_validation.py::test_external_resonances_yaml_error_fails
+      test_external_resonances_empty_or_nonmap_fails:
+      - tests/functional/test_config_validation.py::test_external_resonances_empty_or_nonmap_fails
+      test_external_resonances_valid:
+      - tests/functional/test_config_validation.py::test_external_resonances_valid
+      test_external_chains_filter_missing_or_empty_fails:
+      - tests/functional/test_config_validation.py::test_external_chains_filter_missing_or_empty_fails
+      test_external_chains_filter_valid_and_no_match:
+      - tests/functional/test_config_validation.py::test_external_chains_filter_valid_and_no_match
+      test_external_chains_exact_files_fail:
+      - tests/functional/test_config_validation.py::test_external_chains_exact_files_fail
+      test_external_chains_exact_valid_and_no_match:
+      - tests/functional/test_config_validation.py::test_external_chains_exact_valid_and_no_match
+      test_chains_filter_selects_nothing_model_invalid:
+      - tests/functional/test_config_validation.py::test_chains_filter_selects_nothing_model_invalid
+      test_chains_exact_selects_nothing_model_invalid:
+      - tests/functional/test_config_validation.py::test_chains_exact_selects_nothing_model_invalid
+      test_no_decaychains_model_invalid:
+      - tests/functional/test_config_validation.py::test_no_decaychains_model_invalid
+      test_empty_decaychains_model_invalid:
+      - tests/functional/test_config_validation.py::test_empty_decaychains_model_invalid
+      test_chain_without_decay_steps_invalid:
+      - tests/functional/test_config_validation.py::test_chain_without_decay_steps_invalid
+      test_malformed_decaychains_structure_fails:
+      - tests/functional/test_config_validation.py::test_malformed_decaychains_structure_fails
+      test_unknown_resonance_in_intermediates_model_invalid:
+      - tests/functional/test_config_validation.py::test_unknown_resonance_in_intermediates_model_invalid
+      test_unknown_resonance_in_one_chain_rejects_whole_model:
+      - tests/functional/test_config_validation.py::test_unknown_resonance_in_one_chain_rejects_whole_model
+      test_unknown_intermediate_in_decay_step_model_invalid:
+      - tests/functional/test_config_validation.py::test_unknown_intermediate_in_decay_step_model_invalid
+      test_resonance_jp_mismatch_model_invalid:
+      - tests/functional/test_config_validation.py::test_resonance_jp_mismatch_model_invalid
+      test_auto_detect_unknown_resonance_fails:
+      - tests/functional/test_config_validation.py::test_auto_detect_unknown_resonance_fails
+      test_auto_detect_requires_resonance_jp:
+      - tests/functional/test_config_validation.py::test_auto_detect_requires_resonance_jp
+      test_explicit_jp_with_resonance_without_jp_valid:
+      - tests/functional/test_config_validation.py::test_explicit_jp_with_resonance_without_jp_valid
+      test_invalid_plot_items_fail:
+      - tests/functional/test_config_validation.py::test_invalid_plot_items_fail
+      test_legacy_plot_map_still_accepted:
+      - tests/functional/test_config_validation.py::test_legacy_plot_map_still_accepted
+      test_analysis_raises_runtime_error_on_invalid_configs:
+      - tests/functional/test_config_validation.py::test_analysis_raises_runtime_error_on_invalid_configs
+    notes: 89 例（44 函数，含参数化）全量在 functional/test_config_validation.py；debug/test_config_errors.py 为 debug 层新命名失败模式 smoke（new_invariants）。
+    backend: cpu+cuda
+  tests/test_constraints.py:
+    layer: scenario
+    new_files:
+    - tests/functional/test_constraints.py
+    - tests/scenarios/test_constraints_numeric.py
+    tests:
+      test_constraints_baseline:
+      - tests/functional/test_constraints.py::test_constraints_baseline
+      test_fix_var_reduces_free:
+      - tests/functional/test_constraints.py::test_fix_var_reduces_free
+      test_free_var_cancels_fix:
+      - tests/functional/test_constraints.py::test_free_var_cancels_fix
+      test_var_range_override:
+      - tests/functional/test_constraints.py::test_var_range_override
+      test_var_equal_reduces_free:
+      - tests/functional/test_constraints.py::test_var_equal_reduces_free
+      test_var_equal_shared_value:
+      - tests/scenarios/test_constraints_numeric.py::test_var_equal_shared_value
+      test_var_equal_recalc_amp:
+      - tests/scenarios/test_constraints_numeric.py::test_var_equal_recalc_amp
+      test_gauss_penalty_zero_at_mu:
+      - tests/scenarios/test_constraints_numeric.py::test_gauss_penalty_zero_at_mu
+      test_gauss_penalty_quadratic:
+      - tests/scenarios/test_constraints_numeric.py::test_gauss_penalty_quadratic
+      test_gauss_gradient_penalty:
+      - tests/scenarios/test_constraints_numeric.py::test_gauss_gradient_penalty
+      test_gauss_hessian_diag:
+      - tests/scenarios/test_constraints_numeric.py::test_gauss_hessian_diag
+    layers:
+    - functional
+    - scenario
+    notes: 5 结构→functional/test_constraints.py；6 数值→scenarios/test_constraints_numeric.py。
+    backend: cpu+cuda
+  tests/test_cpu_api.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_build_and_api.py
+    - tests/functional/test_public_api_contract.py
+    tests:
+      test_public_facade_is_minimal_and_internal_namespace_forwards_backend:
+      - tests/functional/test_public_api_contract.py::test_public_facade_is_minimal_and_internal_namespace_forwards_backend
+      test_documented_api_present:
+      - tests/debug/test_build_and_api.py::test_documented_api_present
+      test_decay_info_usable:
+      - tests/debug/test_build_and_api.py::test_decay_info_usable
+      test_backend_string:
+      - tests/debug/test_build_and_api.py::test_backend_string
+      test_build_info_dict:
+      - tests/debug/test_build_and_api.py::test_build_info_dict
+      test_cpu_tensor_accepted:
+      - tests/debug/test_build_and_api.py::test_cpu_tensor_accepted
+      test_cuda_tensor_rejected:
+      - tests/debug/test_build_and_api.py::test_cuda_tensor_rejected
+      test_extended_vector:
+      - tests/debug/test_build_and_api.py::test_extended_vector
+      test_precision_float_accepted_as_double:
+      - tests/debug/test_build_and_api.py::test_precision_float_accepted_as_double
+      test_phase_space_generator_cpu:
+      - tests/debug/test_build_and_api.py::test_phase_space_generator_cpu
+    layers:
+    - debug
+    - functional
+    backend: cpu_only
+  tests/test_cpu_backend.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_cpu_determinism.py
+    tests:
+      test_construct_and_nll_finite:
+      - tests/functional/test_cpu_determinism.py::test_construct_and_nll_finite
+      test_nll_is_negative_free:
+      - tests/functional/test_cpu_determinism.py::test_nll_is_negative_free
+      test_golden_nll_simple:
+      - tests/functional/test_cpu_determinism.py::test_golden_nll_simple
+      test_repeatable_bitwise:
+      - tests/functional/test_cpu_determinism.py::test_repeatable_bitwise
+      test_independent_of_omp_threads:
+      - tests/functional/test_cpu_determinism.py::test_independent_of_omp_threads
+      test_hessian_repeatable_bitwise:
+      - tests/functional/test_cpu_determinism.py::test_hessian_repeatable_bitwise
+      test_backend_is_cpu:
+      - tests/functional/test_cpu_determinism.py::test_backend_is_cpu
+      test_build_info:
+      - tests/functional/test_cpu_determinism.py::test_build_info
+    notes: 8 个旧函数保留原名在 functional/test_cpu_determinism.py（cpu_only，functional 层）；debug 层秒级入口为 debug/test_cpu_smoke.py 的新命名 smoke（new_invariants）。
+    backend: cpu_only
+  tests/test_cpu_numerics.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_cpu_numerics.py
+    - tests/scenarios/test_weights_write.py
+    tests:
+      test_gradient_matches_fd:
+      - tests/functional/test_cpu_numerics.py::test_gradient_matches_fd
+      test_hessian_symmetric:
+      - tests/functional/test_cpu_numerics.py::test_hessian_symmetric
+      test_hessian_full_matches_fd:
+      - tests/functional/test_cpu_numerics.py::test_hessian_full_matches_fd
+      test_hessian_theta_block_matches_fd:
+      - tests/functional/test_cpu_numerics.py::test_hessian_theta_block_matches_fd
+      test_hessian_shape:
+      - tests/functional/test_cpu_numerics.py::test_hessian_shape
+      test_hessian_eigenvalues_real:
+      - tests/functional/test_cpu_numerics.py::test_hessian_eigenvalues_real
+      test_bkg_sign_in_coupling_hessian:
+      - tests/functional/test_cpu_numerics.py::test_bkg_sign_in_coupling_hessian
+      test_phsp_weights_nll_grad_hessian:
+      - tests/scenarios/test_weights_write.py::test_phsp_weights_nll_grad_hessian
+      test_data_weights_nll_grad_hessian:
+      - tests/scenarios/test_weights_write.py::test_data_weights_nll_grad_hessian
+    layers:
+    - functional
+    - scenario
+    notes: 7 数值→functional/test_cpu_numerics.py（cpu_only）；2 weights 回归→scenarios/test_weights_write.py。
+    backend: cpu_only
+  tests/test_custom.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_custom.py
+    - tests/scenarios/test_custom_hessian.py
+    tests:
+      test_custom_config_loads:
+      - tests/functional/test_custom.py::test_custom_config_loads
+      test_custom_param_names:
+      - tests/functional/test_custom.py::test_custom_param_names
+      test_custom_param_bounds:
+      - tests/functional/test_custom.py::test_custom_param_bounds
+      test_custom_equals_bw:
+      - tests/functional/test_custom.py::test_custom_equals_bw
+      test_custom_gradient_equals_bw:
+      - tests/functional/test_custom.py::test_custom_gradient_equals_bw
+      test_custom_nll_reproducible:
+      - tests/functional/test_custom.py::test_custom_nll_reproducible
+      test_custom_nll_finite:
+      - tests/functional/test_custom.py::test_custom_nll_finite
+      test_custom_gradient_vs_fd:
+      - tests/functional/test_custom.py::test_custom_gradient_vs_fd
+      test_custom_hessian_symmetric:
+      - tests/scenarios/test_custom_hessian.py::test_custom_hessian_symmetric
+      test_custom_hessian_finite:
+      - tests/scenarios/test_custom_hessian.py::test_custom_hessian_finite
+      test_custom_hessian_vs_fd:
+      - tests/scenarios/test_custom_hessian.py::test_custom_hessian_vs_fd
+      test_custom_hessian_vtheta_vs_fd:
+      - tests/scenarios/test_custom_hessian.py::test_custom_hessian_vtheta_vs_fd
+    layers:
+    - functional
+    - scenario
+    notes: 加载/参数/等价/梯度/可复现/有限→functional/test_custom.py；Hessian 对称/有限/FD/vθ→scenarios/test_custom_hessian.py。
+    backend: cpu+cuda
+  tests/test_custom_models.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_custom.py
+    - tests/scenarios/test_custom_hessian.py
+    tests:
+      test_dsl_model_matches_builtin:
+      - tests/functional/test_custom.py::test_dsl_model_matches_builtin
+      test_custom_q0_func_gradient_vs_fd:
+      - tests/scenarios/test_custom_hessian.py::test_custom_q0_func_gradient_vs_fd
+    layers:
+    - functional
+    - scenario
+    notes: DSL 等价→functional/test_custom.py；q0 FD→scenarios/test_custom_hessian.py。
+    backend: cpu+cuda
+  tests/test_custom_q0.py:
+    layer: scenario
+    new_files:
+    - tests/functional/test_custom.py
+    - tests/scenarios/test_custom_hessian.py
+    tests:
+      test_custom_q0_config_loads:
+      - tests/functional/test_custom.py::test_custom_q0_config_loads
+      test_custom_q0_gradient_vs_fd:
+      - tests/scenarios/test_custom_hessian.py::test_custom_q0_gradient_vs_fd
+      test_custom_q0_hessian_symmetric:
+      - tests/scenarios/test_custom_hessian.py::test_custom_q0_hessian_symmetric
+    layers:
+    - functional
+    - scenario
+    notes: q0 加载→functional/test_custom.py；梯度/Hessian→scenarios/test_custom_hessian.py。
+    backend: cpu+cuda
+  tests/test_data_weights_write.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_write_result_weights.py
+    tests:
+      test_plot_obs_hdata_uses_data_weights:
+      - tests/functional/test_write_result_weights.py::test_plot_obs_hdata_uses_data_weights
+      test_legacy_mass_angle_dalitz_removed:
+      - tests/functional/test_write_result_weights.py::test_legacy_mass_angle_dalitz_removed
+    backend: cpu+cuda
+  tests/test_deep_chains.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_deep_chains.py
+    tests:
+      test_deep_4pi0_symmetric_and_3level_chains:
+      - tests/debug/test_deep_chains.py::test_deep_4pi0_symmetric_and_3level_chains
+      test_ppbar_two_pairings_exactly:
+      - tests/debug/test_deep_chains.py::test_ppbar_two_pairings_exactly
+      test_ppbar_analysis_builds_valid_waves:
+      - tests/debug/test_deep_chains.py::test_ppbar_analysis_builds_valid_waves
+    backend: cpu+cuda
+  tests/test_device_leak.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_memory_ledger.py
+    tests:
+      test_get_nll_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_get_nll_does_not_leak
+      test_get_hessian_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_get_hessian_does_not_leak
+      test_get_intensity_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_get_intensity_does_not_leak
+      test_generate_mc_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_generate_mc_does_not_leak
+      test_write_result_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_write_result_does_not_leak
+      test_write_result_helper_exception_frees_partial_momenta:
+      - tests/functional/test_memory_ledger.py::test_write_result_helper_exception_frees_partial_momenta
+      test_write_interf_result_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_write_interf_result_does_not_leak
+      test_write_interf_result_streaming_does_not_leak:
+      - tests/functional/test_memory_ledger.py::test_write_interf_result_streaming_does_not_leak
+      test_release_frees_analysis_owned_workspaces:
+      - tests/functional/test_memory_ledger.py::test_release_frees_analysis_owned_workspaces
+    notes: 9 例全量→functional/test_memory_ledger.py（internal marker）。
+    backend: cpu+cuda
+  tests/test_efficiency.py:
+    layer: scenario
+    new_files:
+    - tests/functional/test_fit_fraction_api.py
+    - tests/scenarios/test_fit_fraction.py
+    tests:
+      test_efficiency_same_file_center_is_one:
+      - tests/scenarios/test_fit_fraction.py::test_efficiency_same_file_center_is_one
+      test_efficiency_missing_phsp_truth_returns_empty:
+      - tests/functional/test_fit_fraction_api.py::test_efficiency_missing_phsp_truth_returns_empty
+      test_efficiency_double_arg_overload:
+      - tests/functional/test_fit_fraction_api.py::test_efficiency_double_arg_overload
+      test_fit_fractions_accepts_backend_hessian:
+      - tests/functional/test_fit_fraction_api.py::test_fit_fractions_accepts_backend_hessian
+      test_fit_fractions_missing_phsp_truth_early_return:
+      - tests/functional/test_fit_fraction_api.py::test_fit_fractions_missing_phsp_truth_early_return
+      test_truth_weights_uniform_equals_unweighted:
+      - tests/scenarios/test_fit_fraction.py::test_truth_weights_uniform_equals_unweighted
+      test_phsp_weights_uniform_equals_unweighted:
+      - tests/scenarios/test_fit_fraction.py::test_phsp_weights_uniform_equals_unweighted
+      test_truth_weights_equal_repeated_events:
+      - tests/scenarios/test_fit_fraction.py::test_truth_weights_equal_repeated_events
+      test_truth_weights_bad_file_raises:
+      - tests/functional/test_fit_fraction_api.py::test_truth_weights_bad_file_raises
+      test_truth_weights_root_matches_dat:
+      - tests/functional/test_fit_fraction_api.py::test_truth_weights_root_matches_dat
+      test_fit_fraction_matrix_matches_api_and_total:
+      - tests/scenarios/test_fit_fraction.py::test_fit_fraction_matrix_matches_api_and_total
+      test_fit_fraction_matrix_empty_without_truth:
+      - tests/scenarios/test_fit_fraction.py::test_fit_fraction_matrix_empty_without_truth
+      test_fit_fraction_matrix_phsp_sample_matches_truth:
+      - tests/scenarios/test_fit_fraction.py::test_fit_fraction_matrix_phsp_sample_matches_truth
+      test_write_result_interference_equals_matrix:
+      - tests/scenarios/test_fit_fraction.py::test_write_result_interference_equals_matrix
+      test_efficiency_equals_matrix_ratio:
+      - tests/scenarios/test_fit_fraction.py::test_efficiency_equals_matrix_ratio
+    layers:
+    - functional
+    - scenario
+    notes: 6 API 合同→functional/test_fit_fraction_api.py；9 场景/矩阵→scenarios/test_fit_fraction.py。
+    backend: cpu+cuda
+  tests/test_endtoend.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_process_3body.py
+    - tests/scenarios/test_real_data.py
+    tests:
+      test_fit_nll_decreases:
+      - tests/scenarios/test_process_3body.py::test_fit_nll_decreases
+      test_fit_no_nan:
+      - tests/scenarios/test_process_3body.py::test_fit_no_nan
+      test_write_result:
+      - tests/scenarios/test_process_3body.py::test_write_result
+      test_write_result_with_trans:
+      - tests/scenarios/test_process_3body.py::test_write_result_with_trans
+      test_recalc_amp_changes_nll:
+      - tests/scenarios/test_process_3body.py::test_recalc_amp_changes_nll
+      test_real_data_smoke:
+      - tests/scenarios/test_real_data.py::test_real_data_smoke
+      test_real_fit_benchmark:
+      - tests/scenarios/test_real_data.py::test_real_fit_benchmark
+    notes: 5 三体流程→scenarios/test_process_3body.py；2 真实数据→scenarios/test_real_data.py（real_data marker）。
+    backend: real_data
+  tests/test_fd_utils.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_fd_utils.py
+    tests:
+      test_fd_hessian_is_exact_for_quadratic:
+      - tests/debug/test_fd_utils.py::test_fd_hessian_is_exact_for_quadratic
+      test_fd_hessian_subset_restricts_rows_and_columns:
+      - tests/debug/test_fd_utils.py::test_fd_hessian_subset_restricts_rows_and_columns
+      test_verdict_pass_when_consistent:
+      - tests/debug/test_fd_utils.py::test_verdict_pass_when_consistent
+      test_verdict_fail_on_significant_entry_and_reports_it:
+      - tests/debug/test_fd_utils.py::test_verdict_fail_on_significant_entry_and_reports_it
+      test_insignificant_entry_perturbation_is_ignored:
+      - tests/debug/test_fd_utils.py::test_insignificant_entry_perturbation_is_ignored
+      test_noisy_fd_never_reported_as_fail:
+      - tests/debug/test_fd_utils.py::test_noisy_fd_never_reported_as_fail
+      test_eig_min_report_resolvability:
+      - tests/debug/test_fd_utils.py::test_eig_min_report_resolvability
+      test_free_idx_drops_two_reference_coords:
+      - tests/debug/test_fd_utils.py::test_free_idx_drops_two_reference_coords
+    backend: cpu+cuda
+  tests/test_fit_mode.py:
+    layer: debug
+    new_files:
+    - tests/contracts/test_docs_fit_mode.py
+    - tests/debug/test_fit_mode.py
+    tests:
+      test_default_fit_mode_is_zero:
+      - tests/debug/test_fit_mode.py::test_default_fit_mode_is_zero
+      test_vspace_changes_parameterization:
+      - tests/debug/test_fit_mode.py::test_vspace_changes_parameterization
+      test_post_construction_setfitmode_same_mode_is_noop:
+      - tests/debug/test_fit_mode.py::test_post_construction_setfitmode_same_mode_is_noop
+      test_post_construction_setfitmode_different_mode_raises:
+      - tests/debug/test_fit_mode.py::test_post_construction_setfitmode_different_mode_raises
+      test_post_construction_setfitmode_invalid_value_raises:
+      - tests/debug/test_fit_mode.py::test_post_construction_setfitmode_invalid_value_raises
+      test_fit_mode_fail_fast_contract_in_binding_and_readme:
+      - tests/contracts/test_docs_fit_mode.py::test_fit_mode_fail_fast_contract_in_binding_and_readme
+    layers:
+    - debug
+    - contracts
+    backend: cpu+cuda
+  tests/test_fit_state_purity.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_fit_purity.py
+    - tests/scenarios/test_state_lifecycle.py
+    tests:
+      test_nll_function_has_no_internal_amplitude_recompute:
+      - tests/contracts/test_fit_purity.py::test_nll_function_has_no_internal_amplitude_recompute
+      test_full_hessian_has_no_internal_recompute_or_gram_rebuild:
+      - tests/contracts/test_fit_purity.py::test_full_hessian_has_no_internal_recompute_or_gram_rebuild
+      test_caller_ensure_precondition_is_documented:
+      - tests/contracts/test_fit_purity.py::test_caller_ensure_precondition_is_documented
+      test_nll_autograd_signature_and_return_arity_unchanged:
+      - tests/contracts/test_fit_purity.py::test_nll_autograd_signature_and_return_arity_unchanged
+      test_interleaved_nll_gradient_and_hessian_do_not_mix_theta:
+      - tests/scenarios/test_state_lifecycle.py::test_interleaved_nll_gradient_and_hessian_do_not_mix_theta
+    layers:
+    - scenario
+    - contracts
+    notes: 4 静态→contracts/test_fit_purity.py；1 动态交错→scenarios/test_state_lifecycle.py。
+    backend: cpu+cuda
+  tests/test_float_mode.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_precision_modes.py
+    tests:
+      test_float_fixed_theta_matches_double:
+      - tests/functional/test_precision_modes.py::test_float_fixed_theta_matches_double
+      test_float_free_theta_matches:
+      - tests/functional/test_precision_modes.py::test_float_free_theta_matches
+      test_float_hessian_matches:
+      - tests/functional/test_precision_modes.py::test_float_hessian_matches
+      test_float_fixed_theta_write_result:
+      - tests/functional/test_precision_modes.py::test_float_fixed_theta_write_result
+    notes: 与 test_precision.py 合并→functional/test_precision_modes.py。
+    backend: cuda_required
+  tests/test_forward_ad.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_forward_ad.py
+    - tests/scenarios/test_precision_special.py
+    tests:
+      test_default_ad_matches_bytecode:
+      - tests/functional/test_forward_ad.py::test_default_ad_matches_bytecode
+      test_custom_p32_finite:
+      - tests/functional/test_forward_ad.py::test_custom_p32_finite
+      test_custom_p33_rejected:
+      - tests/functional/test_forward_ad.py::test_custom_p33_rejected
+      test_custom_p32_gradient_fd:
+      - tests/functional/test_forward_ad.py::test_custom_p32_gradient_fd
+      test_custom_p17_hessian_rejected:
+      - tests/functional/test_forward_ad.py::test_custom_p17_hessian_rejected
+      test_flatte_multi_channel_hessian:
+      - tests/scenarios/test_precision_special.py::test_flatte_multi_channel_hessian
+    layers:
+    - functional
+    - scenario
+    notes: 5 例→functional/test_forward_ad.py；Flatte 多道 Hessian→scenarios/test_precision_special.py；BWR spec 用例来自 test_hessian_bwr_spec.py。
+    backend: cuda_required
+  tests/test_free_phsp.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_streaming_phsp.py
+    tests:
+      test_free_phsp_nll_matches_baseline:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_nll_matches_baseline
+      test_free_phsp_gradient_vs_fd:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_gradient_vs_fd
+      test_free_phsp_write_result:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_write_result
+      test_free_phsp_getPhspTensor_raises:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_getPhspTensor_raises
+      test_free_phsp_flag_ignored_with_free_params:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_flag_ignored_with_free_params
+    notes: 与 test_free_phsp_matrix.py 合并→scenarios/test_streaming_phsp.py。
+    backend: cpu+cuda
+  tests/test_free_phsp_matrix.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_streaming_phsp.py
+    tests:
+      test_free_phsp_matrix_matches_resident:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_matrix_matches_resident
+      test_free_phsp_weighted_matrix_matches_resident:
+      - tests/scenarios/test_streaming_phsp.py::test_free_phsp_weighted_matrix_matches_resident
+    notes: 与 test_free_phsp.py 合并→scenarios/test_streaming_phsp.py。
+    backend: cpu+cuda
+  tests/test_hessian_bwr_spec.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_precision_special.py
+    tests:
+      test_bwr_spec_matches_bytecode:
+      - tests/scenarios/test_precision_special.py::test_bwr_spec_matches_bytecode
+    notes: →scenarios/test_precision_special.py（cuda_required）。
+    backend: cuda_required
+  tests/test_hessian_diagnostics.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_hessian_diagnostics.py
+    tests:
+      test_active_bound_hides_outward_negative_curvature:
+      - tests/debug/test_hessian_diagnostics.py::test_active_bound_hides_outward_negative_curvature
+      test_boundary_with_inward_gradient_is_not_active:
+      - tests/debug/test_hessian_diagnostics.py::test_boundary_with_inward_gradient_is_not_active
+      test_fixed_reference_rows_are_ignored:
+      - tests/debug/test_hessian_diagnostics.py::test_fixed_reference_rows_are_ignored
+      test_all_directions_active_is_trivially_pd:
+      - tests/debug/test_hessian_diagnostics.py::test_all_directions_active_is_trivially_pd
+      test_kkt_projection_uses_bounds:
+      - tests/debug/test_hessian_diagnostics.py::test_kkt_projection_uses_bounds
+      test_nonfinite_hessian_is_reported_not_silently_pd:
+      - tests/debug/test_hessian_diagnostics.py::test_nonfinite_hessian_is_reported_not_silently_pd
+      test_summary_lists_active_parameter_names:
+      - tests/debug/test_hessian_diagnostics.py::test_summary_lists_active_parameter_names
+      test_error_mapping_uses_grouped_layout_not_interleaved:
+      - tests/debug/test_hessian_diagnostics.py::test_error_mapping_uses_grouped_layout_not_interleaved
+      test_error_mapping_marks_active_parameters_nan:
+      - tests/debug/test_hessian_diagnostics.py::test_error_mapping_marks_active_parameters_nan
+    backend: cpu+cuda
+  tests/test_identical.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_identical.py
+    tests:
+      test_nll_symmetric_under_swap:
+      - tests/scenarios/test_identical.py::test_nll_symmetric_under_swap
+      test_model_hist_matches_weights:
+      - tests/scenarios/test_identical.py::test_model_hist_matches_weights
+      test_model_intensity_symmetric:
+      - tests/scenarios/test_identical.py::test_model_intensity_symmetric
+      test_gradient_vs_fd:
+      - tests/scenarios/test_identical.py::test_gradient_vs_fd
+      test_hessian_symmetric_finite:
+      - tests/scenarios/test_identical.py::test_hessian_symmetric_finite
+    backend: cpu+cuda
+  tests/test_interference.py:
+    layer: scenario
+    new_files:
+    - tests/functional/test_fit_fraction_api.py
+    - tests/scenarios/test_fit_fraction.py
+    tests:
+      test_write_result_interference_is_normalized:
+      - tests/scenarios/test_fit_fraction.py::test_write_result_interference_is_normalized
+      test_write_result_interference_rec_gen:
+      - tests/scenarios/test_fit_fraction.py::test_write_result_interference_rec_gen
+      test_write_result_skips_raw_matrices_via_env:
+      - tests/functional/test_fit_fraction_api.py::test_write_result_skips_raw_matrices_via_env
+    layers:
+    - functional
+    - scenario
+    notes: 1 env/API→functional/test_fit_fraction_api.py；2 归一化/rec-gen 场景→scenarios/test_fit_fraction.py。
+    backend: cpu+cuda
+  tests/test_interp.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_models_extended.py
+    tests:
+      test_interp_table_enters_amplitude:
+      - tests/scenarios/test_models_extended.py::test_interp_table_enters_amplitude
+      test_interp_options_nested_and_direct_agree:
+      - tests/scenarios/test_models_extended.py::test_interp_options_nested_and_direct_agree
+      test_interp_reproduces_bw_shape:
+      - tests/scenarios/test_models_extended.py::test_interp_reproduces_bw_shape
+    notes: 与 test_nested_resonances.py 合并→scenarios/test_models_extended.py。
+    backend: cpu+cuda
+  tests/test_legends.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_legends.py
+    tests:
+      test_legends_three_rows:
+      - tests/functional/test_legends.py::test_legends_three_rows
+      test_legends_multi_mode_intermediate:
+      - tests/functional/test_legends.py::test_legends_multi_mode_intermediate
+      test_legends_rules_match_intermediate_not_list_order:
+      - tests/functional/test_legends.py::test_legends_rules_match_intermediate_not_list_order
+      test_deep_intermediate_avoids_chain_particles:
+      - tests/functional/test_legends.py::test_deep_intermediate_avoids_chain_particles
+      test_chain_filter_by_resonance:
+      - tests/functional/test_legends.py::test_chain_filter_by_resonance
+    backend: cpu+cuda
+  tests/test_m2_boundaries.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_architecture.py
+    - tests/functional/test_public_api_contract.py
+    tests:
+      test_public_namespace_does_not_export_state_or_result_types:
+      - tests/functional/test_public_api_contract.py::test_public_namespace_does_not_export_state_or_result_types
+      test_pybind_does_not_expose_state_snapshot_or_result_types:
+      - tests/contracts/test_architecture.py::test_pybind_does_not_expose_state_snapshot_or_result_types
+      test_public_analysis_api_surface_preserved:
+      - tests/functional/test_public_api_contract.py::test_public_analysis_api_surface_preserved
+      test_output_layer_does_not_include_state_or_analysis_headers:
+      - tests/contracts/test_architecture.py::test_output_layer_does_not_include_state_or_analysis_headers
+      test_fit_result_is_host_only:
+      - tests/contracts/test_architecture.py::test_fit_result_is_host_only
+      test_root_result_writer_consumes_only_host_fit_result:
+      - tests/contracts/test_architecture.py::test_root_result_writer_consumes_only_host_fit_result
+      test_analysis_write_delegates_writing_to_output_layer:
+      - tests/contracts/test_architecture.py::test_analysis_write_delegates_writing_to_output_layer
+      test_fit_snapshot_is_call_scoped_non_owning_and_non_copyable:
+      - tests/contracts/test_architecture.py::test_fit_snapshot_is_call_scoped_non_owning_and_non_copyable
+      test_analysis_h_single_runtime_and_state_ownership:
+      - tests/contracts/test_architecture.py::test_analysis_h_single_runtime_and_state_ownership
+      test_app_layer_has_no_model_reexpansion_or_extra_runtime:
+      - tests/contracts/test_architecture.py::test_app_layer_has_no_model_reexpansion_or_extra_runtime
+      test_analysis_h_has_no_long_lived_snapshot_or_fit_result:
+      - tests/contracts/test_architecture.py::test_analysis_h_has_no_long_lived_snapshot_or_fit_result
+      test_analysis_state_owns_no_weights_momenta_or_data:
+      - tests/contracts/test_architecture.py::test_analysis_state_owns_no_weights_momenta_or_data
+      test_event_data_is_read_only_with_no_writable_setters:
+      - tests/contracts/test_architecture.py::test_event_data_is_read_only_with_no_writable_setters
+      test_state_headers_do_not_include_analysis_and_fit_does_not_reverse_include_state:
+      - tests/contracts/test_architecture.py::test_state_headers_do_not_include_analysis_and_fit_does_not_reverse_include_state
+      test_phase_2c_removed_fit_allocation_adapter_and_memory_layout:
+      - tests/contracts/test_architecture.py::test_phase_2c_removed_fit_allocation_adapter_and_memory_layout
+      test_write_interf_result_marked_deprecated_cpp:
+      - tests/contracts/test_architecture.py::test_write_interf_result_marked_deprecated_cpp
+      test_write_interf_result_marked_deprecated_python_docstring:
+      - tests/contracts/test_architecture.py::test_write_interf_result_marked_deprecated_python_docstring
+      test_cpp_state_contract_test_source_present_and_covers_contract:
+      - tests/contracts/test_architecture.py::test_cpp_state_contract_test_source_present_and_covers_contract
+      test_phase_2c_hardening_boundary_contracts:
+      - tests/contracts/test_architecture.py::test_phase_2c_hardening_boundary_contracts
+    layers:
+    - functional
+    - contracts
+    notes: 17 静态→contracts/test_architecture.py；2 live API→functional/test_public_api_contract.py。
+    backend: cpu+cuda
+  tests/test_m2_state_protocol.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_state_lifecycle.py
+    tests:
+      test_state_entry_validation_errors_leave_state_intact:
+      - tests/scenarios/test_state_lifecycle.py::test_state_entry_validation_errors_leave_state_intact
+      test_two_instances_state_isolated:
+      - tests/scenarios/test_state_lifecycle.py::test_two_instances_state_isolated
+      test_get_intensity_does_not_touch_recorded_theta_or_state:
+      - tests/scenarios/test_state_lifecycle.py::test_get_intensity_does_not_touch_recorded_theta_or_state
+      test_get_intensity_contract_and_write_result_ratio:
+      - tests/scenarios/test_state_lifecycle.py::test_get_intensity_contract_and_write_result_ratio
+      test_generate_mc_still_works_and_preserves_state:
+      - tests/scenarios/test_state_lifecycle.py::test_generate_mc_still_works_and_preserves_state
+    notes: 与 test_state_interleaving.py 合并→scenarios/test_state_lifecycle.py。
+    backend: cpu+cuda
+  tests/test_m2_write_interf.py:
+    layer: scenario
+    new_files:
+    - tests/contracts/test_write_state_static.py
+    - tests/functional/test_write_robustness.py
+    - tests/scenarios/test_write_state.py
+    tests:
+      test_write_interf_result_available_and_same_caliber:
+      - tests/scenarios/test_write_state.py::test_write_interf_result_available_and_same_caliber
+      test_write_interf_result_errors_then_recover:
+      - tests/functional/test_write_robustness.py::test_write_interf_result_errors_then_recover
+      test_write_result_streaming_chunks_preserve_resident_layout:
+      - tests/scenarios/test_write_state.py::test_write_result_streaming_chunks_preserve_resident_layout
+      test_write_result_free_phsp_streaming_keeps_state:
+      - tests/scenarios/test_write_state.py::test_write_result_free_phsp_streaming_keeps_state
+      test_write_result_errors_then_recover:
+      - tests/functional/test_write_robustness.py::test_write_result_errors_then_recover
+      test_write_result_matrix_errors_and_no_hessian_state:
+      - tests/scenarios/test_write_state.py::test_write_result_matrix_errors_and_no_hessian_state
+      test_write_paths_close_snapshot_before_writer:
+      - tests/contracts/test_write_state_static.py::test_write_paths_close_snapshot_before_writer
+      test_write_paths_use_raii_device_buffers:
+      - tests/contracts/test_write_state_static.py::test_write_paths_use_raii_device_buffers
+      test_write_full_output_buffers_planned_peak_and_legacy_window:
+      - tests/contracts/test_write_state_static.py::test_write_full_output_buffers_planned_peak_and_legacy_window
+      test_write_interf_result_compute_failure_is_exception_safe:
+      - tests/functional/test_write_robustness.py::test_write_interf_result_compute_failure_is_exception_safe
+      test_write_interf_result_streaming_failure_is_exception_safe:
+      - tests/functional/test_write_robustness.py::test_write_interf_result_streaming_failure_is_exception_safe
+      test_output_full_peak_matches_plan_eff2_chunked:
+      - tests/scenarios/test_write_state.py::test_output_full_peak_matches_plan_eff2_chunked
+      test_output_full_streaming_free_phsp_paths:
+      - tests/scenarios/test_write_state.py::test_output_full_streaming_free_phsp_paths
+      test_write_result_compute_failure_is_exception_safe:
+      - tests/functional/test_write_robustness.py::test_write_result_compute_failure_is_exception_safe
+    layers:
+    - functional
+    - scenario
+    - contracts
+    notes: 3 静态→contracts/test_write_state_static.py；5 快速健壮性→functional/test_write_robustness.py；6 写出/状态→scenarios/test_write_state.py。
+    backend: cpu+cuda
+  tests/test_matrix_errors.py:
+    layer: scenario
+    new_files:
+    - tests/functional/test_fit_fraction_api.py
+    - tests/scenarios/test_fit_fraction.py
+    tests:
+      test_error_matrices_match_independent_fd:
+      - tests/scenarios/test_fit_fraction.py::test_error_matrices_match_independent_fd
+      test_error_scales_with_covariance:
+      - tests/scenarios/test_fit_fraction.py::test_error_scales_with_covariance
+      test_errors_written_to_root:
+      - tests/scenarios/test_fit_fraction.py::test_errors_written_to_root
+      test_non_pd_hessian_returns_empty:
+      - tests/functional/test_fit_fraction_api.py::test_non_pd_hessian_returns_empty
+      test_theta_only_non_pd_hessian_returns_empty:
+      - tests/functional/test_fit_fraction_api.py::test_theta_only_non_pd_hessian_returns_empty
+      test_errors_do_not_leave_theta_perturbed:
+      - tests/functional/test_fit_fraction_api.py::test_errors_do_not_leave_theta_perturbed
+      test_error_matrix_with_multi_ls_partials:
+      - tests/scenarios/test_fit_fraction.py::test_error_matrix_with_multi_ls_partials
+    layers:
+    - functional
+    - scenario
+    notes: 3 非 PD/θ 状态→functional/test_fit_fraction_api.py；4 FD/误差矩阵→scenarios/test_fit_fraction.py。
+    backend: cpu+cuda
+  tests/test_matrix_validation.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_fit_fraction.py
+    tests:
+      test_matrix_invariants:
+      - tests/scenarios/test_fit_fraction.py::test_matrix_invariants
+      test_matrix_gauge_invariance:
+      - tests/scenarios/test_fit_fraction.py::test_matrix_gauge_invariance
+      test_rec_equals_gen_for_identical_samples:
+      - tests/scenarios/test_fit_fraction.py::test_rec_equals_gen_for_identical_samples
+      test_rec_diagonal_matches_saved_weight_tree:
+      - tests/scenarios/test_fit_fraction.py::test_rec_diagonal_matches_saved_weight_tree
+      test_error_by_toy_monte_carlo:
+      - tests/scenarios/test_fit_fraction.py::test_error_by_toy_monte_carlo
+    backend: cpu+cuda
+  tests/test_mc.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_mc_smoke.py
+    - tests/functional/test_mc_generator.py
+    tests:
+      test_metadata:
+      - tests/debug/test_mc_smoke.py::test_metadata
+      test_conservation_and_mass_shell:
+      - tests/debug/test_mc_smoke.py::test_conservation_and_mass_shell
+      test_multibody_conservation:
+      - tests/functional/test_mc_generator.py::test_multibody_conservation
+      test_set_mother_mass:
+      - tests/functional/test_mc_generator.py::test_set_mother_mass
+      test_seed_reproducibility:
+      - tests/debug/test_mc_smoke.py::test_seed_reproducibility
+      test_two_body_weight_is_one:
+      - tests/debug/test_mc_smoke.py::test_two_body_weight_is_one
+      test_flat_dalitz_inner_region:
+      - tests/functional/test_mc_generator.py::test_flat_dalitz_inner_region
+      test_dat_roundtrip:
+      - tests/debug/test_mc_smoke.py::test_dat_roundtrip
+      test_root_write_exists:
+      - tests/functional/test_mc_generator.py::test_root_write_exists
+      test_dat_rejects_weights:
+      - tests/functional/test_mc_generator.py::test_dat_rejects_weights
+      test_threshold_error:
+      - tests/debug/test_mc_smoke.py::test_threshold_error
+      test_mother_in_final_states_error:
+      - tests/debug/test_mc_smoke.py::test_mother_in_final_states_error
+    layers:
+    - debug
+    - functional
+    notes: 7 例→debug/test_mc_smoke.py；5 例→functional/test_mc_generator.py。
+    backend: cpu+cuda
+  tests/test_mc_amplitude.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_intensity_mc.py
+    - tests/scenarios/test_toymc_process.py
+    tests:
+      test_get_intensity_matches_write_result:
+      - tests/functional/test_intensity_mc.py::test_get_intensity_matches_write_result
+      test_get_intensity_theta_dependence:
+      - tests/functional/test_intensity_mc.py::test_get_intensity_theta_dependence
+      test_get_intensity_isolated:
+      - tests/functional/test_intensity_mc.py::test_get_intensity_isolated
+      test_generate_mc_unweighted:
+      - tests/functional/test_intensity_mc.py::test_generate_mc_unweighted
+      test_generate_mc_weighted:
+      - tests/functional/test_intensity_mc.py::test_generate_mc_weighted
+      test_generate_mc_seed_reproducible:
+      - tests/functional/test_intensity_mc.py::test_generate_mc_seed_reproducible
+      test_generate_mc_max_trials:
+      - tests/functional/test_intensity_mc.py::test_generate_mc_max_trials
+      test_generate_mc_distribution_vs_weighted:
+      - tests/scenarios/test_toymc_process.py::test_generate_mc_distribution_vs_weighted
+      test_write_mc_roundtrip:
+      - tests/scenarios/test_toymc_process.py::test_write_mc_roundtrip
+    layers:
+    - functional
+    - scenario
+    notes: 7 functional 层→functional/test_intensity_mc.py；2 scenario 层→scenarios/test_toymc_process.py。
+    backend: cpu+cuda
+  tests/test_memory_monitor.py:
+    layer: hardware
+    new_files:
+    - tests/hardware/test_memory_monitor.py
+    tests:
+      test_memory_monitor:
+      - tests/hardware/test_memory_monitor.py::test_memory_monitor
+    notes: →hardware/test_memory_monitor.py（large_mem/hardware/perf；40GB 门槛环境化，不进默认层）。
+    backend: large_mem+hardware
+  tests/test_mod_kernel_local_mem.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_kernel_resources.py
+    tests:
+      test_no_export_buckets_have_small_local_frame:
+      - tests/contracts/test_kernel_resources.py::test_no_export_buckets_have_small_local_frame
+      test_export_bucket_is_bounded:
+      - tests/contracts/test_kernel_resources.py::test_export_bucket_is_bounded
+      test_pair_export_limit_documented:
+      - tests/contracts/test_kernel_resources.py::test_pair_export_limit_documented
+    notes: 3 例保留原名在 contracts/test_kernel_resources.py；扩展 STACK/REG/SHARED/MAX_THREADS 与导出上限 guard 为 Track B 新合同（new_invariants）；基线 tests/baselines/kernel_resources_baseline.json。
+    backend: cpu+cuda
+  tests/test_model_host_only.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_model_host_contract.py
+    tests:
+      test_decay_info_is_host_only_with_missing_data:
+      - tests/functional/test_model_host_contract.py::test_decay_info_is_host_only_with_missing_data
+      test_analysis_fails_fast_when_declared_data_missing:
+      - tests/functional/test_model_host_contract.py::test_analysis_fails_fast_when_declared_data_missing
+      test_print_default_freeparams_semantics:
+      - tests/functional/test_model_host_contract.py::test_print_default_freeparams_semantics
+      test_print_corrected_theta_bindings:
+      - tests/functional/test_model_host_contract.py::test_print_corrected_theta_bindings
+    backend: cpu+cuda
+  tests/test_native_float.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_native_float.py
+    tests:
+      test_native_float_upcast_paths:
+      - tests/scenarios/test_native_float.py::test_native_float_upcast_paths
+      test_native_float_free_phsp_matrix:
+      - tests/scenarios/test_native_float.py::test_native_float_free_phsp_matrix
+    notes: →scenarios/test_native_float.py（native_float marker；需专用 float 构建）。
+    backend: native_float
+  tests/test_nested_resonances.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_models_extended.py
+    tests:
+      test_theta_gradient_matches_fd:
+      - tests/scenarios/test_models_extended.py::test_theta_gradient_matches_fd
+      test_hessian_theta_block_matches_fd:
+      - tests/scenarios/test_models_extended.py::test_hessian_theta_block_matches_fd
+    notes: 与 test_interp.py 合并→scenarios/test_models_extended.py。
+    backend: cpu+cuda
+  tests/test_numerical.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_nll_grad_hessian.py
+    - tests/scenarios/test_numerical_slow.py
+    - tests/scenarios/test_trans.py
+    tests:
+      test_nll_reproducible:
+      - tests/functional/test_nll_grad_hessian.py::test_nll_reproducible
+      test_nll_finite:
+      - tests/functional/test_nll_grad_hessian.py::test_nll_finite
+      test_nll_finite_with_deep_trans:
+      - tests/scenarios/test_trans.py::test_nll_finite_with_deep_trans
+      test_baryon_cp_shared_params:
+      - tests/scenarios/test_trans.py::test_baryon_cp_shared_params
+      test_baryon_cp_shuffle_order:
+      - tests/scenarios/test_trans.py::test_baryon_cp_shuffle_order
+      test_nll_autograd_tensor:
+      - tests/functional/test_nll_grad_hessian.py::test_nll_autograd_tensor
+      test_gradient_vs_fd:
+      - tests/functional/test_nll_grad_hessian.py::test_gradient_vs_fd
+      test_hessian_symmetric:
+      - tests/functional/test_nll_grad_hessian.py::test_hessian_symmetric
+      test_hessian_finite:
+      - tests/functional/test_nll_grad_hessian.py::test_hessian_finite
+      test_hessian_fd_report_mult_factor:
+      - tests/scenarios/test_numerical_slow.py::test_hessian_fd_report_mult_factor
+      test_hessian_vs_finite_difference:
+      - tests/scenarios/test_numerical_slow.py::test_hessian_vs_finite_difference
+      test_hessian_vs_finite_difference_mult_factor:
+      - tests/scenarios/test_numerical_slow.py::test_hessian_vs_finite_difference_mult_factor
+      test_phsp_hessian_large_n_fallback:
+      - tests/scenarios/test_numerical_slow.py::test_phsp_hessian_large_n_fallback
+      test_nll_coupling_zero_protection:
+      - tests/functional/test_nll_grad_hessian.py::test_nll_coupling_zero_protection
+      test_nll_large_coupling_finite:
+      - tests/functional/test_nll_grad_hessian.py::test_nll_large_coupling_finite
+      test_golden_nll:
+      - tests/functional/test_nll_grad_hessian.py::test_golden_nll
+      test_golden_gradient:
+      - tests/functional/test_nll_grad_hessian.py::test_golden_gradient
+    layers:
+    - functional
+    - scenario
+    notes: 核心 NLL/autograd/FD→functional/test_nll_grad_hessian.py；多因子 Hessian/slow→scenarios/test_numerical_slow.py；deep-trans/baryon CP→scenarios/test_trans.py。
+    backend: cpu+cuda
+  tests/test_ownership.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_lifecycle_ownership.py
+    tests:
+      test_release_and_destroy_repeatedly:
+      - tests/debug/test_lifecycle_ownership.py::test_release_and_destroy_repeatedly
+      test_destructor_without_explicit_release:
+      - tests/debug/test_lifecycle_ownership.py::test_destructor_without_explicit_release
+    backend: cpu+cuda
+  tests/test_p2c_allocation_audit.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_allocation_ledger.py
+    - tests/hardware/audit/test_allocation_audit.py
+    tests:
+      test_init_real_peak_within_plan_and_release_clean:
+      - tests/functional/test_allocation_ledger.py::test_init_real_peak_within_plan_and_release_clean
+      test_get_hessian_real_transient_peak_and_no_leak:
+      - tests/functional/test_allocation_ledger.py::test_get_hessian_real_transient_peak_and_no_leak
+      test_get_fit_fractions_real_peak_and_alloc_count_bounded:
+      - tests/functional/test_allocation_ledger.py::test_get_fit_fractions_real_peak_and_alloc_count_bounded
+      test_get_intensity_batch_api_real_peak_and_ledger:
+      - tests/functional/test_allocation_ledger.py::test_get_intensity_batch_api_real_peak_and_ledger
+      test_large_aux_tail_scan_real_peak_and_no_leak:
+      - tests/hardware/audit/test_allocation_audit.py::test_large_aux_tail_scan_real_peak_and_no_leak
+      test_runtime_context_construction_failure_releases_ampcalc:
+      - tests/functional/test_allocation_ledger.py::test_runtime_context_construction_failure_releases_ampcalc
+    layers:
+    - functional
+    - hardware
+    notes: 5 快速 PR 用例→functional/test_allocation_ledger.py；1 重审计→hardware/audit/test_allocation_audit.py。
+    backend: cpu_only+hardware
+  tests/test_p2c_execution_plan.py:
+    layer: scenario
+    new_files:
+    - tests/contracts/test_plan_static.py
+    - tests/scenarios/test_plan_ledger.py
+    tests:
+      test_initialize_orders_events_plan_precheck_runtime_alloc:
+      - tests/contracts/test_plan_static.py::test_initialize_orders_events_plan_precheck_runtime_alloc
+      test_no_second_chunk_or_free_memory_formula_in_app_and_fit:
+      - tests/contracts/test_plan_static.py::test_no_second_chunk_or_free_memory_formula_in_app_and_fit
+      test_result_builder_and_write_chunks_come_from_plan:
+      - tests/contracts/test_plan_static.py::test_result_builder_and_write_chunks_come_from_plan
+      test_batch_integrals_takes_chunk_from_ctx_no_env_no_free_query:
+      - tests/contracts/test_plan_static.py::test_batch_integrals_takes_chunk_from_ctx_no_env_no_free_query
+      test_backend_query_and_peer_primitives_used_by_migrated_modules:
+      - tests/contracts/test_plan_static.py::test_backend_query_and_peer_primitives_used_by_migrated_modules
+      test_ledger_recording_and_verify_wired:
+      - tests/contracts/test_plan_static.py::test_ledger_recording_and_verify_wired
+      test_b3_device_manager_plan_precheck_no_total_memory_fallback:
+      - tests/contracts/test_plan_static.py::test_b3_device_manager_plan_precheck_no_total_memory_fallback
+      test_phase_2c_deleted_adapter_and_memory_layout:
+      - tests/contracts/test_plan_static.py::test_phase_2c_deleted_adapter_and_memory_layout
+      test_plan_and_ledger_simple:
+      - tests/scenarios/test_plan_ledger.py::test_plan_and_ledger_simple
+      test_plan_with_trans_and_constraints_fix:
+      - tests/scenarios/test_plan_ledger.py::test_plan_with_trans_and_constraints_fix
+      test_fix_var_keep_decision_comes_from_parameter_plan:
+      - tests/scenarios/test_plan_ledger.py::test_fix_var_keep_decision_comes_from_parameter_plan
+      test_plan_free_phsp_streaming_and_write:
+      - tests/scenarios/test_plan_ledger.py::test_plan_free_phsp_streaming_and_write
+      test_ledger_refreshes_after_nll_hessian_write:
+      - tests/scenarios/test_plan_ledger.py::test_ledger_refreshes_after_nll_hessian_write
+      test_env_chunk_overrides_reflected_in_plan_and_write:
+      - tests/scenarios/test_plan_ledger.py::test_env_chunk_overrides_reflected_in_plan_and_write
+      test_hessian_chunk_env_overrides_reflected_in_plan_policy_and_ledger:
+      - tests/scenarios/test_plan_ledger.py::test_hessian_chunk_env_overrides_reflected_in_plan_policy_and_ledger
+      test_release_clears_plan_and_ledger:
+      - tests/scenarios/test_plan_ledger.py::test_release_clears_plan_and_ledger
+    layers:
+    - scenario
+    - contracts
+    notes: 8 静态→contracts/test_plan_static.py；8 行为/账本→scenarios/test_plan_ledger.py。
+    backend: cpu+cuda
+  tests/test_p2c_hardening.py:
+    layer: scenario
+    new_files:
+    - tests/contracts/test_plan_static.py
+    - tests/hardware/multigpu/test_batch_api_multigpu.py
+    - tests/scenarios/test_plan_ledger.py
+    tests:
+      test_peak_members_and_ledger_19_regions_wiring_static:
+      - tests/contracts/test_plan_static.py::test_peak_members_and_ledger_19_regions_wiring_static
+      test_batch_integrals_workspace_raii_and_peak_report_static:
+      - tests/contracts/test_plan_static.py::test_batch_integrals_workspace_raii_and_peak_report_static
+      test_skip_mem_check_only_allows_known_insufficient_capacity_static:
+      - tests/contracts/test_plan_static.py::test_skip_mem_check_only_allows_known_insufficient_capacity_static
+      test_new_plan_fields_mirrored_in_fit_plan_dict_static:
+      - tests/contracts/test_plan_static.py::test_new_plan_fields_mirrored_in_fit_plan_dict_static
+      test_plan_new_fields_and_init_ledger_general:
+      - tests/scenarios/test_plan_ledger.py::test_plan_new_fields_and_init_ledger_general
+      test_output_full_resident_under_forced_write_chunking:
+      - tests/scenarios/test_plan_ledger.py::test_output_full_resident_under_forced_write_chunking
+      test_free_phsp_streaming_peaks_recorded:
+      - tests/scenarios/test_plan_ledger.py::test_free_phsp_streaming_peaks_recorded
+      test_tail_batch_scan_peaks_recorded:
+      - tests/scenarios/test_plan_ledger.py::test_tail_batch_scan_peaks_recorded
+      test_env_freeze_after_construction:
+      - tests/scenarios/test_plan_ledger.py::test_env_freeze_after_construction
+      test_jit_enabled_before_construction_fails_fast:
+      - tests/scenarios/test_plan_ledger.py::test_jit_enabled_before_construction_fails_fast
+      test_skip_mem_check_env_does_not_mask_missing_device_static_and_behavior:
+      - tests/contracts/test_plan_static.py::test_skip_mem_check_env_does_not_mask_missing_device_static
+      - tests/scenarios/test_plan_ledger.py::test_skip_mem_check_env_does_not_mask_missing_device_behavior
+      test_getamps_transient_eliminated_and_offset_in_plan_static:
+      - tests/contracts/test_plan_static.py::test_getamps_transient_eliminated_and_offset_in_plan_static
+      test_offset_cache_always_counted_even_n_theta_zero:
+      - tests/scenarios/test_plan_ledger.py::test_offset_cache_always_counted_even_n_theta_zero
+      test_batch_api_lazy_build_and_ledger:
+      - tests/scenarios/test_plan_ledger.py::test_batch_api_lazy_build_and_ledger
+      test_batch_api_chunking_equivalence_and_generate_mc:
+      - tests/hardware/multigpu/test_batch_api_multigpu.py::test_batch_api_chunking_equivalence_and_generate_mc
+      test_batch_scan_tail_coexistence:
+      - tests/scenarios/test_plan_ledger.py::test_batch_scan_tail_coexistence
+      test_large_aux_tail_scan_and_batch_api:
+      - tests/scenarios/test_plan_ledger.py::test_large_aux_tail_scan_and_batch_api
+    layers:
+    - scenario
+    - contracts
+    - hardware
+    notes: 5 静态→contracts/test_plan_static.py；10 行为→scenarios/test_plan_ledger.py；1 混合用例拆为 static+behavior 两个新名；1 双卡回归→hardware/multigpu/test_batch_api_multigpu.py。
+    backend: multigpu+hardware
+  tests/test_parameter_plan.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_parameter_plan.py
+    - tests/scenarios/test_parameter_plan_analysis.py
+    tests:
+      test_parameterization_spec_enum_and_defaults:
+      - tests/functional/test_parameter_plan.py::test_parameterization_spec_enum_and_defaults
+      test_parameter_plan_is_immutable_and_consistent:
+      - tests/functional/test_parameter_plan.py::test_parameter_plan_is_immutable_and_consistent
+      test_decay_info_paramNames_default_compat:
+      - tests/functional/test_parameter_plan.py::test_decay_info_paramNames_default_compat
+      test_theta_bindings_expected_structure:
+      - tests/functional/test_parameter_plan.py::test_theta_bindings_expected_structure
+      test_profile_expected_counts:
+      - tests/functional/test_parameter_plan.py::test_profile_expected_counts
+      test_coupling_map_expected_freeparams_mapping:
+      - tests/functional/test_parameter_plan.py::test_coupling_map_expected_freeparams_mapping
+      test_explicit_free_range_bounds_from_example_config:
+      - tests/functional/test_parameter_plan.py::test_explicit_free_range_bounds_from_example_config
+      test_example_config_r_keta_chain_and_k1_1410:
+      - tests/functional/test_parameter_plan.py::test_example_config_r_keta_chain_and_k1_1410
+      test_fit_level_gauss_constr_not_in_parameter_plan:
+      - tests/functional/test_parameter_plan.py::test_fit_level_gauss_constr_not_in_parameter_plan
+      test_plan_matches_analysis:
+      - tests/scenarios/test_parameter_plan_analysis.py::test_plan_matches_analysis
+      test_vspace_does_not_reexpand_physical_model:
+      - tests/scenarios/test_parameter_plan_analysis.py::test_vspace_does_not_reexpand_physical_model
+      test_vspace_param_names_match_old_owner_semantics:
+      - tests/scenarios/test_parameter_plan_analysis.py::test_vspace_param_names_match_old_owner_semantics
+      test_chains_exact_and_trans_plan_equals_base:
+      - tests/scenarios/test_parameter_plan_analysis.py::test_chains_exact_and_trans_plan_equals_base
+      test_custom_free_semantics_unified:
+      - tests/functional/test_parameter_plan.py::test_custom_free_semantics_unified
+      test_analysis_default_mode_equivalence_and_vspace:
+      - tests/scenarios/test_parameter_plan_analysis.py::test_analysis_default_mode_equivalence_and_vspace
+      test_analysis_invalid_fit_mode_raises:
+      - tests/functional/test_parameter_plan.py::test_analysis_invalid_fit_mode_raises
+    layers:
+    - functional
+    - scenario
+    notes: host 计划合同→functional/test_parameter_plan.py；analysis/AmpCalc 对照→scenarios/test_parameter_plan_analysis.py。
+    backend: cpu+cuda
+  tests/test_phase3_toymc.py:
+    layer: functional
+    new_files:
+    - tests/contracts/test_toymc_static.py
+    - tests/functional/test_toymc_contract.py
+    - tests/scenarios/test_toymc_process.py
+    tests:
+      test_phase3_public_bindings_exist:
+      - tests/functional/test_toymc_contract.py::test_phase3_public_bindings_exist
+      test_phase3_io_does_not_depend_on_analysis_or_data_reader:
+      - tests/contracts/test_toymc_static.py::test_phase3_io_does_not_depend_on_analysis_or_data_reader
+      test_phase3_metadata_validation_wiring_static:
+      - tests/contracts/test_toymc_static.py::test_phase3_metadata_validation_wiring_static
+      test_toymc_works_without_analysis_or_data_files:
+      - tests/functional/test_toymc_contract.py::test_toymc_works_without_analysis_or_data_files
+      test_genbod_source_batch_contract_and_stateful_rng:
+      - tests/scenarios/test_toymc_process.py::test_genbod_source_batch_contract_and_stateful_rng
+      test_tgen_source_weights_repro_and_grandom_restore:
+      - tests/scenarios/test_toymc_process.py::test_tgen_source_weights_repro_and_grandom_restore
+      test_tgen_rejects_more_than_18_final_states:
+      - tests/scenarios/test_toymc_process.py::test_tgen_rejects_more_than_18_final_states
+      test_weighted_mode_weights_equal_base_weight_times_intensity:
+      - tests/scenarios/test_toymc_process.py::test_weighted_mode_weights_equal_base_weight_times_intensity
+      test_tgen_vs_genbod_weight_and_distribution_consistency:
+      - tests/scenarios/test_toymc_process.py::test_tgen_vs_genbod_weight_and_distribution_consistency
+      test_genbod_flat_unweighted_vs_weighted_distribution:
+      - tests/scenarios/test_toymc_process.py::test_genbod_flat_unweighted_vs_weighted_distribution
+      test_toymc_parameterization_matches_runtime_and_analysis:
+      - tests/functional/test_toymc_contract.py::test_toymc_parameterization_matches_runtime_and_analysis
+      test_toymc_vspace_and_freeparams_same_physics_counts:
+      - tests/functional/test_toymc_contract.py::test_toymc_vspace_and_freeparams_same_physics_counts
+      test_toymc_source_order_mismatch_raises:
+      - tests/functional/test_toymc_contract.py::test_toymc_source_order_mismatch_raises
+      test_toymc_seed_reset_and_continuation_semantics:
+      - tests/functional/test_toymc_contract.py::test_toymc_seed_reset_and_continuation_semantics
+      test_analysis_generate_mc_matches_independent_toymc:
+      - tests/scenarios/test_toymc_process.py::test_analysis_generate_mc_matches_independent_toymc
+      test_write_mc_outputs_compatible_with_old_analysis_write:
+      - tests/scenarios/test_toymc_process.py::test_write_mc_outputs_compatible_with_old_analysis_write
+      test_toymc_constructor_forms_and_generate_options:
+      - tests/functional/test_toymc_contract.py::test_toymc_constructor_forms_and_generate_options
+      test_toymc_intensity_input_forms_and_params_device:
+      - tests/functional/test_toymc_contract.py::test_toymc_intensity_input_forms_and_params_device
+    layers:
+    - functional
+    - scenario
+    - contracts
+    notes: 绑定/构造→functional/test_toymc_contract.py；权重/统计/TGen→scenarios/test_toymc_process.py；2 静态→contracts/test_toymc_static.py。
+    backend: cpu+cuda
+  tests/test_phase4_fit_driver.py:
+    layer: scenario
+    new_files:
+    - tests/contracts/test_fit_driver_static.py
+    - tests/scenarios/test_fit_driver.py
+    tests:
+      test_fit_driver_default_objective_matches_baseline:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_default_objective_matches_baseline
+      test_fit_driver_all_optimizer_kinds_use_objective:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_all_optimizer_kinds_use_objective
+      test_fit_driver_mixed_nll_plus_constraints:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_mixed_nll_plus_constraints
+      test_fit_driver_synthetic_objective_only:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_synthetic_objective_only
+      test_fit_driver_polish_first_step_exact:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_polish_first_step_exact
+      test_fit_driver_detached_value_uses_analytic_gradient:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_detached_value_uses_analytic_gradient
+      test_fit_driver_legacy_adapter_and_default_getObjective:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_legacy_adapter_and_default_getObjective
+      test_fit_driver_rejects_nuisance_and_mismatch:
+      - tests/scenarios/test_fit_driver.py::test_fit_driver_rejects_nuisance_and_mismatch
+      test_fit_py_target_calls_go_through_objective_static:
+      - tests/contracts/test_fit_driver_static.py::test_fit_py_target_calls_go_through_objective_static
+    layers:
+    - scenario
+    - contracts
+    notes: 8 行为→scenarios/test_fit_driver.py；1 AST 静态→contracts/test_fit_driver_static.py。
+    backend: cpu+cuda
+  tests/test_phase4_objective.py:
+    layer: functional
+    new_files:
+    - tests/contracts/test_objective_static.py
+    - tests/functional/test_objective_api.py
+    - tests/scenarios/test_objective_process.py
+    tests:
+      test_objective_baseline_matches_analysis:
+      - tests/scenarios/test_objective_process.py::test_objective_baseline_matches_analysis
+      test_objective_value_is_differentiable:
+      - tests/scenarios/test_objective_process.py::test_objective_value_is_differentiable
+      test_objective_module_constructor_and_vspace:
+      - tests/functional/test_objective_api.py::test_objective_module_constructor_and_vspace
+      test_objective_param_names_multi_coupling_order_and_coordinates:
+      - tests/functional/test_objective_api.py::test_objective_param_names_multi_coupling_order_and_coordinates
+      test_objective_keep_alive_analysis_lifetime:
+      - tests/functional/test_objective_api.py::test_objective_keep_alive_analysis_lifetime
+      test_synthetic_terms_only_and_replacement:
+      - tests/functional/test_objective_api.py::test_synthetic_terms_only_and_replacement
+      test_objective_gradient_matches_fd:
+      - tests/scenarios/test_objective_process.py::test_objective_gradient_matches_fd
+      test_objective_nuisance_layout_and_constraints:
+      - tests/functional/test_objective_api.py::test_objective_nuisance_layout_and_constraints
+      test_objective_nuisance_without_nll_synthetic:
+      - tests/functional/test_objective_api.py::test_objective_nuisance_without_nll_synthetic
+      test_mixed_objective_does_not_change_analysis_or_plan:
+      - tests/scenarios/test_objective_process.py::test_mixed_objective_does_not_change_analysis_or_plan
+      test_write_result_compatible_before_after_objective:
+      - tests/scenarios/test_objective_process.py::test_write_result_compatible_before_after_objective
+      test_objective_layering_static:
+      - tests/contracts/test_objective_static.py::test_objective_layering_static
+      test_public_objective_via_analysis_only:
+      - tests/functional/test_objective_api.py::test_public_objective_via_analysis_only
+    layers:
+    - functional
+    - scenario
+    - contracts
+    notes: 公开 API/合成项在 functional/test_objective_api.py；基线/FD/写出过程在 scenarios/test_objective_process.py；分层静态在 contracts/test_objective_static.py；debug/test_objective_synthetic.py
+      为 debug 层新命名 smoke（new_invariants）。
+    backend: cpu+cuda
+  tests/test_phsp_weights_write.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_write_result_weights.py
+    tests:
+      test_phsp_weights_enter_saved_weight_and_plot:
+      - tests/functional/test_write_result_weights.py::test_phsp_weights_enter_saved_weight_and_plot
+    backend: cpu+cuda
+  tests/test_plot_obs.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_plot_obs.py
+    tests:
+      test_plot_obs_dirs_have_hdata_hfit:
+      - tests/functional/test_plot_obs.py::test_plot_obs_dirs_have_hdata_hfit
+      test_plot_obs_2d_is_th2f_nonempty:
+      - tests/functional/test_plot_obs.py::test_plot_obs_2d_is_th2f_nonempty
+      test_plot_obs_1d_full_coverage_counts:
+      - tests/functional/test_plot_obs.py::test_plot_obs_1d_full_coverage_counts
+      test_plot_obs_2d_counts_and_obs3_dir:
+      - tests/functional/test_plot_obs.py::test_plot_obs_2d_counts_and_obs3_dir
+      test_write_result_batched_matches_unbatched:
+      - tests/functional/test_plot_obs.py::test_write_result_batched_matches_unbatched
+    backend: cpu+cuda
+  tests/test_precision.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_precision_modes.py
+    tests:
+      test_auto_default_is_hybrid_float:
+      - tests/functional/test_precision_modes.py::test_auto_default_is_hybrid_float
+      test_nll_parity:
+      - tests/functional/test_precision_modes.py::test_nll_parity
+      test_gradient_parity:
+      - tests/functional/test_precision_modes.py::test_gradient_parity
+      test_hessian_parity:
+      - tests/functional/test_precision_modes.py::test_hessian_parity
+      test_fit_fractions_parity:
+      - tests/functional/test_precision_modes.py::test_fit_fractions_parity
+      test_efficiency_parity:
+      - tests/functional/test_precision_modes.py::test_efficiency_parity
+      test_write_result_smoke:
+      - tests/functional/test_precision_modes.py::test_write_result_smoke
+    notes: 与 test_float_mode.py 合并→functional/test_precision_modes.py（cuda_required/special）。
+    backend: cuda_required
+  tests/test_pure_host_model.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_host_model_boundaries.py
+    tests:
+      test_pure_host_include_closure_has_no_device_or_runtime_deps:
+      - tests/contracts/test_host_model_boundaries.py::test_pure_host_include_closure_has_no_device_or_runtime_deps
+      test_custom_expr_host_compile_needs_only_cstdint_fix:
+      - tests/contracts/test_host_model_boundaries.py::test_custom_expr_host_compile_needs_only_cstdint_fix
+      test_info_cu_is_pure_host_and_uses_host_sl_derivation:
+      - tests/contracts/test_host_model_boundaries.py::test_info_cu_is_pure_host_and_uses_host_sl_derivation
+      test_info_cuh_drops_parameters_include:
+      - tests/contracts/test_host_model_boundaries.py::test_info_cuh_drops_parameters_include
+      test_parameter_plan_header_is_host_only_and_comment_fixed:
+      - tests/contracts/test_host_model_boundaries.py::test_parameter_plan_header_is_host_only_and_comment_fixed
+      test_resonance_header_has_no_device_complex_dependency:
+      - tests/contracts/test_host_model_boundaries.py::test_resonance_header_has_no_device_complex_dependency
+      test_coupling_matrix_split_and_parameters_compat:
+      - tests/contracts/test_host_model_boundaries.py::test_coupling_matrix_split_and_parameters_compat
+      test_decay_desc_sl_combinations_host_and_ampcas_delegates:
+      - tests/contracts/test_host_model_boundaries.py::test_decay_desc_sl_combinations_host_and_ampcas_delegates
+      test_model_host_single_derivation_and_ampprogram_reads_chaininfo:
+      - tests/contracts/test_host_model_boundaries.py::test_model_host_single_derivation_and_ampprogram_reads_chaininfo
+      test_runtime_consumes_precomputed_sl_and_perm_topology:
+      - tests/contracts/test_host_model_boundaries.py::test_runtime_consumes_precomputed_sl_and_perm_topology
+      test_setup_py_adds_new_host_sources_only:
+      - tests/contracts/test_host_model_boundaries.py::test_setup_py_adds_new_host_sources_only
+      test_build_and_run_pure_host_target_avoids_torch_cuda:
+      - tests/contracts/test_host_model_boundaries.py::test_build_and_run_pure_host_target_avoids_torch_cuda
+      test_pure_host_cpp_target_builds_runs_and_has_no_torch_cuda_deps:
+      - tests/contracts/test_host_model_boundaries.py::test_pure_host_cpp_target_builds_runs_and_has_no_torch_cuda_deps
+    notes: 13 函数（16 入口参数化 = 28 cases）保留原名在 contracts/test_host_model_boundaries.py；C++ 纯 host 编译/运行/ldd 检查标 slow。
+    backend: cpu+cuda
+  tests/test_read_interference_example.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_fit_fraction.py
+    tests:
+      test_per_wave_efficiency_matches_get_efficiency:
+      - tests/scenarios/test_fit_fraction.py::test_per_wave_efficiency_matches_get_efficiency
+    backend: cpu+cuda
+  tests/test_reparam.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_reparam.py
+    tests:
+      test_roundtrip_coupling_and_res:
+      - tests/debug/test_reparam.py::test_roundtrip_coupling_and_res
+      test_bounds_respected:
+      - tests/debug/test_reparam.py::test_bounds_respected
+      test_nc_one_and_nres_zero:
+      - tests/debug/test_reparam.py::test_nc_one_and_nres_zero
+      test_gradcheck:
+      - tests/debug/test_reparam.py::test_gradcheck
+    backend: cpu+cuda
+  tests/test_runtime_boundaries.py:
+    layer: contracts
+    new_files:
+    - tests/contracts/test_runtime_boundaries.py
+    - tests/functional/test_runtime_api.py
+    tests:
+      test_runtime_headers_do_not_depend_on_analysis_app_or_data_io:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_headers_do_not_depend_on_analysis_app_or_data_io
+      test_runtime_sources_do_not_depend_on_analysis_or_data_io:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_sources_do_not_depend_on_analysis_or_data_io
+      test_runtime_sources_consume_batch_execution_plan:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_sources_consume_batch_execution_plan
+      test_workspace_layout_has_single_plan_source_no_runtime_formula:
+      - tests/contracts/test_runtime_boundaries.py::test_workspace_layout_has_single_plan_source_no_runtime_formula
+      test_fit_plan_layer_and_memory_ledger_are_host_only:
+      - tests/contracts/test_runtime_boundaries.py::test_fit_plan_layer_and_memory_ledger_are_host_only
+      test_device_manager_b3_query_failure_never_falls_back_to_total_memory:
+      - tests/contracts/test_runtime_boundaries.py::test_device_manager_b3_query_failure_never_falls_back_to_total_memory
+      test_runtime_spec_fit_plan_wiring_and_reports:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_spec_fit_plan_wiring_and_reports
+      test_model_layer_does_not_depend_on_runtime_or_analysis:
+      - tests/contracts/test_runtime_boundaries.py::test_model_layer_does_not_depend_on_runtime_or_analysis
+      test_result_builder_and_phsp_gram_build_do_not_depend_on_runtime:
+      - tests/contracts/test_runtime_boundaries.py::test_result_builder_and_phsp_gram_build_do_not_depend_on_runtime
+      test_runtime_headers_do_not_expose_device_or_workspace_handles:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_headers_do_not_expose_device_or_workspace_handles
+      test_runtime_headers_and_sources_have_no_singleton_or_global_registry:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_headers_and_sources_have_no_singleton_or_global_registry
+      test_python_runtime_api_surface_is_narrow:
+      - tests/functional/test_runtime_api.py::test_python_runtime_api_surface_is_narrow
+      test_internal_runtime_api_is_marked_unstable_in_python_docs:
+      - tests/functional/test_runtime_api.py::test_internal_runtime_api_is_marked_unstable_in_python_docs
+      test_runtime_builder_is_not_a_singleton_and_instances_are_independent:
+      - tests/functional/test_runtime_api.py::test_runtime_builder_is_not_a_singleton_and_instances_are_independent
+      test_decay_info_shared_by_multiple_runtimes_is_immutable:
+      - tests/functional/test_runtime_api.py::test_decay_info_shared_by_multiple_runtimes_is_immutable
+      test_runtime_consumes_precomputed_sl_and_perm_topology:
+      - tests/contracts/test_runtime_boundaries.py::test_runtime_consumes_precomputed_sl_and_perm_topology
+      test_runtime_spec_modes_toymc_plan_and_fitresident_guard:
+      - tests/functional/test_runtime_api.py::test_runtime_spec_modes_toymc_plan_and_fitresident_guard
+      test_device_manager_free_memory_known_and_capacity_b3:
+      - tests/functional/test_runtime_api.py::test_device_manager_free_memory_known_and_capacity_b3
+    layers:
+    - functional
+    - contracts
+    notes: 12 静态（27 cases，含参数化）→contracts/test_runtime_boundaries.py；6 行为窄面→functional/test_runtime_api.py。
+    backend: cpu+cuda
+  tests/test_runtime_core.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_runtime_semantics.py
+    tests:
+      test_last_plan_before_any_evaluation_is_zero_event_plan:
+      - tests/functional/test_runtime_semantics.py::test_last_plan_before_any_evaluation_is_zero_event_plan
+      test_amplitude_derivatives_var_equal_ghost_mapping:
+      - tests/functional/test_runtime_semantics.py::test_amplitude_derivatives_var_equal_ghost_mapping
+      test_empty_batch_semantics_and_validation:
+      - tests/functional/test_runtime_semantics.py::test_empty_batch_semantics_and_validation
+      test_cross_batch_reuse_matches_fresh_evaluator_var_equal:
+      - tests/functional/test_runtime_semantics.py::test_cross_batch_reuse_matches_fresh_evaluator_var_equal
+      test_batch_size_cap_with_empty_batch_and_recovery:
+      - tests/functional/test_runtime_semantics.py::test_batch_size_cap_with_empty_batch_and_recovery
+      test_zero_theta_workspace_is_vector_region_only:
+      - tests/functional/test_runtime_semantics.py::test_zero_theta_workspace_is_vector_region_only
+    notes: 完整 6 例在 functional/test_runtime_semantics.py；debug/test_runtime_core.py 为 debug 层新命名 smoke 子集（new_invariants）。
+    backend: cpu+cuda
+  tests/test_runtime_evaluator.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_runtime_evaluator.py
+    tests:
+      test_runtime_spec_defaults_and_attribute_aliases:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_defaults_and_attribute_aliases
+      test_runtime_spec_rejects_invalid_strings:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_rejects_invalid_strings
+      test_runtime_spec_rejects_invalid_types:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_rejects_invalid_types
+      test_runtime_spec_rejects_invalid_resource_values:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_rejects_invalid_resource_values
+      test_runtime_builds_and_evaluates_without_data_files:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_builds_and_evaluates_without_data_files
+      test_runtime_spec_resolution_matches_build_backend:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_resolution_matches_build_backend
+      test_runtime_spec_precision_resolution:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_precision_resolution
+      test_runtime_spec_rejects_unsupported_combinations:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_spec_rejects_unsupported_combinations
+      test_runtime_builder_program_summary_matches_plan:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_builder_program_summary_matches_plan
+      test_runtime_builder_accepts_all_plan_argument_forms:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_builder_accepts_all_plan_argument_forms
+      test_intensity_parity_with_analysis:
+      - tests/functional/test_runtime_evaluator.py::test_intensity_parity_with_analysis
+      test_theta_variation_changes_intensity_and_keeps_parity:
+      - tests/functional/test_runtime_evaluator.py::test_theta_variation_changes_intensity_and_keeps_parity
+      test_last_plan_reflects_actual_batch:
+      - tests/functional/test_runtime_evaluator.py::test_last_plan_reflects_actual_batch
+      test_runtime_batch_size_limit_and_empty_batch:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_batch_size_limit_and_empty_batch
+      test_amplitude_runtime_internal_interface:
+      - tests/functional/test_runtime_evaluator.py::test_amplitude_runtime_internal_interface
+      test_amp_evaluator_is_move_only_owning_narrow_facade:
+      - tests/functional/test_runtime_evaluator.py::test_amp_evaluator_is_move_only_owning_narrow_facade
+      test_runtime_intensity_input_contract_errors:
+      - tests/functional/test_runtime_evaluator.py::test_runtime_intensity_input_contract_errors
+    backend: cpu+cuda
+  tests/test_runtime_isolation.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_runtime_semantics.py
+    tests:
+      test_two_evaluators_from_same_builder_are_independent:
+      - tests/functional/test_runtime_semantics.py::test_two_evaluators_from_same_builder_are_independent
+      test_two_amplitude_runtime_instances_interleaved:
+      - tests/functional/test_runtime_semantics.py::test_two_amplitude_runtime_instances_interleaved
+      test_two_independent_builders_and_models_do_not_share:
+      - tests/functional/test_runtime_semantics.py::test_two_independent_builders_and_models_do_not_share
+      test_destroying_one_evaluator_keeps_other_usable:
+      - tests/functional/test_runtime_semantics.py::test_destroying_one_evaluator_keeps_other_usable
+      test_evaluator_and_runtime_survive_builder_and_decay_info_destruction:
+      - tests/functional/test_runtime_semantics.py::test_evaluator_and_runtime_survive_builder_and_decay_info_destruction
+      test_batch_plan_isolation_across_batch_sizes:
+      - tests/functional/test_runtime_semantics.py::test_batch_plan_isolation_across_batch_sizes
+    backend: cpu+cuda
+  tests/test_runtime_program.py:
+    layer: debug
+    new_files:
+    - tests/contracts/test_runtime_program_static.py
+    - tests/debug/test_runtime_program.py
+    tests:
+      test_program_summary_matches_model_and_plan:
+      - tests/debug/test_runtime_program.py::test_program_summary_matches_model_and_plan
+      test_plan_argument_forms_are_equivalent:
+      - tests/debug/test_runtime_program.py::test_plan_argument_forms_are_equivalent
+      test_program_builds_without_data_files:
+      - tests/debug/test_runtime_program.py::test_program_builds_without_data_files
+      test_invalid_model_and_foreign_plan_are_rejected:
+      - tests/debug/test_runtime_program.py::test_invalid_model_and_foreign_plan_are_rejected
+      test_missing_data_order_is_rejected_as_missing_metadata:
+      - tests/debug/test_runtime_program.py::test_missing_data_order_is_rejected_as_missing_metadata
+      test_ampprogram_consumes_chaininfo_without_reexpansion:
+      - tests/contracts/test_runtime_program_static.py::test_ampprogram_consumes_chaininfo_without_reexpansion
+    layers:
+    - debug
+    - contracts
+    backend: cpu+cuda
+  tests/test_sampling_math.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_sampling_math.py
+    tests:
+      test_get_intensity_single_wave_analytic_properties:
+      - tests/functional/test_sampling_math.py::test_get_intensity_single_wave_analytic_properties
+      test_get_intensity_two_wave_parallelogram:
+      - tests/functional/test_sampling_math.py::test_get_intensity_two_wave_parallelogram
+      test_phase_space_generator_flat_and_weighted_semantics:
+      - tests/functional/test_sampling_math.py::test_phase_space_generator_flat_and_weighted_semantics
+      test_generate_mc_weighted_weights_equal_intensity:
+      - tests/functional/test_sampling_math.py::test_generate_mc_weighted_weights_equal_intensity
+      test_generate_mc_unweighted_acceptance_semantics:
+      - tests/functional/test_sampling_math.py::test_generate_mc_unweighted_acceptance_semantics
+      test_base_weight_times_intensity_semantics_stub:
+      - tests/functional/test_sampling_math.py::test_base_weight_times_intensity_semantics
+    notes: test_base_weight_times_intensity_semantics_stub 去掉 `_stub` 后缀并改为真断言（guide §8）。
+    backend: cpu+cuda
+  tests/test_state_interleaving.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_state_lifecycle.py
+    tests:
+      test_interleaved_nll_hessian_outputs_are_reproducible:
+      - tests/scenarios/test_state_lifecycle.py::test_interleaved_nll_hessian_outputs_are_reproducible
+      test_recalc_amp_and_nll_theta_sync:
+      - tests/scenarios/test_state_lifecycle.py::test_recalc_amp_and_nll_theta_sync
+      test_two_instances_keep_theta_state_isolated:
+      - tests/scenarios/test_state_lifecycle.py::test_two_instances_keep_theta_state_isolated
+      test_get_hessian_synchronizes_recorded_theta:
+      - tests/scenarios/test_state_lifecycle.py::test_get_hessian_synchronizes_recorded_theta
+      test_gram_staleness_regressions:
+      - tests/scenarios/test_state_lifecycle.py::test_gram_staleness_regressions
+      test_efficiency_tracks_current_theta:
+      - tests/scenarios/test_state_lifecycle.py::test_efficiency_tracks_current_theta
+    notes: 与 test_m2_state_protocol.py 合并→scenarios/test_state_lifecycle.py。
+    backend: cpu+cuda
+  tests/test_static_budget.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_static_budget.py
+    tests:
+      test_static_budget_matches_full_path:
+      - tests/scenarios/test_static_budget.py::test_static_budget_matches_full_path
+      test_static_factor_gradient_vs_fd:
+      - tests/scenarios/test_static_budget.py::test_static_factor_gradient_vs_fd
+    notes: →scenarios/test_static_budget.py（后端通用 dev；静态因子折叠回归）。
+    backend: cpu+cuda
+  tests/test_static_model_baseline.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_static_model_baseline.py
+    - tests/scenarios/test_model_baseline_slow.py
+    tests:
+      test_golden_schema_and_explicit_config_coverage:
+      - tests/functional/test_static_model_baseline.py::test_golden_schema_and_explicit_config_coverage
+      test_decay_info_golden_all_configs:
+      - tests/functional/test_static_model_baseline.py::test_decay_info_golden_all_configs
+      test_analysis_golden_fast_configs:
+      - tests/functional/test_static_model_baseline.py::test_analysis_golden_fast_configs
+      test_vspace_golden_and_physical_model_invariance:
+      - tests/functional/test_static_model_baseline.py::test_vspace_golden_and_physical_model_invariance
+      test_b2_decayinfo_theta_matches_ampcalc_slots:
+      - tests/functional/test_static_model_baseline.py::test_b2_decayinfo_theta_matches_ampcalc_slots
+      test_custom_free_declarations_follow_uniform_free_semantics:
+      - tests/functional/test_static_model_baseline.py::test_custom_free_declarations_follow_uniform_free_semantics
+      test_constraints_slots_and_bounds_baseline:
+      - tests/functional/test_static_model_baseline.py::test_constraints_slots_and_bounds_baseline
+      test_chains_exact_with_trans_preserves_parameter_plan:
+      - tests/functional/test_static_model_baseline.py::test_chains_exact_with_trans_preserves_parameter_plan
+      test_coupling_map_kind_and_linearity:
+      - tests/functional/test_static_model_baseline.py::test_coupling_map_kind_and_linearity
+      test_analysis_golden_slow_configs_opt_in:
+      - tests/scenarios/test_model_baseline_slow.py::test_analysis_golden_slow_configs_opt_in
+    layers:
+    - functional
+    - scenario
+    notes: 快速 golden→functional/test_static_model_baseline.py；slow opt-in→scenarios/test_model_baseline_slow.py。
+    backend: cpu+cuda
+  tests/test_structure.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_structure.py
+    - tests/functional/test_device_manager.py
+    tests:
+      test_config_loads:
+      - tests/debug/test_structure.py::test_config_loads
+      test_external_resonance_equivalent:
+      - tests/debug/test_structure.py::test_external_resonance_equivalent
+      test_same_jp_blocks_merge:
+      - tests/debug/test_structure.py::test_same_jp_blocks_merge
+      test_ls_filter_reduces_waves:
+      - tests/debug/test_structure.py::test_ls_filter_reduces_waves
+      test_chain_filter_file:
+      - tests/debug/test_structure.py::test_chain_filter_file
+      test_config_load_nonexistent_fails:
+      - tests/debug/test_structure.py::test_config_load_nonexistent_fails
+      test_n_params_consistency:
+      - tests/debug/test_structure.py::test_n_params_consistency
+      test_param_names_count_matches:
+      - tests/debug/test_structure.py::test_param_names_count_matches
+      test_param_names_unique_with_trans:
+      - tests/debug/test_structure.py::test_param_names_unique_with_trans
+      test_no_folded_names_in_params:
+      - tests/debug/test_structure.py::test_no_folded_names_in_params
+      test_trans_folding_reduces_n_free:
+      - tests/debug/test_structure.py::test_trans_folding_reduces_n_free
+      test_trans_folding_exact_count:
+      - tests/debug/test_structure.py::test_trans_folding_exact_count
+      test_deep_trans_folding_exact_count:
+      - tests/debug/test_structure.py::test_deep_trans_folding_exact_count
+      test_detect_has_devices:
+      - tests/functional/test_device_manager.py::test_detect_has_devices
+      test_device_info_fields:
+      - tests/functional/test_device_manager.py::test_device_info_fields
+      test_estimate_positive:
+      - tests/functional/test_device_manager.py::test_estimate_positive
+      test_estimate_uses_runtime_amplitude_bytes:
+      - tests/functional/test_device_manager.py::test_estimate_uses_runtime_amplitude_bytes
+      test_complex_precision:
+      - tests/functional/test_device_manager.py::test_complex_precision
+      test_capacity_small_fits:
+      - tests/functional/test_device_manager.py::test_capacity_small_fits
+      test_capacity_large_fails:
+      - tests/functional/test_device_manager.py::test_capacity_large_fails
+      test_free_res_params:
+      - tests/debug/test_structure.py::test_free_res_params
+    layers:
+    - debug
+    - functional
+    notes: 14 config/参数/trans→debug/test_structure.py；7 DeviceManager/capacity→functional/test_device_manager.py。
+    backend: cpu+cuda
+  tests/test_theta_propagation.py:
+    layer: scenario
+    new_files:
+    - tests/scenarios/test_theta_io.py
+    tests:
+      test_theta_propagates_single_chain:
+      - tests/scenarios/test_theta_io.py::test_theta_propagates_single_chain
+      test_theta_propagates_multichain_trans:
+      - tests/scenarios/test_theta_io.py::test_theta_propagates_multichain_trans
+      test_theta_propagates_var_equal:
+      - tests/scenarios/test_theta_io.py::test_theta_propagates_var_equal
+      test_fit_fractions_follow_theta:
+      - tests/scenarios/test_theta_io.py::test_fit_fractions_follow_theta
+      test_theta_from_nll_reaches_fractions:
+      - tests/scenarios/test_theta_io.py::test_theta_from_nll_reaches_fractions
+      test_write_result_raw_matrices_use_current_theta:
+      - tests/scenarios/test_theta_io.py::test_write_result_raw_matrices_use_current_theta
+    notes: →scenarios/test_theta_io.py（θ→FF/ROOT 端到端）。
+    backend: cpu+cuda
+  tests/test_toymc_state.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_generate_mc_state.py
+    tests:
+      test_generate_mc_preserves_fit_state:
+      - tests/debug/test_generate_mc_state.py::test_generate_mc_preserves_fit_state
+      test_generate_mc_seed_is_reproducible:
+      - tests/debug/test_generate_mc_state.py::test_generate_mc_seed_is_reproducible
+      test_generate_mc_weighted_weights_finite:
+      - tests/debug/test_generate_mc_state.py::test_generate_mc_weighted_weights_finite
+      test_generate_mc_after_mc_nll_still_matches:
+      - tests/debug/test_generate_mc_state.py::test_generate_mc_after_mc_nll_still_matches
+    backend: cpu+cuda
+  tests/test_trans_host.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_trans_host.py
+    tests:
+      test_shipped_trans_counts_host:
+      - tests/debug/test_trans_host.py::test_shipped_trans_counts_host
+      test_multi_trans_folds_all_charge_channels:
+      - tests/debug/test_trans_host.py::test_multi_trans_folds_all_charge_channels
+      test_pairwise_two_name_ratio_still_works:
+      - tests/debug/test_trans_host.py::test_pairwise_two_name_ratio_still_works
+      test_transitive_constraints_chain_fold:
+      - tests/debug/test_trans_host.py::test_transitive_constraints_chain_fold
+      test_chain_fragment_names_pair:
+      - tests/debug/test_trans_host.py::test_chain_fragment_names_pair
+      test_chain_fragment_names_partial_scope:
+      - tests/debug/test_trans_host.py::test_chain_fragment_names_partial_scope
+      test_chain_fragment_names_with_step_params:
+      - tests/debug/test_trans_host.py::test_chain_fragment_names_with_step_params
+      test_trans_cycle_is_broken_safely:
+      - tests/debug/test_trans_host.py::test_trans_cycle_is_broken_safely
+      test_one_mass_optional_and_any_value:
+      - tests/debug/test_trans_host.py::test_one_mass_optional_and_any_value
+    backend: cpu+cuda
+  tests/test_workspace_isolation.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_analysis_isolation.py
+    tests:
+      test_interleaved_analyses_do_not_interfere:
+      - tests/debug/test_analysis_isolation.py::test_interleaved_analyses_do_not_interfere
+    notes: 与 tests/test_write_leaves_state.py 合并进 debug/test_analysis_isolation.py（保留各自测试名）。
+    backend: cpu+cuda
+  tests/test_write_leaves_state.py:
+    layer: debug
+    new_files:
+    - tests/debug/test_analysis_isolation.py
+    tests:
+      test_write_result_does_not_disturb_nll:
+      - tests/debug/test_analysis_isolation.py::test_write_result_does_not_disturb_nll
+    notes: 与 tests/test_workspace_isolation.py 合并进 debug/test_analysis_isolation.py（保留各自测试名）。
+    backend: cpu+cuda
+  tests/test_write_result_robustness.py:
+    layer: functional
+    new_files:
+    - tests/functional/test_write_robustness.py
+    - tests/hardware/multigpu/test_write_restore.py
+    tests:
+      test_bad_hessian_then_recover:
+      - tests/functional/test_write_robustness.py::test_bad_hessian_then_recover
+      test_wrong_hessian_shape_then_recover:
+      - tests/functional/test_write_robustness.py::test_wrong_hessian_shape_then_recover
+      test_empty_truth_writes_rec_and_skips_gen:
+      - tests/functional/test_write_robustness.py::test_empty_truth_writes_rec_and_skips_gen
+      test_truth_batch_smaller_than_gpu_count:
+      - tests/hardware/multigpu/test_write_restore.py::test_truth_batch_smaller_than_gpu_count
+      test_recalc_amp_restores_primary_device:
+      - tests/hardware/multigpu/test_write_restore.py::test_recalc_amp_restores_primary_device
+      test_empty_phsp_skips_rec_errors:
+      - tests/functional/test_write_robustness.py::test_empty_phsp_skips_rec_errors
+      test_release_is_idempotent_and_marks_invalid:
+      - tests/functional/test_write_robustness.py::test_release_is_idempotent_and_marks_invalid
+      test_sequential_analyses_restore_primary_device:
+      - tests/hardware/multigpu/test_write_restore.py::test_sequential_analyses_restore_primary_device
+    layers:
+    - functional
+    - hardware
+    notes: 5 CPU 故障注入→functional/test_write_robustness.py；3 双卡恢复→hardware/multigpu/test_write_restore.py。
+    backend: multigpu+hardware
+new_invariants:
+- test: tests/contracts/test_kernel_resources.py::test_baseline_limits_are_conservative_and_within_hardware_caps
+  source: contracts_extension
+  note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）
+- test: tests/contracts/test_kernel_resources.py::test_compute_mod_instance_matrix_and_budgets
+  source: contracts_extension
+  note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）
+- test: tests/contracts/test_kernel_resources.py::test_hot_kernel_families_within_resource_budget
+  source: contracts_extension
+  note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）
+- test: tests/contracts/test_kernel_resources.py::test_max_threads_contract
+  source: contracts_extension
+  note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）
+- test: tests/contracts/test_kernel_resources.py::test_pair_export_limit_guard_present
+  source: contracts_extension
+  note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）
+- test: tests/contracts/test_kernel_resources.py::test_cuda_so_is_not_stale_for_kernel_resource_audit
+  source: contracts_extension
+  note: QA follow-up：_cuda.so 新鲜度守卫（防旧产物资源假绿）
+- test: tests/contracts/test_migration_invariants.py::test_every_new_test_function_is_accounted_for
+  source: contracts_extension
+  note: guide §9.3 迁移不变量合同
+- test: tests/contracts/test_migration_invariants.py::test_migration_map_covers_all_73_old_files_and_tests
+  source: contracts_extension
+  note: guide §9.3 迁移不变量合同
+- test: tests/contracts/test_migration_invariants.py::test_new_invariants_and_unmapped_new_are_valid
+  source: contracts_extension
+  note: guide §9.3 迁移不变量合同
+- test: tests/contracts/test_migration_invariants.py::test_old_root_test_files_removed
+  source: contracts_extension
+  note: guide §9.3 迁移不变量合同
+- test: tests/debug/test_build_and_api.py::test_analysis_construct_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 构造 smoke
+- test: tests/debug/test_config_errors.py::test_analysis_construct_fails_fast_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_bad_data_section_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_missing_config_file_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_missing_data_file_fails_fast_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_missing_decaychains_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_missing_particles_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_resonances_missing_model_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_root_not_mapping_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_unknown_resonance_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_config_errors.py::test_yaml_syntax_error_smoke
+  source: debug_smoke
+  note: debug 层失败模式 smoke（完整 89 例见 functional/test_config_validation.py）
+- test: tests/debug/test_cpu_smoke.py::test_hessian_bitwise_repeatable_smoke
+  source: debug_smoke
+  note: debug 层秒级入口（完整 8 例见 functional/test_cpu_determinism.py）
+- test: tests/debug/test_cpu_smoke.py::test_nll_bitwise_repeatable_smoke
+  source: debug_smoke
+  note: debug 层秒级入口（完整 8 例见 functional/test_cpu_determinism.py）
+- test: tests/debug/test_cpu_smoke.py::test_nll_finite_smoke
+  source: debug_smoke
+  note: debug 层秒级入口（完整 8 例见 functional/test_cpu_determinism.py）
+- test: tests/debug/test_cpu_smoke.py::test_simple_nll_matches_golden_smoke
+  source: debug_smoke
+  note: debug 层秒级入口（完整 8 例见 functional/test_cpu_determinism.py）
+- test: tests/debug/test_fit_fraction_smoke.py::test_efficiency_center_is_one_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小 fit fraction smoke
+- test: tests/debug/test_fit_fraction_smoke.py::test_fit_fraction_closure_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小 fit fraction smoke
+- test: tests/debug/test_numerics_smoke.py::test_gradient_matches_fd_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小数值 smoke
+- test: tests/debug/test_numerics_smoke.py::test_hessian_symmetric_finite_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小数值 smoke
+- test: tests/debug/test_numerics_smoke.py::test_nll_and_autograd_grad_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小数值 smoke
+- test: tests/debug/test_objective_synthetic.py::test_gaussian_constraint_term_smoke
+  source: debug_smoke
+  note: debug 层 Objective 合成项 smoke（完整用例见 functional/test_objective_api.py / scenarios/test_objective_process.py）
+- test: tests/debug/test_objective_synthetic.py::test_objective_public_entry_smoke
+  source: debug_smoke
+  note: debug 层 Objective 合成项 smoke（完整用例见 functional/test_objective_api.py / scenarios/test_objective_process.py）
+- test: tests/debug/test_objective_synthetic.py::test_objective_synthetic_errors_smoke
+  source: debug_smoke
+  note: debug 层 Objective 合成项 smoke（完整用例见 functional/test_objective_api.py / scenarios/test_objective_process.py）
+- test: tests/debug/test_objective_synthetic.py::test_quadratic_penalty_term_smoke
+  source: debug_smoke
+  note: debug 层 Objective 合成项 smoke（完整用例见 functional/test_objective_api.py / scenarios/test_objective_process.py）
+- test: tests/debug/test_runtime_core.py::test_batch_reuse_smoke
+  source: debug_smoke
+  note: debug 层 runtime 子集（完整 6 例见 functional/test_runtime_semantics.py）
+- test: tests/debug/test_runtime_core.py::test_empty_batch_smoke
+  source: debug_smoke
+  note: debug 层 runtime 子集（完整 6 例见 functional/test_runtime_semantics.py）
+- test: tests/debug/test_runtime_core.py::test_zero_event_plan_smoke
+  source: debug_smoke
+  note: debug 层 runtime 子集（完整 6 例见 functional/test_runtime_semantics.py）
+- test: tests/debug/test_write_smoke.py::test_write_result_readable_root_smoke
+  source: track_b_debug_smoke
+  note: Track B B0 最小写出 smoke
+- test: tests/functional/test_perf_smoke.py::test_generate_mc_event_boundaries
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：generateMC 事件边界：weighted 全集合（含 65535/70000）+ unweighted 边界子集。
+- test: tests/functional/test_perf_smoke.py::test_get_intensity_allocation_accounts
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：分配/显存两套账户：CPU AllocLedger 与 CUDA Torch allocator/native region 分开。
+- test: tests/functional/test_perf_smoke.py::test_get_intensity_event_boundaries_prefix_and_tail
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：getIntensity 事件边界：有限、非负、前缀一致、尾块无漏、跨 batch cap 正确。
+- test: tests/functional/test_perf_smoke.py::test_get_intensity_scaling_band
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：getIntensity 1k→10k 墙钟比落在宽松带 [0.2, 30]（只抓 O(N²)/严重串行化）。
+- test: tests/functional/test_perf_smoke.py::test_kernel_resource_baseline_crosscheck
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：交叉检查 kernel 资源基线是否与当前 ``_cuda.so`` 一致（不重复 contracts 阈值逻辑）。
+- test: tests/functional/test_perf_smoke.py::test_launch_plan_structure_invariants
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：结构不变量：free block 字段/模型维度/每卡事件数与配置+期望表一致。
+- test: tests/functional/test_perf_smoke.py::test_launch_shape_estimate_from_source_formula
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：launch 形状按源码公式推导并与 getFreeBlockInfo 对账（**非 profiler 实测**）。
+- test: tests/functional/test_perf_smoke.py::test_wall_clock_canary
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：宽松墙钟 canary：only 抓量级退化；负载不满足记 NOT_EVALUATED（skip，不算 PASS）。
+- test: tests/functional/test_perf_smoke.py::test_write_result_event_boundary_mix
+  source: track_b_perf
+  note: Track B 性能 smoke（launch/plan、分配边界、宽松墙钟 canary）：writeResult 事件/尾块边界（单次构造的混合边界配置；ROOT 矩阵/积分合同）。
+- test: tests/hardware/multigpu/test_derived_multigpu.py::test_fit_fractions_and_efficiency_1vsN
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：``getFitFractions`` / ``getEfficiency``（center+error）1 卡 vs N 卡一致。
+- test: tests/hardware/multigpu/test_derived_multigpu.py::test_write_result_rec_gen_1vsN
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：``writeResult`` rec/gen/误差矩阵、integrals 与 saved_weight 汇总 1 卡 vs N 卡。
+- test: tests/hardware/multigpu/test_event_split.py::test_event_split_counts_offsets_and_phsp_concat
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：非对称样本 N 扫描：每卡 counts/offsets、逐卡 phsp 拼接、data 前缀、1-vs-N NLL/grad。
+- test: tests/hardware/multigpu/test_event_split.py::test_resident_empty_gpu_shard_rejected_explicitly
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：resident ``N < nGpus``：必须显式报错（不支持空卡继续算）、失败前无分配/无泄漏。
+- test: tests/hardware/multigpu/test_event_split.py::test_tail_batch_active_gpus_less_than_cap
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：``phsp_truth=2*nGpus+1`` + ``CTPWA_TRUTH_BATCH=2``：整批 active=cap，尾批 1<cap。
+- test: tests/hardware/multigpu/test_objective_toymc_multigpu.py::test_objective_and_generate_mc_multigpu
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：Objective value/grad/Hessian 与 generateMC weighted 的 1 卡 vs N 卡一致性。
+- test: tests/hardware/multigpu/test_state_multigpu.py::test_two_analyses_interleaved_state_and_release_on_all_gpus
+  source: track_b_hardware
+  note: 多卡最小增量集（guide §7.4；hardware+multigpu marker，本机单卡 auto-skip）：2 个 eff2 analysis 在 2 卡交替 NLL/Hessian/getIntensity/writeResult/reCalcAmp。
+- test: tests/scenarios/test_chains_exact.py::test_chains_exact_full_selection_equals_base
+  source: track_b_physics
+  note: Track B physics：analysis 级 chains_exact 三类（trans_multi_step/trans_multi）：A：全选 chains_exact（6/6 条）必须与基座等价——链序/参数/slots/NLL/梯度/Hessian。
+- test: tests/scenarios/test_chains_exact.py::test_chains_exact_full_selection_root_matches_base
+  source: track_b_physics
+  note: Track B physics：analysis 级 chains_exact 三类（trans_multi_step/trans_multi）：A（ROOT 输出）：全选 chains_exact 与基座的 writeResult 产物逐项一致。
+- test: tests/scenarios/test_chains_exact.py::test_chains_exact_subset_matches_minimal_config
+  source: track_b_physics
+  note: Track B physics：analysis 级 chains_exact 三类（trans_multi_step/trans_multi）：B：rho0 道子集（chains_exact）vs 独立最小单道配置——先对齐再比物理数值。
+- test: tests/scenarios/test_chains_exact.py::test_chains_exact_true_subset_static_mapping_and_write
+  source: track_b_physics
+  note: Track B physics：analysis 级 chains_exact 三类（trans_multi_step/trans_multi）：C：真子集 vs 全集（**不断言 NLL 相等**）。
+- test: tests/scenarios/test_fit_fraction.py::test_nonuniform_cut_data_is_subset_of_truth
+  source: track_b_physics
+  note: Track B physics：非均匀效率/trans×FF 追加（eff2_nonuniform + data/test_phsp_cut.dat）：fixture 自洽：test_phsp_cut.dat 是 test_phsp.dat 的 M(Kp,Km)<1.3
+    子集（1244/10000）。
+- test: tests/scenarios/test_fit_fraction.py::test_nonuniform_efficiency_ff_and_root_consistency
+  source: track_b_physics
+  note: Track B physics：非均匀效率/trans×FF 追加（eff2_nonuniform + data/test_phsp_cut.dat）：非均匀效率下的 FF 口径、ROOT rec/gen 矩阵、saved_weight 与逐波效率公式。
+- test: tests/scenarios/test_fit_fraction.py::test_nonuniform_efficiency_matches_independent_formula
+  source: track_b_physics
+  note: Track B physics：非均匀效率/trans×FF 追加（eff2_nonuniform + data/test_phsp_cut.dat）：非均匀效率：中心值明显偏离 1，并与独立公式 ∫|A_i|²ε/∫|A_i|² 一致。
+- test: tests/scenarios/test_objective_process.py::test_data_derived_constraint_preserves_analysis_and_write_result
+  source: track_b_physics
+  note: Track B physics：数据相关 Objective 约束追加：数据/权重导出的约束混合目标求值后：NLL/Hessian/计划/writeResult 均不变。
+- test: tests/scenarios/test_objective_process.py::test_data_derived_gaussian_constraint_terms
+  source: track_b_physics
+  note: Track B physics：数据相关 Objective 约束追加：数据/权重导出的 Gaussian 约束：value/grad/Hessian、NLL 混合、nuisance 布局与非法参数。
+- test: tests/scenarios/test_process_4body.py::test_4body_gradient_vs_fd
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体末态 autograd 梯度 vs 中心差分（排除固定参考位
+    (0, nVec)）。
+- test: tests/scenarios/test_process_4body.py::test_4body_hessian_matches_fd
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体 Hessian 与 FD 的稳健比较（显著
+    + 双 h 自洽元判定 PASS）。
+- test: tests/scenarios/test_process_4body.py::test_4body_hessian_symmetric_finite
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体末态 Hessian 必须有限、对称、形状为
+    [nParams, nParams]。
+- test: tests/scenarios/test_process_4body.py::test_4body_nll_finite_and_reproducible
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体末态 NLL 必须有限、可复现，且 autograd
+    梯度有限非零。
+- test: tests/scenarios/test_process_4body.py::test_4body_static_nodes_folding_and_write
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体静态节点折叠：CTPWA_STATIC_DEBUG
+    报 nodes=3 static=1；ROOT 与 saved_weight 自洽。
+- test: tests/scenarios/test_process_4body.py::test_4body_trans_folding_and_write
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体 trans 折叠：6 自由参数 vs 无约束
+    18；NLL/梯度有限；writeResult ROOT 自洽。
+- test: tests/scenarios/test_process_4body.py::test_eff4_fit_fraction_and_efficiency
+  source: track_b_physics
+  note: Track B physics：4 体端到端（hess_mult/static_nodes/trans_multi_step/trans_multi/eff4；data/test_4body_phsp_cut.dat）：4 体 FF/效率：FF 闭合 + getFitFractions
+    口径 + 独立 ∫|A_i|² 效率公式 + rec/gen 矩阵。
+- test: tests/scenarios/test_trans.py::test_trans_fit_fraction_and_efficiency_nonuniform
+  source: track_b_physics
+  note: Track B physics：trans×FF 追加（with_trans_eff 配置）：trans × FF/效率：6 个部分波、4 个自由链耦合；非均匀效率下 trans 折叠自洽。
+- test: tests/scenarios/test_trans.py::test_trans_write_result_rec_gen_matches_api
+  source: track_b_physics
+  note: Track B physics：trans×FF 追加（with_trans_eff 配置）：trans × writeResult：6×6 rec/gen 矩阵归一、integrals、FF 口径与 saved_weight。
+- test: tests/contracts/test_provenance_contract.py::test_compare_provenance_checks_cuda_build_targets_against_devices
+  source: contracts_extension
+  note: QA follow-up：provenance 校验 CUDA 构建目标（_cuda.so fatbin/env）必须覆盖实际设备 capability（sm_80 构建不能跑 sm_120）。
+- test: tests/contracts/test_provenance_contract.py::test_compare_provenance_hardware_change_allowed_but_strict_flags
+  source: contracts_extension
+  note: QA follow-up：本机→集群换卡重建默认放行；--require-same-hardware 严格比对设备/构建目标架构。
+- test: tests/contracts/test_provenance_contract.py::test_compare_provenance_keeps_commit_tree_and_build_checks
+  source: contracts_extension
+  note: QA follow-up：provenance 保留 commit/tests 树/build_info 检查，且接受 build_info 的 -dirty 后缀。
+- test: tests/contracts/test_provenance_contract.py::test_collect_provenance_records_cuda_build_targets
+  source: contracts_extension
+  note: QA follow-up：collect_provenance 记录 CUDA build_targets（so_path/exists/source/arches/mtime）。
+- file: tests/functional/test_intensity_direct_paths.py
+  source: pr1_direct_intensity
+  note: PR1 direct 总强度 vs 旧 cuBLAS 独立对照、自动分发阈值/回退与 ToyMC 权重一致性。
+- file: tests/functional/test_forward_only_intensity.py
+  source: pr2_forward_only
+  note: PR2 任意 θ forward-only（value 路径）与全量 AD 路径独立对照、ToyMC 默认路径与 CPU dF 分配证据。
+- file: tests/functional/test_toymc_gpu_sampler.py
+  source: pr3_gpu_sampler
+  note: PR3 GPU mask/compaction 与 host RejectionSampler 的 seed/Imax/重判/尾批/统计/weighted 回退 parity，以及 batch 计划诊断。
+unmapped_new: []

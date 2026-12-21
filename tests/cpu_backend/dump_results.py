@@ -52,6 +52,7 @@ def _config_for(name, force_double):
 
     GPU 构建默认 precision:auto（A 表存 float32），CPU 构建强制 double；
     要逐值对比必须让两边都用 double。临时文件放在 tests/ 下，data 相对路径照旧可用。
+    （新 pytest 目录布局下，c++/host 工具仍在 tests/cpu_backend/，不受影响。）
     """
     src = os.path.join(CONFIGS, name + ".yml")
     if not force_double:
@@ -69,9 +70,9 @@ def main(out_path, device=None, force_double=False):
     # 设备由当前选中的后端决定（torch.cuda.is_available() 只说明"有没有卡"，
     # 不说明本进程实际用哪个后端）。
     if device is None:
-        device = "cuda" if ctpwa.BACKEND == "cuda" else "cpu"
+        device = "cuda" if ctpwa._internal.BACKEND == "cuda" else "cpu"
     print("[dump] module=%s backend=%s device=%s"
-          % (ctpwa.__file__, ctpwa.BACKEND, device))
+          % (ctpwa.__file__, ctpwa._internal.BACKEND, device))
 
     data = {}
     for name in NAMES:

@@ -1,0 +1,719 @@
+{
+  "_comment": "perf smoke launch/plan \u7ed3\u6784\u671f\u671b\u8868\uff08tests/functional/test_perf_smoke.py \u5224\u636e 1\uff09\u3002free_blocks \u5b57\u6bb5\u6765\u81ea CPU double .so \u4e0a ctpwa.analysis(config).getFreeBlockInfo() \u7684\u521d\u59cb\uff08forward \u524d\uff09\u5feb\u7167\uff0c\u8986\u76d6 cas_idx/site/nSL/nEv/nPolar/nSigma/nNodes/slot_names/L/S/\u8282\u70b9\u5143\u6570\u636e\uff1bnode_free_mask \u4e0d\u5217\u4e3a\u7ed3\u6784\u4e0d\u53d8\u91cf\uff08forward \u524d\u4e3a 0xFFFFFFFF \u5360\u4f4d\uff0cforward \u540e\u53d8\u4e3a\u5b9e\u9645 mask\uff09\u3002\u6ce8\u610f getFreeBlockInfo() \u53ea\u63cf\u8ff0 GPU 0\uff1anEv \u662f GPU0 \u7684 resident \u4e8b\u4ef6\u6570\uff1bCPU\uff08nGpus=1\uff09\u5feb\u7167\u7b49\u4e8e\u6837\u672c\u603b\u6570\uff0c\u591a\u5361\u65f6\u6309 splitEventsAcrossGpus \u89c4\u5219 expected_nEv = sum(ceil(n_sample / nGpus)) \u6d3e\u751f\uff08free_blocks.nEv \u7ed9\u51fa CPU \u5feb\u7167\uff0c\u6d4b\u8bd5\u5bf9 nGpus>1 \u7528\u6d3e\u751f\u503c\uff09\u3002launch_estimate \u53ea\u662f\u6309 src/amplitude/AmpGen.cu \u516c\u5f0f\u63a8\u7b97\uff08blockDim=256, gridDim=ceil(nSL*nEv/256), polMode \u6309 nPolar \u5206\u6863 A256/A512/A1024/B16\uff09\uff0c\u4e0d\u662f profiler \u5b9e\u6d4b\uff1b\u771f\u5b9e launch \u9700 GPU host + ncu/nsys \u6838\u9a8c\uff1bper_block \u7ed9\u51fa CPU\uff08nEv \u5168\u91cf\uff09\u5feb\u7167\u3002",
+  "schema": 1,
+  "launch_rules": {
+    "block_dim": 256,
+    "grid_dim_formula": "ceil(nSL * nEv / 256)",
+    "pol_mode_buckets": [
+      {
+        "max_n_polar": 256,
+        "mode": "A256"
+      },
+      {
+        "max_n_polar": 512,
+        "mode": "A512"
+      },
+      {
+        "max_n_polar": 1024,
+        "mode": "A1024"
+      },
+      {
+        "max_n_polar": null,
+        "mode": "B16"
+      }
+    ],
+    "measured_by_profiler": false,
+    "note": "derived from source formula only; NOT profiler-measured"
+  },
+  "nEv_rule": "getFreeBlockInfo()=describeFreeBlocks(0) -> GPU0 only; expected GPU0 nEv = sum(ceil(n_sample/nGpus)) over resident samples phsp/data/bkg",
+  "configs": {
+    "simple": {
+      "config": "tests/configs/simple.yml",
+      "sample_events": {
+        "phsp": 10000,
+        "data": 1000,
+        "bkg": 100
+      },
+      "model": {
+        "n_amplitudes": 1,
+        "n_polarizations": 3,
+        "n_vector": 1,
+        "n_free_theta": 2,
+        "n_params": 4,
+        "sl_vectors": [
+          1
+        ]
+      },
+      "free_blocks": [
+        {
+          "cas_idx": 0,
+          "site": 0,
+          "nSL": 1,
+          "nEv": 11100,
+          "nPolar": 3,
+          "nSigma": 1,
+          "nNodes": 2,
+          "L": [
+            1,
+            1
+          ],
+          "S": [
+            3,
+            1
+          ],
+          "slot_names": [
+            "phi1680_mass",
+            "phi1680_width"
+          ],
+          "all_params": [
+            1.66,
+            0.125
+          ],
+          "node_mass": [
+            3.0969,
+            0.5478,
+            -1.0,
+            -1.0,
+            0.4937,
+            0.4937
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            1,
+            1
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            4,
+            2
+          ],
+          "node_daug2": [
+            3,
+            1
+          ]
+        }
+      ],
+      "total_free_block_events_cpu": 11100,
+      "launch_estimate": {
+        "note": "derived from source formula, NOT profiler-measured",
+        "source_formula": "src/amplitude/AmpGen.cu: blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto from nPolar (A256/A512/A1024/B16)",
+        "per_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 44,
+            "derived_pol_mode": "A256"
+          }
+        ]
+      }
+    },
+    "eff2": {
+      "config": "tests/configs/eff2.yml",
+      "sample_events": {
+        "phsp": 10000,
+        "data": 1000,
+        "bkg": 100
+      },
+      "model": {
+        "n_amplitudes": 2,
+        "n_polarizations": 3,
+        "n_vector": 2,
+        "n_free_theta": 4,
+        "n_params": 8,
+        "sl_vectors": [
+          1,
+          1
+        ]
+      },
+      "free_blocks": [
+        {
+          "cas_idx": 0,
+          "site": 0,
+          "nSL": 1,
+          "nEv": 11100,
+          "nPolar": 3,
+          "nSigma": 1,
+          "nNodes": 2,
+          "L": [
+            1,
+            1
+          ],
+          "S": [
+            3,
+            1
+          ],
+          "slot_names": [
+            "phi1020_mass",
+            "phi1020_width"
+          ],
+          "all_params": [
+            1.0195,
+            0.0045
+          ],
+          "node_mass": [
+            3.0969,
+            0.5478,
+            -1.0,
+            -1.0,
+            0.4937,
+            0.4937
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            1,
+            1
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            4,
+            2
+          ],
+          "node_daug2": [
+            3,
+            1
+          ]
+        },
+        {
+          "cas_idx": 0,
+          "site": 1,
+          "nSL": 1,
+          "nEv": 11100,
+          "nPolar": 3,
+          "nSigma": 1,
+          "nNodes": 2,
+          "L": [
+            1,
+            1
+          ],
+          "S": [
+            3,
+            1
+          ],
+          "slot_names": [
+            "phi1680_mass",
+            "phi1680_width"
+          ],
+          "all_params": [
+            1.66,
+            0.125
+          ],
+          "node_mass": [
+            3.0969,
+            0.5478,
+            -1.0,
+            -1.0,
+            0.4937,
+            0.4937
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            1,
+            1
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            4,
+            2
+          ],
+          "node_daug2": [
+            3,
+            1
+          ]
+        }
+      ],
+      "total_free_block_events_cpu": 22200,
+      "launch_estimate": {
+        "note": "derived from source formula, NOT profiler-measured",
+        "source_formula": "src/amplitude/AmpGen.cu: blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto from nPolar (A256/A512/A1024/B16)",
+        "per_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 44,
+            "derived_pol_mode": "A256"
+          },
+          {
+            "cas_idx": 0,
+            "site": 1,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 44,
+            "derived_pol_mode": "A256"
+          }
+        ]
+      }
+    },
+    "with_trans": {
+      "config": "tests/configs/with_trans.yml",
+      "sample_events": {
+        "phsp": 10000,
+        "data": 1000,
+        "bkg": 100
+      },
+      "model": {
+        "n_amplitudes": 6,
+        "n_polarizations": 3,
+        "n_vector": 4,
+        "n_free_theta": 4,
+        "n_params": 12,
+        "sl_vectors": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "free_blocks": [
+        {
+          "cas_idx": 0,
+          "site": 1,
+          "nSL": 1,
+          "nEv": 11100,
+          "nPolar": 3,
+          "nSigma": 1,
+          "nNodes": 2,
+          "L": [
+            1,
+            1
+          ],
+          "S": [
+            3,
+            1
+          ],
+          "slot_names": [
+            "phi1680_mass",
+            "phi1680_width"
+          ],
+          "all_params": [
+            1.66,
+            0.125
+          ],
+          "node_mass": [
+            3.0969,
+            0.5478,
+            -1.0,
+            -1.0,
+            0.4937,
+            0.4937
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            1,
+            1
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            4,
+            2
+          ],
+          "node_daug2": [
+            3,
+            1
+          ]
+        },
+        {
+          "cas_idx": 1,
+          "site": 2,
+          "nSL": 1,
+          "nEv": 11100,
+          "nPolar": 3,
+          "nSigma": 1,
+          "nNodes": 2,
+          "L": [
+            1,
+            1
+          ],
+          "S": [
+            3,
+            1
+          ],
+          "slot_names": [
+            "K1_1410_mass",
+            "K1_1410_width"
+          ],
+          "all_params": [
+            1.402,
+            0.149
+          ],
+          "node_mass": [
+            3.0969,
+            0.4937,
+            -1.0,
+            -1.0,
+            0.4937,
+            0.5478
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            1,
+            1
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            2,
+            1
+          ],
+          "node_daug2": [
+            3,
+            4
+          ]
+        }
+      ],
+      "total_free_block_events_cpu": 22200,
+      "launch_estimate": {
+        "note": "derived from source formula, NOT profiler-measured",
+        "source_formula": "src/amplitude/AmpGen.cu: blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto from nPolar (A256/A512/A1024/B16)",
+        "per_block": [
+          {
+            "cas_idx": 0,
+            "site": 1,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 44,
+            "derived_pol_mode": "A256"
+          },
+          {
+            "cas_idx": 1,
+            "site": 2,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 44,
+            "derived_pol_mode": "A256"
+          }
+        ]
+      }
+    },
+    "hess_mult": {
+      "config": "tests/configs/hess_mult.yml",
+      "sample_events": {
+        "phsp": 10000,
+        "data": 1000,
+        "bkg": 300
+      },
+      "model": {
+        "n_amplitudes": 10,
+        "n_polarizations": 9,
+        "n_vector": 6,
+        "n_free_theta": 0,
+        "n_params": 12,
+        "sl_vectors": [
+          10
+        ]
+      },
+      "free_blocks": [],
+      "total_free_block_events_cpu": 0,
+      "launch_estimate": {
+        "note": "derived from source formula, NOT profiler-measured",
+        "source_formula": "src/amplitude/AmpGen.cu: blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto from nPolar (A256/A512/A1024/B16)",
+        "per_block": []
+      }
+    },
+    "ident4": {
+      "config": "tests/configs/ident4.yml",
+      "sample_events": {
+        "phsp": 10000,
+        "data": 800,
+        "bkg": 100
+      },
+      "model": {
+        "n_amplitudes": 6,
+        "n_polarizations": 9,
+        "n_vector": 5,
+        "n_free_theta": 4,
+        "n_params": 14,
+        "sl_vectors": [
+          2,
+          4
+        ]
+      },
+      "free_blocks": [
+        {
+          "cas_idx": 0,
+          "site": 0,
+          "nSL": 2,
+          "nEv": 10900,
+          "nPolar": 9,
+          "nSigma": 2,
+          "nNodes": 2,
+          "L": [
+            0,
+            0,
+            2,
+            0
+          ],
+          "S": [
+            3,
+            1,
+            3,
+            1
+          ],
+          "slot_names": [
+            "f0_1710_mass",
+            "f0_1710_width"
+          ],
+          "all_params": [
+            1.7,
+            0.13
+          ],
+          "node_mass": [
+            3.0969,
+            0.782,
+            -1.0,
+            -1.0,
+            0.4976,
+            0.4976
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            0,
+            0
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            4,
+            1
+          ],
+          "node_daug2": [
+            3,
+            2
+          ]
+        },
+        {
+          "cas_idx": 1,
+          "site": 2,
+          "nSL": 4,
+          "nEv": 10900,
+          "nPolar": 9,
+          "nSigma": 2,
+          "nNodes": 2,
+          "L": [
+            0,
+            0,
+            0,
+            2,
+            2,
+            0,
+            2,
+            2
+          ],
+          "S": [
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3
+          ],
+          "slot_names": [
+            "K1_1270_mass",
+            "K1_1270_width"
+          ],
+          "all_params": [
+            1.3,
+            0.1
+          ],
+          "node_mass": [
+            3.0969,
+            0.4976,
+            -1.0,
+            -1.0,
+            0.4976,
+            0.782
+          ],
+          "node_bfd": [
+            3.0,
+            3.0
+          ],
+          "node_lmin": [
+            0,
+            0
+          ],
+          "node_hasbf": [
+            1,
+            1
+          ],
+          "node_type": [
+            -1,
+            0
+          ],
+          "node_param_off": [
+            -1,
+            0
+          ],
+          "node_param_cnt": [
+            0,
+            2
+          ],
+          "node_particle": [
+            0,
+            3
+          ],
+          "node_daug1": [
+            1,
+            2
+          ],
+          "node_daug2": [
+            3,
+            4
+          ]
+        }
+      ],
+      "total_free_block_events_cpu": 21800,
+      "launch_estimate": {
+        "note": "derived from source formula, NOT profiler-measured",
+        "source_formula": "src/amplitude/AmpGen.cu: blockDim=256, gridDim=ceil(nSL*nEv/256), polMode auto from nPolar (A256/A512/A1024/B16)",
+        "per_block": [
+          {
+            "cas_idx": 0,
+            "site": 0,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 86,
+            "derived_pol_mode": "A256"
+          },
+          {
+            "cas_idx": 1,
+            "site": 2,
+            "derived_block_dim": 256,
+            "derived_grid_dim": 171,
+            "derived_pol_mode": "A256"
+          }
+        ]
+      }
+    }
+  }
+}

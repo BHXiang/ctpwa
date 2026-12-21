@@ -4,6 +4,7 @@
 #include <PermTopology.h>   // ctpwa::buildPermTopology（P3 抽出的纯 host 算法）
 #include "PrecCpx.h"
 #include <ComputeHessian.cuh>
+#include <HessianContrib.h>  // Phase 2C 复审加固：reportTransientPeak（UH 瞬态峰值）
 #include <CustomExpr.cuh>
 #include <SymbolicDiff.cuh>  // Q0MassDep + buildModelAST（addBlock 构建符号微分 aux）
 #include <ForwardAD.cuh>     // 模型专用 forward AD（Flatte）
@@ -15,6 +16,8 @@
 #include <thrust/host_vector.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
+#include <cstddef>
 #include <iostream>
 #include <map>
 
@@ -36,6 +39,18 @@ static int polMode()
         mode = e ? atoi(e) : 0;  // 0 = auto
     }
     return mode;
+}
+
+// Phase 2C 复审加固：SL 批次 scratch 上限默认值（只在此处/构造期读 env 一次）。
+// RuntimeContext 会用 plan.policy.sl_batch_bytes 覆盖（AmpCasDecay::setSlBatchBytes）。
+static std::size_t envSlBatchBytes()
+{
+    std::size_t cap = (std::size_t)2 << 30;
+    if (const char* e = getenv("CTPWA_SL_BATCH_MB")) {
+        const int mb = atoi(e);
+        if (mb > 0) cap = (std::size_t)mb << 20;
+    }
+    return cap;
 }
 
 // Amp2BD 类实现
@@ -60,6 +75,8 @@ AmpCasDecay::AmpCasDecay(const std::vector<Particle>& particles)
     }
     desc_.setNSLCombs(1);
     nPolarizations_total_ = 0;
+    // 独立构造（非 RuntimeContext）：从 env 冻结一次，兼容旧测试/独立路径。
+    sl_batch_bytes_ = envSlBatchBytes();
 }
 
 AmpCasDecay::~AmpCasDecay()
@@ -119,6 +136,133 @@ void AmpCasDecay::setIdenticalGroups(const std::vector<std::pair<std::vector<std
     identical_groups_ = groups;
 }
 
+void AmpCasDecay::checkPrecomputedSLCombinations() const
+{
+    if (!has_precomputed_sl_combinations_) return;
+    const std::size_t n_nodes = desc_.nodes().size();
+    for (std::size_t i = 0; i < precomputed_sl_combinations_.size(); ++i) {
+        if (precomputed_sl_combinations_[i].size() != n_nodes) {
+            throw std::runtime_error(
+                "AmpCasDecay: precomputed SL combinations[" + std::to_string(i) +
+                "] has " + std::to_string(precomputed_sl_combinations_[i].size()) +
+                " steps != decay chain node count " + std::to_string(n_nodes));
+        }
+    }
+}
+
+void AmpCasDecay::setSLCombinations(std::vector<std::vector<SL>> combos)
+{
+    precomputed_sl_combinations_ = std::move(combos);
+    has_precomputed_sl_combinations_ = true;
+    // addDecay 已完成时立即校验；若在 addDecay 之前设置，则由 getSLCombinations()
+    // 在节点注册后再次校验（形状不一致显式报错，不静默使用错位表）。
+    if (!desc_.empty()) checkPrecomputedSLCombinations();
+}
+
+void AmpCasDecay::setPermTopology(
+    std::map<std::string, int> index_space,
+    std::vector<std::map<std::string, int>> maps,
+    std::vector<double> signs,
+    std::vector<std::pair<std::vector<std::string>, bool>> identical_groups)
+{
+    if (signs.empty() || signs[0] != 1.0) {
+        throw std::runtime_error(
+            "AmpCasDecay::setPermTopology: signs must be non-empty with signs[0] == +1");
+    }
+    if (signs.size() != maps.size() + 1) {
+        throw std::runtime_error(
+            "AmpCasDecay::setPermTopology: signs.size() (" +
+            std::to_string(signs.size()) + ") != maps.size()+1 (" +
+            std::to_string(maps.size() + 1) + ")");
+    }
+    // 索引空间契约：name→idx 按字母序连续 0..N-1（与 prepareModelIndices 的
+    // std::set 遍历顺序一致）；否则运行期索引可能错位。
+    int expected_idx = 0;
+    for (const auto& kv : index_space) {
+        if (kv.second != expected_idx) {
+            throw std::runtime_error(
+                "AmpCasDecay::setPermTopology: index_space for '" + kv.first +
+                "' is " + std::to_string(kv.second) + ", expected " +
+                std::to_string(expected_idx) + " (alphabetical contiguous 0..N-1)");
+        }
+        ++expected_idx;
+    }
+    for (std::size_t m = 0; m < maps.size(); ++m) {
+        if (maps[m].size() != index_space.size()) {
+            throw std::runtime_error(
+                "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                "] has " + std::to_string(maps[m].size()) +
+                " entries != index_space size " +
+                std::to_string(index_space.size()));
+        }
+        for (const auto& kv : maps[m]) {
+            auto it = index_space.find(kv.first);
+            if (it == index_space.end()) {
+                throw std::runtime_error(
+                    "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                    "] key '" + kv.first + "' not in index_space");
+            }
+            if (kv.second < 0 ||
+                kv.second >= static_cast<int>(index_space.size())) {
+                throw std::runtime_error(
+                    "AmpCasDecay::setPermTopology: maps[" + std::to_string(m) +
+                    "] index for '" + kv.first + "' out of range: " +
+                    std::to_string(kv.second));
+            }
+        }
+    }
+    precomputed_perm_index_space_ = std::move(index_space);
+    precomputed_perm_maps_ = std::move(maps);
+    precomputed_perm_signs_ = std::move(signs);
+    precomputed_perm_identical_groups_ = std::move(identical_groups);
+    has_precomputed_perm_topology_ = true;
+}
+
+// M2/2A：运行期 block 模板注册发生在 computeSLAmps 之前，此时还没有 SL 表。
+// setNGpuTables 让 nGpuTables() 提前给出每卡表数量（AmpCalc::addBlock 用它决定
+// 每卡持久缓冲）；computeSLAmps 仍按 finalMomenta.size() 建表并校验一致。
+void AmpCasDecay::setNGpuTables(int n)
+{
+    if (n < 0)
+        throw std::invalid_argument("AmpCasDecay::setNGpuTables: n must be >= 0");
+    n_gpu_hint_ = n;
+}
+
+// Phase 2C 复审加固：SL 批次 scratch 上限由冻结策略传入；computeSLAmps 只消费成员。
+void AmpCasDecay::setSlBatchBytes(std::size_t bytes)
+{
+    if (bytes == 0)
+        throw std::invalid_argument("AmpCasDecay::setSlBatchBytes: bytes must be >= 1");
+    sl_batch_bytes_ = bytes;
+}
+
+// M2/2A：无 momenta 时建立与 computeSLAmps 完全一致的粒子索引空间（字母序 union：
+// 全部衰变节点粒子 ∪ final_state_order）并准备置换拓扑（优先消费 AmpProgram
+// 预计算；未预计算/索引空间不一致时回退 buildPermTopologies()）。AmpCalc::addBlock
+// 需要 getParticleIndex/getDaughterMassDep 立即可用，且它写入的 DeviceResonance.
+// particle_idx 必须与之后 computeSLAmps 重建的索引空间一致——computeSLAmps 在
+// model_indices_prepared_ 时校验本次 finalMomenta 的粒子集合，不一致显式抛错。
+void AmpCasDecay::prepareModelIndices(const std::vector<std::string>& final_state_order)
+{
+    if (desc_.empty())
+        throw std::runtime_error(
+            "AmpCasDecay::prepareModelIndices: no decay nodes registered yet "
+            "(call addDecay before prepareModelIndices)");
+    std::set<std::string> allParticles;
+    for (const auto& node : desc_.nodes()) {
+        allParticles.insert(node.mother);
+        allParticles.insert(node.daug1);
+        allParticles.insert(node.daug2);
+    }
+    for (const auto& name : final_state_order) allParticles.insert(name);
+    particleToIndex_.clear();
+    int index = 0;
+    for (const auto& name : allParticles) particleToIndex_[name] = index++;
+    // INV-01：预计算拓扑可用则直接消费（不重算）；否则保持旧 host 推导 fallback。
+    if (!applyPrecomputedPermTopology()) buildPermTopologies();
+    model_indices_prepared_ = true;
+}
+
 // ============================================================================
 // 全同粒子置换拓扑生成（coset of S_n / 稳定子）
 //
@@ -129,6 +273,23 @@ void AmpCasDecay::setIdenticalGroups(const std::vector<std::pair<std::vector<std
 //   - 费米子带 sgn(σ)（换位乘积奇偶性），玻色子恒 +1；
 //   - 多组 = 各组 coset 的笛卡尔积（槽位不相交，直接叠加）。
 // ============================================================================
+bool AmpCasDecay::applyPrecomputedPermTopology()
+{
+    if (!has_precomputed_perm_topology_) return false;
+    // 只有索引空间与全同组都与预计算时完全一致才可复用；否则返回 false 回退
+    // 旧推导，保证不因索引错位或组变化而改变物理语义。
+    if (precomputed_perm_index_space_ != particleToIndex_) return false;
+    if (precomputed_perm_identical_groups_ != identical_groups_) return false;
+    // 已应用且内容一致时无需重复拷贝（computeSLAmps 每次都会走这里）。
+    if (h_perm_maps_ != precomputed_perm_maps_ ||
+        h_signs_ != precomputed_perm_signs_) {
+        h_perm_maps_ = precomputed_perm_maps_;
+        h_signs_ = precomputed_perm_signs_;
+    }
+    return true;
+}
+
+// 旧 host 推导 fallback（未设置预计算置换拓扑，或运行期索引空间/全同组不匹配时）。
 void AmpCasDecay::buildPermTopologies()
 {
     // P3：置换拓扑是**衰变描述**的性质，算法已移到 ctpwa::buildPermTopology
@@ -221,23 +382,13 @@ bool AmpCasDecay::getDaughterMassDep(int mother_idx, int target_idx,
 
 std::vector<std::vector<SL>> AmpCasDecay::getSLCombinations() const
 {
-    std::vector<std::vector<SL>> result = { {} };
-    for (const auto& chain : desc_.nodes())
-    {
-        const auto& sls = chain.amp.getSL();
-        std::vector<std::vector<SL>> temp;
-        for (const auto& r : result)
-        {
-            for (const auto& sl : sls)
-            {
-                auto newComb = r;
-                newComb.push_back(sl);
-                temp.push_back(newComb);
-            }
-        }
-        result = temp;
+    // INV-01：预计算优先（校验每个 combo 步数 == 节点数）；未设置时回退旧
+    // host-only 笛卡尔积（与 Info.cu 共享同一实现，顺序/计数逐项一致）。
+    if (has_precomputed_sl_combinations_) {
+        checkPrecomputedSLCombinations();
+        return precomputed_sl_combinations_;
     }
-    return result;
+    return ::slCombinations(desc_.nodes());
 }
 
 // int AmpCasDecay::computeNPolarizations(const std::map<std::string, std::vector<LorentzVector>>& finalMomenta)
@@ -284,6 +435,145 @@ void AmpCasDecay::disarmMomentaOwners() noexcept
 {
     for (auto& b : d_mom_structs_) b.disarm();
     for (auto& b : d_mom_arrays_) b.disarm();
+}
+
+// ============================================================================
+// Phase 2C（P2C.2）：AmpCasDecay 设备内存报告实现
+//
+// 只读、幂等、不调用任何设备 API。字节数直接来自各 DevBuffer::bytes()（分配时
+// 记录的实际字节；0 长度也按 DevBuffer 约定计 1 元素）。d_mom_structs_/
+// d_mom_arrays_ 按条目自己的 device() 归卡（σ 段按 [σ*n_gpu + gpu] 顺序追加，
+// 不依赖固定步长）；其余表按 [gpu] 下标归卡。
+// ============================================================================
+namespace {
+
+template <class T>
+std::size_t cas_devbuf_bytes_at(const std::vector<ctpwa::DevBuffer<T>>& bufs,
+                                std::size_t gpu)
+{
+    return gpu < bufs.size() ? bufs[gpu].bytes() : 0;
+}
+
+template <class T>
+std::size_t cas_devbuf_bytes_on_device(
+    const std::vector<ctpwa::DevBuffer<T>>& bufs, int gpu)
+{
+    std::size_t total = 0;
+    for (const auto& b : bufs) {
+        if (b.device() == gpu) total += b.bytes();
+    }
+    return total;
+}
+
+}  // namespace
+
+std::vector<AmpCasDecay::DeviceBytesBreakdown>
+AmpCasDecay::deviceBytesBreakdownPerGpu() const
+{
+    std::size_t ng = static_cast<std::size_t>(nGpuTables() > 0 ? nGpuTables() : 0);
+    auto bump = [&ng](std::size_t n) {
+        if (n > ng) ng = n;
+    };
+    bump(d_slamp_tab_.size());
+    bump(d_sign_tab_.size());
+    bump(d_mom_tab_.size());
+    bump(d_slCombination_.size());
+    bump(d_decayNodes_.size());
+    bump(d_polarization_map_.size());
+    for (const auto& b : d_mom_structs_) {
+        if (b.device() >= 0) bump(static_cast<std::size_t>(b.device()) + 1);
+    }
+    for (const auto& b : d_mom_arrays_) {
+        if (b.device() >= 0) bump(static_cast<std::size_t>(b.device()) + 1);
+    }
+    std::vector<DeviceBytesBreakdown> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        DeviceBytesBreakdown& d = out[g];
+        d.sl_amp_table = cas_devbuf_bytes_at(d_slamp_tab_, g);
+        d.sign_table = cas_devbuf_bytes_at(d_sign_tab_, g);
+        d.mom_table = cas_devbuf_bytes_at(d_mom_tab_, g);
+        d.sl_combinations = cas_devbuf_bytes_at(d_slCombination_, g);
+        d.decay_nodes = cas_devbuf_bytes_at(d_decayNodes_, g);
+        d.polarization_map = cas_devbuf_bytes_at(d_polarization_map_, g);
+        d.momenta_structs =
+            cas_devbuf_bytes_on_device(d_mom_structs_, static_cast<int>(g));
+        d.momenta_arrays =
+            cas_devbuf_bytes_on_device(d_mom_arrays_, static_cast<int>(g));
+    }
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::currentDeviceBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    std::vector<std::size_t> out(bd.size(), 0);
+    for (std::size_t g = 0; g < bd.size(); ++g) out[g] = bd[g].total();
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slTablePeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), sl_table_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < sl_table_peak_bytes_.size() && g < ng; ++g)
+        out[g] = sl_table_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].sl_amp_table);
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slTableAuxPeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), aux_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < aux_peak_bytes_.size() && g < ng; ++g)
+        out[g] = aux_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].auxTotal());
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::devicePeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), device_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < device_peak_bytes_.size() && g < ng; ++g)
+        out[g] = device_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].total());
+    return out;
+}
+
+std::vector<std::size_t> AmpCasDecay::slScratchPeakBytesPerGpu() const
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), sl_scratch_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < sl_scratch_peak_bytes_.size() && g < ng; ++g)
+        out[g] = sl_scratch_peak_bytes_[g];
+    return out;
+}
+
+void AmpCasDecay::updateMemoryPeaks()
+{
+    const auto bd = deviceBytesBreakdownPerGpu();
+    const std::size_t ng = bd.size();
+    auto ensure = [ng](std::vector<std::size_t>& v) {
+        if (v.size() < ng) v.resize(ng, 0);
+    };
+    ensure(sl_table_peak_bytes_);
+    ensure(aux_peak_bytes_);
+    ensure(device_peak_bytes_);
+    ensure(sl_scratch_peak_bytes_);
+    for (std::size_t g = 0; g < ng; ++g) {
+        sl_table_peak_bytes_[g] =
+            std::max(sl_table_peak_bytes_[g], bd[g].sl_amp_table);
+        aux_peak_bytes_[g] = std::max(aux_peak_bytes_[g], bd[g].auxTotal());
+        device_peak_bytes_[g] = std::max(device_peak_bytes_[g], bd[g].total());
+    }
 }
 
 std::vector<DeviceMomenta*> AmpCasDecay::convertToDeviceMomenta(
@@ -418,8 +708,202 @@ std::vector<DeviceMomenta*> AmpCasDecay::convertToDeviceMomenta(
     return d_momenta;
 }
 
+// 设备端末态动量展开：由 viewer 提供的末态动量（device）填充每 cas 的粒子槽位，
+// 再按拓扑序重建中间态/初态动量。与 host convertToDeviceMomenta 的迭代求和等价
+// （拓扑序在 host 预计算，kernel 内无依赖）。
+static std::vector<int> buildMomentaTopoOrder(const std::vector<DecayNode>& nodes,
+                                              int n_particles)
+{
+    std::vector<char> is_mother(n_particles, 0), done(n_particles, 0);
+    std::vector<char> used(nodes.size(), 0);
+    for (const auto& nd : nodes) {
+        if (nd.mother_idx < 0 || nd.mother_idx >= n_particles) continue;
+        is_mother[nd.mother_idx] = 1;
+    }
+    for (int p = 0; p < n_particles; ++p)
+        if (!is_mother[p]) done[p] = 1;
+    std::vector<int> order;
+    order.reserve(nodes.size());
+    for (size_t iter = 0; iter < nodes.size(); ++iter) {
+        bool progressed = false;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (used[i]) continue;
+            const DecayNode& nd = nodes[i];
+            if (nd.mother_idx < 0 || nd.mother_idx >= n_particles ||
+                nd.daug1_idx < 0 || nd.daug1_idx >= n_particles ||
+                nd.daug2_idx < 0 || nd.daug2_idx >= n_particles)
+                throw std::runtime_error(
+                    "AmpCasDecay: device momenta expansion has out-of-range node indices");
+            if (done[nd.daug1_idx] && done[nd.daug2_idx] && !done[nd.mother_idx]) {
+                used[i] = 1;
+                done[nd.mother_idx] = 1;
+                order.push_back(static_cast<int>(i));
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    if (order.size() != nodes.size())
+        throw std::runtime_error(
+            "AmpCasDecay: device momenta expansion cannot topologically order decay nodes");
+    return order;
+}
+
+CTPWA_KERNEL void expandDeviceMomentaKernel(
+    LorentzVector* d_out, int n_events, int n_particles,
+    const double* d_final, int n_final, const int* d_final_slots,
+    const DecayNode* d_nodes, const int* d_node_order, int n_nodes)
+{
+    const int event = CTPWA_TID();
+    if (event >= n_events) return;
+    LorentzVector* row = d_out + static_cast<size_t>(event) * n_particles;
+    for (int p = 0; p < n_particles; ++p) row[p] = LorentzVector();
+    for (int f = 0; f < n_final; ++f) {
+        const int slot = d_final_slots[f];
+        if (slot < 0 || slot >= n_particles) continue;
+        const double* q = d_final + (static_cast<size_t>(event) * n_final + f) * 4;
+        row[slot] = LorentzVector(q[0], q[1], q[2], q[3]);   // E,px,py,pz
+    }
+    for (int oi = 0; oi < n_nodes; ++oi) {
+        const DecayNode& nd = d_nodes[d_node_order[oi]];
+        row[nd.mother_idx] = row[nd.daug1_idx] + row[nd.daug2_idx];
+    }
+}
+
+std::vector<DeviceMomenta*> AmpCasDecay::convertToDeviceMomentaFromDevice(
+    const DeviceFinalMomentaView& view,
+    const std::map<std::string, int>& placement_map,
+    const std::vector<DecayNodeHost>& /*decayChain*/)
+{
+    if (view.device != 0)
+        throw std::runtime_error(
+            "AmpCasDecay::convertToDeviceMomentaFromDevice: only device 0 supported");
+    if (!view.data)
+        throw std::runtime_error(
+            "AmpCasDecay::convertToDeviceMomentaFromDevice: null device momenta");
+    const int n_events = view.n_events;
+    const int n_final = view.n_final;
+    const int n_particles = static_cast<int>(particleToIndex_.size());
+    if (n_final != static_cast<int>(view.final_state_order.size()))
+        throw std::runtime_error(
+            "AmpCasDecay::convertToDeviceMomentaFromDevice: n_final (" +
+            std::to_string(n_final) + ") != final_state_order size (" +
+            std::to_string(view.final_state_order.size()) + ")");
+
+    std::vector<int> final_slots(static_cast<std::size_t>(n_final), -1);
+    for (int f = 0; f < n_final; ++f) {
+        const std::string& name = view.final_state_order[static_cast<std::size_t>(f)];
+        auto it = placement_map.find(name);
+        if (it == placement_map.end())
+            throw std::runtime_error(
+                "AmpCasDecay::convertToDeviceMomentaFromDevice: final state '" + name +
+                "' missing from placement map");
+        if (it->second < 0 || it->second >= n_particles)
+            throw std::runtime_error(
+                "AmpCasDecay::convertToDeviceMomentaFromDevice: final state '" + name +
+                "' slot out of range");
+        final_slots[static_cast<std::size_t>(f)] = it->second;
+    }
+
+    const std::vector<DecayNode> h_nodes = getHostDecayNodes();
+    const std::vector<int> topo = buildMomentaTopoOrder(h_nodes, n_particles);
+
+    ctpwa::ensure_device(0);
+    d_mom_structs_.emplace_back(0, std::size_t{1});
+    DeviceMomenta* d_momenta_i = d_mom_structs_.back().data();
+    d_mom_arrays_.emplace_back(0, static_cast<std::size_t>(n_events) *
+                                      static_cast<std::size_t>(n_particles));
+    LorentzVector* d_array = d_mom_arrays_.back().data();
+
+    // slots 与 topo 序共用一块临时 int 缓冲（n_final + n_nodes 个）。
+    ctpwa::DevBuffer<int> d_pack;
+    d_pack.allocate(0, static_cast<std::size_t>(n_final) + topo.size());
+    if (n_final > 0)
+        cudaMemcpy(d_pack.data(), final_slots.data(),
+                   static_cast<std::size_t>(n_final) * sizeof(int), cudaMemcpyHostToDevice);
+    if (!topo.empty())
+        cudaMemcpy(d_pack.data() + n_final, topo.data(),
+                   topo.size() * sizeof(int), cudaMemcpyHostToDevice);
+    ctpwa::DevBuffer<DecayNode> d_nodes;
+    d_nodes.allocate(0, std::max<std::size_t>(1, h_nodes.size()));
+    if (!h_nodes.empty())
+        cudaMemcpy(d_nodes.data(), h_nodes.data(),
+                   h_nodes.size() * sizeof(DecayNode), cudaMemcpyHostToDevice);
+
+    if (n_events > 0) {
+        const int blockSize = 128;
+        const int grid = (n_events + blockSize - 1) / blockSize;
+        CTPWA_LAUNCH(expandDeviceMomentaKernel, grid, blockSize, 0,
+            d_array, n_events, n_particles, view.data, n_final,
+            d_pack.data(), d_nodes.data(), d_pack.data() + n_final,
+            static_cast<int>(topo.size()));
+        cudaError_t e = cudaDeviceSynchronize();
+        if (e == cudaSuccess) e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            char buf[512];
+            snprintf(buf, sizeof(buf),
+                     "AmpCasDecay::convertToDeviceMomentaFromDevice: kernel failed: %s",
+                     cudaGetErrorString(e));
+            throw std::runtime_error(buf);
+        }
+    }
+
+    DeviceMomenta h;
+    h.momenta = d_array;
+    h.n_events = n_events;
+    h.n_particles_per_event = n_particles;
+    cudaMemcpy(d_momenta_i, &h, sizeof(DeviceMomenta), cudaMemcpyHostToDevice);
+    return { d_momenta_i };
+}
+
 void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vector<LorentzVector>>>& finalMomenta)
 {
+    computeSLAmpsImpl(&finalMomenta, nullptr);
+}
+
+void AmpCasDecay::computeSLAmpsFromDevice(const DeviceFinalMomentaView& view)
+{
+    computeSLAmpsImpl(nullptr, &view);
+}
+
+void AmpCasDecay::computeSLAmpsImpl(
+    const std::vector<std::map<std::string, std::vector<LorentzVector>>>* finalMomenta,
+    const DeviceFinalMomentaView* device_view)
+{
+    // M2/2A：运行期会多次复用同一 cas（每次 evaluate 一批新 momenta）。先校验输入，
+    // 避免半途抛错留下不一致的表；nEvents_ 必须按本次调用清空重建（旧实现只
+    // push_back，复用 cas 时会累积陈旧事件数）。
+    const int n_gpu = device_view ? 1 : static_cast<int>(finalMomenta->size());
+    if (n_gpu <= 0)
+        throw std::runtime_error("AmpCasDecay::computeSLAmps: finalMomenta is empty");
+    // Phase 2C 复审加固（Runtime 单 scan context，k≤cap 复用）：允许本批 GPU 数
+    // finalMomenta.size() ≤ n_gpu_hint_（cap）；表按本次实际 k 重建，getAmps/
+    // reComputeAmps 以调用方 A_ptrs.size()=k 为准。超过 cap 仍显式报错。
+    if (n_gpu_hint_ > 0 && n_gpu > n_gpu_hint_)
+        throw std::runtime_error(
+            "AmpCasDecay::computeSLAmps: finalMomenta size (" +
+            std::to_string(n_gpu) + ") > nGpuTables hint (" +
+            std::to_string(n_gpu_hint_) + ")");
+    if (device_view) {
+        if (!device_view->data)
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: device momenta data is null");
+        if (device_view->device != 0)
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: device momenta only supports device 0");
+        if (device_view->n_events < 0 ||
+            device_view->n_final != static_cast<int>(device_view->final_state_order.size()))
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: invalid device momenta view shape");
+    } else {
+        for (size_t i = 0; i < finalMomenta->size(); ++i) {
+            if ((*finalMomenta)[i].empty())
+                throw std::runtime_error(
+                    "AmpCasDecay::computeSLAmps: finalMomenta[" + std::to_string(i) +
+                    "] is empty (expected at least one entry per final-state particle)");
+        }
+    }
+    nEvents_.clear();
     // ⚠ 释放上一次调用留下的表：下面是"resize 后直接 cudaMalloc 覆盖成员指针"的写法，
     //   旧分配只在析构函数里释放 → 每调用一次就泄漏一整组表（issue #3 的根因：
     //   getFitFractions/getEfficiency 每个 batch 调用一次 computeSLAmps，
@@ -433,12 +917,12 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
     d_decayNodes_.clear();
     d_slCombination_.clear();
     d_polarization_map_.clear();
-    d_slamp_tab_.resize(finalMomenta.size());
-    d_mom_tab_.resize(finalMomenta.size());
-    d_sign_tab_.resize(finalMomenta.size());
-    d_decayNodes_.resize(finalMomenta.size());
-    d_slCombination_.resize(finalMomenta.size());
-    d_polarization_map_.resize(finalMomenta.size());
+    d_slamp_tab_.resize(static_cast<std::size_t>(n_gpu));
+    d_mom_tab_.resize(static_cast<std::size_t>(n_gpu));
+    d_sign_tab_.resize(static_cast<std::size_t>(n_gpu));
+    d_decayNodes_.resize(static_cast<std::size_t>(n_gpu));
+    d_slCombination_.resize(static_cast<std::size_t>(n_gpu));
+    d_polarization_map_.resize(static_cast<std::size_t>(n_gpu));
 
     // 所有粒子及其索引
     std::set<std::string> allParticles;
@@ -448,46 +932,77 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
         allParticles.insert(node.daug1);
         allParticles.insert(node.daug2);
     }
-    for (const auto& pair : finalMomenta[0])
-    {
-        allParticles.insert(pair.first);
+    if (device_view) {
+        for (const auto& name : device_view->final_state_order)
+            allParticles.insert(name);
+    } else {
+        for (const auto& pair : (*finalMomenta)[0])
+            allParticles.insert(pair.first);
     }
-    int index = 0;
-    for (const auto& name : allParticles)
-    {
-        particleToIndex_[name] = index++;
+    if (model_indices_prepared_) {
+        // 与 prepareModelIndices 建立的权威索引空间逐项核对：addBlock 已按那份
+        // 索引写入 DeviceResonance.particle_idx，若这里悄悄改序会造成运行期错位。
+        std::map<std::string, int> check;
+        int index = 0;
+        for (const auto& name : allParticles) check[name] = index++;
+        if (check != particleToIndex_) {
+            throw std::runtime_error(
+                "AmpCasDecay::computeSLAmps: final momenta particle set/order does "
+                "not match prepareModelIndices() index space (pass the same "
+                "final-state order used for prepareModelIndices)");
+        }
+    } else {
+        int index = 0;
+        for (const auto& name : allParticles)
+        {
+            particleToIndex_[name] = index++;
+        }
     }
-    {
-        const auto& f0 = finalMomenta[0];
+    if (!device_view) {
+        const auto& f0 = (*finalMomenta)[0];
         auto it1 = f0.find("pi01");
         if (it1 != f0.end() && it1->second.size() > 8000) {
             const auto& p = it1->second[8000];
         }
     }
-    // 全同粒子置换拓扑（在权威 index 空间内生成）
-    buildPermTopologies();
+    // 全同粒子置换拓扑（在权威 index 空间内）：预计算可用则直接消费（INV-01），
+    // 否则回退旧 buildPermTopologies。
+    if (!applyPrecomputedPermTopology()) buildPermTopologies();
     int nSigma = static_cast<int>(h_signs_.size());
     // 本批开始：释放上一批遗留的每-σ 四动量缓冲（见 releaseMomentaBuffers 注释）
     releaseMomentaBuffers();
+    // SL 组合：预计算优先（不重做笛卡尔积），否则 fallback 计算一次；不再逐 GPU 重复。
+    const auto slCombinations = getSLCombinations();
+    desc_.setNSLCombs(slCombinations.size());
     // 所有四动量都入设备端
-    d_momenta_ = convertToDeviceMomenta(finalMomenta, particleToIndex_, desc_.nodes());
+    if (device_view) {
+        d_momenta_ = convertToDeviceMomentaFromDevice(
+            *device_view, particleToIndex_, desc_.nodes());
+    } else {
+        d_momenta_ = convertToDeviceMomenta(*finalMomenta, particleToIndex_, desc_.nodes());
+    }
     // 每 σ 拓扑的重建四动量（σ=0 复用 d_momenta_；σ≥1 用交换映射重建——
     // 中间态动量随末态交换重新求和，这是置换正确性的关键）
     d_mom_sigma_.clear();
     d_mom_sigma_.push_back(d_momenta_);
-    for (size_t m = 0; m < h_perm_maps_.size(); ++m)
-        d_mom_sigma_.push_back(
-            convertToDeviceMomenta(finalMomenta, h_perm_maps_[m], desc_.nodes()));
+    for (size_t m = 0; m < h_perm_maps_.size(); ++m) {
+        if (device_view)
+            d_mom_sigma_.push_back(convertToDeviceMomentaFromDevice(
+                *device_view, h_perm_maps_[m], desc_.nodes()));
+        else
+            d_mom_sigma_.push_back(convertToDeviceMomenta(
+                *finalMomenta, h_perm_maps_[m], desc_.nodes()));
+    }
 
-    for (size_t i = 0; i < finalMomenta.size(); ++i)
+    for (size_t i = 0; i < static_cast<size_t>(n_gpu); ++i)
     {
         ctpwa::ensure_device(i);
 
         // 计算事件数和极化态数
-        nEvents_.push_back(finalMomenta[i].begin()->second.size());
-
-        const auto slCombinations = getSLCombinations();
-        desc_.setNSLCombs(slCombinations.size());
+        if (device_view)
+            nEvents_.push_back(static_cast<size_t>(device_view->n_events));
+        else
+            nEvents_.push_back((*finalMomenta)[i].begin()->second.size());
 
         // 准备使用索引的衰变节点
         std::vector<DecayNode> host_decayNodes = getHostDecayNodes();
@@ -511,17 +1026,16 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
         size_t slamp_bytes = (size_t)nSigma * slamp_row * sizeof(thrust::complex<double>);
         {
             size_t free_b = 0, total_b = 0;
-            const cudaError_t mem_err = cudaMemGetInfo(&free_b, &total_b);
-            if (mem_err != cudaSuccess) {
+            // Phase 2C（P2C.3）：统一走后端查询原语；失败显式报错，绝不以
+            // total_memory 兜底（旧实现失败时 free_b=0，会被误报成 0 MiB）。
+            if (!ctpwa::query_device_memory(static_cast<int>(i), &free_b, &total_b)) {
                 // free_b 在调用失败时仍是初始值 0；不能把此前的 CUDA 错误
                 // 误报成"实际显存只剩 0 MiB"。保留真正的错误原因。
-                std::cerr << "ERROR: cudaMemGetInfo 在 GPU " << i << " 上失败: "
-                          << cudaGetErrorString(mem_err)
+                std::cerr << "ERROR: query_device_memory 在 GPU " << i << " 上失败"
                           << "（这不是显存为 0；请检查此前的 kernel/指针错误）"
                           << std::endl;
                 throw std::runtime_error(
-                    std::string("cudaMemGetInfo failed on GPU ") + std::to_string(i)
-                    + ": " + cudaGetErrorString(mem_err));
+                    std::string("query_device_memory failed on GPU ") + std::to_string(i));
             }
             if (slamp_bytes > free_b) {
                 std::cerr << "ERROR: 显存不足——GPU " << i << " 的 slamp 表需要 "
@@ -642,22 +1156,41 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
 
         // 批次大小按 scratch 显存上界（每批默认 ≤ 2GB，可用 CTPWA_SL_BATCH_MB 调低
         // 以压低构造期峰值——大样本/长链下 scratch_per_sl 可观，单批可达 GB 级），
-        // 默认 100 万事件/批
+        // 默认 100 万事件/批。Phase 2C 复审加固：上限来自冻结策略
+        // （sl_batch_bytes_，构造期 env 快照或 RuntimeContext 用 plan.policy 覆盖），
+        // 执行路径不再 getenv。
         int batch_size = 1000000;
         {
             size_t per_batch = (size_t)batch_size * scratch_per_sl *
                 sizeof(thrust::complex<double>);
-            size_t cap = ((size_t)2 << 30);
-            if (const char* e = getenv("CTPWA_SL_BATCH_MB")) {
-                int mb = atoi(e);
-                if (mb > 0) cap = (size_t)mb << 20;
-            }
+            const size_t cap = sl_batch_bytes_;
             if (per_batch > cap)
                 batch_size = max(1, (int)(cap /
                     (scratch_per_sl * sizeof(thrust::complex<double>))));
         }
         int blockSize = 256;
         int numBlocks = (nEvents_[i] + blockSize - 1) / blockSize;
+
+        // Phase 2C：记录 computeSLAmps 内临时 kernel scratch 峰值（d_amp_buffer
+        // 单批 n_events*scratch_per_sl*16B + 3*nNodes*4B 维度表）。该峰值不进
+        // slTablePeakBytesPerGpu()（主表口径），单独报告供 sl_scratch_peak 对账。
+        {
+            const std::size_t dimj_bytes = 3 * desc_.nodes().size() * sizeof(int);
+            std::size_t batch_bytes = 0;
+            for (int start = 0; start < nEvents_[i]; start += batch_size) {
+                const int n_events =
+                    (start + batch_size <= nEvents_[i]) ? batch_size
+                                                        : static_cast<int>(nEvents_[i]) - start;
+                batch_bytes = std::max(
+                    batch_bytes,
+                    static_cast<std::size_t>(n_events) * scratch_per_sl *
+                        sizeof(thrust::complex<double>));
+            }
+            if (sl_scratch_peak_bytes_.size() <= i)
+                sl_scratch_peak_bytes_.resize(static_cast<std::size_t>(i) + 1, 0);
+            sl_scratch_peak_bytes_[i] =
+                std::max(sl_scratch_peak_bytes_[i], batch_bytes + dimj_bytes);
+        }
 
         // 逐 σ 计算 SL 振幅（σ=0 恒等；σ≥1 用重建动量）
         for (int s = 0; s < nSigma; ++s)
@@ -714,9 +1247,11 @@ void AmpCasDecay::computeSLAmps(const std::vector<std::map<std::string, std::vec
 
         // 注意: 这里**不能**释放本次分配的 momenta 缓冲——d_momenta_/d_mom_sigma_ 是
         // 成员，后续路径（reComputeAmps 等）仍会引用；实测在函数末尾 cudaFree 会让
-        // 上下文出现非法访问（后续 cudaMemGetInfo 返回 0 显存）。释放只能发生在
+        // 上下文出现非法访问（后续设备显存查询返回 0）。释放只能发生在
         // "确定该实例不再被使用"时（见 convertToDeviceMomenta 开头的上一轮释放）。
     }
+    // Phase 2C：本批表分配完成后更新 cas 持有量峰值（主表/辅助表分别记录）。
+    updateMemoryPeaks();
 }
 
 // 实现步长计算函数（逻辑不变，步长为int）
@@ -1031,88 +1566,62 @@ CTPWA_KERNEL void computeSLAmpKernel(
 }
 
 void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
-    const std::vector<Resonance>& resonances,
+    const std::vector<const DeviceResonance*>& d_resonances,
+    const std::vector<const double*>& d_all_params,
+    const std::vector<const double*>& d_all_channels,
+    const std::vector<const int*>& d_amp_offsets,
+    const std::vector<const int*>& d_event_offsets,
+    const std::vector<int>& num_offsets,
+    int resonance_count,
     const int site,
     const int n_amplitudes,
-    const std::vector<std::vector<int>>& event_offsets,
-    const std::vector<std::vector<int>>& amp_offsets,
     bool out_float)
 {
-    for (size_t i = 0; i < d_amplitudes.size(); ++i)
+    // 复审阻断②（task-36）：所有设备指针来自 AmpCalc 持久缓冲（block metadata +
+    // offset cache）；本函数只切设备/发射 kernel/同步与错误检查，不做任何瞬态
+    // 设备分配、host 元数据构建或 H2D 上传。
+    const std::size_t k = d_amplitudes.size();
+    if (k == 0) return;
+    auto require_rows = [k](std::size_t n, const char* what) {
+        if (n < k)
+            throw std::runtime_error(
+                std::string("AmpCasDecay::getAmps: ") + what + " rows (" +
+                std::to_string(n) + ") < active GPUs (" + std::to_string(k) + ")");
+    };
+    require_rows(d_resonances.size(), "d_resonances");
+    require_rows(d_all_params.size(), "d_all_params");
+    require_rows(d_all_channels.size(), "d_all_channels");
+    require_rows(d_amp_offsets.size(), "d_amp_offsets");
+    require_rows(d_event_offsets.size(), "d_event_offsets");
+    if (num_offsets.size() < k)
+        throw std::runtime_error(
+            "AmpCasDecay::getAmps: num_offsets rows (" +
+            std::to_string(num_offsets.size()) + ") < active GPUs (" +
+            std::to_string(k) + ")");
+    // SL/动量/节点表由 computeSLAmps 按本次活性 k 建立；显式校验活性行存在。
+    require_rows(d_momenta_.size(), "d_momenta_");
+    require_rows(d_slamp_tab_.size(), "d_slamp_tab_");
+    require_rows(d_slCombination_.size(), "d_slCombination_");
+    require_rows(d_mom_tab_.size(), "d_mom_tab_");
+    require_rows(d_sign_tab_.size(), "d_sign_tab_");
+    require_rows(d_decayNodes_.size(), "d_decayNodes_");
+
+    for (size_t i = 0; i < k; ++i)
     {
         ctpwa::ensure_device(i);
 
-        // 分配设备内存用于共振态数组
-        size_t resonance_count = resonances.size();
-        DeviceResonance* d_resonances;
-        cudaMalloc(&d_resonances, resonance_count * sizeof(DeviceResonance));
-
-        // 构建 flat 参数数组和 channel 数组（主机端）
-        std::vector<DeviceResonance> host_resonances;
-        std::vector<double> h_all_params;
-        std::vector<double> h_all_channels;
-
-        for (auto& resonance : resonances)
-        {
-            DeviceResonance devRes;
-            devRes.J = resonance.getJ();
-            devRes.P = resonance.getP();
-            devRes.particle_idx = particleToIndex_[resonance.getTag()];
-            devRes.type = resonance.getModelType();
-
-            // 自由参数 offset
-            auto ordered_params = resonance.getOrderedParams();
-            devRes.param_offset = static_cast<int>(h_all_params.size());
-            devRes.param_count = static_cast<int>(ordered_params.size());
-            h_all_params.insert(h_all_params.end(),
-                ordered_params.begin(), ordered_params.end());
-
-            // Flatte channel masses
-            const auto& channels = resonance.getChannels();
-            devRes.n_channels = static_cast<int>(channels.size());
-            devRes.channel_offset = static_cast<int>(h_all_channels.size());
-            for (const auto& ch : channels) {
-                h_all_channels.push_back(ch.first);
-                h_all_channels.push_back(ch.second);
-            }
-
-            // 模型辅助数据（Hist 形状表）→ 同一辅助段
-            const auto& aux = resonance.getAuxData();
-            devRes.aux_offset = static_cast<int>(h_all_channels.size());
-            devRes.aux_size = static_cast<int>(aux.size());
-            h_all_channels.insert(h_all_channels.end(), aux.begin(), aux.end());
-
-            host_resonances.push_back(devRes);
+        // skip empty calls (no SL combos or no resonances for this combination)
+        if (nEvents_[i] == 0 || desc_.nSLCombs() == 0 || resonance_count == 0) {
+            continue;
         }
-
-        // 上传 DeviceResonance 数组
-        cudaMemcpy(d_resonances, host_resonances.data(),
-            resonance_count * sizeof(DeviceResonance),
-            cudaMemcpyHostToDevice);
-
-        // 上传 flat 参数数组
-        double* d_all_params = nullptr;
-        if (!h_all_params.empty()) {
-            cudaMalloc(&d_all_params, h_all_params.size() * sizeof(double));
-            cudaMemcpy(d_all_params, h_all_params.data(),
-                h_all_params.size() * sizeof(double), cudaMemcpyHostToDevice);
+        const int num_offsets_i = num_offsets[i];
+        if (!d_resonances[i] || !d_amp_offsets[i] || !d_event_offsets[i]) {
+            throw std::runtime_error(
+                "AmpCasDecay::getAmps: null persistent metadata/offset pointer on GPU " +
+                std::to_string(i) + " (resonance_count=" +
+                std::to_string(resonance_count) + ", num_offsets=" +
+                std::to_string(num_offsets_i) + ")");
         }
-
-        // 上传 channel masses 数组
-        double* d_all_channels = nullptr;
-        if (!h_all_channels.empty()) {
-            cudaMalloc(&d_all_channels, h_all_channels.size() * sizeof(double));
-            cudaMemcpy(d_all_channels, h_all_channels.data(),
-                h_all_channels.size() * sizeof(double), cudaMemcpyHostToDevice);
-        }
-
-        int* d_amp_offsets;
-        cudaMalloc(&d_amp_offsets, amp_offsets[i].size() * sizeof(int));
-        cudaMemcpy(d_amp_offsets, amp_offsets[i].data(), amp_offsets[i].size() * sizeof(int), cudaMemcpyHostToDevice);
-        int* d_event_offsets;
-        cudaMalloc(&d_event_offsets, event_offsets[i].size() * sizeof(int));
-        cudaMemcpy(d_event_offsets, event_offsets[i].data(), event_offsets[i].size() * sizeof(int), cudaMemcpyHostToDevice);
-        int num_offsets = amp_offsets[i].size();
 
         // 设置核函数配置
         dim3 blockDim(256);
@@ -1120,15 +1629,6 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
         dim3 gridDim((static_cast<size_t>(desc_.nSLCombs()) * nEvents_[i] + blockDim.x - 1) /
                      blockDim.x);
 
-        // skip empty calls (no SL combos or no resonances for this combination)
-        if (nEvents_[i] == 0 || desc_.nSLCombs() == 0 || resonance_count == 0) {
-            cudaFree(d_resonances);
-            if (d_all_params) cudaFree(d_all_params);
-            if (d_all_channels) cudaFree(d_all_channels);
-            cudaFree(d_amp_offsets);
-            cudaFree(d_event_offsets);
-            continue;
-        }
         // 调用核函数计算振幅（nPolar 分派见 polMode）
         int nPol_here = (int)nPolarizations_;
         int m = polMode();
@@ -1148,18 +1648,18 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
                 CTPWA_LAUNCH_P((&computeAmpsKernelT<0, 512, OutA>), gridDim, blockDim, 0, 
                     out_amp, d_momenta_[i], d_slCombination_[i].data(),
                     d_slamp_tab_[i].data(), getNSigma(), d_mom_tab_[i].data(), d_sign_tab_[i].data(),
-                    d_resonances, resonance_count, d_all_params, d_all_channels,
+                    d_resonances[i], resonance_count, d_all_params[i], d_all_channels[i],
                     d_decayNodes_[i].data(), desc_.nodes().size(), nEvents_[i], desc_.nSLCombs(),
-                    nPolarizations_, d_amp_offsets, d_event_offsets, num_offsets,
+                    nPolarizations_, d_amp_offsets[i], d_event_offsets[i], num_offsets_i,
                     n_amplitudes, site, 0);
                 break;
             case 3:
                 CTPWA_LAUNCH_P((&computeAmpsKernelT<0, 1024, OutA>), gridDim, blockDim, 0, 
                     out_amp, d_momenta_[i], d_slCombination_[i].data(),
                     d_slamp_tab_[i].data(), getNSigma(), d_mom_tab_[i].data(), d_sign_tab_[i].data(),
-                    d_resonances, resonance_count, d_all_params, d_all_channels,
+                    d_resonances[i], resonance_count, d_all_params[i], d_all_channels[i],
                     d_decayNodes_[i].data(), desc_.nodes().size(), nEvents_[i], desc_.nSLCombs(),
-                    nPolarizations_, d_amp_offsets, d_event_offsets, num_offsets,
+                    nPolarizations_, d_amp_offsets[i], d_event_offsets[i], num_offsets_i,
                     n_amplitudes, site, 0);
                 break;
             case 4:
@@ -1167,9 +1667,9 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
                     CTPWA_LAUNCH_P((&computeAmpsKernelT<8, 8, OutA>), gridDim, blockDim, 0, 
                         out_amp, d_momenta_[i], d_slCombination_[i].data(),
                         d_slamp_tab_[i].data(), getNSigma(), d_mom_tab_[i].data(), d_sign_tab_[i].data(),
-                        d_resonances, resonance_count, d_all_params, d_all_channels,
+                        d_resonances[i], resonance_count, d_all_params[i], d_all_channels[i],
                         d_decayNodes_[i].data(), desc_.nodes().size(), nEvents_[i], desc_.nSLCombs(),
-                        nPolarizations_, d_amp_offsets, d_event_offsets, num_offsets,
+                        nPolarizations_, d_amp_offsets[i], d_event_offsets[i], num_offsets_i,
                         n_amplitudes, site, k0);
                 break;
             case 5:
@@ -1177,18 +1677,18 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
                     CTPWA_LAUNCH_P((&computeAmpsKernelT<16, 16, OutA>), gridDim, blockDim, 0, 
                         out_amp, d_momenta_[i], d_slCombination_[i].data(),
                         d_slamp_tab_[i].data(), getNSigma(), d_mom_tab_[i].data(), d_sign_tab_[i].data(),
-                        d_resonances, resonance_count, d_all_params, d_all_channels,
+                        d_resonances[i], resonance_count, d_all_params[i], d_all_channels[i],
                         d_decayNodes_[i].data(), desc_.nodes().size(), nEvents_[i], desc_.nSLCombs(),
-                        nPolarizations_, d_amp_offsets, d_event_offsets, num_offsets,
+                        nPolarizations_, d_amp_offsets[i], d_event_offsets[i], num_offsets_i,
                         n_amplitudes, site, 0);
                 break;
             default:  // 1 = A256：全量单 launch
                 CTPWA_LAUNCH_P((&computeAmpsKernelT<0, 256, OutA>), gridDim, blockDim, 0, 
                     out_amp, d_momenta_[i], d_slCombination_[i].data(),
                     d_slamp_tab_[i].data(), getNSigma(), d_mom_tab_[i].data(), d_sign_tab_[i].data(),
-                    d_resonances, resonance_count, d_all_params, d_all_channels,
+                    d_resonances[i], resonance_count, d_all_params[i], d_all_channels[i],
                     d_decayNodes_[i].data(), desc_.nodes().size(), nEvents_[i], desc_.nSLCombs(),
-                    nPolarizations_, d_amp_offsets, d_event_offsets, num_offsets,
+                    nPolarizations_, d_amp_offsets[i], d_event_offsets[i], num_offsets_i,
                     n_amplitudes, site, 0);
                 break;
             }
@@ -1207,19 +1707,15 @@ void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
             std::cerr << "CUDA error in computeAmps: " << cudaGetErrorString(err)
                 << std::endl;
         }
-
-        // 释放临时设备内存
-        cudaFree(d_resonances);
-        if (d_all_params) cudaFree(d_all_params);
-        if (d_all_channels) cudaFree(d_all_channels);
-        cudaFree(d_amp_offsets);
-        cudaFree(d_event_offsets);
     }
 }
 
 void AmpCasDecay::releaseStaticData()
 {
     if (slamp_released_) return;
+    // Phase 2C：释放前先把当前持有量计入峰值（之后被释放的表仍保留峰值报告，
+    // 供 FitExecutionPlan sl_table_peak 对账；current 则随释放下降）。
+    updateMemoryPeaks();
     // 释放 slamp 表（nSigma×nSL×nEv×nPol，本 cas 最大的常驻块）与 σ 相关表。
     // σ=0 恒等动量 d_momenta_ 保留（体积小；本轮只释放大表）。
     for (size_t g = 0; g < d_slamp_tab_.size(); ++g) {
@@ -1404,16 +1900,38 @@ computeAmpsKernelT(Out* amplitudes,                      // 输出振幅
         if (is_resonance_node)
         {
             const double* p = d_all_params + current_res.param_offset;
-            const double* ch = (current_res.type == ResModelType::Flatte)
-                ? d_all_channels + current_res.channel_offset : nullptr;
-            // 宽度约定 Lmin: BWR Γ(L) 与波无关，恒用节点 SL 列表的最小 L；
-            // 顶点 Bf 仍用逐波 sl.L
-            int width_L = node.l_min;
-            auto nf = computeNodeFactor<double>(sl.L, width_L, mm, qq, q0,
-                p, current_res.param_count, current_res.type,
-                ch, current_res.n_channels,
-                d_all_channels, current_res.aux_offset, node.bf_d, node.has_bf);
-            resAmp *= nf;
+            if (current_res.type == ResModelType::Custom) {
+                // Custom 值路径：完整参数表 + 极角变量（旧 computeNodeFactor
+                // 分支只传 ≤3 个参数且极角为 0，forward-only 会错）。
+                const double* aux = d_all_channels + current_res.aux_offset;
+                const double* seg = aux + customSegOffset(aux, 0);
+                const int n_instr = (int)seg[0];
+                double p1_P = pDaug1.P(), p1_E = pDaug1.E;
+                double p1_ct = (p1_P > 0) ? pDaug1.Pz / p1_P : 0.0;
+                double p1_phi = atan2(pDaug1.Py, pDaug1.Px);
+                double p2_P = pDaug2.P(), p2_E = pDaug2.E;
+                double p2_ct = (p2_P > 0) ? pDaug2.Pz / p2_P : 0.0;
+                double p2_phi = atan2(pDaug2.Py, pDaug2.Px);
+                double out[2] = {0.0, 0.0};
+                evalCustomSeg(seg + 1, n_instr, mm, qq, q0, sl.L, node.bf_d,
+                    mass_daug1, mass_daug2,
+                    p1_P, p1_E, p1_ct, p1_phi,
+                    p2_P, p2_E, p2_ct, p2_phi,
+                    p, out);
+                resAmp *= ctResAmp(out[0], out[1]);
+            } else {
+                const double* ch = (current_res.type == ResModelType::Flatte ||
+                                    current_res.type == ResModelType::GS)
+                    ? d_all_channels + current_res.channel_offset : nullptr;
+                // 宽度约定 Lmin: BWR Γ(L) 与波无关，恒用节点 SL 列表的最小 L；
+                // 顶点 Bf 仍用逐波 sl.L
+                int width_L = node.l_min;
+                auto nf = computeNodeFactor<double>(sl.L, width_L, mm, qq, q0,
+                    p, current_res.param_count, current_res.type,
+                    ch, current_res.n_channels,
+                    d_all_channels, current_res.aux_offset, node.bf_d, node.has_bf);
+                resAmp *= nf;
+            }
         }
     }
 
@@ -2339,6 +2857,31 @@ CTPWA_KERNEL void updateResonanceParamsKernel(
     }
 }
 
+AmpCalc::AmpCalc()
+{
+    // 独立/旧路径：构造时从 env 冻结一次（之后修改 env 不影响本实例）。
+    // RuntimeContext 会在 addBlock 之前调用 applyExecutionPolicy(plan.policy /
+    // 一次 env 快照) 覆盖；JIT full 变体开关不在 ExecutionPolicy 字段内，只在此
+    // 快照一次，且 policy.jit=false 时强制关闭。
+    jit_hessian_env_ = (getenv("CTPWA_JIT_HESSIAN") != nullptr);
+    applyExecutionPolicy(ctpwa::executionPolicyFromEnv());
+}
+
+void AmpCalc::applyExecutionPolicy(const ctpwa::ExecutionPolicy& policy)
+{
+    policy_ = policy;
+    jit_enabled_ = policy.jit;
+    jit_hessian_enabled_ = policy.jit && jit_hessian_env_;
+    prop6_enabled_ = policy.prop6;
+    kin_enabled_ = policy.kin;
+    static_enabled_ = policy.static_factors;
+    keep_slamp_ = policy.keep_slamp;
+    ad_enabled_ = policy.ad;
+    lift_enabled_ = policy.lift;
+    lift_grad_enabled_ = policy.lift_grad;
+    bwr_spec_enabled_ = policy.bwr_spec;
+}
+
 AmpCalc::~AmpCalc()
 {
     // 不在此释放 GPU 内存：pybind11 对象通常在进程退出时的 GC 阶段析构，
@@ -2355,6 +2898,8 @@ void AmpCalc::release()
 {
     // 显式释放所有持久化缓冲。与析构函数不同：这里只应在进程仍持有有效
     // CUDA/CPU 后端上下文时调用（DIYMC 每批强度计算结束后）。
+    // Phase 2C：释放前把当前持有量计入峰值（之后报告仍可给出历史高水位）。
+    updatePersistentCachePeaks();
     int saved_dev = 0;
     cudaGetDevice(&saved_dev);
 
@@ -2410,12 +2955,6 @@ void AmpCalc::release()
         b.jit = JitBlockState{};
     }
 
-    auto free_double_vec = [](std::vector<double*>& v) {
-        for (size_t g = 0; g < v.size(); ++g) {
-            if (v[g]) { ctpwa::ensure_device(static_cast<int>(g)); cudaFree(v[g]); }
-        }
-        v.clear();
-    };
     auto free_int_vec = [](std::vector<int*>& v) {
         for (size_t g = 0; g < v.size(); ++g) {
             if (v[g]) { ctpwa::ensure_device(static_cast<int>(g)); cudaFree(v[g]); }
@@ -2429,10 +2968,12 @@ void AmpCalc::release()
         v.clear();
     };
 
-    free_double_vec(d_params_per_gpu_);
-    free_double_vec(d_grad_per_gpu_);
+    d_params_per_gpu_.clear();
+    d_grad_per_gpu_.clear();
     free_int_vec(d_ev_off_cache_);
     free_int_vec(d_amp_off_cache_);
+    d_ev_off_bytes_.clear();
+    d_amp_off_bytes_.clear();
     free_ad_vec(d_ad_desc_);
     d_ad_desc_cap_ = 0;
 
@@ -2450,6 +2991,30 @@ void AmpCalc::release()
     cas_list_.clear();
 
     ctpwa::ensure_device(saved_dev);
+}
+
+// M2/2A：清空与当前 batch 的事件数/四动量绑定的懒缓存表。
+// reComputeAmps 里的 d_dF / d_prop6 / d_kin / d_static 都按“首批 batch 的 nEv×
+// nSL×nSigma”懒分配并缓存（旧 analysis resident 路径 momenta 固定，缓存成立）。
+// 运行期会复用同一 AmpCalc 连续求值不同 N / 不同 momenta 的 batch：更换 batch 前
+// 调用本方法，令这些表按当前 batch 重新分配/重建。blocks_/slots_/模板/cas/JIT
+// 计划与 batch 无关，保持不变。
+void AmpCalc::invalidateBatchCaches()
+{
+    // Phase 2C：清空 batch 相关缓存前记录高水位（之后峰值不归零）。
+    updatePersistentCachePeaks();
+    for (auto& b : blocks_) {
+        // ⚠ 保留各 vector 的长度（d_dF/d_prop6/d_T 的 size 在 addBlock 里已定为
+        // n_gpu，下游 computeResonanceGradient/computeEffectiveCoupling 直接按 [gpu]
+        // 访问）；只重置元素，令其在下一次 reComputeAmps 按当前 batch 重分配。
+        for (auto& x : b.d_dF) x.reset();        // DevBuffer 在各自设备上释放
+        for (auto& x : b.d_prop6) x.reset();
+        for (auto& x : b.d_T) x.reset();         // 有效耦合表按当前 nEv×nPol 分配
+        for (auto& x : b.d_kin) x.reset();
+        for (auto& x : b.d_static) x.reset();
+        for (auto& r : b.kin_ready) r = 0;
+        for (auto& r : b.static_ready) r = 0;
+    }
 }
 
 // 辅助：根据 free_indices 将自由参数的 params[] 下标展开
@@ -2550,19 +3115,13 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
         dr.param_count = static_cast<int>(ordered_params.size());
         h_all_params.insert(h_all_params.end(),
             ordered_params.begin(), ordered_params.end());
-        // forward AD 模型专用路径（默认开启；CTPWA_AD=0 关闭）：Flatte/GS。
-        // 非 Flatte/GS、参数数越界、L>3、自由子质量节点保持原有字节码路径。
+        // forward AD 模型专用路径（默认开启；策略 ad 由 CTPWA_AD 在计划构造期冻结）：
+        // Flatte/GS。非 Flatte/GS、参数数越界、L>3、自由子质量节点保持原有字节码路径。
         {
-            static const bool s_ad = [] {
-                // 默认开启 forward AD（Flatte/GS）；CTPWA_AD=0 显式关闭，
-                // 用于 A/B 与回退。其它值/未设置 = 开启。
-                const char* e = getenv("CTPWA_AD");
-                return !(e && e[0] == '0');
-            }();
             const bool ad_ok =
                 (dr.type == ResModelType::Flatte && dr.param_count >= 2 && dr.param_count <= 5) ||
                 (dr.type == ResModelType::GS && dr.param_count == 2 && !res.getChannels().empty());
-            dr.ad_flag = (s_ad && ad_ok) ? 1 : 0;
+            dr.ad_flag = (ad_enabled_ && ad_ok) ? 1 : 0;
         }
 
         const auto& channels = res.getChannels();
@@ -2612,20 +3171,13 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
             aux = buildModelAST(dr.type, L, Lmin, dd, dr.param_count, dr.n_channels, cf,
                                 m1d, m1f, m2d, m2f, has_bf);
             // 缩并版（提升量表）aux2：只给二阶/Hessian 路径用（梯度路径仍走 aux）。
-            // 默认开；CTPWA_NO_LIFT=1 关（排查/对拍）。
-            static const bool s_lift = [] {
-                const char* off = getenv("CTPWA_NO_LIFT");
-                return !(off && off[0] == '1');
-            }();
-            if (s_lift)
+            // 默认开；策略 lift 由 CTPWA_NO_LIFT 在计划构造期冻结（A/B/回退）。
+            if (lift_enabled_)
                 aux2 = buildModelAST(dr.type, L, Lmin, dd, dr.param_count, dr.n_channels, cf,
                                      m1d, m1f, m2d, m2f, has_bf, true);
         }
-        static const int s_lift_grad = [] {
-            const char* e = getenv("CTPWA_LIFT_GRAD");
-            return (e && e[0] == '1') ? 1 : 0;
-        }();
-        dr.use_aux2_grad = s_lift_grad;
+        // 梯度路径是否消费 aux2：策略 lift_grad 由 CTPWA_LIFT_GRAD 在计划构造期冻结。
+        dr.use_aux2_grad = lift_grad_enabled_ ? 1 : 0;
         dr.aux_offset = static_cast<int>(h_all_channels.size());
         dr.aux_size = static_cast<int>(aux.size());
         h_all_channels.insert(h_all_channels.end(), aux.begin(), aux.end());
@@ -2815,6 +3367,9 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
                     j + 1 < bb.free_param_idx.size() ? "," : "");
         fprintf(stderr, "]\n");
     }
+    // Phase 2C：block 元数据（d_resonances/d_all_params/d_all_channels）已分配，
+    // 更新持久缓存峰值（nTheta==0 的配置不会走 reComputeAmps）。
+    updatePersistentCachePeaks();
 }
 
 void AmpCalc::applyVarEqual(const std::vector<std::vector<std::string>>& groups)
@@ -2919,12 +3474,16 @@ void AmpCalc::applyVarEqual(const std::vector<std::vector<std::string>>& groups)
 
 // 静态 SL 缩减：构造期 A 全部物化后调用。仅保留"含自由参数（含 trans/var_equal
 // 关联）链组合"的 slamp 表；固定链组合的 A 不再重算/求导，其 slamp（大样本下
-// 数 GB/卡）释放。逃生阀 CTPWA_KEEP_SLAMP=1 可关闭（对照/诊断）。
+// 数 GB/卡）释放。逃生阀 keep_slamp 仅由 env CTPWA_KEEP_SLAMP 在计划构造期冻结
+// 而来（见 ExecutionPolicy）；trans/var_equal 的 early=false 只跳过逐 JP 早释放，
+// 本函数末尾仍释放固定链（与旧行为一致）。
 void AmpCalc::releaseStaticCasData()
 {
     if (blocks_.empty() || cas_list_.empty()) return;
-    if (getenv("CTPWA_KEEP_SLAMP") != nullptr) {
-        fprintf(stderr, "[ctpwa] CTPWA_KEEP_SLAMP=1: 跳过静态 SL 释放\n");
+    // Phase 2C 复审加固：keep_slamp 来自冻结策略（仅 env CTPWA_KEEP_SLAMP；
+    // 见 ExecutionPolicy），不再在释放路径读 env。
+    if (keep_slamp_) {
+        fprintf(stderr, "[ctpwa] 冻结策略 keep_slamp=true: 跳过静态 SL 释放\n");
         return;
     }
     // 需要保留的块：nFree>0（applyVarEqual 后权威，含 var_equal ghost 成员），
@@ -2951,20 +3510,6 @@ void AmpCalc::releaseStaticCasData()
     // 汇总释放日志注释掉; 诊断时取消注释
     // fprintf(stderr, "[ctpwa] releaseStaticCasData: 释放 %d 个无自由参数链组合的静态"
     //         " SL 表（保留 %d 个）\n", freed, (int)(cas_list_.size() - freed));
-}
-
-// SL 复用表开关：CTPWA_NO_PROP6=1 强制逐 SL 现算（A/B 对拍、线上回退）
-static inline bool prop6Enabled()
-{
-    static const bool en = (getenv("CTPWA_NO_PROP6") == nullptr);
-    return en;
-}
-
-// 固定节点预算开关：CTPWA_NO_STATIC=1 强制所有节点留在热循环（A/B 对拍、回退）
-static inline bool staticEnabled()
-{
-    static const bool en = (getenv("CTPWA_NO_STATIC") == nullptr);
-    return en;
 }
 
 std::vector<AmpCalc::FreeBlockDesc> AmpCalc::describeFreeBlocks(int gpu) const
@@ -3039,99 +3584,386 @@ std::vector<AmpCalc::FreeBlockDesc> AmpCalc::describeFreeBlocks(int gpu) const
     return out;
 }
 
-void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
-                            const double* d_params,
-                            int n_amplitudes,
-                            const std::vector<std::vector<int>>& event_offsets,
-                            const std::vector<std::vector<int>>& amp_offsets,
-                            size_t n_polar,
-                            int primary_dev)
+// ============================================================================
+// Phase 2C（P2C.2）：AmpCalc 持久缓存设备内存报告实现
+//
+// 只读、幂等、不调用任何设备 API；不改变任何分配/释放行为。
+// 覆盖范围见 include/amplitude/AmpGen.cuh 中 CacheBytesBreakdown 注释。
+// 原始指针缓冲（d_resonances/d_all_params/d_all_channels/d_*_idx/d_param_map/
+// d_global_idx/d_ev_off_cache/d_amp_off_cache/d_ad_desc/JIT）按实际分配点记录的
+// 字节或模板尺寸求和；DevBuffer 成员直接取 bytes()。
+// ============================================================================
+namespace {
+
+template <class T>
+std::size_t amp_devbuf_bytes_at(const std::vector<ctpwa::DevBuffer<T>>& bufs,
+                                std::size_t gpu)
 {
-    int n_gpu = static_cast<int>(d_amplitudes.size());
-    int n_free = nFreeResParams();
-    if (n_free == 0 || blocks_.empty()) return;
-    std::vector<std::string> plan_blocks;   // CTPWA_PLAN_DUMP：收集各 block 的 FactorPlan
+    return gpu < bufs.size() ? bufs[gpu].bytes() : 0;
+}
 
-    // CTPWA_PROF: 分段时间（含 sync），定位 reComputeAmps 的瓶颈段
-    auto _prof_ad = getenv("CTPWA_PROF") != nullptr;
-    auto _prof_t = std::chrono::high_resolution_clock::now();
-    auto prof_tick = [&](const char* tag) {
-        if (!_prof_ad) return;
-        cudaDeviceSynchronize();
-        auto t1 = std::chrono::high_resolution_clock::now();
-        fprintf(stderr, "[PROF-AD] %-18s %8.2f ms\n", tag,
-                std::chrono::duration<double, std::milli>(t1 - _prof_t).count());
-        _prof_t = t1;
+std::size_t amp_ptr_bytes_at(const std::vector<int*>& ptrs,
+                             const std::vector<std::size_t>& bytes,
+                             std::size_t gpu)
+{
+    if (gpu >= ptrs.size() || ptrs[gpu] == nullptr) return 0;
+    return gpu < bytes.size() ? bytes[gpu] : 0;
+}
+
+}  // namespace
+
+std::vector<AmpCalc::CacheBytesBreakdown>
+AmpCalc::persistentCacheBreakdownPerGpu() const
+{
+    std::size_t ng = 0;
+    auto bump = [&ng](std::size_t n) {
+        if (n > ng) ng = n;
     };
+    for (const auto& b : blocks_) {
+        bump(b.d_resonances.size());
+        bump(b.d_all_params.size());
+        bump(b.d_all_channels.size());
+        bump(b.d_T.size());
+        bump(b.d_dF.size());
+        bump(b.d_prop6.size());
+        bump(b.d_kin.size());
+        bump(b.d_static.size());
+        bump(b.d_res_idx_.size());
+        bump(b.d_param_idx_.size());
+        bump(b.d_global_offset_.size());
+        bump(b.d_param_map_.size());
+        bump(b.d_global_idx_.size());
+        bump(b.jit.grad_buf_sz.size());
+        bump(b.jit.full_buf_sz.size());
+        bump(b.jit.grad_slice.size());
+        bump(b.jit.res_off_dev.size());
+    }
+    bump(d_params_per_gpu_.size());
+    bump(d_grad_per_gpu_.size());
+    bump(d_ev_off_cache_.size());
+    bump(d_amp_off_cache_.size());
+    bump(d_ad_desc_.size());
+    bump(persistent_cache_peak_bytes_.size());
+    if (ng == 0) return {};
 
-    // primary = d_params 所在设备（调用方显式传入）。
-    // 不能在此 cudaGetDevice——torch 的 .to() 会把运行时当前设备切走，
-    // 用当前设备做广播源会读到错误内存（双卡下 theta 变零 → BF 除零 → NaN）。
+    std::vector<CacheBytesBreakdown> out(ng);
+    for (std::size_t g = 0; g < ng; ++g) {
+        CacheBytesBreakdown& d = out[g];
+        for (std::size_t bi = 0; bi < blocks_.size(); ++bi) {
+            const ResBlock& b = blocks_[bi];
+            d.dF += amp_devbuf_bytes_at(b.d_dF, g);
+            d.prop6 += amp_devbuf_bytes_at(b.d_prop6, g);
+            d.kin += amp_devbuf_bytes_at(b.d_kin, g);
+            d.static_factors += amp_devbuf_bytes_at(b.d_static, g);
+            d.d_T += amp_devbuf_bytes_at(b.d_T, g);
+            d.mapping += amp_ptr_bytes_at(b.d_res_idx_, b.d_res_idx_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_param_idx_, b.d_param_idx_bytes_, g);
+            d.mapping +=
+                amp_ptr_bytes_at(b.d_global_offset_, b.d_global_offset_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_param_map_, b.d_param_map_bytes_, g);
+            d.mapping += amp_ptr_bytes_at(b.d_global_idx_, b.d_global_idx_bytes_, g);
+            if (g < b.d_resonances.size() && b.d_resonances[g] != nullptr) {
+                d.resonances +=
+                    static_cast<std::size_t>(b.resonance_count) * sizeof(DeviceResonance);
+            }
+            if (g < b.d_all_params.size() && b.d_all_params[g] != nullptr &&
+                bi < h_param_templates_.size()) {
+                d.all_params += h_param_templates_[bi].size() * sizeof(double);
+            }
+            if (g < b.d_all_channels.size() && b.d_all_channels[g] != nullptr &&
+                bi < h_channel_templates_.size()) {
+                const std::size_t all_ch =
+                    h_channel_templates_[bi].size() * sizeof(double);
+                std::size_t aux_doubles = 0;
+                if (bi < h_templates_.size()) {
+                    for (const auto& dr : h_templates_[bi]) {
+                        aux_doubles += static_cast<std::size_t>(dr.aux_size) +
+                                       static_cast<std::size_t>(dr.aux2_size);
+                    }
+                }
+                const std::size_t aux_bytes =
+                    std::min(all_ch, aux_doubles * sizeof(double));
+                d.model_aux += aux_bytes;
+                d.channel_masses += all_ch - aux_bytes;
+            }
+            // JIT per-GPU 物化缓冲（默认关闭；仅 CTPWA_JIT=1 时非零）。
+            if (g < b.jit.grad_buf.size() && b.jit.grad_buf[g] != nullptr &&
+                g < b.jit.grad_buf_sz.size()) {
+                d.jit += b.jit.grad_buf_sz[g];
+            }
+            if (g < b.jit.full_buf.size() && b.jit.full_buf[g] != nullptr &&
+                g < b.jit.full_buf_sz.size()) {
+                d.jit += b.jit.full_buf_sz[g];
+            }
+            if (g < b.jit.grad_slice.size() && b.jit.grad_slice[g] != nullptr &&
+                b.cas_idx >= 0 && b.cas_idx < static_cast<int>(cas_list_.size())) {
+                const int n_nodes = cas_list_[b.cas_idx]->getDecayChainSize();
+                if (n_nodes > 0) d.jit += static_cast<std::size_t>(n_nodes) * sizeof(int);
+            }
+            if (g < b.jit.res_off_dev.size() && b.jit.res_off_dev[g] != nullptr) {
+                d.jit += 256 * sizeof(int);
+            }
+        }
+        if (g < d_ev_off_cache_.size() && d_ev_off_cache_[g] != nullptr)
+            d.offset_cache += g < d_ev_off_bytes_.size() ? d_ev_off_bytes_[g] : 0;
+        if (g < d_amp_off_cache_.size() && d_amp_off_cache_[g] != nullptr)
+            d.offset_cache += g < d_amp_off_bytes_.size() ? d_amp_off_bytes_[g] : 0;
+        {
+            const auto params_b = d_params_per_gpu_.bytesPerDevice();
+            const auto grad_b = d_grad_per_gpu_.bytesPerDevice();
+            if (g < params_b.size()) d.params_per_gpu += params_b[g];
+            if (g < grad_b.size()) d.params_per_gpu += grad_b[g];
+            // MultiGpuStorage 的 reduce 中转缓冲（若曾分配）按 scratchDevice 归卡。
+            if (d_params_per_gpu_.scratchDevice() == static_cast<int>(g))
+                d.params_per_gpu += d_params_per_gpu_.scratchBytes();
+            if (d_grad_per_gpu_.scratchDevice() == static_cast<int>(g))
+                d.params_per_gpu += d_grad_per_gpu_.scratchBytes();
+        }
+        if (g < d_ad_desc_.size() && d_ad_desc_[g] != nullptr && d_ad_desc_cap_ > 0) {
+            d.ad_desc +=
+                static_cast<std::size_t>(d_ad_desc_cap_) * sizeof(ADBlockDesc);
+        }
+    }
+    return out;
+}
 
-    // 1. 把 d_params 广播到所有 GPU（缓冲持久化，仅首次分配）
-    if (d_params_per_gpu_.size() != (size_t)n_gpu) {
-        d_params_per_gpu_.assign(n_gpu, nullptr);
+std::vector<std::size_t> AmpCalc::persistentCacheBytesPerGpu() const
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    std::vector<std::size_t> out(bd.size(), 0);
+    for (std::size_t g = 0; g < bd.size(); ++g) out[g] = bd[g].total();
+    return out;
+}
+
+std::vector<std::size_t> AmpCalc::persistentCachePeakBytesPerGpu() const
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    const std::size_t ng = std::max(bd.size(), persistent_cache_peak_bytes_.size());
+    std::vector<std::size_t> out(ng, 0);
+    for (std::size_t g = 0; g < persistent_cache_peak_bytes_.size() && g < ng; ++g)
+        out[g] = persistent_cache_peak_bytes_[g];
+    for (std::size_t g = 0; g < bd.size() && g < ng; ++g)
+        out[g] = std::max(out[g], bd[g].total());
+    return out;
+}
+
+void AmpCalc::updatePersistentCachePeaks()
+{
+    const auto bd = persistentCacheBreakdownPerGpu();
+    const std::size_t ng = bd.size();
+    if (persistent_cache_peak_bytes_.size() < ng)
+        persistent_cache_peak_bytes_.resize(ng, 0);
+    for (std::size_t g = 0; g < ng; ++g) {
+        persistent_cache_peak_bytes_[g] =
+            std::max(persistent_cache_peak_bytes_[g], bd[g].total());
+    }
+}
+
+// 复审阻断②（task-36）：持久 offset cache 上传/复用。
+//   * active n_gpu 行；按 n_gpu_cap 只增不缩；
+//   * 内容不变复用（不重传）；内容变化时重传；所需字节变大时重新分配；
+//   * 分配/拷贝失败显式抛错；分配字节记录在 d_ev_off_bytes_/d_amp_off_bytes_，
+//     由 persistentCacheBreakdownPerGpu().offset_cache 报告（n_theta==0 也计入）。
+void AmpCalc::ensureAmpOffsets(
+    const std::vector<std::vector<int>>& event_offsets,
+    const std::vector<std::vector<int>>& amp_offsets,
+    int n_gpu)
+{
+    if (n_gpu <= 0) return;
+    if (static_cast<int>(event_offsets.size()) < n_gpu ||
+        static_cast<int>(amp_offsets.size()) < n_gpu)
+        throw std::runtime_error(
+            "AmpCalc::ensureAmpOffsets: offsets rows (" +
+            std::to_string(event_offsets.size()) + "/" +
+            std::to_string(amp_offsets.size()) + ") < active GPUs (" +
+            std::to_string(n_gpu) + ")");
+
+    int n_gpu_cap = n_gpu;
+    for (const auto& b : blocks_)
+        n_gpu_cap = std::max(n_gpu_cap, static_cast<int>(b.d_resonances.size()));
+    for (const auto& c : cas_list_)
+        n_gpu_cap = std::max(n_gpu_cap, c->nGpuTables());
+
+    if (cached_ev_off_.size() < static_cast<std::size_t>(n_gpu_cap)) {
+        cached_ev_off_.resize(n_gpu_cap);
+        cached_amp_off_.resize(n_gpu_cap);
+        d_ev_off_cache_.resize(n_gpu_cap, nullptr);
+        d_amp_off_cache_.resize(n_gpu_cap, nullptr);
+        d_ev_off_bytes_.resize(n_gpu_cap, 0);
+        d_amp_off_bytes_.resize(n_gpu_cap, 0);
+    }
+
+    auto upload = [&](std::vector<int*>& cache, std::vector<std::size_t>& bytes,
+                      std::vector<std::vector<int>>& cached,
+                      const std::vector<std::vector<int>>& src,
+                      const char* what) {
         for (int gpu = 0; gpu < n_gpu; ++gpu) {
+            const std::size_t gi = static_cast<std::size_t>(gpu);
+            const bool have = gi < cache.size() && cache[gi] != nullptr;
+            if (have && cached[gi] == src[gi]) continue;
             ctpwa::ensure_device(gpu);
-            cudaMalloc(&d_params_per_gpu_[gpu], n_free * sizeof(double));
+            const std::size_t need =
+                std::max<std::size_t>(1, src[gi].size()) * sizeof(int);
+            if (have && bytes[gi] < need) {
+                cudaFree(cache[gi]);
+                cache[gi] = nullptr;
+                bytes[gi] = 0;
+            }
+            if (cache[gi] == nullptr) {
+                cudaError_t e = cudaMalloc(&cache[gi], need);
+                if (e != cudaSuccess) {
+                    cache[gi] = nullptr;
+                    throw std::runtime_error(
+                        std::string("AmpCalc::ensureAmpOffsets: cudaMalloc(") + what +
+                        ", " + std::to_string(need) + " B, gpu=" +
+                        std::to_string(gpu) + ") failed: " + cudaGetErrorString(e));
+                }
+                bytes[gi] = need;
+            }
+            if (!src[gi].empty()) {
+                cudaError_t e = cudaMemcpy(cache[gi], src[gi].data(),
+                                           src[gi].size() * sizeof(int),
+                                           cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) {
+                    throw std::runtime_error(
+                        std::string("AmpCalc::ensureAmpOffsets: cudaMemcpy(") + what +
+                        ", gpu=" + std::to_string(gpu) + ") failed: " +
+                        cudaGetErrorString(e));
+                }
+            }
+            cached[gi] = src[gi];
         }
-        // 恢复 primary，保持函数内后续逻辑的当前设备语义一致
-        ctpwa::ensure_device(primary_dev);
-    }
-    for (int gpu = 0; gpu < n_gpu; ++gpu) {
-        if (gpu == primary_dev) {
-            ctpwa::ensure_device(primary_dev);
-            cudaMemcpy(d_params_per_gpu_[primary_dev], d_params,
-                       n_free * sizeof(double), cudaMemcpyDeviceToDevice);
-        } else {
-            cudaMemcpyPeer(d_params_per_gpu_[gpu], gpu,
-                           d_params, primary_dev,
-                           n_free * sizeof(double));
-        }
-    }
+    };
+    upload(d_ev_off_cache_, d_ev_off_bytes_, cached_ev_off_, event_offsets,
+           "event_offsets");
+    upload(d_amp_off_cache_, d_amp_off_bytes_, cached_amp_off_, amp_offsets,
+           "amp_offsets");
+}
 
-    // 2. amp/event offsets 设备缓冲：内容不变则复用（fit 循环中内容固定）
-    if (cached_ev_off_.size() != (size_t)n_gpu) {
-        cached_ev_off_.resize(n_gpu);
-        cached_amp_off_.resize(n_gpu);
-        d_ev_off_cache_.assign(n_gpu, nullptr);
-        d_amp_off_cache_.assign(n_gpu, nullptr);
-    }
-    for (int gpu = 0; gpu < n_gpu; ++gpu) {
-        if (cached_ev_off_[gpu] != event_offsets[gpu]) {
-            ctpwa::ensure_device(gpu);
-            if (!d_ev_off_cache_[gpu])
-                cudaMalloc(&d_ev_off_cache_[gpu],
-                           std::max((size_t)1, event_offsets[gpu].size()) * sizeof(int));
-            cudaMemcpy(d_ev_off_cache_[gpu], event_offsets[gpu].data(),
-                       event_offsets[gpu].size() * sizeof(int), cudaMemcpyHostToDevice);
-            cached_ev_off_[gpu] = event_offsets[gpu];
-        }
-        if (cached_amp_off_[gpu] != amp_offsets[gpu]) {
-            ctpwa::ensure_device(gpu);
-            if (!d_amp_off_cache_[gpu])
-                cudaMalloc(&d_amp_off_cache_[gpu],
-                           std::max((size_t)1, amp_offsets[gpu].size()) * sizeof(int));
-            cudaMemcpy(d_amp_off_cache_[gpu], amp_offsets[gpu].data(),
-                       amp_offsets[gpu].size() * sizeof(int), cudaMemcpyHostToDevice);
-            cached_amp_off_[gpu] = amp_offsets[gpu];
-        }
-    }
+// 复审阻断②（task-36）：用持久 block metadata + 持久 offset cache 计算单 block
+// 振幅；零瞬态设备分配（getAmps 只发射 kernel）。program block 下标 = addBlock
+// 注册下标；cas 对应 blocks_[block_idx].cas_idx。
+void AmpCalc::computeBlockAmplitudes(
+    std::size_t block_idx,
+    std::vector<ctComplex*>& d_amplitudes,
+    const std::vector<std::vector<int>>& event_offsets,
+    const std::vector<std::vector<int>>& amp_offsets,
+    int n_amplitudes,
+    bool out_float)
+{
+    if (block_idx >= blocks_.size())
+        throw std::out_of_range(
+            "AmpCalc::computeBlockAmplitudes: block_idx (" +
+            std::to_string(block_idx) + ") >= blocks_.size() (" +
+            std::to_string(blocks_.size()) + ")");
+    ResBlock& block = blocks_[block_idx];
+    if (block.cas_idx < 0 ||
+        block.cas_idx >= static_cast<int>(cas_list_.size()) ||
+        !cas_list_[static_cast<std::size_t>(block.cas_idx)])
+        throw std::runtime_error(
+            "AmpCalc::computeBlockAmplitudes: block " + std::to_string(block_idx) +
+            " has invalid/null cas_idx " + std::to_string(block.cas_idx));
+    auto& cas = cas_list_[static_cast<std::size_t>(block.cas_idx)];
 
-    // 3. 每个 GPU: 更新 DeviceResonance 参数 + 重跑 computeAmpsKernel
+    const std::size_t k = d_amplitudes.size();
+    if (k == 0) return;
+    if (block.d_resonances.size() < k || block.d_all_params.size() < k ||
+        block.d_all_channels.size() < k)
+        throw std::runtime_error(
+            "AmpCalc::computeBlockAmplitudes: block " + std::to_string(block_idx) +
+            " persistent metadata rows (" +
+            std::to_string(block.d_resonances.size()) + "/" +
+            std::to_string(block.d_all_params.size()) + "/" +
+            std::to_string(block.d_all_channels.size()) + ") < active GPUs (" +
+            std::to_string(k) + ")");
+    if (static_cast<int>(k) > cas->nGpuTables())
+        throw std::runtime_error(
+            "AmpCalc::computeBlockAmplitudes: active GPUs (" + std::to_string(k) +
+            ") > cas nGpuTables (" + std::to_string(cas->nGpuTables()) + ")");
+    if (event_offsets.size() < k || amp_offsets.size() < k)
+        throw std::runtime_error(
+            "AmpCalc::computeBlockAmplitudes: offsets rows (" +
+            std::to_string(event_offsets.size()) + "/" +
+            std::to_string(amp_offsets.size()) + ") < active GPUs (" +
+            std::to_string(k) + ")");
+
+    ensureAmpOffsets(event_offsets, amp_offsets, static_cast<int>(k));
+
+    std::vector<const DeviceResonance*> d_res(k, nullptr);
+    std::vector<const double*> d_params(k, nullptr);
+    std::vector<const double*> d_ch(k, nullptr);
+    std::vector<const int*> d_amp_off_p(k, nullptr);
+    std::vector<const int*> d_ev_off_p(k, nullptr);
+    std::vector<int> num_off(k, 0);
+    for (std::size_t g = 0; g < k; ++g) {
+        d_res[g] = block.d_resonances[g];
+        d_params[g] = block.d_all_params[g];
+        d_ch[g] = block.d_all_channels[g];
+        d_amp_off_p[g] = g < d_amp_off_cache_.size() ? d_amp_off_cache_[g] : nullptr;
+        d_ev_off_p[g] = g < d_ev_off_cache_.size() ? d_ev_off_cache_[g] : nullptr;
+        num_off[g] = static_cast<int>(amp_offsets[g].size());
+    }
+    cas->getAmps(d_amplitudes, d_res, d_params, d_ch, d_amp_off_p, d_ev_off_p,
+                 num_off, block.resonance_count, block.site, n_amplitudes,
+                 out_float);
+    // offset cache（以及 block metadata）懒分配已发生 → 更新持久缓存高水位。
+    updatePersistentCachePeaks();
+}
+
+const std::shared_ptr<AmpCasDecay>& AmpCalc::blockCas(std::size_t block_idx) const
+{
+    if (block_idx >= blocks_.size())
+        throw std::out_of_range(
+            "AmpCalc::blockCas: block_idx (" + std::to_string(block_idx) +
+            ") >= blocks_.size() (" + std::to_string(blocks_.size()) + ")");
+    const int ci = blocks_[block_idx].cas_idx;
+    if (ci < 0 || ci >= static_cast<int>(cas_list_.size()) || !cas_list_[ci])
+        throw std::runtime_error(
+            "AmpCalc::blockCas: block " + std::to_string(block_idx) +
+            " has invalid/null cas_idx " + std::to_string(ci));
+    return cas_list_[static_cast<std::size_t>(ci)];
+}
+
+void AmpCalc::updateResonanceParametersOnly(const double* d_params, int n_gpu,
+                                              int primary_dev)
+{
+    const int n_free = nFreeResParams();
+    if (n_free == 0 || blocks_.empty() || n_gpu <= 0) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
+    int n_gpu_cap = n_gpu;
+    for (const auto& b : blocks_)
+        n_gpu_cap = std::max(n_gpu_cap, static_cast<int>(b.d_resonances.size()));
+    for (const auto& c : cas_list_)
+        n_gpu_cap = std::max(n_gpu_cap, c->nGpuTables());
+
+    if (d_params_per_gpu_.size() < (size_t)n_gpu_cap)
+        d_params_per_gpu_.resize(n_gpu_cap);
+    d_params_per_gpu_.broadcast_from_pointer(primary_dev, d_params, n_free);
+    // 保持函数内后续逻辑的当前设备语义一致（broadcast 内部用 DeviceGuard 会还原）
+    ctpwa::ensure_device(primary_dev);
+
     for (int gpu = 0; gpu < n_gpu; ++gpu) {
         ctpwa::ensure_device(gpu);
         int blockSize = 256;
-
         // 为每个 block 更新 DeviceResonance 中的自由参数
         // （slot → (res_idx, param_idx, global_idx) 映射在 addBlock 后固定，持久化懒分配）
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
             auto& block = blocks_[bi];
 
             if (!block.d_res_idx_.size()) {
-                block.d_res_idx_.assign(n_gpu, nullptr);
-                block.d_param_idx_.assign(n_gpu, nullptr);
-                block.d_global_offset_.assign(n_gpu, nullptr);
+                block.d_res_idx_.assign(n_gpu_cap, nullptr);
+                block.d_param_idx_.assign(n_gpu_cap, nullptr);
+                block.d_global_offset_.assign(n_gpu_cap, nullptr);
+                block.d_res_idx_bytes_.assign(n_gpu_cap, 0);
+                block.d_param_idx_bytes_.assign(n_gpu_cap, 0);
+                block.d_global_offset_bytes_.assign(n_gpu_cap, 0);
+            } else if (block.d_res_idx_.size() < (size_t)n_gpu_cap) {
+                block.d_res_idx_.resize(n_gpu_cap, nullptr);
+                block.d_param_idx_.resize(n_gpu_cap, nullptr);
+                block.d_global_offset_.resize(n_gpu_cap, nullptr);
+                block.d_res_idx_bytes_.resize(n_gpu_cap, 0);
+                block.d_param_idx_bytes_.resize(n_gpu_cap, 0);
+                block.d_global_offset_bytes_.resize(n_gpu_cap, 0);
             }
             if (block.d_res_idx_[gpu]) continue;  // 映射已上传过（内容固定）
 
@@ -3156,9 +3988,19 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             int n_local = static_cast<int>(local_res_idx.size());
             if (n_local == 0) continue;
 
-            cudaMalloc(&block.d_res_idx_[gpu], std::max(1, n_local) * sizeof(int));
-            cudaMalloc(&block.d_param_idx_[gpu], std::max(1, n_local) * sizeof(int));
-            cudaMalloc(&block.d_global_offset_[gpu], std::max(1, n_local) * sizeof(int));
+            const std::size_t map_bytes =
+                std::max(1, n_local) * sizeof(int);
+            cudaMalloc(&block.d_res_idx_[gpu], map_bytes);
+            cudaMalloc(&block.d_param_idx_[gpu], map_bytes);
+            cudaMalloc(&block.d_global_offset_[gpu], map_bytes);
+            if (block.d_res_idx_bytes_.size() < (size_t)n_gpu_cap) {
+                block.d_res_idx_bytes_.resize(n_gpu_cap, 0);
+                block.d_param_idx_bytes_.resize(n_gpu_cap, 0);
+                block.d_global_offset_bytes_.resize(n_gpu_cap, 0);
+            }
+            block.d_res_idx_bytes_[gpu] = map_bytes;
+            block.d_param_idx_bytes_[gpu] = map_bytes;
+            block.d_global_offset_bytes_[gpu] = map_bytes;
             cudaMemcpy(block.d_res_idx_[gpu], local_res_idx.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
             cudaMemcpy(block.d_param_idx_[gpu], local_param_idx.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
             cudaMemcpy(block.d_global_offset_[gpu], local_global_offset.data(), n_local * sizeof(int), cudaMemcpyHostToDevice);
@@ -3216,6 +4058,58 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             }
         }
 
+    }
+    ctpwa::ensure_device(primary_dev);
+}
+
+void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
+                            const double* d_params,
+                            int n_amplitudes,
+                            const std::vector<std::vector<int>>& event_offsets,
+                            const std::vector<std::vector<int>>& amp_offsets,
+                            size_t n_polar,
+                            int primary_dev,
+                            bool need_derivatives)
+{
+    int n_gpu = static_cast<int>(d_amplitudes.size());
+    // Phase 2C 复审加固（k≤cap 复用）：batch-scan 尾批可传 k<n_gpu_tables(cap)。
+    // 持久 per-GPU 数组按 cap 管理（只增不缩）；执行循环仍按实际 k。避免先小后大
+    // 越界，也避免缩容后丢失缓存/重复泄漏。
+    int n_gpu_cap = n_gpu;
+    for (const auto& b : blocks_)
+        n_gpu_cap = std::max(n_gpu_cap, static_cast<int>(b.d_resonances.size()));
+    for (const auto& c : cas_list_)
+        n_gpu_cap = std::max(n_gpu_cap, c->nGpuTables());
+    int n_free = nFreeResParams();
+    if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
+    std::vector<std::string> plan_blocks;   // CTPWA_PLAN_DUMP：收集各 block 的 FactorPlan
+
+    // CTPWA_PROF: 分段时间（含 sync），定位 reComputeAmps 的瓶颈段
+    auto _prof_ad = getenv("CTPWA_PROF") != nullptr;
+    auto _prof_t = std::chrono::high_resolution_clock::now();
+    auto prof_tick = [&](const char* tag) {
+        if (!_prof_ad) return;
+        cudaDeviceSynchronize();
+        auto t1 = std::chrono::high_resolution_clock::now();
+        fprintf(stderr, "[PROF-AD] %-18s %8.2f ms\n", tag,
+                std::chrono::duration<double, std::milli>(t1 - _prof_t).count());
+        _prof_t = t1;
+    };
+
+    // primary = d_params 所在设备（调用方显式传入）。
+    // 不能在此 cudaGetDevice——torch 的 .to() 会把运行时当前设备切走，
+    // 用当前设备做广播源会读到错误内存（双卡下 theta 变零 → BF 除零 → NaN）。
+
+    // 1-2. offsets 缓存 + 参数更新（与 value-only forward 共用同一实现）
+    ensureAmpOffsets(event_offsets, amp_offsets, n_gpu);
+    updateResonanceParametersOnly(d_params, n_gpu, primary_dev);
+
+    // 3. 每个 GPU: 重跑 computeAmpsKernel
+    for (int gpu = 0; gpu < n_gpu; ++gpu) {
+        ctpwa::ensure_device(gpu);
+        int blockSize = 256;
+
         // 重跑 computeAmpsKernel：AD block 按 nFree 分组，每组一次合并启动
         // （同 stream 隐式顺序依赖，无需 per-block sync）
         int* d_amp_offsets = d_amp_off_cache_[gpu];
@@ -3233,7 +4127,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             auto& block = blocks_[bi];
             if (block.jit.built) continue;
             block.jit.built = true;
-            if (!jitEnabled()) continue;
+            if (!jit_enabled_) continue;
             // 模板按 block 索引（cas 可被多 block 共享，但模板每 block 一份）
             const auto& h_res = h_templates_[bi];
             const auto& h_ch = h_channel_templates_[bi];
@@ -3259,7 +4153,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 // JIT 时生成 —— 默认不生成：full 版段是 grad 的 5~10 倍长，pass-1 每次
                 // NLL 都要算，320k 事例下反而比解释器慢（实测 3.07s → 4.15s）。
                 // Hessian 走解释器（正确，只是慢），拟合主循环吃 JIT 收益。
-                if (getenv("CTPWA_JIT_HESSIAN") && hessian_target < 0 && mr == 0)
+                if (jit_hessian_enabled_ && hessian_target < 0 && mr == 0)
                     hessian_target = (int)specs.size();
                 JitNodeSpec sp;
                 sp.node_idx = ni;
@@ -3295,23 +4189,29 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             // ctComplex(16B)——hybrid 的 dF 必须 double，勿用 float_out_）。
             // 分配在懒分配首帧，档位构造期固定。
             size_t dF_bytes = dF_size * (dF_float_ ? sizeof(float2) : sizeof(ctComplex));
-            if (!block.d_dF[gpu])
+            // 容量不足时重分配：runtime 会复用同一 AmpCalc 求不同 N 的 batch；
+            // 旧 resident 路径 N 固定，不触发重分配，行为不变。
+            if (need_derivatives &&
+                (!block.d_dF[gpu] || block.d_dF[gpu].bytes() < dF_bytes))
                 block.d_dF[gpu].allocate_bytes(gpu, dF_bytes);
             // SL 复用表（仅当块内有 BWR 共振态才分配）：
             // [res][nSigma][nEv][8] doubles，传播子每事例每共振态一份。
-            if (block.d_prop6.empty()) { block.d_prop6.clear(); block.d_prop6.resize(n_gpu); }
+            if (static_cast<int>(block.d_prop6.size()) < n_gpu_cap)
+                block.d_prop6.resize(n_gpu_cap);
             bool has_bwr = false;
             for (const auto& dr : h_templates_[bi])
                 if (dr.bwr_flag && dr.param_count == 2) { has_bwr = true; break; }
-            if (has_bwr && prop6Enabled() && !block.d_prop6[gpu]) {
-                size_t prop_bytes = (size_t)std::max(1, block.resonance_count)
-                                  * (size_t)nSigma * (size_t)nEv * 8 * sizeof(double);
+            size_t prop_bytes = (size_t)std::max(1, block.resonance_count)
+                              * (size_t)nSigma * (size_t)nEv * 8 * sizeof(double);
+            if (has_bwr && prop6_enabled_ &&
+                (!block.d_prop6[gpu] || block.d_prop6[gpu].bytes() < prop_bytes)) {
                 block.d_prop6[gpu].allocate_bytes(gpu, prop_bytes);
             }
             // 运动学标量表（Step 2）：[sigma][evt][node][4] = (mm,q,md1,md2)
-            if (block.d_kin.size() != (size_t)n_gpu) block.d_kin.resize(n_gpu);
-            if (block.kin_ready.size() != (size_t)n_gpu) block.kin_ready.assign(n_gpu, 0);
-            if (!getenv("CTPWA_NO_KIN") && !block.kin_ready[gpu]) {
+            if (block.d_kin.size() < (size_t)n_gpu_cap) block.d_kin.resize(n_gpu_cap);
+            if (block.kin_ready.size() < (size_t)n_gpu_cap)
+                block.kin_ready.resize(n_gpu_cap, 0);
+            if (kin_enabled_ && !block.kin_ready[gpu]) {
                 const int nNodesK = static_cast<int>(cas->getDecayChainSize());
                 const int totalK = nSigma * nEv * nNodesK;
                 if (totalK > 0) {
@@ -3325,10 +4225,12 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             }
             // ---- 固定节点预算：节点分类（host，一次）+ 静态链因子表分配 ----
             // 分类与表内容都不随 θ 变化（静态节点参数固定、动量固定），故只算一次。
-            if (block.d_static.empty()) block.d_static.resize(n_gpu);
-            if (block.static_ready.size() != (size_t)n_gpu)
-                block.static_ready.assign(n_gpu, 0);
-            if (staticEnabled() && !block.d_static[gpu] && !block.static_ready[gpu]) {
+            if (block.d_static.empty()) block.d_static.resize(n_gpu_cap);
+            else if (block.d_static.size() < (size_t)n_gpu_cap)
+                block.d_static.resize(n_gpu_cap);
+            if (block.static_ready.size() < (size_t)n_gpu_cap)
+                block.static_ready.resize(n_gpu_cap, 0);
+            if (static_enabled_ && !block.d_static[gpu] && !block.static_ready[gpu]) {
                 const std::vector<DecayNode> h_nodes = cas->getHostDecayNodes();
                 const auto& h_res = h_templates_[bi];
                 const int nNodes = static_cast<int>(h_nodes.size());
@@ -3402,19 +4304,29 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                             table_bytes / 1048576.0, slamp_bytes / 1048576.0,
                             (ok && n_static > 0 && !fits_budget) ? " [skipped: nPolar<2]" : "");
             }
-            if (!block.d_param_map_.size()) block.d_param_map_.assign(n_gpu, nullptr);
+            if (!block.d_param_map_.size())
+                block.d_param_map_.assign(n_gpu_cap, nullptr);
+            else if (block.d_param_map_.size() < (size_t)n_gpu_cap)
+                block.d_param_map_.resize(n_gpu_cap, nullptr);
             if (!block.d_param_map_[gpu]) {
-                cudaMalloc(&block.d_param_map_[gpu], block.nFree * sizeof(int));
+                const std::size_t pm_bytes = block.nFree * sizeof(int);
+                cudaMalloc(&block.d_param_map_[gpu], pm_bytes);
                 cudaMemcpy(block.d_param_map_[gpu], block.free_param_idx.data(),
                            block.nFree * sizeof(int), cudaMemcpyHostToDevice);
+                if (block.d_param_map_bytes_.size() < (size_t)n_gpu_cap)
+                    block.d_param_map_bytes_.resize(n_gpu_cap, 0);
+                block.d_param_map_bytes_[gpu] = pm_bytes;
             }
         }
 
         // 分配 desc 缓冲并启动 unified kernel
         int n_custom = (int)custom_blocks.size();
-        if (d_ad_desc_.size() != (size_t)n_gpu) d_ad_desc_.assign(n_gpu, nullptr);
+        if (d_ad_desc_.size() < (size_t)n_gpu_cap)
+            d_ad_desc_.resize(n_gpu_cap, nullptr);
         if (n_custom > d_ad_desc_cap_) {
-            for (int g = 0; g < n_gpu; ++g) {
+            // 按 cap 为全部卡重建（k<cap 时也须保证后续更大 k 的卡容量足够，
+            // 否则只重建 k 张卡会把 d_ad_desc_cap_ 记成全局容量 → 后续越界）。
+            for (int g = 0; g < n_gpu_cap; ++g) {
                 ctpwa::ensure_device(g);
                 if (d_ad_desc_[g]) cudaFree(d_ad_desc_[g]);
                 cudaMalloc(&d_ad_desc_[g], n_custom * sizeof(ADBlockDesc));
@@ -3435,13 +4347,13 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 auto& block = blocks_[bi];
                 auto& cas = cas_list_[block.cas_idx];
                 ADBlockDesc d;
-                d.d_prop6 = (prop6Enabled() && !block.d_prop6.empty())
+                d.d_prop6 = (prop6_enabled_ && !block.d_prop6.empty())
                     ? block.d_prop6[gpu].data() : nullptr;
                 d.nPropRes = d.d_prop6 ? block.resonance_count : 0;
-                d.d_static = (staticEnabled() && !block.d_static.empty())
+                d.d_static = (static_enabled_ && !block.d_static.empty())
                     ? block.d_static[gpu].data() : nullptr;
                 d.d_vtx = nullptr;   // 生产路径：现算顶点
-                d.d_kin = (!getenv("CTPWA_NO_KIN") && !block.kin_ready.empty()
+                d.d_kin = (kin_enabled_ && !block.kin_ready.empty()
                            && block.kin_ready[gpu] && !block.d_kin.empty())
                           ? block.d_kin[gpu].data() : nullptr;
                 d.kin_nNodes = static_cast<int>(cas->getDecayChainSize());
@@ -3506,7 +4418,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 d.d_all_channels = block.d_all_channels[gpu];
                 d.d_decayNodes = cas->getDecayNodes(gpu);
                 d.d_param_map = block.d_param_map_[gpu];
-                d.d_dF_tab = block.d_dF[gpu].data();
+                d.d_dF_tab = need_derivatives ? block.d_dF[gpu].data() : nullptr;
                 d.nSigma = cas->getNSigma();
                 d.d_mom_tab = cas->getMomentaTab(gpu);
                 d.d_sign_tab = cas->getSignsTab(gpu);
@@ -3605,7 +4517,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
             // 必须在 updateResonanceParamsKernel 之后（表用当前 θ 的质量/宽度）。
             for (size_t ci = 0; ci < custom_blocks.size(); ++ci) {
                 auto& block = blocks_[custom_blocks[ci]];
-                if (!prop6Enabled() || block.d_prop6.empty() || !block.d_prop6[gpu]) continue;
+                if (!prop6_enabled_ || block.d_prop6.empty() || !block.d_prop6[gpu]) continue;
                 auto& cas = cas_list_[block.cas_idx];
                 int nEv = static_cast<int>(cas->getNEventsVec()[gpu]);
                 int nSigma = cas->getNSigma();
@@ -3614,7 +4526,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
                 int grid_prop = (total + 255) / 256;
                 // 静态表启用时，已折进表的共振态不必重算传播子行（否则全 free）
                 const unsigned int eff_mask =
-                    (staticEnabled() && !block.d_static.empty() && block.d_static[gpu])
+                    (static_enabled_ && !block.d_static.empty() && block.d_static[gpu])
                         ? block.node_free_mask_ : 0xFFFFFFFFu;
                 CTPWA_LAUNCH(bwrPropTableKernel, grid_prop, 256, 0,
                     block.d_prop6[gpu].data(), cas->getMomenta()[gpu],
@@ -3913,7 +4825,7 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
         }
 
         // 非 AD block（无自由参数）：振幅 A 只依赖四动量，与 θ 无关，
-        // 初始化时 getAmps 已计算，fit 循环中跳过重算（纯浪费）
+        // 初始化时 computeBlockAmplitudes 已计算，fit 循环中跳过重算（纯浪费）
     }
 
     // 调试：把当前 A 表落盘（在 kernel 之后，保证读到刚算好的值）
@@ -3952,6 +4864,29 @@ void AmpCalc::reComputeAmps(std::vector<ctComplex*>& d_amplitudes,
     prof_tick("tail");
     // 恢复 primary device
     ctpwa::ensure_device(primary_dev);
+    // Phase 2C：本批懒缓存（dF/prop6/kin/static/映射/desc/offset 缓存）已建立，
+    // 更新持久缓存峰值（供 FitExecutionPlan runtime_cache 对账）。
+    updatePersistentCachePeaks();
+}
+
+void AmpCalc::reComputeAmpsValueOnly(std::vector<ctComplex*>& d_amplitudes,
+                                     const double* d_params,
+                                     int n_amplitudes,
+                                     const std::vector<std::vector<int>>& event_offsets,
+                                     const std::vector<std::vector<int>>& amp_offsets,
+                                     int params_dev,
+                                     bool out_float)
+{
+    if (d_amplitudes.empty()) return;
+    const int n_gpu = static_cast<int>(d_amplitudes.size());
+    const int dev = params_dev < 0 ? 0 : params_dev;
+    if (nFreeResParams() > 0 && !blocks_.empty())
+        updateResonanceParametersOnly(d_params, n_gpu, dev);
+    // value kernel 读当前 d_all_params（已更新）；不分配/不写 d_dF、不跑 AD kernel。
+    for (std::size_t bi = 0; bi < blocks_.size(); ++bi)
+        computeBlockAmplitudes(bi, d_amplitudes, event_offsets, amp_offsets,
+                               n_amplitudes, out_float);
+    ctpwa::ensure_device(dev);
 }
 
 // ============================================================
@@ -4116,6 +5051,8 @@ void AmpCalc::computeEffectiveCoupling(const ctComplex* d_v, int n_amplitudes)
             d_v + block.site, nSL, nTotal, 0, nSL);
         // 无 sync：同 stream 隐式顺序；调用方负责最终同步
     }
+    // Phase 2C：d_T 懒分配完成，更新持久缓存峰值。
+    updatePersistentCachePeaks();
 }
 
 // 小 kernel：双精度数组累加 y[i] += alpha * x[i]
@@ -4173,6 +5110,13 @@ void AmpCalc::computeResonanceGradient(
     int n_gpu = static_cast<int>(d_w.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
+    // k≤cap：持久 per-GPU 映射数组按 cap 管理（d_global_idx_ 等只增不缩）。
+    int n_gpu_cap = n_gpu;
+    for (const auto& b : blocks_)
+        n_gpu_cap = std::max(n_gpu_cap, static_cast<int>(b.d_resonances.size()));
+    for (const auto& c : cas_list_)
+        n_gpu_cap = std::max(n_gpu_cap, c->nGpuTables());
     bool has_offset = (t_offset.size() == d_w.size());
     bool has_dv = (d_v_per_gpu.size() == d_w.size());
     // primary_dev 由调用方显式传入（P0）：这里**不能** cudaGetDevice ——
@@ -4181,13 +5125,9 @@ void AmpCalc::computeResonanceGradient(
     constexpr int kBlockSize = 256;
 
     // 每 GPU 的临时梯度 buffer：持久化懒分配，每次清零（避免每次 malloc/free 隐含同步）
-    if (d_grad_per_gpu_.size() != (size_t)n_gpu) {
-        d_grad_per_gpu_.assign(n_gpu, nullptr);
-        for (int gpu = 0; gpu < n_gpu; ++gpu) {
-            ctpwa::ensure_device(gpu);
-            cudaMalloc(&d_grad_per_gpu_[gpu], n_free * sizeof(double));
-        }
-    }
+    if (d_grad_per_gpu_.size() != (size_t)n_gpu)
+        d_grad_per_gpu_.resize(n_gpu);
+    d_grad_per_gpu_.allocate_each((size_t)n_free);
     for (int gpu = 0; gpu < n_gpu; ++gpu) {
         ctpwa::ensure_device(gpu);
         cudaMemset(d_grad_per_gpu_[gpu], 0, n_free * sizeof(double));
@@ -4216,14 +5156,20 @@ void AmpCalc::computeResonanceGradient(
                 if (block.free_global_idx.empty() && !global_idx.empty()) {
                     const_cast<ResBlock&>(block).free_global_idx = global_idx;
                 }
-                const_cast<ResBlock&>(block).d_global_idx_.assign(n_gpu, nullptr);
+                const_cast<ResBlock&>(block).d_global_idx_.assign(n_gpu_cap, nullptr);
+            } else if (block.d_global_idx_.size() < (std::size_t)n_gpu_cap) {
+                const_cast<ResBlock&>(block).d_global_idx_.resize(n_gpu_cap, nullptr);
             }
             int* d_global_idx = block.d_global_idx_[gpu];
             if (!d_global_idx) {
-                cudaMalloc(&d_global_idx, std::max(1, Nlocal) * sizeof(int));
+                const std::size_t gi_bytes = std::max(1, Nlocal) * sizeof(int);
+                cudaMalloc(&d_global_idx, gi_bytes);
                 cudaMemcpy(d_global_idx, block.free_global_idx.data(),
                            Nlocal * sizeof(int), cudaMemcpyHostToDevice);
                 const_cast<ResBlock&>(block).d_global_idx_[gpu] = d_global_idx;
+                auto& bvec = const_cast<ResBlock&>(block).d_global_idx_bytes_;
+                if (bvec.size() < (std::size_t)n_gpu_cap) bvec.resize(n_gpu_cap, 0);
+                bvec[gpu] = gi_bytes;
             }
 
             int nSigma = cas->getNSigma();
@@ -4271,30 +5217,13 @@ void AmpCalc::computeResonanceGradient(
         launch_block(cj_block, ow_block.free_global_idx);
     }
 
-    // 将各 GPU 结果通过 daxpy 累加到 d_grad_res（在 primary_dev 上）
-    for (int gpu = 0; gpu < n_gpu; ++gpu) {
-        if (gpu == primary_dev) {
-            ctpwa::ensure_device(primary_dev);
-            int grid = (n_free + 255) / 256;
-            CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_grad_res, d_grad_per_gpu_[primary_dev], 1.0, n_free);
-            cudaDeviceSynchronize();
-        } else {
-            std::vector<double> h_temp(n_free);
-            ctpwa::ensure_device(gpu);
-            cudaMemcpy(h_temp.data(), d_grad_per_gpu_[gpu],
-                       n_free * sizeof(double), cudaMemcpyDeviceToHost);
-            ctpwa::ensure_device(primary_dev);
-            double* d_temp;
-            cudaMalloc(&d_temp, n_free * sizeof(double));
-            cudaMemcpy(d_temp, h_temp.data(), n_free * sizeof(double), cudaMemcpyHostToDevice);
-            int grid = (n_free + 255) / 256;
-            CTPWA_LAUNCH(daxpy_kernel, grid, 256, 0, d_grad_res, d_temp, 1.0, n_free);
-            cudaDeviceSynchronize();
-            cudaFree(d_temp);
-        }
-    }
-
+    // 将各 GPU 结果累加到 d_grad_res（在 primary_dev 上）。reduce_sum_to 内部
+    // 用一块惰性复用 buffer 做 P2P→daxpy，不再每张副卡做 D2H/H2D 往返。
+    d_grad_per_gpu_.reduce_sum_to(primary_dev, d_grad_res, (size_t)n_free);
     ctpwa::ensure_device(primary_dev);
+    cudaDeviceSynchronize();
+    // Phase 2C：d_grad_per_gpu_/d_global_idx_ 懒分配完成，更新持久缓存峰值。
+    updatePersistentCachePeaks();
 }
 
 void AmpCalc::computeUnifiedHessian(
@@ -4312,13 +5241,31 @@ void AmpCalc::computeUnifiedHessian(
     double* d_phsp_hessA,
     double* d_mixed_out,
     double* d_phsp_mixed_sum,
-    double* d_phsp_mixed_t3)
+    double* d_phsp_mixed_t3,
+    int chunk_events,
+    std::vector<std::size_t>* transient_peak)
 {
     int n_gpu = static_cast<int>(n_events.size());
     int n_free = nFreeResParams();
     if (n_free == 0 || blocks_.empty()) return;
+    if (primary_dev < 0) primary_dev = 0;   // CPU 张量的 index() 是 -1，设备号归一化
+    int n_gpu_cap = n_gpu;
+    for (const auto& b : blocks_)
+        n_gpu_cap = std::max(n_gpu_cap, static_cast<int>(b.d_resonances.size()));
+    for (const auto& c : cas_list_)
+        n_gpu_cap = std::max(n_gpu_cap, c->nGpuTables());
     bool has_offset = (t_offset.size() == (size_t)n_gpu);
     constexpr int kBlockSize = 256;
+
+    // Phase 2C 复审加固：θ-Hessian 事件窗口来自冻结策略（applyExecutionPolicy 保存
+    // 的 policy_.hessian_unified_chunk_events）或调用方显式参数；不再读 CTPWA_UH_CHUNK。
+    const int kUhDefault = 150000;
+    int kUhChunk = (chunk_events > 0) ? chunk_events
+                                      : policy_.hessian_unified_chunk_events;
+    if (kUhChunk <= 0) kUhChunk = kUhDefault;
+
+    // 本函数内部瞬态峰值（per GPU；不含调用方基座/工作区，由 FullHessian 叠加）。
+    std::vector<std::size_t> local_peak(static_cast<std::size_t>(std::max(0, n_gpu)), 0);
 
     bool hprof = getenv("CTPWA_PROF") != nullptr;
     auto uhT0 = std::chrono::high_resolution_clock::now();
@@ -4360,9 +5307,12 @@ void AmpCalc::computeUnifiedHessian(
         double* d_mix_g = d_mixed_out;
         double* d_msum_g = d_phsp_mixed_sum;
         double* d_t3_g = d_phsp_mixed_t3;
+        // remote 本地输出缓冲字节（整段 UH 调用期间存活；计入该卡瞬态峰值）。
+        std::size_t remote_out_bytes = 0;
         if (is_remote) {
             cudaMalloc(&d_hess_g, hess_sz * sizeof(double));
             cudaMemset(d_hess_g, 0, hess_sz * sizeof(double));
+            remote_out_bytes += (std::size_t)hess_sz * sizeof(double);
             if (d_phsp_hessA) {
                 cudaMalloc(&d_phA_g, hess_sz * sizeof(double));
                 cudaMemset(d_phA_g, 0, hess_sz * sizeof(double));
@@ -4370,20 +5320,26 @@ void AmpCalc::computeUnifiedHessian(
                 cudaMemset(d_pg_g, 0, n_free * sizeof(double));
                 cudaMalloc(&d_pI_g, sizeof(double));
                 cudaMemset(d_pI_g, 0, sizeof(double));
+                remote_out_bytes += (std::size_t)hess_sz * sizeof(double) +
+                                    (std::size_t)n_free * sizeof(double) +
+                                    sizeof(double);
             }
             if (d_mixed_out) {
                 int mix_sz = 2 * n_amp_total * n_free;
                 cudaMalloc(&d_mix_g, mix_sz * sizeof(double));
                 cudaMemset(d_mix_g, 0, mix_sz * sizeof(double));
+                remote_out_bytes += (std::size_t)mix_sz * sizeof(double);
             }
             if (d_phsp_mixed_sum) {
                 int mix_sz = 2 * n_amp_total * n_free;
                 cudaMalloc(&d_msum_g, mix_sz * sizeof(double));
                 cudaMemset(d_msum_g, 0, mix_sz * sizeof(double));
+                remote_out_bytes += (std::size_t)mix_sz * sizeof(double);
             }
             if (d_phsp_mixed_t3) {
                 cudaMalloc(&d_t3_g, 2 * n_amp_total * sizeof(double));
                 cudaMemset(d_t3_g, 0, 2 * n_amp_total * sizeof(double));
+                remote_out_bytes += 2 * (std::size_t)n_amp_total * sizeof(double);
             }
         }
 
@@ -4394,8 +5350,9 @@ void AmpCalc::computeUnifiedHessian(
         auto& cas0 = cas_list_[blocks_[0].cas_idx];
         int nPol = static_cast<int>(cas0->getNPolarizations());
 
-        int kUhChunk = 150000;
-        if (const char* e = getenv("CTPWA_UH_CHUNK")) { int v = atoi(e); if (v > 0) kUhChunk = v; }
+        // Phase 2C 复审加固：窗口/块级瞬态峰值跟踪（每 GPU；与 FullHessian 基座
+        // 在调用方叠加）。remote_out_bytes 为 remote 整段存活的本地输出缓冲。
+        std::size_t gpu_window_peak = 0;
         for (int c0 = 0; c0 < nEv; c0 += kUhChunk) {
             auto w_t0 = hprof ? std::chrono::high_resolution_clock::now()
                               : std::chrono::high_resolution_clock::now();
@@ -4403,6 +5360,7 @@ void AmpCalc::computeUnifiedHessian(
             int evt_off_c = evt_off + c0;             // 全局绝对事件起点
             // 权重数组按段内事件索引 → 窗口起点偏移 c0（nullptr 原样）
             const double* d_w_c = d_w ? d_w + c0 : nullptr;
+            std::size_t window_upcast_bytes = 0;
             // float_amps_: A 驻留 float2。hessian kernel 保持 double（读 d_amp 为
             // double2 语义）→ 本窗口先把 float2 A 段上转成 double 临时（峰值=窗口），
             // kernel 零改动、数值与 double 逐位一致。double 模式直接用原 A。
@@ -4412,6 +5370,9 @@ void AmpCalc::computeUnifiedHessian(
                 const float2* srcF = reinterpret_cast<const float2*>(d_amp)
                     + (size_t)evt_off_c * nPol * n_amp_total;
                 cudaMalloc(&d_amp_dbl, (size_t)nch * nPol * n_amp_total * sizeof(cuDoubleComplex));
+                window_upcast_bytes =
+                    (std::size_t)nch * (std::size_t)nPol *
+                    (std::size_t)n_amp_total * sizeof(cuDoubleComplex);
                 int gUp = (int)(((size_t)nch * nPol * n_amp_total + 255) / 256);
                 CTPWA_LAUNCH(castF2ToDouble2Kernel, gUp, 256, 0, 
                     srcF, reinterpret_cast<cuDoubleComplex*>(d_amp_dbl),
@@ -4426,6 +5387,11 @@ void AmpCalc::computeUnifiedHessian(
         cudaMalloc(&d_S_re, nch*nPol*sizeof(double));
         cudaMalloc(&d_S_im, nch*nPol*sizeof(double));
         cudaMalloc(&d_I_full, nch*sizeof(double));
+        // S/I 窗口缓冲：d_S_re + d_S_im + d_I_full = nch*(2*nPol+1)*8B（计划 si 项）。
+        const std::size_t window_si_bytes =
+            (std::size_t)nch * (2 * (std::size_t)nPol + 1) * sizeof(double);
+        // 本窗口内全部 block 临时缓冲之和（d_g/d_dS/d_dF/gidx/res_off/res_cnt）。
+        std::size_t window_block_bytes = 0;
         {
             int grid = (nch + kBlockSize - 1) / kBlockSize;
             double *t3_re = nullptr, *t3_im = nullptr;
@@ -4564,6 +5530,15 @@ void AmpCalc::computeUnifiedHessian(
             cudaMalloc(&bt.d_res_cnt, Nres * sizeof(int));
             cudaMemcpy(bt.d_res_off, res_off_h.data(), Nres * sizeof(int), cudaMemcpyHostToDevice);
             cudaMemcpy(bt.d_res_cnt, res_cnt_h.data(), Nres * sizeof(int), cudaMemcpyHostToDevice);
+            // 瞬态峰值累计（= 计划 block_temps 同口径：d_g/d_dS/d_dF/gidx/res_off+cnt）。
+            window_block_bytes +=
+                (std::size_t)nch * (std::size_t)NT * sizeof(double) +
+                2 * (std::size_t)nch * (std::size_t)NT * (std::size_t)nPol *
+                    sizeof(double) +
+                2 * (std::size_t)nch * (std::size_t)nSL * (std::size_t)Npr *
+                    (std::size_t)nSigma * sizeof(double) +
+                (std::size_t)NT * sizeof(int) +
+                2 * (std::size_t)Nres * sizeof(int);
 
             int grid = (nch + kBlockSize - 1) / kBlockSize;
 
@@ -4580,15 +5555,23 @@ void AmpCalc::computeUnifiedHessian(
                 // 注意: size 检查必须先于 [gpu] 索引——nFree==0 的块（耦合与
                 // 共振态参数全部固定）从未在 reComputeAmps 中分配过 d_param_map_，
                 // 此时 vector 为空，直接索引触发 std::vector 断言（fit.py 崩溃根因）
-                if (!blk.d_param_map_.size()) blk.d_param_map_.assign(n_gpu, nullptr);
+                if (!blk.d_param_map_.size())
+                    blk.d_param_map_.assign(n_gpu_cap, nullptr);
+                else if (blk.d_param_map_.size() < (std::size_t)n_gpu_cap)
+                    blk.d_param_map_.resize(n_gpu_cap, nullptr);
                 const int* d_pmap = blk.d_param_map_[gpu];
                 if (!d_pmap && Npr > 0) {
                     const std::vector<int>& pm_host = is_conjugate
                         ? blocks_[ow_bi].free_param_idx : blk.free_param_idx;
                     int pm_n = std::min(Npr, (int)pm_host.size());
-                    cudaMalloc(&blk.d_param_map_[gpu], Npr * sizeof(int));
+                    const std::size_t pm_bytes =
+                        static_cast<std::size_t>(Npr) * sizeof(int);
+                    cudaMalloc(&blk.d_param_map_[gpu], pm_bytes);
                     cudaMemcpy(blk.d_param_map_[gpu], pm_host.data(),
                                pm_n * sizeof(int), cudaMemcpyHostToDevice);
+                    if (blk.d_param_map_bytes_.size() < (std::size_t)n_gpu_cap)
+                        blk.d_param_map_bytes_.resize(n_gpu_cap, 0);
+                    blk.d_param_map_bytes_[gpu] = pm_bytes;
                     d_pmap = blk.d_param_map_[gpu];
                 }
                 // ---- JIT full pass-1（物化目标节点 F/dF/d2F；失败 → 解释器）----
@@ -4616,7 +5599,7 @@ void AmpCalc::computeUnifiedHessian(
                     && blk.jit.hessian_target < (int)blk.jit.nodes.size())
                     jit_target_node = blk.jit.nodes[blk.jit.hessian_target].node_idx;
                 // Custom / 符号微分标量路径（P 运行时无上限；多共振态）
-                bool use_bwr_spec = !getenv("CTPWA_NO_BWR_SPEC");
+                bool use_bwr_spec = bwr_spec_enabled_;
                 if (getenv("CTPWA_UH_PROBE")) {
                     CTPWA_LAUNCH(uhProbeNoopKernel, grid, kBlockSize, 0, 
                         d_S_re, d_S_im, bt.d_g, nch, nPol, Npr);
@@ -4662,6 +5645,12 @@ void AmpCalc::computeUnifiedHessian(
                 fflush(stdout);
             }
         }
+
+        // 窗口瞬态峰值：upcast + S/I + 全部 block 临时缓冲 + remote 本地输出
+        // （remote_out_bytes 整段存活）；取各窗口最大值。
+        gpu_window_peak = std::max(
+            gpu_window_peak,
+            remote_out_bytes + window_upcast_bytes + window_si_bytes + window_block_bytes);
 
         if (hprof) {
             auto uhT1 = std::chrono::high_resolution_clock::now();
@@ -4845,56 +5834,51 @@ void AmpCalc::computeUnifiedHessian(
         cudaFree(d_S_re); cudaFree(d_S_im); cudaFree(d_I_full);
         if (d_amp_dbl) cudaFree(d_amp_dbl);
         }  // for (c0 ...) 事件窗口循环
+        // 计入本卡窗口峰值（remote 含 remote_out；primary 无 remote_out）。
+        local_peak[static_cast<std::size_t>(gpu)] =
+            std::max(local_peak[static_cast<std::size_t>(gpu)], gpu_window_peak);
 
         // --- Accumulate remote GPU results to global buffers on primary_dev ---
         if (is_remote) {
-            double one = 1.0;
-            // d_hess: copy peer → daxpy on primary_dev
-            ctpwa::ensure_device(primary_dev);
-            double* d_tmp; cudaMalloc(&d_tmp, hess_sz * sizeof(double));
-            cudaMemcpyPeer(d_tmp, primary_dev, d_hess_g, gpu, hess_sz * sizeof(double));
-            cublasHandle_t h; cublasCreate(&h);
-            cublasDaxpy(h, hess_sz, &one, d_tmp, 1, d_hess, 1);
-            cublasDestroy(h); cudaFree(d_tmp);
-            // d_phsp_hessA
+            int mix_sz = 2 * n_amp_total * n_free;
+            int t3_sz = 2 * n_amp_total;
+            std::size_t max_sz = (std::size_t)hess_sz;
+            max_sz = std::max(max_sz, (std::size_t)mix_sz);
+            max_sz = std::max(max_sz, (std::size_t)t3_sz);
+            max_sz = std::max(max_sz, (std::size_t)n_free);
+            max_sz = std::max<std::size_t>(max_sz, 1);
+            // remote 归并 scratch 在 primary 上分配（整段存活于各 remote 归并）；
+            // 计入 primary 瞬态峰值（计划 peer_scratch_uh 项）。
+            if (primary_dev >= 0 && primary_dev < n_gpu) {
+                local_peak[static_cast<std::size_t>(primary_dev)] =
+                    std::max(local_peak[static_cast<std::size_t>(primary_dev)],
+                             max_sz * sizeof(double));
+            }
+            ctpwa::DevBuffer<double> peer_scratch(primary_dev, max_sz);
+            // d_hess
+            ctpwa::multi_gpu_add_peer<double>(gpu, d_hess_g, primary_dev,
+                d_hess, (std::size_t)hess_sz, 1.0, peer_scratch);
+            // d_phsp_hessA / d_phsp_I / d_phsp_grad
             if (d_phsp_hessA) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, hess_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_phA_g, gpu, hess_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, hess_sz, &one, d_tmp, 1, d_phsp_hessA, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
-                // d_phsp_I: copy single value
-                double h_pI;
-                ctpwa::ensure_device(gpu); cudaMemcpy(&h_pI, d_pI_g, sizeof(double), cudaMemcpyDeviceToHost);
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, sizeof(double));
-                cudaMemcpy(d_tmp, &h_pI, sizeof(double), cudaMemcpyHostToDevice);
-                cublasCreate(&h); cublasDaxpy(h, 1, &one, d_tmp, 1, d_phsp_I, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
-                // d_phsp_grad
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, n_free * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_pg_g, gpu, n_free * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, n_free, &one, d_tmp, 1, d_phsp_grad, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_phA_g, primary_dev,
+                    d_phsp_hessA, (std::size_t)hess_sz, 1.0, peer_scratch);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_pI_g, primary_dev,
+                    d_phsp_I, 1, 1.0, peer_scratch);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_pg_g, primary_dev,
+                    d_phsp_grad, (std::size_t)n_free, 1.0, peer_scratch);
             }
             // d_mixed_out, d_phsp_mixed_sum
-            int mix_sz = 2 * n_amp_total * n_free;
             if (d_mixed_out) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, mix_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_mix_g, gpu, mix_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, mix_sz, &one, d_tmp, 1, d_mixed_out, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_mix_g, primary_dev,
+                    d_mixed_out, (std::size_t)mix_sz, 1.0, peer_scratch);
             }
             if (d_phsp_mixed_sum) {
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, mix_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_msum_g, gpu, mix_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, mix_sz, &one, d_tmp, 1, d_phsp_mixed_sum, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_msum_g, primary_dev,
+                    d_phsp_mixed_sum, (std::size_t)mix_sz, 1.0, peer_scratch);
             }
             if (d_phsp_mixed_t3) {
-                int t3_sz = 2 * n_amp_total;
-                ctpwa::ensure_device(primary_dev); cudaMalloc(&d_tmp, t3_sz * sizeof(double));
-                cudaMemcpyPeer(d_tmp, primary_dev, d_t3_g, gpu, t3_sz * sizeof(double));
-                cublasCreate(&h); cublasDaxpy(h, t3_sz, &one, d_tmp, 1, d_phsp_mixed_t3, 1);
-                cublasDestroy(h); cudaFree(d_tmp);
+                ctpwa::multi_gpu_add_peer<double>(gpu, d_t3_g, primary_dev,
+                    d_phsp_mixed_t3, (std::size_t)t3_sz, 1.0, peer_scratch);
             }
             ctpwa::ensure_device(gpu);
         }
@@ -4911,6 +5895,12 @@ void AmpCalc::computeUnifiedHessian(
         }
     }
     ctpwa::ensure_device(primary_dev);
+    // 回报各 GPU 本函数内部实际瞬态峰值（调用方基座由 FullHessian 叠加）。
+    for (int g = 0; g < n_gpu; ++g)
+        ctpwa::reportTransientPeak(transient_peak, g,
+                                   local_peak[static_cast<std::size_t>(g)]);
+    // Phase 2C：Hessian 路径懒分配的持久映射（d_param_map_ 等）已更新，记录峰值。
+    updatePersistentCachePeaks();
 }
 
 

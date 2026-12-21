@@ -1,0 +1,26 @@
+{
+  "_comment": "perf smoke 宽松 canary 的记录基线（可选）：strict 模式 CTPWA_PERF_STRICT=1 时阈值=10x baseline；缺键退回绝对上限并写 warning。参考值来自 doc/pytest-development-guide.md §2.4（RTX 5060 8GB / 16-thread CPU 实测中位数）；CPU 条目取 simple/eff2/with_trans/ident4 四配置的最慢中位数（guide §2.4 表最大值），用于 strict 模式的同硬件相对回归；绝对宽松上限见 limits_ms（CPU 100/200/2000ms，GPU 50/100/500ms）。",
+  "schema": 1,
+  "limits_ms": {
+    "gpu": {"nll_ms": 50.0, "nll_grad_ms": 100.0, "hessian_ms": 500.0},
+    "cpu": {"nll_ms": 100.0, "nll_grad_ms": 200.0, "hessian_ms": 2000.0}
+  },
+  "entries": {
+    "cuda/double/NVIDIA-GeForce-RTX-5060/sm120": {
+      "_note": "参考值（guide §2.4 四配置最慢中位数，ident4），非本机门槛；strict 下取 10x",
+      "metrics_ms": {
+        "nll_ms": 1.85,
+        "nll_grad_ms": 3.0,
+        "hessian_ms": 30.5
+      }
+    },
+    "cpu/double": {
+      "_note": "参考值（guide §2.4 16-thread CPU 四配置最慢中位数：simple/eff2/with_trans/ident4），非本机门槛；strict 下取 10x（NLL<=50.9ms / grad<=53.8ms / Hess<=1469ms）。记录基线只用于 strict 同硬件回归；默认 PR 门禁走 limits_ms 绝对上限；本机高负载复跑由 support.perf NOT_EVALUATED 保护。",
+      "metrics_ms": {
+        "nll_ms": 5.09,
+        "nll_grad_ms": 5.38,
+        "hessian_ms": 146.9
+      }
+    }
+  }
+}
