@@ -29,7 +29,7 @@ CPU 并打印原因，便于在本地、集群和 CI 环境中使用同一套分
 | 操作系统 | Linux x86_64，glibc ≥ 2.34 | 适用于 AlmaLinux/RHEL 9、Ubuntu 22.04 等 |
 | Python | 3.12 | 当前 PyPI wheel 的构建环境 |
 | PyTorch | 2.12+ | 发布流程使用 `2.12.0+cu126` |
-| ROOT | 6.26+ | 数据读取和结果输出；使用前加载 `thisroot.sh` |
+| ROOT | 6.40.02 | 数据读取和结果输出；当前 PyPI wheel 与 conda-forge 6.40.02 构建，目标环境须使用同一版本（ROOT 的 C++ ABI 不保证跨 minor 兼容） |
 | NVIDIA GPU | 可选，sm_70 及以上 | 无 GPU 时可使用 CPU 后端 |
 | CUDA Toolkit | 源码构建 CUDA 后端时需要 | 发布构建使用 CUDA 12.9 |
 
@@ -40,7 +40,7 @@ CPU 并打印原因，便于在本地、集群和 CI 环境中使用同一套分
 
 ### 方式一：从 PyPI 安装
 
-先安装 ROOT 并加载环境，然后安装与当前 wheel 匹配的 PyTorch 和 CTPWA：
+先安装与当前 wheel 构建版本一致的 ROOT（当前为 6.40.02）并加载环境，然后安装与当前 wheel 匹配的 PyTorch 和 CTPWA：
 
 ```bash
 source /path/to/root/bin/thisroot.sh
@@ -70,7 +70,7 @@ git clone https://github.com/BHXiang/CTPWA.git
 cd CTPWA
 
 # 示例：使用 conda 提供 ROOT 和 yaml-cpp
-conda install -c conda-forge root yaml-cpp=0.8
+conda install -c conda-forge root=6.40.02 yaml-cpp=0.8
 ```
 
 在仓库中编译开发用扩展：

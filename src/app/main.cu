@@ -366,6 +366,7 @@ static void bind_ctpwa(pybind11::module_& m)
         d["complex_bytes"] = (int)sizeof(ctComplex);
         d["git_revision"] = CTPWA_GIT_REVISION;
         d["build_time"] = CTPWA_BUILD_TIME;
+        d["root_version"] = CTPWA_ROOT_VERSION;
         d["has_cuda"] =
 #if defined(CTPWA_HAS_CUDA)
             true;
@@ -373,7 +374,7 @@ static void bind_ctpwa(pybind11::module_& m)
             false;
 #endif
         return d;
-    }, "本 .so 的构建信息（backend / precision / complex_bytes / has_cuda / git_revision / build_time）");
+    }, "本 .so 的构建信息（backend / precision / complex_bytes / has_cuda / git_revision / build_time / root_version）");
 
     // ---- DIYMC phase-space generator (native GENBOD) ----
     pybind11::class_<PhaseSpaceGenerator>(m, "PhaseSpaceGenerator")

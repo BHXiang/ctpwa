@@ -12,6 +12,16 @@ cuda_dir = os.environ.get("CUDA_HOME")
 project_dir = os.path.dirname(os.path.abspath(__file__))
 
 
+def _root_build_version():
+    """构建期 ROOT 版本（写入 build_info；运行时对照本机 root-config）。"""
+    try:
+        return subprocess.check_output(
+            ["root-config", "--version"], stderr=subprocess.DEVNULL,
+            text=True).strip()
+    except Exception:
+        return "unknown"
+
+
 def _write_build_info_header():
     """生成编译期构建标识（git 短哈希 + UTC 构建时间）。
 
@@ -42,6 +52,7 @@ def _write_build_info_header():
         f.write("#pragma once\n")
         f.write(f'#define CTPWA_GIT_REVISION "{rev}"\n')
         f.write(f'#define CTPWA_BUILD_TIME "{build_time}"\n')
+        f.write(f'#define CTPWA_ROOT_VERSION "{_root_build_version()}"\n')
     return gen_dir
 
 
@@ -476,7 +487,7 @@ except Exception:
 
 setup(
     name="ctpwa",
-    version="0.3.31rc1",
+    version="0.3.31rc2",
     author="Benhou Xiang",
     description="CUDA-Torch Partial Wave Analysis",
     long_description=_long_desc,

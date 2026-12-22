@@ -39,7 +39,7 @@ can therefore be used on local machines, computing clusters, and CI systems.
 | Operating system | Linux x86_64, glibc ≥ 2.34 | AlmaLinux/RHEL 9, Ubuntu 22.04, and compatible systems |
 | Python | 3.12 | Build environment of the current PyPI wheel |
 | PyTorch | 2.12+ | The release process uses `2.12.0+cu126` |
-| ROOT | 6.26+ | Data input and result output; load `thisroot.sh` before use |
+| ROOT | 6.40.02 | Data input and result output; the current PyPI wheel is built against conda-forge 6.40.02, and the target environment must use the same version (ROOT does not guarantee C++ ABI compatibility across minor releases) |
 | NVIDIA GPU | Optional, sm_70 or newer | The CPU backend works without a GPU |
 | CUDA Toolkit | Required when building the CUDA backend from source | Release builds use CUDA 12.9 |
 
@@ -51,7 +51,8 @@ can therefore be used on local machines, computing clusters, and CI systems.
 
 ### Option 1: Install from PyPI
 
-Install ROOT and load its environment, then install the PyTorch version used by the
+Install ROOT with the same version used to build the current wheel (currently 6.40.02)
+and load its environment, then install the PyTorch version used by the
 current wheel and CTPWA itself:
 
 ```bash
@@ -82,7 +83,7 @@ git clone https://github.com/BHXiang/CTPWA.git
 cd CTPWA
 
 # Example: use conda to provide ROOT and yaml-cpp
-conda install -c conda-forge root yaml-cpp=0.8
+conda install -c conda-forge root=6.40.02 yaml-cpp=0.8
 ```
 
 Build the extension in the repository for development:

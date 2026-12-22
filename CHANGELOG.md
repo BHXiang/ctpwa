@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [v0.3.31rc2] - 2026-12-22
+
+> 预览版（Release Candidate）：在 rc1 基础上固定 wheel 构建的 ROOT 版本，修复 CI 自动升级到 ROOT 6.42 后 wheel 在 6.40 环境上加载不兼容 ABI 的问题。数值计算逻辑无变化。
+
+### Changed
+
+- **wheel 构建固定 conda-forge ROOT 6.40.02**：`.github/workflows/build-wheel.yml` 使用 `root=6.40.02` 并在构建前校验 `root-config --version`；`setup.py` 将构建期 ROOT 版本写入 `ctpwa_build_info.h`，`ctpwa.build_info()` 新增 `root_version` 字段（构建期版本），便于确认 wheel 与运行环境是否匹配。
+- **文档 / 环境要求**：README 明确当前 wheel 与构建时 ROOT 版本（6.40.02）绑定；ROOT 不保证跨 minor 的 C++ ABI 兼容。目标环境须安装匹配版本（推荐在 ctpwa 的 conda env 内安装 `root=6.40.02`，并优先加载该 env 的 lib；不要混用系统 ROOT 的另一版本）。
+
 ## [v0.3.31rc1] - 2026-12-21
 
 > 首个 v0.3.31 预览版（Release Candidate）：包含 `refactor/model-runtime-m1` 合并后的运行期/ToyMC GPU 批处理与三层 pytest 测试体系。

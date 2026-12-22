@@ -9,14 +9,17 @@
 #   - 上传到 PyPI（需配置 secret: PYPI_API_TOKEN）
 #
 # 安装（目标机器）:
-#   # 系统依赖: CUDA 12.9 runtime、ROOT(6.26+)；yaml-cpp 已静态打包进 wheel，无需安装
+#   # 系统依赖: CUDA 12.9 runtime、与 wheel 构建版本一致的 ROOT（当前 6.40.02）；
+#   #           yaml-cpp 已静态打包进 wheel，无需安装
 #   pip install torch==2.12.0+cu126 --index-url https://download.pytorch.org/whl/cu126
 #   pip install ctpwa
 #
 # 注意: 构建在 almalinux:9 容器（glibc 2.34）中进行——manylinux 标签必须 <=
 #       构建环境的最低 glibc 符号版本，产物才能标 manylinux_2_34。覆盖:
 #       AlmaLinux 9.8 / RHEL 9 / Rocky 9（glibc 2.34）以及 Ubuntu 22.04+（2.35）。
-#       ROOT 库不打包，目标机器需 source thisroot.sh 且 ROOT >= 6.26（SONAME 兼容）。
+#       ROOT 库不打包。本 wheel 与构建时 ROOT 6.40.02 的 C++ ABI 绑定；conda-forge
+#       ROOT 的 SONAME 不带版本号，运行时加载到其它 ROOT 版本会静默 ABI 错配。
+#       目标环境必须提供匹配版本（建议在该 ctpwa 的 conda env 中安装 root=6.40.02）。
 #       sm_70（V100）需 CUDA 12.x 工具链（13.x 已移除 Volta）；sm_120（RTX 50 系）
 #       需 driver >= 570。cu126 是 PyTorch 官方保留旧架构的 legacy 构建，仅存在于
 #       download.pytorch.org（PyPI 没有）。
@@ -96,12 +99,17 @@ jobs:
           # ninja: torch cpp_extension 在 dlink=True 时强制要求（缺了会直接 abort）
           /opt/conda/bin/conda create -y -q -p /opt/conda/envs/build \
             --override-channels -c conda-forge \
-            python=3.12 root ninja
+            python=3.12 root=6.40.02 ninja
           /opt/conda/envs/build/bin/pip install -q "torch==2.12.0+cu126" \
             --index-url https://download.pytorch.org/whl/cu126
           /opt/conda/envs/build/bin/pip install -q auditwheel
           /opt/conda/envs/build/bin/python -c "import torch; print('torch', torch.__version__)"
-          /opt/conda/envs/build/bin/root-config --version
+          ROOT_VER=$(/opt/conda/envs/build/bin/root-config --version)
+          echo "ROOT version: $ROOT_VER"
+          if [ "$ROOT_VER" != "6.40.02" ]; then
+            echo "::error::ROOT version $ROOT_VER != pinned 6.40.02; wheel ABI would not match target environments"
+            exit 1
+          fi
 
       # ---- 2b. yaml-cpp 0.8.0 源码静态编译 → /usr/local ----
       # 静态链接进 ctpwa.so（setup.py 的 library_dirs 末尾 /usr/local/lib 兜底），
