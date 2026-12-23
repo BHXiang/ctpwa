@@ -170,8 +170,10 @@ std::map<std::string, std::vector<LorentzVector>> readMomentaFromDat(
         std::vector<TLorentzVector*> particleLV(particleNames.size());
         std::vector<std::string> branchNames;
 
-        // 如果提供了分支名，使用提供的分支名
-        if (fileinfo.size() >= 2 + particleNames.size())
+        // 如果提供了分支名，使用提供的分支名。
+        // 合法上界：fileinfo = {类型, 文件, TTree, 分支0..N-1} 至少 3+N 项；
+        // 旧条件写成 2+N 会越界访问 fileinfo[3+i]（见 rootio 设计 §3 补充观察）。
+        if (fileinfo.size() >= 3 + particleNames.size())
         {
             for (size_t i = 0; i < particleNames.size(); ++i)
             {
