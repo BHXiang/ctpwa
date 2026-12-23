@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from support.params import make_params
-from support.paths import CONFIGS_DIR
+from support.paths import CONFIGS_DIR, DATA_DIR
 from support.root_io import read_saved_weight
 
 FD_EPS = 1e-7
@@ -51,10 +51,12 @@ def _tree_weights(path):
 
 
 def _tree_weights_and_momenta(path):
-    """从 writeResult(is_saved_weight=1) 的 saved_weight TTree 取逐事件权重与四动量。"""
+    """取 saved_weight 的 totalweight、逐分波权重与末态四动量。"""
     import uproot
 
-    w = _tree_weights(path)
+    sw = read_saved_weight(path)
+    w = sw["totalweight"]
+    partial_w = sw["weights"]
     mom = {}
     with uproot.open(str(path)) as f:
         t = f["saved_weight"]
@@ -64,7 +66,7 @@ def _tree_weights_and_momenta(path):
             pz = t[f"{name}_pz"].array(library="np")
             e = t[f"{name}_E"].array(library="np")
             mom[name] = np.stack([px, py, pz, e], axis=1)
-    return w, mom
+    return w, partial_w, mom
 
 
 def _pair_mass(a, b):
@@ -96,11 +98,15 @@ def test_nll_symmetric_under_swap(make_analysis, fresh_analysis, dev, config_key
 # ============================================================
 
 def test_model_hist_matches_weights(fresh_analysis, dev, tmp_path):
-    """hfit 必须与"权重 × 末态四动量"独立重算的投影一致（防填充错位）。
+    """输出直方图完整合同：hdata/hfit/hbkg + 每个分波 h_<波名>（ident4 多波）。
 
-    hfit 走的是 phsp 权重 → 直方图 的链路；若权重与动量错位（偏移/分批指针
-    错位），投影会和权重对不上。这里用 saved_weight 树里的 totalweight 与
-    末态四动量在 Python 侧重算，逐 bin 对比 hfit。
+    用户按自己的风格画图，依赖 writeResult 输出全部直方图：
+      * hdata：data 事件（含 data_weights）；
+      * hfit ：全模型 = saved_weight.totalweight 投影；
+      * hbkg ：本底 = 本底事件 × bkg_weights 投影（ident4 无 bkg_weights → 1）；
+      * h_<分波名>：每个分波一份，= saved_weight.weight_<p> 投影。
+    这里用 saved_weight 的四动量/权重与本底文件独立重算每个直方图：
+    既防权重/动量/分波错位，也钉住"每个 Plot 目录都必须包含全部分波直方图"。
     """
     import uproot
 
@@ -109,19 +115,86 @@ def test_model_hist_matches_weights(fresh_analysis, dev, tmp_path):
     out = tmp_path / "ident4_fill.root"
     ana.writeResult(params, str(out), 1)
 
-    w, mom = _tree_weights_and_momenta(out)
+    w, partial_w, mom = _tree_weights_and_momenta(out)
     assert w.sum() > 0 and np.all(w >= 0)
-    edges = np.linspace(1.10, 2.70, 41)
+    # ident4: 2 条链（f0_1710 兄弟对 + K1_1270 跨子衰变）→ 2 个分波
+    assert len(partial_w) == 2, (
+        f"ident4 应有 2 个分波 weight 分支，实际 {sorted(partial_w)}"
+    )
+
+    # 本底文件为 (E, px, py, pz)，Data.order = [Ks1, Ks2, omega]
+    sideband = np.loadtxt(DATA_DIR / "ident4_sideband.dat").reshape(-1, 3, 4)
+
+    def _file_pair_mass(a, b):
+        e = a[:, 0] + b[:, 0]
+        p2 = ((a[:, 1:] + b[:, 1:]) ** 2).sum(axis=1)
+        return np.sqrt(np.maximum(e * e - p2, 0.0))
+
+    cases = (
+        ("mass0_Ks1_Ks2", ("Ks1", "Ks2"), (0, 1), np.linspace(0.99, 2.40, 41)),
+        ("mass1_Ks1_omega", ("Ks1", "omega"), (0, 2), np.linspace(1.10, 2.70, 41)),
+        ("mass2_Ks2_omega", ("Ks2", "omega"), (1, 2), np.linspace(1.10, 2.70, 41)),
+    )
     with uproot.open(str(out)) as rf:
-        for tag, pair in (("mass1_Ks1_omega", ("Ks1", "omega")),
-                          ("mass2_Ks2_omega", ("Ks2", "omega"))):
-            ref = rf[f"{tag}/hfit"].values().astype(float)
-            mine, _ = np.histogram(_pair_mass(mom[pair[0]], mom[pair[1]]),
-                                   bins=edges, weights=w)
-            rel = np.abs(mine - ref).max() / max(ref.max(), 1e-12)
-            assert rel < 1e-5, (
-                f"{tag}: 权重重算的投影与 hfit 不符（最大相对差 {rel:.2e}）——"
+        for tag, pair, idx, edges in cases:
+            dir_obj = rf[tag]
+            keys = [k.split(";")[0] for k in dir_obj.keys()]
+            assert {"hdata", "hfit", "hbkg"} <= set(keys), (
+                f"{tag}: 缺少 hdata/hfit/hbkg，实际 keys={keys}"
+            )
+            hkeys = sorted(k for k in keys if k.startswith("h_"))
+            assert len(hkeys) == len(partial_w), (
+                f"{tag}: 分波直方图 {len(hkeys)} 个 != 分波数 {len(partial_w)}；"
+                f"hkeys={hkeys}"
+            )
+            hdata = np.asarray(dir_obj["hdata"].values(), dtype=np.float64)
+            hfit = np.asarray(dir_obj["hfit"].values(), dtype=np.float64)
+            hbkg = np.asarray(dir_obj["hbkg"].values(), dtype=np.float64)
+            for name, arr in (("hdata", hdata), ("hfit", hfit), ("hbkg", hbkg)):
+                assert arr.shape == (40,), f"{tag}/{name}: shape {arr.shape} != (40,)"
+                assert np.isfinite(arr).all() and (arr >= 0).all(), f"{tag}/{name} 异常"
+            # hfit 含 normFactor 浮点舍入（实测差 ~3e-6），总量口径给 1e-6 相对容差
+            assert hdata.sum() == pytest.approx(hfit.sum() + hbkg.sum(), rel=1e-6,
+                                                abs=1e-4), (
+                f"{tag}: hdata {hdata.sum()} != hfit+hbkg {hfit.sum()+hbkg.sum()}"
+            )
+
+            # hbkg 必须等于本底事件（bkg_weights=1）的独立投影
+            mine_bkg, _ = np.histogram(
+                _file_pair_mass(sideband[:, idx[0]], sideband[:, idx[1]]), bins=edges
+            )
+            assert float(np.abs(hbkg - mine_bkg).max()) < 1e-9, (
+                f"{tag}: hbkg 与本底文件独立投影不符 "
+                f"(max|Δ|={np.abs(hbkg - mine_bkg).max():.3e})"
+            )
+
+            mass = _pair_mass(mom[pair[0]], mom[pair[1]])
+            mine_fit, _ = np.histogram(mass, bins=edges, weights=w)
+            rel_fit = np.abs(mine_fit - hfit).max() / max(hfit.max(), 1e-12)
+            assert rel_fit < 1e-5, (
+                f"{tag}: 权重重算的投影与 hfit 不符（最大相对差 {rel_fit:.2e}）——"
                 "权重与末态动量错位"
+            )
+
+            # 每个 h_<分波名> 都必须与且仅与一个 saved_weight.weight_<p> 投影对应；
+            # 两个分波不能重复映射到同一分支，且覆盖全部分波。
+            matched = []
+            for hk in hkeys:
+                hv = np.asarray(dir_obj[hk].values(), dtype=np.float64)
+                assert hv.shape == (40,), f"{tag}/{hk}: shape {hv.shape} != (40,)"
+                assert np.isfinite(hv).all() and (hv >= 0).all(), f"{tag}/{hk} 异常"
+                cands = []
+                for wname in sorted(partial_w):
+                    mine, _ = np.histogram(mass, bins=edges, weights=partial_w[wname])
+                    rel = np.abs(hv - mine).max() / max(hv.max(), 1e-12)
+                    if rel < 1e-5:
+                        cands.append(wname)
+                assert len(cands) == 1, (
+                    f"{tag}/{hk}: 与 saved_weight 分波权重匹配 {cands}（应恰 1 个）"
+                )
+                matched.append(cands[0])
+            assert sorted(matched) == sorted(partial_w), (
+                f"{tag}: 分波直方图覆盖 {sorted(matched)} != 全部分波 {sorted(partial_w)}"
             )
 
 
