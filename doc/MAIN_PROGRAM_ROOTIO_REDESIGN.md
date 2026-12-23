@@ -1,10 +1,10 @@
 # CTPWA 主程序 ROOT 去依赖与 rootio.so 重设计
 
-> 状态：**Draft v0.2.4（评审修订稿，尚未实施）**
+> 状态：**Draft v0.2.5（评审修订稿，尚未实施）**
 > 日期：2026-12-24
 > 适用范围：CTPWA 主扩展（`ctpwa._cpu` / `ctpwa._cuda`）、pybind 公共 API、输入/输出/事件/ToyMC 模块、rootio C ABI、运行期加载与部署、测试与 CI
 > 前置依据：[原型验证记录 README](../tmp/rootio_autobuild/README.md)（L01–L11、X01–X09；位于本机未入库的 `tmp/` 目录，不在 git 仓库内）、session `cc0f6d47` 评审、X06 固定宿主矩阵、X09 C++ 宿主对照
-> 代码基线：基于 `refactor/model-runtime-m1`（`ac92fb9`）源码逐项核对；Draft v0.1 原样导入基线提交后，Draft v0.2 修订见 §13.2，v0.2.1 小修（Fit 架构与触发范围）见 §13.3，v0.2.2 修订（close/GIL/探针/helper 协议与一致性）见 §13.4，v0.2.3 优化（独立入口/探针库指纹/helper 归属与事实勘误）见 §13.5，v0.2.4 决策（**helper 默认**/保持 rootio 句柄/删除旧未用接口）见 §13.6
+> 代码基线：基于 `refactor/model-runtime-m1`（`ac92fb9`）源码逐项核对；Draft v0.1 原样导入基线提交后，Draft v0.2 修订见 §13.2，v0.2.1 小修（Fit 架构与触发范围）见 §13.3，v0.2.2 修订（close/GIL/探针/helper 协议与一致性）见 §13.4，v0.2.3 优化（独立入口/探针库指纹/helper 归属与事实勘误）见 §13.5，v0.2.4 决策（**helper 默认**/保持 rootio 句柄/删除旧未用接口）见 §13.6，v0.2.5 决策（**默认输出不变/严格 schema 版本化/Python 层灵活性/本地优先**）见 §13.7
 
 ---
 
@@ -28,8 +28,9 @@
    - **默认：helper 子进程**（每主进程一个常驻 helper，干净目标 ROOT 环境启动，通过管道/共享内存传批量数据，带孤儿退出保护）；**所有生产/一般使用/端到端默认走 helper**，主进程不加载 ROOT，不依赖宿主 ROOT/PyROOT/OpenSSL/GLIBCXX 兼容性；
    - **in-process 仅显式 opt-in**（`CTPWA_ROOTIO_MODE=inprocess`，用于同 ABI 栈性能优化/开发调试）；启用前必须通过与主进程真实环境一致的探针子进程验证（防止 ROOT `Fatal/abort()` 直接杀掉主进程），且不能当作“系统 ROOT 任意切换都可用”的保证；
    - 不允许依赖加载时改 `os.environ` 去修 glibc 的 `DT_NEEDED` 冲突（X06/L11/X08）。
-6. **验收硬指标**：主 wheel 无 ROOT、输出 schema 逐项兼容、真实小样本 fit + `writeResult` 与旧实现一致、6.40/6.42 跨版本 + 固定宿主矩阵 + C++ 宿主测试通过、集群计算节点 `cluster_precheck.sh` 通过。
+6. **验收硬指标（v0.2.5：本地优先）**：主 wheel 无 ROOT、输出 schema v1.0 逐项兼容、真实小样本 fit + `writeResult` 与旧实现一致、6.40/6.42 跨版本 + 固定宿主矩阵 + C++ 宿主测试通过；**本地/本机环境完整验收完成后再进入集群统一测试**，集群 `cluster_precheck.sh` 与集群作业验证作为后续独立阶段，不阻塞本地 P0–P5。
 7. **本文档不是已实现状态**：rootio v2、helper 模式、C++ 主拆分均需后续实现；下面给出接口、改造清单、测试与分阶段计划，供评审后开工。
+8. **稳定性与灵活性分层（v0.2.5 原则）**：CTPWA 的 C++/CUDA 计算内核与 rootio 默认 I/O 路径以**稳定、默认行为冻结**为第一优先；灵活性（schema 版本选择、默认输出之外的原子写、超时、输出选项等）优先放在 **Python/config 层**，配置变化尽量不触发内核/rootio 重编译，也不改变内核/rootio 的默认行为。默认输出保持当前直写（`RECREATE`）与 schema v1.0。
 
 ---
 
@@ -83,8 +84,9 @@
 3. **完整覆盖当前 ROOT 使用面**：输入、权重、entries、`mc` 写出、全部结果对象、`tgen` 相空间。
 4. **输出兼容**：默认输出文件的顶层对象名、目录结构、TTree 分支名/类型/顺序、直方图 bin 内容、矩阵数值与现有实现一致（至少对 CPU/GPU 现有 golden 逐项一致）。
 5. **ABI 隔离**：主程序不接触任何 ROOT C++ 类型；跨边界只传 POD/原始缓冲区/不透明句柄；rootio 内部 `catch (...)`。
-6. **可部署**：**默认 helper（最稳定）**；支持显式 opt-in 的同栈 in-process、可选 wrapper 前置 env；固定宿主矩阵和集群 precheck 有明确门禁。
+6. **可部署**：**默认 helper（最稳定）**；支持显式 opt-in 的同栈 in-process、可选 wrapper 前置 env；固定宿主矩阵有本地门禁；集群 precheck/作业验证在本地完成后的集群统一测试阶段执行。
 7. **可测试**：每个 rootio API 都有正/负向测试；支持跨 6.40/6.42、固定宿主、C++ 宿主、故障注入、并发与死缓存测试。
+8. **稳定性与灵活性分层（v0.2.5）**：计算内核/rootio 默认行为稳定冻结；schema 版本、原子输出、超时等输出/运行选项由 Python/config 层配置，配置变化尽量不触发内核/rootio 重编译；默认不变。
 
 ### 2.2 非目标
 
@@ -749,7 +751,7 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
 | **Helper 子进程** | **默认模式（v0.2.4 已决）**：所有生产/端到端/一般使用；固定 CTPWA Python + 系统 ROOT 的 ABI 不匹配（如 X06 的 OpenSSL 3.5/3.6）、已导入异版 PyROOT、需要强隔离的集群作业 | 需实现进程协议/共享内存；tgen/RNG 状态、错误与文件句柄都在 helper；增加序列化/复制开销 | **默认（最稳定）**；所有生产与默认测试走 helper；P0 spike 验证性能/协议 |
 | **In-process + 同 ABI 栈** | 同 ABI 栈性能优化/开发调试；CTPWA conda env 自己提供 ROOT 或系统 ROOT 与宿主 ABI 兼容 | Python 与 ROOT 的 GLIBCXX/OpenSSL 等匹配；环境在加载前设置；一进程一套 ROOT；**必须通过真实环境探针** | **仅显式 opt-in**（`CTPWA_ROOTIO_MODE=inprocess`）；必须跑 X06 类矩阵和 precheck；不作为默认/自动 fallback |
 | **Wrapper 前置环境** | 作业 wrapper 可在 `exec python` 前设置环境，且目标 ROOT 与宿主 ABI 兼容 | wrapper 必须正确设置 `LD_LIBRARY_PATH/ROOTSYS`，不能只靠 rootio 运行时修；仍须防 PyROOT 异版 | 可选；仅在明确选用 in-process 时配合；默认 helper 不需要 |
-| **预编译 rootio 矩阵** | 计算节点无 g++/ROOT 头文件，无法现场编译 | 需按 root 版本/ABI/编译器维护多个 `_rootio.so`；仍有库 ABI 依赖，不能替代 precheck | 无编译工具链节点的 fallback，和私有 conda ROOT 方案并列评估 |
+| **预编译 rootio 矩阵** | 计算节点无 g++/ROOT 头文件、无法现场编译 rootio 时，按目标 ROOT 版本/ABI/编译器预先构建并分发多个 `_rootio.so`，运行时按 root 身份选取匹配项 | 维护成本高（ROOT 版本 × ABI × 编译器 × OpenSSL/GLIBCXX）；预编译 `.so` 仍链接目标 ROOT，仍有库 ABI 依赖，不能替代 precheck/helper | **v0.2.5：本地阶段不做**；集群统一测试阶段再评估；优先“登录节点/共享缓存按 root 身份预编译”，不默认随 wheel 打包矩阵 |
 
 > **默认 helper 的结论（v0.2.4）：** 不默认假设“系统 ROOT 从 6.40 升到 6.42，CTPWA 现有 conda 宿主无感”；X06 已展示反例。默认用 helper 隔离解决；in-process 需统一 ABI 栈/私有 ROOT + 探针，仅作 opt-in。
 
@@ -777,6 +779,8 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
 - 测试：helper 模式跑与 in-process 相同的 rootio 功能与 schema 回归；确认 X06 的固定宿主 OpenSSL 风险组合通过 helper 成功（helper 用干净目标环境启动，无需宿主 `import ssl` 碰巧先映射）；确认主进程已导入**异 prefix PyROOT** 时 in-process 被拒、helper 成功；模拟主进程 `SIGKILL` 验证 helper 不残留；模拟 writer 写到一半 kill helper 验证主进程报错且不损坏输出语义；测量大样本复制/延迟开销。
 
 ### 7.5 集群 precheck 与回退
+
+> **v0.2.5 本地优先**：本节属于**本地 P0–P5 完成后的集群统一测试阶段**；不阻塞本地程序完善与验收，但 precheck 脚本与检查项应在本地阶段准备好。
 
 在现有 `cluster_precheck.sh` 基础上增加/确认：
 
@@ -824,8 +828,20 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
   - **整数/结构/对象名/目录/分支顺序**逐项一致；
   - **直方图 bin 与 `FitPlot`**：在严格保留 §6.2 的“逐卡 `static_cast<float>` 量化 + `FitPlot` double 累加 + `normFactor` 缩放顺序”前提下，要求**逐位一致（误差 0.0）**；若未来评审决定去掉中间 float 量化改为纯 double 累加，需单独立项说明，此时直方图比较容差单独改为 `float` 精度量级（如 `rel ≤ 1e-6`），不得沿用 `1e-12`；
   - **其余非直方图浮点量**（动量、权重、矩阵、误差矩阵、`integrals`）：建议 `≤ 1e-12` 或逐位一致；`tgen` 同 seed 重放测试沿用现有的 `torch.equal` **逐位相等**。
-- 任何 schema 变化必须单独版本化/opt-in，不能在默认 `writeResult` 中静默改变；旧脚本与 `tests/` 是硬约束。
+- **Schema 版本化（v0.2.5 已决，详见 §8.4）**：当前默认输出冻结为 **v1.0**；任何变化必须显式升版/opt-in，不能在默认 `writeResult` 中静默修改；旧脚本与 `tests/` 是硬约束。
+- **默认输出与原子写（v0.2.5 已决）**：默认保持 `RECREATE` 直写与现有输出路径语义；原子写/临时文件+rename 作为 **Python/config 层选项**（Python 层传临时路径、close 后 rename），不进入 rootio C++ 默认路径；v1.0 默认 golden 不变。
 - **写盘失败不得静默成功**：对 `writeResult`、`writeInterfResult`、`writeMC`（`.root`）做写故障注入（如目标指向 `/dev/full`、目录配额满模拟或 close 阶段错误注入），验证 `close()` 返回 `ROOTIO_EWRITE`、`AnalysisWrite` 在正常路径显式 `close()` 时**抛出异常且不打印“写出完成”日志**（同时验证异常析构兜底不会二次释放崩溃）。
+
+### 8.4 Schema 版本化与默认输出冻结（v0.2.5 已决）
+
+- **默认 schema v1.0 冻结**：§8.1/§8.2 的当前输出即 **v1.0**；对象名/类型/分支/顺序/目录/标题/数值语义全部冻结，默认 writer 不新增对象或字段，也不在 v1.0 中写入额外版本元数据（保持现有脚本与 golden 兼容）。
+- **版本规则**：`MAJOR.MINOR`；MAJOR 为破坏性变更，MINOR 为向后兼容的增量（新增可选对象/分支/元数据）。任何 schema 变更必须显式升版、opt-in、同步文档与契约测试；**禁止在 v1.0 默认输出中静默修改**。
+- **版本归属与 Python 层灵活性**：当前版本标识与选择在 **Python/config 层**暴露（如 `ctpwa` schema 版本常量/配置项；具体 API 名实现时定）；`writeResult`/writer 接受显式 schema profile；C++/rootio 只按请求序列化对象，不内置业务 schema 分支；默认 profile 始终指向 v1.0，直到维护者显式提升默认版本。
+- **自描述与兼容**：v1.0 保持无额外版本对象，**无版本标记的文件按 v1.0 解析**；任何 >1.0 的输出必须显式自描述（输出中写入版本元数据对象，如 `ctpwa_schema` TTree/TObjString，或经评审确定的 sidecar，具体形式随该版本冻结），Python 层负责读取/校验/版本适配；不做隐式自动升级。
+- **原子写/默认输出**：默认 C++/rootio 保持 `RECREATE` 直写，不改为临时文件+rename；原子写作为 **Python/config 层选项**（Python 传入临时路径、`close()` 成功后 rename，并自行处理符号链接/目录权限语义）；默认输出与 v1.0 schema 不变。
+- **测试**：v1.0 golden 永久回归；任何 MINOR/MAJOR 有独立 golden 与 schema 契约测试；覆盖版本元数据存在性、无标记按 v1.0 解释、Python 层版本选择/兼容、Python 层原子写选项；默认输出不变。
+
+> 说明：若要求 **v1.0 默认输出本身也写入版本对象**，会改变默认文件结构并影响现有脚本/golden；本版按“默认输出不变 + 无标记按 v1.0 解释 + >1.0 自描述”执行。若需要 v1.0 自描述，应作为单独版本决策（例如新增 v1.1），不静默改动 v1.0。
 
 ---
 
@@ -848,6 +864,8 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
    - 使用现有 `FitResult`/示例，与旧 `RootResultWriter` 输出逐项比对；PyROOT/uproot 双读；
    - 覆盖 `writeResult`、`writeInterfResult`、`writeMC`/`ToyMC.write`；
    - 覆盖空 bkg、无 truth、无 error、空 partials、2D/1D、多目录。
+   - **Schema 版本化（§8.4）**：v1.0 默认 golden 永久回归；无版本标记文件按 v1.0 解析；构造 >1.0 版本（含显式版本元数据）验证版本选择/读取/拒绝不兼容；确认默认输出对象/分支/顺序与 v1.0 完全不变（默认输出不加版本对象）。
+   - **默认输出/原子写**：默认 `RECREATE` 直写行为与失败语义不变；Python 层原子写选项（临时路径 + close 后 rename、符号链接/目录权限处理）独立测试，不纳入默认 v1.0 golden。
 4. **端到端**：
    - **默认 helper 全链路**：不设置 `CTPWA_ROOTIO_MODE`（或显式 `helper`），所有 fit / `writeResult` / `writeInterfResult` / `writeMC` / `toymc` / `tgen` 测试在 helper 上通过；断言主进程 `/proc/self/maps` 未加载 `libCore`/目标 ROOT，helper 为干净目标 ROOT；
    - 小样本 CPU/GPU fit → `writeResult` → 读回校验；与旧实现 A/B；
@@ -871,8 +889,8 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
    - 公共头/`src` 无 ROOT include（允许 rootio 目录和测试专用 ROOT 读取工具）；
    - 主 wheel 在 6.40/6.42 环境下 sha256 一致（“主包不随 ROOT 版本重发”）。
 7. **集群 precheck**：
-   - 登录节点 + 计算节点；g++/头文件、SONAME、GLIBCXX、OpenSSL、flock/缓存、rootio 现场编译/加载；
-   - 若失败，按 §7.5 走 fallback。
+   - **本地 P0–P5 完成后的集群统一测试阶段执行**（v0.2.5 本地优先）；本地阶段仅准备/校验脚本与检查项，不作为本地完成阻塞项；
+   - 登录节点 + 计算节点；g++/头文件、SONAME、GLIBCXX、OpenSSL、flock/缓存、rootio 现场编译/加载；若失败，按 §7.5 走 fallback。
 
 ### 9.2 与现有 L/X 测试的关系
 
@@ -887,11 +905,11 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
 | 主 wheel 零 ROOT | 无 ROOT 构建环境可编译；`_cpu.so`/`_cuda.so` 无 ROOT DT_NEEDED/undefined 符号；公共头无 ROOT include；相关纯 C++ 测试二进制自身也不链 ROOT |
 | wheel 源码打包 | wheel 内包含 `ctpwa/rootio_src/rootio.cpp` 与 `rootio_abi.h`；在干净环境从安装后 wheel 内的源码现场编译成功 |
 | 功能覆盖 | 输入/权重/entries/mc/全部结果对象/tgen 均有测试通过 |
-| Schema | 旧/新输出对象名、分支、类型、目录、数值逐项一致（PyROOT+uproot） |
+| Schema | v1.0 默认输出对象名、分支、类型、目录、数值逐项一致（PyROOT+uproot）；>1.0 版本显式自描述/opt-in，默认输出不变 |
 | 数值回归 | 小样本 CPU/GPU fit + writeResult 与旧实现 A/B 一致；既有 CPU/GPU 测试不回归 |
 | 跨版本 | 6.40.02/6.42.02 互读、切换、原地升级、死缓存均通过 |
 | 环境安全 | **默认 helper** 下 X03/X06/X07/X08/X09 适配版通过；无静默混用；helper maps 不含宿主 torch/ctpwa/宿主 libcrypto，runtime/helper 入口均非 `python -m ctpwa.*`；in-process opt-in 时异版 PyROOT/libCore 被拒绝、同 prefix 同版本 PyROOT 允许、探针按父 maps 复现已加载 ABI 库（覆盖 X06 `none`/`ssl`/`torch` 三态） |
-| 部署 | 固定宿主矩阵结果记录；**默认 helper 全链路通过**；可用的 wrapper/in-process opt-in 路径额外验证；集群 precheck 通过或明确 fallback |
+| 部署（本地） | 固定宿主矩阵结果记录；**默认 helper 全链路通过**；可用的 wrapper/in-process opt-in 路径额外验证；**本地环境完整验收通过**；集群 precheck/作业验证留到后续集群统一测试阶段 |
 | 文档/接口 | 公开 API 兼容（或明确版本化变更）；help/README/doc 与行为一致 |
 
 ---
@@ -902,14 +920,16 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
 
 | 阶段 | 内容 | 主要交付 | 退出条件 | 估计 |
 |---|---|---|---|---|
-| **P0 设计与契约冻结（含 helper spike）** | 评审本文档；冻结 ABI v2 与 §8 schema；前置独立 commit 修复 `DataReader` `fileinfo` 越界并加单测；**用纯 C++ 极简二进制协议做 1–2 天 helper spike**（验证默认 helper 的 `open/write/close` 多步句柄、10⁵–10⁶ 事件批量读写耗时、孤儿回收与 32B header 方案；性能不达标则优化 helper，不切换默认模式）；确定独立 runtime/helper 入口、helper 启动归属与 in-process opt-in 探针方案（§4.3/§7.2/§7.4）；新增 `rootio_abi.h` 草案与 facade 骨架 | 设计批准、契约测试清单、`fileinfo` 越界独立修复 commit、helper spike 性能/协议结论、独立入口与 opt-in 探针方案 | 维护者确认接口/schema；**默认 helper 已定（v0.2.4），spike 只验证可行性与性能目标** | 3–4 天 |
+| **P0 设计与契约冻结（含 helper spike）** | 评审本文档；冻结 ABI v2、§8 schema **v1.0** 与 §8.4 schema 版本化/默认输出规则；前置独立 commit 修复 `DataReader` `fileinfo` 越界并加单测；**用纯 C++ 极简二进制协议做 1–2 天 helper spike**（验证默认 helper 的 `open/write/close` 多步句柄、10⁵–10⁶ 事件批量读写耗时、孤儿回收与 32B header 方案；性能不达标则优化 helper，不切换默认模式）；确定独立 runtime/helper 入口、helper 启动归属与 in-process opt-in 探针方案（§4.3/§7.2/§7.4）；新增 `rootio_abi.h` 草案与 facade 骨架 | 设计批准、契约测试清单、`fileinfo` 越界独立修复 commit、helper spike 性能/协议结论、独立入口与 opt-in 探针方案、schema v1.0 冻结/版本化方案 | 维护者确认接口/schema；**默认 helper 已定（v0.2.4），spike 只验证可行性与性能目标** | 3–4 天 |
 | **P1 rootio v2 + facade + helper 默认后端** | 实现 `rootio_reader`/`rootio_result`/`rootio_tgen`/`write_mc`；C++ facade（`ensure_bound()` 状态机、pybind 胶水独立 TU、**default helper backend**：RPC 客户端、独立 helper 可执行/入口、socketpair、32B 协议、clean env、expected parent PID/`PDEATHSIG`/EOF、endpoint fd 归属）；独立 runtime/helper 入口；rootio v2 单元测试与 helper 干净环境测试；链接库 `Hist`/`Matrix` + `-z defs`；`package_data`/wheel 检查；不再使用原型 v1 API。**in-process backend/探针留给 P4（opt-in）；P1 只留接口骨架** | `ctpwa/rootio_src/`、`rootio_abi.h`、`RootIO.h/.cpp`、`RootIOBackendHelper.cpp`、独立 helper/runtime 入口、pybind 胶水、测试 | 所有 API 功能/负向测试在**默认 helper** 下通过；helper 干净环境/maps 测试通过；纯 C++ 测试用 harness + `bind(desc)` 通过；无回调未 opt-in 时 `ensure_bound()` 明确报错；v2 在 6.40/6.42 helper 跨版本通过 | 6–9 天 |
-| **P2 输入/输出迁移** | `DataReader`（含单次调用作用域内 reader 句柄复用）/`BatchIntegrals`/`EventWriter` 切 rootio；`RootResultWriter` host 编码+rootio；`AnalysisWrite` 显式 `close()` 与错误处理适配；schema 回归 | 迁移代码、golden 测试 | 旧/新输出 schema/数值一致；写盘失败负向测试通过；CPU/GPU 回归在**默认 helper** 下执行；改造后的 `test_result_writer`（不链 ROOT、不链 `libpython`；用 helper harness + `bind(desc)` 自举）通过 | 5–8 天 |
+| **P2 输入/输出迁移** | `DataReader`（含单次调用作用域内 reader 句柄复用）/`BatchIntegrals`/`EventWriter` 切 rootio；`RootResultWriter` host 编码+rootio；`AnalysisWrite` 显式 `close()` 与错误处理适配；schema v1.0 回归；**Python/config 层输出选项（schema profile 选择、原子写包装）默认 1.0 不变** | 迁移代码、golden 测试、Python 输出选项接口 | 旧/新输出 schema/数值一致；写盘失败负向测试通过；CPU/GPU 回归在**默认 helper** 下执行；改造后的 `test_result_writer`（不链 ROOT、不链 `libpython`；用 helper harness + `bind(desc)` 自举）通过 | 5–8 天 |
 | **P3 直方图与 host 解耦** | `Figure.cuh/.cu`/`ResultBuilder` 去 `TH1F/TH2F`（保留 GPU 分 bin kernel，host 侧逐卡 `float` 量化与布局映射）；**删除旧 `MassHistConfig`/`AngleHistConfig`/`DalitzHistConfig` + `CalculateMassHist`/`AngleHist`/`DalitzHist` 与死 helper**；公共头去 ROOT（tgen 相关除外，见 P4）；`RootResultWriter` 去除 TFile | host bin 输出与累加、契约更新、旧接口删除 | 已迁移模块及公共头无 ROOT include/可编译（`TGenPhaseSpaceSource`/`ToyMC` 除外，留待 P4）；直方图 bin 与旧逐位一致；旧接口无残留引用（默认 helper 回归） | 4–6 天 |
-| **P4 tgen/ToyMC + in-process opt-in/部署** | `TGenPhaseSpaceSource` 切 **rootio_tgen 句柄**（保持句柄，不做 GENBOD 替换）；`ToyMC`/bindings 回归；**in-process opt-in backend + 真实环境探针**（X06 `none`/`ssl`/`torch` 三态、同版本 PyROOT、异 prefix→helper）、wrapper 支持；helper 生产加固；cache key build-id/自检锁优化；集群 precheck | tgen 迁移、in-process opt-in/probe、wrapper、helper 加固、CI 矩阵 | tgen 语义/测试通过；默认 helper X06 风险组合成功；in-process opt-in probe 拦截测试通过；C++ host/集群 precheck 通过 | 5–8 天 |
-| **P5 收尾验收** | `setup.py` 删 ROOT；无 ROOT 构建/运行；完整 CPU/GPU pytest + golden；真实小样本 fit/writeResult；集群 precheck；文档 | 可发布候选、验收报告 | **主扩展整体无 ROOT include/编译/链接**；§9.3 全部门槛 | 4–6 天 |
+| **P4 tgen/ToyMC + in-process opt-in/部署** | `TGenPhaseSpaceSource` 切 **rootio_tgen 句柄**（保持句柄，不做 GENBOD 替换）；`ToyMC`/bindings 回归；**in-process opt-in backend + 真实环境探针**（X06 `none`/`ssl`/`torch` 三态、同版本 PyROOT、异 prefix→helper）、wrapper 支持；helper 生产加固；cache key build-id/自检锁优化；准备集群 precheck 脚本（本地阶段不执行集群验收） | tgen 迁移、in-process opt-in/probe、wrapper、helper 加固、CI 矩阵、集群 precheck 脚本 | tgen 语义/测试通过；默认 helper X06 风险组合成功；in-process opt-in probe 拦截测试通过；C++ host 测试通过；集群 precheck 脚本就绪 | 5–8 天 |
+| **P5 本地收尾验收** | `setup.py` 删 ROOT；无 ROOT 构建/运行；完整 CPU/GPU pytest + golden；真实小样本 fit/writeResult；schema v1.0/版本化与 Python 输出选项测试；本地文档 | 本地可发布候选、本地验收报告 | **主扩展整体无 ROOT include/编译/链接**；§9.3 本地门槛通过；本地程序完善 | 4–6 天 |
 
 依赖关系：P0 → P1 → P2/P3（P3 部分可并行）→ P4 → P5。**默认 helper 在 P1 落地**，P2/P3 回归与端到端默认走 helper；**in-process opt-in backend 与真实环境探针在 P4 落地**，P2/P3 不依赖 in-process。注意 `TGenPhaseSpaceSource.cu`（以及调用它的 `ToyMC`/`ToyMCBindings` 路径）在 P4 之前仍依赖 ROOT 实现；`ToyMCBindings.cu` 本身不直接 include ROOT 头。**P3 只能要求“已迁移模块和公共头无 ROOT”，主扩展整体零 ROOT 编译/链接的硬门槛必须在 P4 完成后的 P5 验收**。过渡期注意 §6.4 的双栈窗口；P5 前必须完成 ROOT include/link 清理，否则“主包零 ROOT”不成立。
+
+> **本地优先（v0.2.5）**：P0–P5 以本机/本地环境完善与验收为目标；**集群登录/计算节点 precheck、X06 集群矩阵、集群作业 smoke 作为 P5 之后的独立“集群统一测试”阶段**（§7.5/§9.1 第 7 项/§11 第 12 项），不阻塞本地收尾；本地阶段只准备 precheck 脚本与检查项。
 
 ---
 
@@ -920,16 +940,16 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
    - P0 helper spike 只验证默认 helper 的性能/协议/孤儿回收；若 helper 批量 I/O 开销偏大，优先优化 helper（批量/连接复用/大数组 `memfd`），**不因此把默认切回 in-process**。
    - 集群/CI/端到端默认全部走 helper；仅显式 opt-in 时验证 wrapper/in-process 路径。
 2. **loader 放置（v0.2.4，配合 helper 默认）**：采用 Python 构建层（`rootio_runtime.py`）+ C++ facade 的 `ensure_bound()` 惰性自举：**默认 helper** 由 Python builder 启动；纯 C++ 测试默认由测试 harness 启动 helper 并 `bind(desc)` 注入 endpoint；无 Python 回调且未显式 opt-in inprocess 时 `ensure_bound()` 明确报错（不自动 in-process）。仅显式 `CTPWA_ROOTIO_MODE=inprocess` 时，才通过**独立 runtime 入口**（`<python> <script> --ensure --json --parent-pid <pid>` 或 `ctpwa-rootio-runtime --ensure --json --parent-pid <pid>`，**不得 `python -m ctpwa.*`**）获取 in-process 描述符，**不把 detection/build/cache 用 C++ 重写一遍**。待确认：集群环境是否接受纯 C++ 测试（显式 inprocess opt-in 时）首次拉起 Python 子进程做编译/自检（仅首次，非每次 I/O）。
-3. **helper 协议细节（默认后端；编码/生命周期/启动归属已决，仅剩超时参数待定）**：生命周期已定“每主进程一个常驻 daemon”（§7.4）；编码已定“32B 自研定长 header 二进制编码，不引 msgpack”（§7.4）；启动归属已定“Python builder 启动 + fd endpoint；纯 C++ 测试 harness 注入”（§4.3/§7.4）；大数组默认整批字节流（`memfd` 视 spike 结果决定）。**剩余待确认（默认 helper 后更关键）**：RPC 单次超时时间（建议读/write 批 120s、build/check 300s，超时后是否杀 helper 重启并仅允许无状态读操作重试）与异常时的超时行为约定；helper 崩溃/超时后的用户可见错误与重试策略。
+3. **helper 协议细节（默认后端；编码/生命周期/启动归属已决，超时暂按建议默认）**：生命周期已定“每主进程一个常驻 daemon”（§7.4）；编码已定“32B 自研定长 header 二进制编码，不引 msgpack”（§7.4）；启动归属已定“Python builder 启动 + fd endpoint；纯 C++ 测试 harness 注入”（§4.3/§7.4）；大数组默认整批字节流（`memfd` 视 spike 结果决定）。**超时暂按建议默认值实现且由 Python/config 层可配**：读/write 批 120s、build/check 300s；超时后杀 helper、明确报错、不自动续写；helper 崩溃/超时的用户可见错误与重试策略在本地完善阶段用测试锁定，集群阶段按性能数据调优。
 4. **`TGenPhaseSpace` 策略（v0.2.4 已决：保持 rootio 句柄）**：保持 `rootio_tgen`/`TGenPhaseSpace` 路径，不切换内部 GENBOD；现有 `tgen` 语义、18 末态限制、seed/`gRandom` 诊断与可复现结果保持不变；`GenbodPhaseSpaceSource` 仅作为独立生成器保留，不替换 `TGenPhaseSpaceSource`。
-5. **输出 schema 版本化**：是否允许在新版本中增加 schema 元数据/改变对象标题？建议默认严格保持；如要改动，另设版本化字段/opt-in，避免破坏分析脚本。
+5. **输出 schema 版本化（v0.2.5 已决：严格版本化）**：默认输出冻结为 **v1.0**（§8.1/§8.2 完全不变，默认输出不新增版本对象）；任何变更显式 `MAJOR.MINOR` 升版 + opt-in；版本标识/选择/适配在 Python/config 层；>1.0 输出必须自描述，无标记文件按 v1.0 解析；详见 §8.4。若要求 v1.0 默认输出本身也带版本对象，属于单独版本决策，需先确认。
 6. **旧 `MassHistConfig` 等接口（v0.2.4 已决：删除）**：`MassHistConfig`/`AngleHistConfig`/`DalitzHistConfig` 与 `CalculateMassHist`/`CalculateAngleHist`/`CalculateDalitzHist` 无源码调用方，P3 直接删除（连同只服务它们的私有 helper）；不保留纯 host 兼容层，不保留 ROOT 版本。
 7. **RootResultWriter 公共界面（已决）**：按推荐默认执行——保留类名与现有公共方法签名（减少 `AnalysisWrite` 迁移量），删除 `file()` 访问器（当前源码无外部使用）；仅增加正常路径显式 `close()` 调用习惯（§5.5/§6.3）。
 8. **rootio 缓存身份**：加入 libCore build-id/RVersion 头 hash 后，同一版本补丁能触发重编；需确认 `readelf`/hash 的跨平台实现与开销。
-9. **无编译器节点的 fallback**：预编译 rootio 矩阵与私有 conda ROOT 的优先级、维护成本；是否要求 CI 产出预编译 artifact。
-10. **原子输出**：现有 writer 直接 `RECREATE` 目标文件；失败可能留下半成品。临时文件 + 原子 `rename` 可避免半成品覆盖旧好文件，但会**改变符号链接语义**（替换 symlink 本身而非写入其指向的目标）并受目录写权限影响（目录不可写时，即便目标文件本身可写也会失败）。默认建议保持 `RECREATE` 直接写以兼容现有路径/符号链接行为，可选 `CTPWA_ATOMIC_WRITE=1` 开启临时文件 + rename；请维护者确认默认策略。
+9. **预编译 rootio 矩阵 fallback（v0.2.5：先解释，本地阶段不做）**：它指**不现场 g++ 编译 rootio，而是预先按目标 ROOT 版本/ABI/编译器构建多个 `_rootio.so`，运行时按 root 身份匹配挑选**；面向“计算节点没有 g++/ROOT 头文件”的场景。代价是版本矩阵维护成本高（ROOT×ABI×编译器×OpenSSL/GLIBCXX），且预编译 `.so` 仍依赖目标 ROOT 库，不能替代 precheck/helper。**本地阶段不实现/不打包**；集群统一测试阶段再评估；届时优先“登录节点/共享缓存按 root 身份预编译 rootio”，不默认随 wheel 打包大型矩阵。
+10. **原子输出（v0.2.5 已决：默认输出不变，Python 层可选）**：默认保持 `RECREATE` 直写，不改 C++/rootio 默认路径（兼容现有路径/符号链接语义）；如需要原子写，由 **Python/config 层选项**实现（Python 传临时路径、`close()` 成功后 rename，并自行处理符号链接/目录权限）；默认 v1.0 输出与 golden 不变（§8.4/§8.3）。
 11. **静态契约测试更新**：`tests/contracts/test_architecture.py` 等会因 `RootResultWriter`/`AnalysisWrite` 改动而失败；需同步更新而非删掉保护。
-12. **真实集群 precheck 尚未执行**：本文所有部署建议基于本机/conda 环境；上集群前必须完成 `cluster_precheck.sh`（含 OpenSSL/GLIBCXX/libCore）和至少一次真实作业验证。
+12. **集群统一测试（v0.2.5：本地完成后进行）**：本文部署建议基于本机/conda 环境；**先把本地程序完善并通过 P0–P5 本地验收**，再在集群统一测试阶段执行 `cluster_precheck.sh`（含 OpenSSL/GLIBCXX/libCore）、X06 集群矩阵和至少一次真实作业验证；集群结果不阻塞本地收尾。
 
 ---
 
@@ -1059,3 +1079,20 @@ void register_builder_callback(RootIOBuilderFn fn);  // 由 pybind 胶水在 imp
 | D3（旧接口清理） | **删除** `MassHistConfig`/`AngleHistConfig`/`DalitzHistConfig` 与 `CalculateMassHist`/`CalculateAngleHist`/`CalculateDalitzHist`（及只服务它们的私有 helper）；不保留纯 host 兼容层 | §2.2 非目标；§3 两行盘点；§6.2/§6.3；§10 P3；§11 第 6 项；附录 A P3 行 |
 
 > 历史修订表（§13.2/§13.4）中“默认模式待定（P0 spike 拍板）”“helper 到 P4 才实现”“P2/P3 回归在同 ABI 栈/wrapper 下”“TGenPhaseSpace 策略待定”“MassHistConfig 待定”等旧表述均由本节 D1–D3 覆盖，以正文为准。
+
+---
+
+### 13.7 Draft v0.2.5 决策记录（2026-12-24）
+
+> 维护者方向：**程序最稳定优先；配置更灵活；CTPWA 作为计算内核，输出/运行选项尽量放 Python/config 层**。helper 设计暂按 v0.2.4 方案推进，详细机制留出理解时间；本地程序完善后再做集群统一测试。
+
+| 编号 | 决策 | 落点与影响 |
+|---|---|---|
+| P1（稳定性/灵活性分层） | C++/CUDA 计算内核与 rootio 默认路径以稳定、默认行为冻结为第一优先；schema 版本选择、默认输出之外的原子写、超时等放 Python/config 层；不改默认行为 | §0 第 8 项；§2.1 第 8 项；§8.3/§8.4；§11 第 3/10 项 |
+| P2（默认输出/原子写） | 保持当前默认 `RECREATE` 直写与现有输出路径语义；原子写作为 Python/config 层选项（Python 传临时路径、close 后 rename，自行处理符号链接/权限）；C++/rootio 默认不改、v1.0 golden 不变 | §8.3；§8.4；§10 P2/P5；§11 第 10 项 |
+| P3（严格 schema 版本化） | 默认输出冻结为 **v1.0**（不新增对象/字段/版本对象）；任何变更 `MAJOR.MINOR` 显式升版 + opt-in；版本标识/选择/适配在 Python/config 层；>1.0 自描述，无标记按 v1.0 解析；不隐式升级 | §8.3；新增 §8.4；§9.1 第 3 项；§9.3 Schema 行；§10 P0/P2/P5；§11 第 5 项 |
+| P4（预编译 rootio 矩阵） | 确认其含义为“按目标 ROOT 版本/ABI/编译器预构建多个 `_rootio.so` 供无编译器节点匹配”；**本地阶段不做**；集群统一测试阶段再评估，优先登录节点/共享缓存预编译，不默认随 wheel 打包大型矩阵 | §7.3 行；§7.5；§9.1 第 7 项；§10 P4/P5；§11 第 9/12 项 |
+| P5（本地优先） | 先把本地程序完善并通过 P0–P5 本地验收；集群 precheck、集群 X06 矩阵、真实作业 smoke 作为 P5 之后的独立“集群统一测试”阶段，不阻塞本地收尾；本地阶段只准备脚本/检查项 | §0 第 6 项；§2.1 第 6 项；§7.5；§9.1 第 7 项；§9.3 部署行；§10 P4/P5 与本地优先注；§11 第 12 项 |
+| P6（helper 超时暂定） | 暂按建议默认：读/write 批 120s、build/check 300s；超时杀 helper、明确报错、不自动续写；阈值经 Python/config 可配，本地完善阶段用测试锁定，集群阶段按数据调优 | §7.4；§11 第 3 项 |
+
+> 说明：v1.0 默认输出**不新增版本对象**是本次“默认输出不变”的直接结果；若后续要求 v1.0 文件本身也自描述版本，应作为单独版本决策（如 v1.1）评审，不静默改动 v1.0（§8.4 末注）。
