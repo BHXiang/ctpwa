@@ -9,8 +9,7 @@
 #include "MixedPrecision.h"
 #include "TruthIntegrals.h"
 
-#include <TFile.h>
-#include <TTree.h>
+#include <rootio/RootIO.h>
 
 #include <cuda_runtime.h>
 
@@ -19,9 +18,43 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace ctpwa {
+
+namespace {
+
+// 从 rootio 错误文本区分“找不到 TTree”与“打不开文件”（与 DataReader.cu 同口径；
+// 优先匹配 rootio 明确文案，避免路径里偶然出现 "tree"/"TTree" 造成误判）。
+bool rootioErrorIsMissingTree(const std::string& msg)
+{
+    if (msg.find("TTree '") != std::string::npos &&
+        msg.find("not found") != std::string::npos)
+        return true;
+    if (msg.find("tree name is null or empty") != std::string::npos)
+        return true;
+    if (msg.find("is not a TTree") != std::string::npos)
+        return false;
+    if (msg.find("cannot open") != std::string::npos ||
+        msg.find("Cannot open") != std::string::npos ||
+        msg.find("failed to open") != std::string::npos ||
+        msg.find("Failed to open") != std::string::npos)
+        return false;
+    if (msg.find("TTree") != std::string::npos)
+        return true;
+    if (msg.find("tree") == std::string::npos)
+        return false;
+    return msg.find("not found") != std::string::npos ||
+           msg.find("Not found") != std::string::npos ||
+           msg.find("no such") != std::string::npos ||
+           msg.find("No such") != std::string::npos ||
+           msg.find("does not exist") != std::string::npos ||
+           msg.find("missing") != std::string::npos ||
+           msg.find("Missing") != std::string::npos;
+}
+
+}  // namespace
 
 double computeFileBatchIntegrals(
     const BatchIntegralCtx& ctx,
@@ -38,6 +71,7 @@ double computeFileBatchIntegrals(
     double* out_m_scattering,
     int npartials)
 {
+        ctpwa::rootio::RootIOOperationScope rootio_scope;
         const auto& data_files = (*ctx.data_files);
         TORCH_CHECK(data_files.count(file_key) > 0,
             std::string("No data file '") + file_key + "' in config");
@@ -57,21 +91,33 @@ double computeFileBatchIntegrals(
         TORCH_CHECK(fileinfo.size() >= 2, "[", file_key, "] 需要 [类型, 文件] 两项");
         const std::string file_type = fileinfo[0];
         const std::string file = fileinfo[1];
+        const bool is_root_input = (file_type == "ROOT" || file_type == "root");
+        // ROOT 输入：reader 在本函数栈上存活（RAII 关闭），供 entries/分块四动量/
+        // 同一文件树的权重读取复用；不跨顶层调用缓存（见 rootio 设计 §5.3）。
+        ctpwa::rootio::Reader root_reader;
         int total_events = 0;
-        if (file_type == "ROOT" || file_type == "root") {
+        if (is_root_input) {
             // ROOT 输入: 事例数 = TTree 的 entries（变量分支约定与
             // readMomentaFromDat 一致: [ROOT, 文件, TTree, (分支名...)]）
             TORCH_CHECK(fileinfo.size() >= 3,
                 "[", file_key, "] ROOT 输入需要 TTree 名: [ROOT, 文件, TTree]");
-            TFile* f = TFile::Open(file.c_str(), "READ");
-            TORCH_CHECK(f && !f->IsZombie(),
-                "[", file_key, "] 打不开 ROOT 文件 ", file);
-            TTree* t = (TTree*)f->Get(fileinfo[2].c_str());
-            TORCH_CHECK(t != nullptr,
-                "[", file_key, "] ROOT 文件 ", file, " 里找不到 TTree ", fileinfo[2]);
-            total_events = (int)t->GetEntries();
-            f->Close();
-            delete f;
+            try {
+                root_reader.open(file, fileinfo[2]);
+            } catch (const std::exception& e) {
+                const std::string what = e.what();
+                if (rootioErrorIsMissingTree(what)) {
+                    TORCH_CHECK(false, "[", file_key, "] ROOT 文件 ", file,
+                        " 里找不到 TTree ", fileinfo[2], ": ", what);
+                }
+                TORCH_CHECK(false, "[", file_key, "] 打不开 ROOT 文件 ", file,
+                    ": ", what);
+            }
+            try {
+                total_events = (int)root_reader.entries();
+            } catch (const std::exception& e) {
+                TORCH_CHECK(false, "[", file_key, "] 读取 ROOT 文件 ", file,
+                    " 的 TTree ", fileinfo[2], " entries 失败: ", e.what());
+            }
         } else {
             std::ifstream f(file);
             std::string line;
@@ -93,7 +139,17 @@ double computeFileBatchIntegrals(
         double weight_sum = static_cast<double>(total_events);
         const std::string weights_key = file_key + "_weights";
         if (data_files.count(weights_key) > 0) {
-            h_weights = readWeightValuesFromFile(data_files.at(weights_key), total_events);
+            const auto& weights_info = data_files.at(weights_key);
+            // 权重与数据是同一 ROOT 文件/树时复用已打开的 reader；否则由
+            // readWeightValuesFromFile 自行本地打开（如 .dat 数据 + ROOT 权重，
+            // 或不同文件/树）。字符串比较未规范化路径，不等时只损失一次打开开销。
+            const bool reuse_reader =
+                is_root_input && weights_info.size() >= 4 &&
+                (weights_info[0] == "ROOT" || weights_info[0] == "root") &&
+                weights_info[1] == fileinfo[1] &&
+                weights_info[2] == fileinfo[2];
+            h_weights = readWeightValuesFromFile(weights_info, total_events,
+                reuse_reader ? &root_reader : nullptr);
             TORCH_CHECK(h_weights.size() == static_cast<size_t>(total_events),
                 "[", weights_key, "] 权重数 ", h_weights.size(),
                 " 与 [", file_key, "] 事件数 ", total_events, " 不一致");
@@ -224,7 +280,8 @@ double computeFileBatchIntegrals(
             int n_batch = std::min(batch_size, total_events - start);
 
             auto Vp4_batch = readMomentaFromDat(data_files.at(file_key),
-                data_order, particles_names, n_batch, start);
+                data_order, particles_names, n_batch, start,
+                is_root_input ? &root_reader : nullptr);
 
             // Split across GPUs. 尾批/小样本可能少于 GPU 数：只给有事件的
             // GPU 建 map，AmpCasDecay::computeSLAmps 不允许空 map。正常大批次

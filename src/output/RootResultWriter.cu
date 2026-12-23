@@ -1,154 +1,159 @@
 // src/output/RootResultWriter.cu — 见 include/output/RootResultWriter.h
+//
+// host 编码层：把 FitResult / SavedWeightInputs 按 v1.0 输出 schema 组装成
+// ctpwa::rootio 请求（分支命名、归一化、布局映射、对称矩阵展开），写盘由
+// rootio facade/backend 完成。本文件不 include 任何 ROOT 头。
 #include <RootResultWriter.h>
 
-#include <TFile.h>
-#include <TDirectory.h>
-#include <TH1F.h>
-#include <TH2F.h>
-#include <TMatrixD.h>
-#include <TObjString.h>
-#include <TTree.h>
-#include <TTree.h>
+#include <rootio/RootIO.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace ctpwa {
 
-RootResultWriter::RootResultWriter(const std::string& filename)
+namespace {
+
+// 旧实现的分支数量与动量循环由 SavedWeightInputs.n_mom 决定，而 rootio 的
+// n_mom 由 mom_names.size() 推导：这里统一截断/补齐到 n_mom，保持旧语义并
+// 保证 facade 收到一致的 momenta 尺寸（n_mom==0 时不写动量分支）。
+std::vector<std::string> momNamesFor(const SavedWeightInputs& in, int n_mom)
 {
-    file_ = new TFile(filename.c_str(), "RECREATE");
-    if (file_ == nullptr || file_->IsZombie()) {
-        delete file_;
-        file_ = nullptr;
-        throw std::runtime_error("RootResultWriter: 无法创建 ROOT 文件 " + filename);
+    std::vector<std::string> names((std::size_t)std::max(0, n_mom));
+    for (int m = 0; m < n_mom && m < (int)in.mom_names.size(); ++m)
+        names[(std::size_t)m] = in.mom_names[(std::size_t)m];
+    return names;
+}
+
+}  // namespace
+
+RootResultWriter::RootResultWriter(const std::string& filename)
+    : rootio_scope_(), writer_()
+{
+    try {
+        writer_.open(filename, "RECREATE");
+    } catch (const std::exception& e) {
+        throw ctpwa::rootio::RootIOError(
+            "RootResultWriter: 无法创建 ROOT 文件 " + filename + ": " + e.what());
     }
 }
 
-RootResultWriter::~RootResultWriter() { close(); }
+RootResultWriter::~RootResultWriter()
+{
+    // 析构仅作异常路径/忘记显式 close 的兜底：绝不向栈展开抛异常。
+    try {
+        close();
+    } catch (...) {
+    }
+}
 
 void RootResultWriter::close()
 {
-    // 幂等：正常写出与异常路径都会调到这里
-    if (file_ != nullptr) {
-        file_->Close();
-        delete file_;
-        file_ = nullptr;
+    // 幂等：facade 的 close 可重复调用，已关闭时直接成功。
+    // 正常路径必须显式调用本函数以感知写盘/flush 失败；失败附上下文后抛出。
+    try {
+        writer_.close();
+    } catch (const std::exception& e) {
+        throw ctpwa::rootio::RootIOError(
+            std::string("RootResultWriter: 关闭 ROOT 文件失败: ") + e.what());
     }
 }
 
 void RootResultWriter::writeLegends(const std::vector<std::string>& legends)
 {
-    // Branch 需要一个稳定地址：TTree::Branch(name, &vector) 会保存指针，
-    // 所以载体必须活得比 Fill/Write 久 —— 参数是 const 引用，调用方保证。
-    std::vector<std::string>* branch_src =
-        const_cast<std::vector<std::string>*>(&legends);
-    TTree* legend = new TTree("legends", "Amplitude Legends");
-    legend->Branch("legend", branch_src);
-    legend->Fill();
-    legend->Write();
-    delete legend;
+    // rootio 在调用期间持有 legends 的临时拷贝，写完即释放；不依赖调用方生命周期。
+    writer_.write_legends(legends);
 }
 
-void RootResultWriter::writeSavedWeight(const FitResult& result, const SavedWeightInputs& in)
+void RootResultWriter::writeSavedWeight(const FitResult& result,
+                                        const SavedWeightInputs& in)
 {
     const long n_ev = result.n_phsp;
     const int n_partials = result.n_partials;
     const int n_mom = in.n_mom;
+    const std::size_t n_ev_sz = (std::size_t)std::max(0L, n_ev);
+    const std::size_t n_partials_sz = (std::size_t)std::max(0, n_partials);
+    const std::size_t n_mom_sz = (std::size_t)std::max(0, n_mom);
 
-    TTree* phspTree = new TTree("saved_weight", "fitting result weights");
-    double total_weight = 0.0;
-    phspTree->Branch("totalweight", &total_weight);
-
+    ctpwa::rootio::SavedWeightData sw;
+    sw.tree_title = "fitting result weights";
+    sw.n_events = (int64_t)n_ev_sz;
+    sw.total_weight.assign(n_ev_sz, 0.0);
     // ⚠ 分量名与 kernel 输出的 p-major 布局一致：weight_<p>
-    std::vector<double> partial_weights(static_cast<size_t>(n_partials), 0.0);
-    std::vector<std::string> branch_names;
-    branch_names.reserve(static_cast<size_t>(n_partials));
-    for (int p = 0; p < n_partials; ++p) {
-        const std::string branch_name = "weight_" + std::to_string(p);
-        branch_names.push_back(branch_name);
-        phspTree->Branch(branch_name.c_str(), &partial_weights[static_cast<size_t>(p)]);
-    }
-    std::vector<double> mom_vals(static_cast<size_t>(std::max(1, n_mom)) * 4, 0.0);
-    for (int m = 0; m < n_mom; ++m) {
-        const std::string& nm = in.mom_names[static_cast<size_t>(m)];
-        phspTree->Branch((nm + "_px").c_str(), &mom_vals[m * 4 + 0]);
-        phspTree->Branch((nm + "_py").c_str(), &mom_vals[m * 4 + 1]);
-        phspTree->Branch((nm + "_pz").c_str(), &mom_vals[m * 4 + 2]);
-        phspTree->Branch((nm + "_E").c_str(),  &mom_vals[m * 4 + 3]);
-    }
+    sw.partial_branch_names.reserve(n_partials_sz);
+    for (int p = 0; p < n_partials; ++p)
+        sw.partial_branch_names.push_back("weight_" + std::to_string(p));
+    sw.partials.assign(n_partials_sz * n_ev_sz, 0.0);
+    // 无 pair 分支（writeSavedWeight 变体 A）
+    sw.mom_names = momNamesFor(in, n_mom);
+    // 布局 [event][mom][4] (E, px, py, pz)
+    sw.momenta.assign(n_ev_sz * n_mom_sz * 4u, 0.0);
 
-    // 填充：kernel 缓冲是 [分量][事件]（p-major），读取必须同布局
     for (long i = 0; i < n_ev; ++i) {
+        const std::size_t ei = (std::size_t)i;
         if (result.phsp_integral > 0.0) {
-            total_weight = result.total[static_cast<size_t>(i)]
-                         / result.phsp_integral * result.data_integral;
+            sw.total_weight[ei] = result.total[ei]
+                / result.phsp_integral * result.data_integral;
         }
         for (int j = 0; j < n_partials; ++j) {
-            partial_weights[static_cast<size_t>(j)] =
-                result.partials[static_cast<size_t>(j) * static_cast<size_t>(n_ev)
-                                + static_cast<size_t>(i)] * result.norm_factor;
+            sw.partials[(std::size_t)j * n_ev_sz + ei] =
+                result.partials[(std::size_t)j * n_ev_sz + ei] * result.norm_factor;
         }
         for (int m = 0; m < n_mom; ++m) {
             const LorentzVector& mv =
-                in.mom_host[static_cast<size_t>(i) * static_cast<size_t>(n_mom)
-                            + static_cast<size_t>(m)];
-            mom_vals[m * 4 + 0] = mv.Px;
-            mom_vals[m * 4 + 1] = mv.Py;
-            mom_vals[m * 4 + 2] = mv.Pz;
-            mom_vals[m * 4 + 3] = mv.E;
+                in.mom_host[ei * n_mom_sz + (std::size_t)m];
+            const std::size_t base = (ei * n_mom_sz + (std::size_t)m) * 4u;
+            sw.momenta[base + 0] = mv.E;
+            sw.momenta[base + 1] = mv.Px;
+            sw.momenta[base + 2] = mv.Py;
+            sw.momenta[base + 3] = mv.Pz;
         }
-        phspTree->Fill();
     }
 
-    phspTree->Write();
-    delete phspTree;
+    writer_.write_saved_weight(sw);
 }
 
 namespace {
 
-// 建 1D/2D 直方图并按 bin 内容填充。contents 顺序与 FitPlot 一致：
-//   1D: [bin]
-//   2D: [bin_x][bin_y]（y 变化最快）
-TH1* makePlotHist(const std::string& name, const ctpwa::FitResult::FitPlot& p,
-                 const std::vector<double>& contents, double scale)
+// 把 FitPlot 的 host bin 数组编码成一次 rootio 直方图请求：
+//   * 1D: contents[bin]，长度 nbins；不足零填充（旧 makePlotHist 语义）；
+//   * 2D: FitPlot 已是 y 最快 [bx*nb_y + by]，与 rootio write_hist2 的
+//         contents_y_fast（[ix*ny + iy]）同布局，直接传给 rootio；不足零填充。
+// 旧 makePlotHist 的 scale 恒为 1.0（*1.0 对 double 无位变化），这里不再携带。
+void writePlotHist(ctpwa::rootio::ResultWriter& writer,
+                   const std::string& dir_name, const std::string& hname,
+                   const ctpwa::FitResult::FitPlot& p,
+                   const std::vector<double>& contents)
 {
+    if (p.nbins <= 0) return;
     if (p.is2d) {
-        TH2F* h = new TH2F(name.c_str(), "", p.nbins, p.lo, p.hi,
-                           p.nbins_y, p.lo_y, p.hi_y);
-        for (int bx = 0; bx < p.nbins; ++bx)
-            for (int by = 0; by < p.nbins_y; ++by) {
-                const std::size_t k = (std::size_t)bx * (std::size_t)p.nbins_y + (std::size_t)by;
-                const double v = (k < contents.size()) ? contents[k] : 0.0;
-                h->SetBinContent(bx + 1, by + 1, v * scale);
-            }
-        return h;
+        if (p.nbins_y <= 0) return;
+        const std::size_t ncell =
+            (std::size_t)p.nbins * (std::size_t)p.nbins_y;
+        if (contents.size() >= ncell) {
+            writer.write_hist2(dir_name, hname, p.nbins, p.lo, p.hi,
+                               p.nbins_y, p.lo_y, p.hi_y, contents.data());
+        } else {
+            std::vector<double> padded(ncell, 0.0);
+            std::copy(contents.begin(), contents.end(), padded.begin());
+            writer.write_hist2(dir_name, hname, p.nbins, p.lo, p.hi,
+                               p.nbins_y, p.lo_y, p.hi_y, padded.data());
+        }
+    } else {
+        const std::size_t ncell = (std::size_t)p.nbins;
+        if (contents.size() >= ncell) {
+            writer.write_hist1(dir_name, hname, p.nbins, p.lo, p.hi,
+                               contents.data());
+        } else {
+            std::vector<double> padded(ncell, 0.0);
+            std::copy(contents.begin(), contents.end(), padded.begin());
+            writer.write_hist1(dir_name, hname, p.nbins, p.lo, p.hi,
+                               padded.data());
+        }
     }
-    TH1F* h = new TH1F(name.c_str(), "", p.nbins, p.lo, p.hi);
-    for (int b = 0; b < p.nbins; ++b) {
-        const double v = ((std::size_t)b < contents.size()) ? contents[(std::size_t)b] : 0.0;
-        h->SetBinContent(b + 1, v * scale);
-    }
-    return h;
-}
-
-TDirectory* ensureDir(TFile* f, const std::string& name)
-{
-    TDirectory* dir = f->GetDirectory(name.c_str());
-    if (dir == nullptr) dir = f->mkdir(name.c_str());
-    return dir;
-}
-
-void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
-              const ctpwa::FitResult::FitPlot& p, const std::vector<double>& contents,
-              double scale)
-{
-    if (f == nullptr || p.nbins <= 0) return;
-    TDirectory* dir = ensureDir(f, dir_name);
-    dir->cd();
-    TH1* h = makePlotHist(hname, p, contents, scale);
-    h->Write(hname.c_str(), TObject::kOverwrite);
-    delete h;
-    f->cd();
 }
 
 }  // namespace
@@ -156,60 +161,56 @@ void writeOne(TFile* f, const std::string& dir_name, const std::string& hname,
 void RootResultWriter::writeInterfWeights(const FitResult& result,
                                           const SavedWeightInputs& in)
 {
-    if (file_ == nullptr) return;
     const auto& iw = result.interf_weights;
     const long n_ev = result.n_phsp;
     const int n_partials = result.n_partials;
     const int npairs = (int)iw.pair_names.size();
     const int n_mom = in.n_mom;
+    const std::size_t n_ev_sz = (std::size_t)std::max(0L, n_ev);
+    const std::size_t n_partials_sz = (std::size_t)std::max(0, n_partials);
+    const std::size_t npairs_sz = (std::size_t)std::max(0, npairs);
+    const std::size_t n_mom_sz = (std::size_t)std::max(0, n_mom);
 
-    file_->cd();
-    TTree* tree = new TTree("saved_weight", "interference shapes per event");
-    double total_weight = 0.0;
-    tree->Branch("totalweight", &total_weight);
-    std::vector<double> partial_weights((size_t)std::max(1, n_partials), 0.0);
+    ctpwa::rootio::SavedWeightData sw;
+    sw.tree_title = "interference shapes per event";
+    sw.n_events = (int64_t)n_ev_sz;
+    sw.total_weight.assign(n_ev_sz, 0.0);
+    // 分波分支名 = "weight_" + partial_names[i]（不 sanitize：保留既有 schema）
+    sw.partial_branch_names.reserve(n_partials_sz);
     for (int i = 0; i < n_partials; ++i)
-        tree->Branch(("weight_" + iw.partial_names[(size_t)i]).c_str(),
-                     &partial_weights[(size_t)i]);
-    std::vector<double> interf_vals((size_t)std::max(1, npairs), 0.0);
-    for (int q = 0; q < npairs; ++q)
-        tree->Branch(iw.pair_names[(size_t)q].c_str(), &interf_vals[(size_t)q]);
-
-    std::vector<double> mom_vals((size_t)std::max(1, n_mom) * 4, 0.0);
-    for (int m = 0; m < n_mom; ++m) {
-        const std::string& nm = in.mom_names[(size_t)m];
-        tree->Branch((nm + "_px").c_str(), &mom_vals[m * 4 + 0]);
-        tree->Branch((nm + "_py").c_str(), &mom_vals[m * 4 + 1]);
-        tree->Branch((nm + "_pz").c_str(), &mom_vals[m * 4 + 2]);
-        tree->Branch((nm + "_E").c_str(),  &mom_vals[m * 4 + 3]);
-    }
+        sw.partial_branch_names.push_back(
+            "weight_" + iw.partial_names[(std::size_t)i]);
+    sw.partials.assign(n_partials_sz * n_ev_sz, 0.0);
+    sw.pair_branch_names = iw.pair_names;
+    sw.pair_weights.assign(npairs_sz * n_ev_sz, 0.0);
+    sw.mom_names = momNamesFor(in, n_mom);
+    sw.momenta.assign(n_ev_sz * n_mom_sz * 4u, 0.0);
 
     for (long i = 0; i < n_ev; ++i) {
-        total_weight = result.total[(size_t)i] * result.norm_factor;
+        const std::size_t ei = (std::size_t)i;
+        sw.total_weight[ei] = result.total[ei] * result.norm_factor;
         for (int j = 0; j < n_partials; ++j)
-            partial_weights[(size_t)j] =
-                result.partials[(size_t)j * (size_t)n_ev + (size_t)i] * result.norm_factor;
+            sw.partials[(std::size_t)j * n_ev_sz + ei] =
+                result.partials[(std::size_t)j * n_ev_sz + ei] * result.norm_factor;
         for (int q = 0; q < npairs; ++q)
-            interf_vals[(size_t)q] =
-                iw.weights[(size_t)q * (size_t)n_ev + (size_t)i] * result.norm_factor;
+            sw.pair_weights[(std::size_t)q * n_ev_sz + ei] =
+                iw.weights[(std::size_t)q * n_ev_sz + ei] * result.norm_factor;
         for (int m = 0; m < n_mom; ++m) {
             const LorentzVector& mv =
-                in.mom_host[(size_t)i * (size_t)n_mom + (size_t)m];
-            mom_vals[m * 4 + 0] = mv.Px;
-            mom_vals[m * 4 + 1] = mv.Py;
-            mom_vals[m * 4 + 2] = mv.Pz;
-            mom_vals[m * 4 + 3] = mv.E;
+                in.mom_host[ei * n_mom_sz + (std::size_t)m];
+            const std::size_t base = (ei * n_mom_sz + (std::size_t)m) * 4u;
+            sw.momenta[base + 0] = mv.E;
+            sw.momenta[base + 1] = mv.Px;
+            sw.momenta[base + 2] = mv.Py;
+            sw.momenta[base + 3] = mv.Pz;
         }
-        tree->Fill();
     }
-    tree->Write();
-    delete tree;
+
+    writer_.write_saved_weight(sw);
 }
 
 void RootResultWriter::writeDerivedResults(const FitResult& result)
 {
-    if (file_ == nullptr) return;
-
     // ---- 两张干涉矩阵（各自除以本样本的相干总额 W，元素是 O(1) 份额）----
     //   interference_rec : P_ij / W_rec（重建侧，带效率 MC）
     //   interference_gen : T_ij / W_gen（产生侧 truth / 无效率 MC）
@@ -252,49 +253,37 @@ void RootResultWriter::writeDerivedResults(const FitResult& result)
 void RootResultWriter::writePlotTitles(const std::string& dir_name,
                                        const std::vector<std::string>& display)
 {
-    if (file_ == nullptr) return;
-    TDirectory* dir = ensureDir(file_, dir_name);
-    dir->cd();
-    if (display.size() >= 2) {
-        TObjString xl(display[0].c_str());
-        TObjString yl(display[1].c_str());
-        xl.Write("xlabel", TObject::kOverwrite);
-        yl.Write("ylabel", TObject::kOverwrite);
-    }
-    file_->cd();
+    // 仅 display.size() >= 2 时写 xlabel/ylabel；plot 目录由直方图写入创建。
+    if (display.size() < 2) return;
+    writer_.write_axis_labels(dir_name, display[0], display[1]);
 }
 
 void RootResultWriter::writePlotData(const FitResult::FitPlot& p)
 {
-    writeOne(file_, p.name, "hdata", p, p.data, 1.0);
+    writePlotHist(writer_, p.name, "hdata", p, p.data);
 }
 
 void RootResultWriter::writePlotBkg(const FitResult::FitPlot& p)
 {
-    writeOne(file_, p.name, "hbkg", p, p.bkg, 1.0);
+    writePlotHist(writer_, p.name, "hbkg", p, p.bkg);
 }
 
 void RootResultWriter::writePlotFit(const FitResult::FitPlot& p)
 {
-    writeOne(file_, p.name, "hfit", p, p.fit, 1.0);
-    // 每个分波的形状写在 <dir>/h_<name>
+    writePlotHist(writer_, p.name, "hfit", p, p.fit);
+    // 每个分波的形状写在 <dir>/h_<name>（partial_names 已在 ResultBuilder sanitize）
     for (std::size_t q = 0; q < p.partials.size(); ++q) {
         if (p.partials[q].empty()) continue;
-        writeOne(file_, p.name, "h_" + p.partial_names[q], p, p.partials[q], 1.0);
+        if (q >= p.partial_names.size()) continue;
+        writePlotHist(writer_, p.name, "h_" + p.partial_names[q], p, p.partials[q]);
     }
 }
 
 void RootResultWriter::writeMatrix(const std::string& name,
                                    const std::vector<double>& m, int n)
 {
-    if (file_ == nullptr || n <= 0 ||
-        m.size() < (std::size_t)n * (std::size_t)n) return;
-    file_->cd();
-    TMatrixD mat(n, n);
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < n; ++j)
-            mat[i][j] = m[(std::size_t)i * (std::size_t)n + (std::size_t)j];
-    mat.Write(name.c_str());
+    if (n <= 0 || m.size() < (std::size_t)n * (std::size_t)n) return;
+    writer_.write_matrix(name, n, m.data());
 }
 
 void RootResultWriter::writeInterferenceMatrix(const std::string& name,
@@ -302,36 +291,26 @@ void RootResultWriter::writeInterferenceMatrix(const std::string& name,
                                               const std::vector<double>& off,
                                               int npartials, double scale)
 {
-    if (file_ == nullptr || npartials <= 0 || scale <= 0.0) return;
-    file_->cd();
-    TMatrixD m(npartials, npartials);
-    for (int i = 0; i < npartials; ++i) m[i][i] = diag[(size_t)i] / scale;
-    for (int i = 0; i < npartials; ++i) {
-        for (int j = i + 1; j < npartials; ++j) {
-            const double v = off[(size_t)i * npartials + j] / scale;
-            m[i][j] = v;
-            m[j][i] = v;
+    if (npartials <= 0 || scale <= 0.0) return;
+    const std::size_t n = (std::size_t)npartials;
+    if (diag.size() < n || off.size() < n * n) return;
+    // host 侧展开完整 n×n 行主序：对角 = diag/scale，上三角 off/scale，
+    // 下三角对称填入；其余为 0（与 TMatrixD(n,n) 默认零矩阵一致）。
+    std::vector<double> full(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) full[i * n + i] = diag[i] / scale;
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+            const double v = off[i * n + j] / scale;
+            full[i * n + j] = v;
+            full[j * n + i] = v;
         }
     }
-    m.Write(name.c_str());
+    writer_.write_matrix(name, npartials, full.data());
 }
 
 void RootResultWriter::writeIntegrals(const IntegralsSummary& s)
 {
-    if (file_ == nullptr) return;
-    file_->cd();
-    TTree* t = new TTree("integrals",
-        "sum of weights and coherent totals of the interference matrices");
-    double n_rec = s.N_rec, w_rec = s.W_rec, n_gen = s.N_gen, w_gen = s.W_gen;
-    int npartials = s.npartials;
-    t->Branch("N_rec", &n_rec, "N_rec/D");
-    t->Branch("W_rec", &w_rec, "W_rec/D");
-    t->Branch("N_gen", &n_gen, "N_gen/D");
-    t->Branch("W_gen", &w_gen, "W_gen/D");
-    t->Branch("npartials", &npartials, "npartials/I");
-    t->Fill();
-    t->Write();
-    delete t;
+    writer_.write_integrals(s.N_rec, s.W_rec, s.N_gen, s.W_gen, s.npartials);
 }
 
 }  // namespace ctpwa

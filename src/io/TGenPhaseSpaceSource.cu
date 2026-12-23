@@ -1,21 +1,18 @@
 // src/io/TGenPhaseSpaceSource.cu — 见 include/io/TGenPhaseSpaceSource.h
 //
-// ROOT TGenPhaseSpace 适配器（Phase 3 / P3.3）：
-//   * 母粒子静止系；末态顺序 = Data.order；weightMax = GetWtMax()；
-//   * Generate() 返回的 proposal/phase-space 权重原样保留到 base_weights（不丢弃）；
-//   * 批次内把 gRandom 临时切到 source 自有的 TRandom3（RNG 状态跨批次持续推进），
-//     结束/异常时用 RAII 恢复调用方 gRandom 指针，并校验调用方 GetSeed() 未变；
-//   * TGenPhaseSpace 固定数组上限 18 个末态；超过 18 显式抛错。
+// rootio TGenPhaseSpace 适配器（Phase 3 / P3.3）：
+//   * 母粒子静止系；末态顺序 = Data.order；weightMax = rootio 缓存/校验的 weight_max()；
+//   * 采样返回的 proposal/phase-space 权重原样保留到 base_weights（不丢弃）；
+//   * gRandom 临时切换/恢复、跨批 RNG 推进、seed=0 映射与诊断字段由 rootio
+//     TGenPhaseSpace 句柄（rootio_tgen）实现；本类只做配置解析/元数据封装与错误转译；
+//   * 最多 18 个末态；超过 18 显式抛错。
 #include <TGenPhaseSpaceSource.h>
 
 #include <Config.cuh>
 #include <Info.cuh>
 #include <PhaseSpace.cuh>
 
-#include <TLorentzVector.h>
-#include <TRandom.h>
-#include <TRandom3.h>
-#include <TGenPhaseSpace.h>
+#include <rootio/RootIO.h>
 
 #include <cmath>
 #include <cstdint>
@@ -28,49 +25,29 @@ namespace ctpwa {
 
 namespace {
 
-// ROOT TRandom3::SetSeed(0) 是非确定的（内部改用时间/UUID 派生）；把用户 seed=0
-// 映射到固定非零种子，保证 TGenPhaseSpaceSource(seed=0) 同 seed 可复现。
-uint64_t effectiveTRandomSeed(uint64_t seed)
+// 与旧实现/rootio 设计 §5.6 一致的 seed=0 映射：TRandom3::SetSeed(0) 非确定，
+// 把用户 seed=0 映射到固定非零种子（映射幂等：非零值不变；rootio 侧再做一次
+// 相同映射也不改变结果），保证 TGenPhaseSpaceSource(seed=0) 同 seed 可复现。
+uint64_t effectiveSeed(uint64_t seed)
 {
     return seed == 0 ? 0x9E3779B97F4A7C15ULL : seed;
 }
 
-struct GRandomSwapGuard {
-    TRandom* caller = nullptr;
-    TRandom* owned = nullptr;
-    bool restored = false;
-
-    GRandomSwapGuard(TRandom* caller_, TRandom* owned_)
-        : caller(caller_), owned(owned_)
-    {
-        gRandom = owned;
-    }
-    ~GRandomSwapGuard() { restore(); }
-    GRandomSwapGuard(const GRandomSwapGuard&) = delete;
-    GRandomSwapGuard& operator=(const GRandomSwapGuard&) = delete;
-
-    void restore()
-    {
-        if (restored) return;
-        gRandom = caller;
-        restored = true;
-    }
-    bool callerPreserved(UInt_t caller_seed_before) const
-    {
-        if (gRandom != caller) return false;
-        if (caller == nullptr) return true;
-        return caller->GetSeed() == caller_seed_before;
-    }
-};
+std::string withSourcePrefix(const std::string& msg)
+{
+    static const std::string kPrefix = "TGenPhaseSpaceSource: ";
+    if (msg.rfind(kPrefix, 0) == 0)
+        return msg;
+    return kPrefix + msg;
+}
 
 }  // namespace
 
 struct TGenPhaseSpaceSource::Impl {
     // PhaseSpaceGenerator 仅用于配置解析/母粒子推断/阈值校验/末态与质量视图，
-    // 实际抽样走 ROOT TGenPhaseSpace。
+    // 实际抽样走 rootio TGenPhaseSpace 句柄。
     std::unique_ptr<PhaseSpaceGenerator> ps;
-    std::unique_ptr<TGenPhaseSpace> gen;
-    std::unique_ptr<TRandom3> rng;
+    std::unique_ptr<ctpwa::rootio::TGenPhaseSpace> gen;
     std::vector<double> masses;
     std::string mother;
     double mother_mass = 0.0;
@@ -84,6 +61,7 @@ struct TGenPhaseSpaceSource::Impl {
 
     void build(const std::string& mother_override, uint64_t seed)
     {
+        ctpwa::rootio::RootIOOperationScope rootio_scope;
         final_check();
         mother = ps->mother();
         mother_mass = ps->motherMass();
@@ -99,23 +77,23 @@ struct TGenPhaseSpaceSource::Impl {
                 std::to_string(kMaxFinalStates) +
                 " final-state particles (got " + std::to_string(n_final) + ")");
 
-        gen = std::make_unique<TGenPhaseSpace>();
-        TLorentzVector p4(0.0, 0.0, 0.0, mother_mass);
-        if (!gen->SetDecay(p4, n_final, masses.data()))
-            throw std::runtime_error(
-                "TGenPhaseSpaceSource: TGenPhaseSpace::SetDecay failed "
-                "(mother mass " + std::to_string(mother_mass) +
-                " GeV may be below the final-state threshold)");
-        if (gen->GetNt() != n_final)
-            throw std::runtime_error(
-                "TGenPhaseSpaceSource: TGenPhaseSpace::SetDecay produced an "
-                "unexpected multiplicity");
-        wtmax = gen->GetWtMax();
+        gen = std::make_unique<ctpwa::rootio::TGenPhaseSpace>();
+        try {
+            // rootio 在 create 内完成 SetDecay、GetWtMax 校验与 RNG 初始化，
+            // 错误文本保留 SetDecay/threshold/GetWtMax 等关键信息。
+            gen->create(mother_mass, masses, effectiveSeed(seed));
+        } catch (const std::exception& e) {
+            throw std::runtime_error(withSourcePrefix(e.what()));
+        }
+        try {
+            wtmax = gen->weight_max();
+        } catch (const std::exception& e) {
+            throw std::runtime_error(withSourcePrefix(e.what()));
+        }
         if (!(wtmax > 0.0) || !std::isfinite(wtmax))
             throw std::runtime_error(
-                "TGenPhaseSpaceSource: invalid TGenPhaseSpace::GetWtMax()");
-
-        rng = std::make_unique<TRandom3>();
+                "TGenPhaseSpaceSource: invalid rootio TGenPhaseSpace "
+                "weight_max() (GetWtMax)");
         setSeed(seed);
         (void)mother_override;
     }
@@ -130,9 +108,16 @@ struct TGenPhaseSpaceSource::Impl {
 
     void setSeed(uint64_t seed)
     {
+        ctpwa::rootio::RootIOOperationScope rootio_scope;
         base_seed = seed;
         batch_counter = 0;
-        if (rng) rng->SetSeed(effectiveTRandomSeed(seed));
+        if (!gen)
+            return;
+        try {
+            gen->set_seed(effectiveSeed(seed));
+        } catch (const std::exception& e) {
+            throw std::runtime_error(withSourcePrefix(e.what()));
+        }
     }
 };
 
@@ -230,6 +215,8 @@ void TGenPhaseSpaceSource::setSeed(uint64_t seed)
 
 PhaseSpaceBatch TGenPhaseSpaceSource::next(int64_t n)
 {
+    ctpwa::rootio::RootIOOperationScope rootio_scope;
+
     if (n < 0)
         throw std::invalid_argument(
             "TGenPhaseSpaceSource::next: n must be >= 0 (got " +
@@ -242,68 +229,54 @@ PhaseSpaceBatch TGenPhaseSpaceSource::next(int64_t n)
     batch.momenta.n_final = impl_->n_final;
 
     if (n == 0) {
+        // 空批次：不调用 rootio generate（不 swap gRandom、不递增 restore_count）。
         impl_->last_swapped = false;
         impl_->last_restored = true;
         batch.trials = 0;
         return batch;
     }
 
-    const uint64_t caller_seed_before = gRandom ? gRandom->GetSeed() : 0U;
-    TRandom* const caller = gRandom;
-    bool swapped_ok = false;
-    bool restored_ok = false;
+    const int nf = impl_->n_final;
+    batch.momenta.data.resize(
+        static_cast<std::size_t>(n) * static_cast<std::size_t>(nf) * 4);
+    batch.base_weights.resize(static_cast<std::size_t>(n));
 
-    GRandomSwapGuard guard(caller, impl_->rng.get());
+    int64_t trials = 0;
     try {
-        swapped_ok = (gRandom == impl_->rng.get());
-
-        // TGenPhaseSpace::SetDecay 不使用 gRandom；放在 guard 内以覆盖任何内部
-        // ROOT 随机调用（异常时 guard 仍恢复调用方状态）。
-        TLorentzVector p4(0.0, 0.0, 0.0, impl_->mother_mass);
-        if (!impl_->gen->SetDecay(p4, impl_->n_final, impl_->masses.data()))
-            throw std::runtime_error(
-                "TGenPhaseSpaceSource: TGenPhaseSpace::SetDecay failed for "
-                "batch generation");
-
-        const int nf = impl_->n_final;
-        batch.momenta.data.resize(
-            static_cast<std::size_t>(n) * static_cast<std::size_t>(nf) * 4);
-        batch.base_weights.resize(static_cast<std::size_t>(n));
-
-        for (int64_t i = 0; i < n; ++i) {
-            const double w = impl_->gen->Generate();
-            batch.base_weights[static_cast<std::size_t>(i)] = w;
-            double* dst = batch.momenta.data.data() +
-                static_cast<std::size_t>(i) * static_cast<std::size_t>(nf) * 4;
-            for (int a = 0; a < nf; ++a) {
-                const TLorentzVector* p = impl_->gen->GetDecay(a);
-                if (p == nullptr)
-                    throw std::runtime_error(
-                        "TGenPhaseSpaceSource: TGenPhaseSpace::GetDecay "
-                        "returned null");
-                dst[4 * a + 0] = p->E();
-                dst[4 * a + 1] = p->Px();
-                dst[4 * a + 2] = p->Py();
-                dst[4 * a + 3] = p->Pz();
-            }
-        }
-        swapped_ok = swapped_ok && (gRandom == impl_->rng.get());
-        batch.trials = n;
-        guard.restore();
-        restored_ok = guard.callerPreserved(caller_seed_before);
-        ++impl_->batch_counter;
-        batch.validate();
+        impl_->gen->generate(n, batch.momenta.data.data(),
+            batch.base_weights.data(), &trials);
     } catch (...) {
-        guard.restore();
-        impl_->last_swapped = swapped_ok;
-        impl_->last_restored = guard.callerPreserved(caller_seed_before);
-        ++impl_->restore_count;
+        // 错误路径：按 rootio 设计 §5.6，rootio 在失败返回前已更新句柄 diagnostics；
+        // 先同步回本对象诊断字段再抛出原始错误（diagnostics 查询自身失败时保留
+        // 原始错误与已有缓存字段）。
+        try {
+            const ctpwa::rootio::TGenDiagnostics diag =
+                impl_->gen->diagnostics();
+            impl_->last_swapped = diag.last_swapped;
+            impl_->last_restored = diag.last_restored;
+            impl_->restore_count = diag.restore_count;
+        } catch (...) {
+        }
         throw;
     }
 
-    impl_->last_swapped = swapped_ok;
-    impl_->last_restored = restored_ok;
-    ++impl_->restore_count;
+    // 成功路径：同步 rootio diagnostics（helper 模式经 RPC 回传 helper 进程内计数）。
+    {
+        const ctpwa::rootio::TGenDiagnostics diag =
+            impl_->gen->diagnostics();
+        impl_->last_swapped = diag.last_swapped;
+        impl_->last_restored = diag.last_restored;
+        impl_->restore_count = diag.restore_count;
+    }
+
+    if (trials != n) {
+        throw std::runtime_error(
+            "TGenPhaseSpaceSource: rootio TGenPhaseSpace returned trials=" +
+            std::to_string(trials) + " for n=" + std::to_string(n));
+    }
+    batch.trials = n;
+    ++impl_->batch_counter;
+    batch.validate();
     return batch;
 }
 

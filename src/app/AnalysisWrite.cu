@@ -11,7 +11,10 @@
 //     DevBuffer::view）+ 局部权重/粒子副本，因此其流式分支对 offsets 的改写只落在
 //     局部副本上，EventData 保持不可变；
 //   * 计算完成、snapshot 作用域结束后才打开 RootResultWriter 并写出 host FitResult；
-//     异常路径由 RAII 关闭文件（或从未创建），state 仍停在 params θ（A/Gram 一致）。
+//     正常成功路径显式 close()（先于成功日志/账本刷新，写盘失败抛异常）；析构仅作
+//     异常路径兜底（幂等）。state 仍停在 params θ（A/Gram 一致）。
+//   * 两条写出路径都在入口创建 rootio::RootIOOperationScope（顶层操作代次覆盖
+//     函数内全部 rootio I/O）；schema_profile 仅支持冻结的 "1.0"。
 //   * Phase 2C：输出/流式分块大小全部取 FitExecutionPlan 的 write_result_batch_events
 //     / phsp_stream_batch_events（不再查空闲显存或写第二套公式）；写出后刷新
 //     MemoryLedger（output_workspace / runtime 峰值等）并 verify。
@@ -25,6 +28,7 @@
 #include <FitResult.h>
 #include <FitSnapshot.h>
 #include <RootResultWriter.h>
+#include <rootio/RootIO.h>
 #include <OutputWorkspace.h>
 
 #include <ResultBuilder.h>
@@ -174,8 +178,18 @@ torch::Tensor extendVectorChecked(Parameters& params_mgr,
 void analysis::writeResult(torch::Tensor params, const std::string& filename,
                            const int is_saved_weight,
                            const std::vector<int>& waves,
-                           torch::Tensor hessian_in)
+                           torch::Tensor hessian_in,
+                           const std::string& schema_profile)
 {
+        // schema_profile 校验在任何状态/文件变更之前（当前仅支持冻结的 v1.0）。
+        if (schema_profile != "1.0") {
+            throw std::runtime_error(
+                "writeResult: unsupported schema_profile '" + schema_profile +
+                "' (only '1.0' is supported)");
+        }
+        // 顶层 rootio 操作代次：覆盖本函数内全部 rootio I/O（含 Hessian 计算期间
+        // 可能触发的读取与 writer 的 open/写入/显式 close）。
+        ctpwa::rootio::RootIOOperationScope rootio_scope;
         ctpwa::ensure_device(primary_dev_);   // 入口恢复主设备
         auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
         TORCH_CHECK(fit_state_.initialized && state_.initialized(),
@@ -424,7 +438,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
         // 窄测试故障注入：snapshot 已关闭、FitResult 已组装，但尚未打开 Writer。
         maybeFailTestStage("CTPWA_TEST_FAIL_WRITE_RESULT", "before_writer");
 
-        // ---- 4) 打开 ROOT 文件并写出（writer 只吃 host FitResult）----
+        // ---- 4) 打开结果文件并写出（rootio；writer 只吃 host FitResult）----
         ctpwa::RootResultWriter root_writer(filename);
         root_writer.writeLegends(fit_result.legends);
 
@@ -454,7 +468,7 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             root_writer.writeSavedWeight(fit_result, sw);
         }
 
-        // 结果构建阶段只填 FitResult；ROOT 图对象由 writer 统一写出。
+        // 结果构建阶段只填 FitResult；输出对象由 writer 经 rootio 统一写出。
         {
             const ctpwa::EventCounts counts = event_data_.counts();
             std::map<std::string, std::vector<std::string>> plot_display;
@@ -489,8 +503,10 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
             std::cerr << "参数误差矩阵未写出（Hessian 非正定/缺失，或对应样本为空）"
                       << std::endl;
         }
-        // ROOT 文件由 RootResultWriter 的析构关闭（正常/异常路径都走那里），
-        // 这里**不能**再手动 Close+delete —— 双重关闭会让析构拿到已释放的 TFile。
+        // 正常成功路径显式 close：把 TTree/直方图缓冲落盘并上报写盘错误；失败抛异常
+        //（不会打印成功、不会刷新账本）。析构仅作异常路径兜底；close() 幂等，
+        // 显式关闭后析构不会二次关闭/双重释放。
+        root_writer.close();
         // Phase 2C：写出路径会分配 OutputWorkspace / 可能增长 runtime 峰值 → 刷新账本。
         refreshMemoryLedger();
         ctpwa::ensure_device(primary_dev_);
@@ -507,8 +523,17 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 // 设备临时缓冲全部由 DevBuffer / OutputWorkspace / MultiGpuStorage RAII 管理：
 // 任何阶段抛异常都不会泄漏；计算期异常后 state 仍停在 params θ，可重试。
 void analysis::writeInterfResult(torch::Tensor params, const std::string& filename,
-                           const std::vector<std::vector<int>>& pairs)
+                           const std::vector<std::vector<int>>& pairs,
+                           const std::string& schema_profile)
 {
+        // schema_profile 校验在任何状态/文件变更之前（当前仅支持冻结的 v1.0）。
+        if (schema_profile != "1.0") {
+            throw std::runtime_error(
+                "writeInterfResult: unsupported schema_profile '" + schema_profile +
+                "' (only '1.0' is supported)");
+        }
+        // 顶层 rootio 操作代次：覆盖本函数内全部 rootio I/O。
+        ctpwa::rootio::RootIOOperationScope rootio_scope;
         ctpwa::ensure_device(primary_dev_);
         auto dev_guard = makeScopeExit([this]() { ctpwa::ensure_device(primary_dev_); });
         TORCH_CHECK(fit_state_.initialized && state_.initialized(),
@@ -912,6 +937,9 @@ void analysis::writeInterfResult(torch::Tensor params, const std::string& filena
 
         ctpwa::RootResultWriter writer(filename);
         writer.writeInterfWeights(fit_result, sw);
+        // 正常成功路径显式 close：落盘并上报写盘错误；失败时抛异常，不打印成功日志、
+        // 不刷新账本。析构仅作异常路径兜底（close 幂等）。
+        writer.close();
         std::cout << "writeInterfResult: " << filename
                   << " (pairs=" << npairs << ", events=" << N_phsp << ")" << std::endl;
         // Phase 2C：写出后刷新 MemoryLedger（output_workspace / runtime 峰值等）并 verify。

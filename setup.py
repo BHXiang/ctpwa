@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
+from setuptools.command.build_py import build_py as _build_py
 import datetime
 import os
 import subprocess
 
 # 获取环境变量中的路径
 conda_prefix = os.environ.get("CONDA_PREFIX")
-root_dir = os.environ.get("ROOTSYS")  # 默认使用 /usr
 cuda_dir = os.environ.get("CUDA_HOME")
 project_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -51,6 +51,68 @@ _BUILD_INFO_DIR = _write_build_info_header()
 class ForceBuildExtension(BuildExtension):
     """多文件编译构建扩展（不再每次清 build_temp，ninja 跟踪依赖）。"""
     def run(self):
+        super().run()
+
+
+# ============================================================================
+# rootio helper（最小 C++ 常驻 daemon，不链接 ROOT / Python / torch）
+#   随 wheel 分发到 ctpwa/bin/ctpwa-rootio-helper；只 dlopen 运行期编译的
+#   _rootio.so。与 ROOT 版本无关，ROOT 升级后复用同一 helper 二进制。
+# ============================================================================
+_ROOTIO_HELPER_SRC = os.path.join(project_dir, "src", "rootio", "helper_main.cpp")
+_ROOTIO_HELPER_OUT = os.path.join(project_dir, "ctpwa", "bin", "ctpwa-rootio-helper")
+_ROOTIO_HELPER_DEPS = [
+    _ROOTIO_HELPER_SRC,
+    os.path.join(project_dir, "include", "rootio", "RootIOProtocol.h"),
+    os.path.join(project_dir, "include", "rootio", "rootio_abi.h"),
+    os.path.join(project_dir, "ctpwa", "rootio_src", "rootio_abi.h"),
+]
+
+
+def build_rootio_helper():
+    """构建 ctpwa/bin/ctpwa-rootio-helper（幂等；源文件不存在时跳过并提示）。"""
+    if not os.path.isfile(_ROOTIO_HELPER_SRC):
+        print("[ctpwa] 跳过 rootio helper：缺少 %s（尚未实现？）" % _ROOTIO_HELPER_SRC)
+        return None
+    if os.path.isfile(_ROOTIO_HELPER_OUT):
+        out_mtime = os.path.getmtime(_ROOTIO_HELPER_OUT)
+        deps_mtime = max(
+            [os.path.getmtime(p) for p in _ROOTIO_HELPER_DEPS if os.path.isfile(p)] or [0]
+        )
+        if out_mtime >= deps_mtime:
+            return _ROOTIO_HELPER_OUT
+    os.makedirs(os.path.dirname(_ROOTIO_HELPER_OUT), exist_ok=True)
+    cxx = os.environ.get("CXX", "g++")
+    cmd = [
+        cxx, "-std=c++17", "-O2", "-pthread",
+        "-I" + os.path.join(project_dir, "include"),
+        "-I" + os.path.join(project_dir, "include", "rootio"),
+        "-I" + os.path.join(project_dir, "ctpwa", "rootio_src"),
+        _ROOTIO_HELPER_SRC,
+        "-o", _ROOTIO_HELPER_OUT,
+        "-ldl",
+    ]
+    print("[ctpwa] 构建 rootio helper: %s" % _ROOTIO_HELPER_OUT)
+    try:
+        subprocess.run(cmd, check=True, cwd=project_dir)
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SystemExit(
+            "[ctpwa] rootio helper 构建失败（需要 g++/CXX）：%s" % e
+        ) from e
+    return _ROOTIO_HELPER_OUT
+
+
+class BuildPyWithRootIOHelper(_build_py):
+    """在打包 package_data 之前构建 helper，确保 wheel 内带 ctpwa/bin 二进制。"""
+    def run(self):
+        build_rootio_helper()
+        super().run()
+
+
+class BuildExtWithRootIOHelper(ForceBuildExtension):
+    """inplace / build_ext 时同时保证 source 树 ctpwa/bin/ctpwa-rootio-helper 存在。"""
+    def run(self):
+        build_rootio_helper()
         super().run()
 
 
@@ -99,63 +161,6 @@ def get_cuda_gencode_flags():
 
     return flags
 
-
-# 使用 root-config 获取 ROOT 的编译标志
-def get_root_flags():
-    """获取 ROOT 的编译和链接标志"""
-    flags = {}
-
-    # 获取 ROOT 的 include 路径
-    try:
-        root_include = subprocess.check_output(
-            ["root-config", "--incdir"], universal_newlines=True
-        ).strip()
-    except:
-        root_include = os.path.join(root_dir, "include", "root")
-
-    # 获取 ROOT 的库路径
-    try:
-        root_libdir = subprocess.check_output(
-            ["root-config", "--libdir"], universal_newlines=True
-        ).strip()
-    except:
-        # 根据您的系统配置调整
-        root_libdir = os.path.join(root_dir, "lib64", "root")
-
-    # 获取 ROOT 需要的库
-    try:
-        root_libs = (
-            subprocess.check_output(["root-config", "--libs"], universal_newlines=True)
-            .strip()
-            .split()
-        )
-    except:
-        # 默认的 ROOT 库列表
-        root_libs = [
-            "-lCore",
-            "-lRIO",
-            "-lNet",
-            "-lHist",
-            "-lGraf",
-            "-lGraf3d",
-            "-lGpad",
-            "-lTree",
-            "-lMathCore",
-            "-lPhysics",
-        ]
-
-    # 解析库名称（去掉 -l 前缀）
-    libraries = [lib[2:] for lib in root_libs if lib.startswith("-l")]
-
-    flags["include"] = root_include
-    flags["libdir"] = root_libdir
-    flags["libraries"] = libraries
-
-    return flags
-
-
-# 获取 ROOT 标志
-root_flags = get_root_flags()
 
 # ============================================================================
 # 构建哪些后端
@@ -252,6 +257,14 @@ SOURCES_CORE = [
     "src/fit/Objective.cu",      # Phase 4：Objective/LikelihoodTerm（value/grad/Hessian）
     "src/output/OutputWorkspace.cu",
     "src/output/RootResultWriter.cu",
+    # rootio v2：主程序侧 facade + helper RPC 客户端 + in-process backend。
+    # 纯 host C++（无 ROOT / torch / pybind 依赖）；真正 ROOT I/O 在运行期
+    # 按目标 ROOT 现场编译的 _rootio.so 里（默认经常驻 helper 进程）。
+    "src/rootio/RootIO.cpp",
+    "src/rootio/RootIOBackendHelper.cpp",
+    "src/rootio/RootIOBackendInprocess.cpp",
+    # pybind 胶水单独 TU：只注册 C 回调（RootIO.cpp 本身不含 libpython/pybind）
+    "src/app/RootIOPyBindGlue.cu",
     "src/app/AnalysisWrite.cu",   # P4：writeResult / writeInterfResult（1836 行）
     "src/app/ResultBuilder.cu",   # P4：writeResult 的结果构建/直方图填充
     "src/app/Initialize.cu",     # P4：initialize / initializeDecayChains / getIntensity
@@ -352,13 +365,12 @@ def make_cuda_extension():
             os.path.join(project_dir, "include", "io"),
             os.path.join(project_dir, "include", "output"),
             os.path.join(project_dir, "include", "app"),
-            root_flags["include"],  # ROOT 头文件目录
+            os.path.join(project_dir, "include", "rootio"),
             *cuda_inc,
             *([os.path.join(conda_prefix, "include")] if conda_prefix else []),
             "/usr/local/include",   # CI 静态 yaml-cpp
         ],
         library_dirs=[
-            root_flags["libdir"],
             os.path.join(cuda_dir, "lib64"),
             os.path.join(cuda_dir, "lib64", "stubs"),
             *([os.path.join(conda_prefix, "lib")] if conda_prefix else []),
@@ -368,12 +380,12 @@ def make_cuda_extension():
         ],
         libraries=[
             "yaml-cpp",
-            *root_flags["libraries"],
+            "dl",
             "cudart", "cublas", "nvrtc", "cuda",
         ],
         extra_compile_args={
             "cxx": [
-                "-fPIC", "-std=c++17",
+                "-fPIC", "-std=c++17", "-pthread",
                 *_GLIBCXX_ASSERT_FLAGS,
                 "-D_GLIBCXX_USE_CXX11_ABI=1",
                 "-DCTPWA_BACKEND_CUDA",
@@ -395,7 +407,7 @@ def make_cuda_extension():
             ],
             "nvcc_dlink": ["-dlink"],
         },
-        extra_link_args=["-Wl,--no-as-needed"],
+        extra_link_args=["-pthread", "-Wl,--no-as-needed"],
     )
 
 
@@ -425,27 +437,26 @@ def make_cpu_extension():
             os.path.join(project_dir, "include", "io"),
             os.path.join(project_dir, "include", "output"),
             os.path.join(project_dir, "include", "app"),
-            root_flags["include"],
+            os.path.join(project_dir, "include", "rootio"),
             *torch_inc,
             *([os.path.join(conda_prefix, "include")] if conda_prefix else []),
             "/usr/local/include",
         ],
         library_dirs=[
-            root_flags["libdir"],
             *torch_libdirs,
             *([os.path.join(conda_prefix, "lib")] if conda_prefix else []),
             "/usr/local/lib",
         ],
         libraries=[
             "yaml-cpp",
-            *root_flags["libraries"],
+            "dl",
             # torch 运行时（pybind11 里 return at::Tensor 需要）。
             # 这 4 个库在 cpu / cu126 两种 torch 发行版里都存在，故本 .so 在
             # 无 CUDA 的机器上同样能加载（已用 nm -D 确认零 CUDA 符号引用）。
             "torch", "torch_cpu", "torch_python", "c10",
         ],
         extra_compile_args=[
-            "-fPIC", "-std=c++17", "-O3", "-fopenmp",
+            "-fPIC", "-std=c++17", "-O3", "-fopenmp", "-pthread",
             *_GLIBCXX_ASSERT_FLAGS,
             f"-D_GLIBCXX_USE_CXX11_ABI={torch_abi}",
             "-DCTPWA_BACKEND_CPU",
@@ -454,6 +465,7 @@ def make_cpu_extension():
         ],
         extra_link_args=[
             "-fopenmp",
+            "-pthread",
             "-Wl,--no-as-needed",
             f"-Wl,-rpath,{torch_libpath}",
         ],
@@ -482,16 +494,30 @@ setup(
     long_description=_long_desc,
     long_description_content_type="text/markdown",
     packages=["ctpwa"],
+    py_modules=["ctpwa_rootio_runtime"],
+    package_data={
+        "ctpwa": [
+            "rootio_src/*.cpp",
+            "rootio_src/*.h",
+            "bin/ctpwa-rootio-helper",
+        ],
+    },
+    entry_points={
+        "console_scripts": [
+            "ctpwa-rootio-runtime = ctpwa_rootio_runtime:main",
+        ],
+    },
     ext_modules=ext_modules,
     cmdclass={
         # ForceBuildExtension: 清 build_temp 强制全量重编 + ninja 依赖跟踪。
         # 单文件架构（main.cu #include 全部 .cu）下 setuptools 增量编译不跟踪
         # include 依赖（use_ninja=False 时改 .cu 不触发重编），会链接新旧混合
         # 的 .so（实测 Hessian 慢 27×）。清空后每次全量编译，保证产物一致。
-        "build_ext": ForceBuildExtension.with_options(
+        "build_ext": BuildExtWithRootIOHelper.with_options(
             use_ninja=True,
             no_python_abi_suffix=True,  # 不添加 Python ABI 后缀
-        )
+        ),
+        "build_py": BuildPyWithRootIOHelper,
     },
     install_requires=[
         "numpy>=1.20.0",

@@ -289,13 +289,13 @@ void bind_toymc(pybind11::module_& m)
                    " weightMax=" + std::to_string(s.weightMax()) + ">";
         });
 
-    // ---- TGenPhaseSpaceSource（ROOT TGenPhaseSpace 适配器） ----
+    // ---- TGenPhaseSpaceSource（rootio TGenPhaseSpace 适配器） ----
     pybind11::class_<ctpwa::TGenPhaseSpaceSource, ctpwa::PhaseSpaceSource,
             std::shared_ptr<ctpwa::TGenPhaseSpaceSource>>(
             m, "TGenPhaseSpaceSource",
-            "ROOT TGenPhaseSpace 适配器：mother rest frame；末态顺序=Data.order；"
-            "base_weights=Generate() 返回的 proposal weight（保留，≤weightMax="
-            "GetWtMax()）；批次内接管 gRandom 并在结束/异常时恢复调用方状态；"
+            "rootio TGenPhaseSpace 适配器：mother rest frame；末态顺序=Data.order；"
+            "base_weights=采样返回的 proposal weight（保留，≤weightMax="
+            "GetWtMax()）；gRandom 接管/恢复与诊断由 rootio 句柄记录；"
             "最多 18 个末态。第一版非线程安全。")
         .def(pybind11::init<const DecayInfo&, std::string, uint64_t>(),
             pybind11::arg("decay_or_config"), pybind11::arg("mother") = "",
@@ -311,10 +311,12 @@ void bind_toymc(pybind11::module_& m)
             &ctpwa::TGenPhaseSpaceSource::motherMass)
         .def_property_readonly("lastGRandomSwapped",
             &ctpwa::TGenPhaseSpaceSource::lastGRandomSwapped,
-            "最近一次 next() 是否确实把全局 gRandom 临时切到 source 自有 RNG。")
+            "最近一次 next() 是否确实执行了 gRandom 临时切换（rootio 诊断字段；"
+            "helper 模式下发生在 helper 进程内）。")
         .def_property_readonly("lastGRandomRestored",
             &ctpwa::TGenPhaseSpaceSource::lastGRandomRestored,
-            "最近一次 next() 后 gRandom 指针已恢复且调用方 TRandom::GetSeed() 未变。")
+            "最近一次 next() 后 gRandom 指针已恢复且调用方 RNG seed 未变"
+            "（rootio 诊断字段；helper 模式下发生在 helper 进程内）。")
         .def_property_readonly("gRandomRestoreCount",
             &ctpwa::TGenPhaseSpaceSource::gRandomRestoreCount)
         .def("__repr__", [](const ctpwa::TGenPhaseSpaceSource& s) {
@@ -344,7 +346,7 @@ void bind_toymc(pybind11::module_& m)
             "  decay_or_config: decayinfo 或 config path\n"
             "  plan: None(FREEPARAMS) | int fit_mode(0/1) | 内部 ParameterizationSpec/"
             "ParameterPlan\n"
-            "  source: 'genbod'(默认平坦 GENBOD) | 'genbod-weighted' | 'tgen'(ROOT "
+            "  source: 'genbod'(默认平坦 GENBOD) | 'genbod-weighted' | 'tgen'(rootio "
             "TGenPhaseSpace，≤18 末态)；也可传内部 PhaseSpaceSource 对象\n"
             "  spec: None | dict | 内部 RuntimeSpec（默认 mode='toymc'，单设备）")
         .def(pybind11::init<pybind11::object, pybind11::object,
@@ -403,8 +405,8 @@ void bind_toymc(pybind11::module_& m)
             },
             pybind11::arg("events"), pybind11::arg("filename"),
             pybind11::arg("weights") = pybind11::none(),
-            "write(events, filename, weights=None)：.dat 或 .root（TTree 'mc'）；"
-            "末态顺序=finalStateOrder，只依赖 EventWriter。")
+            "write(events, filename, weights=None)：.dat 或 .root（rootio 写 "
+            "TTree 'mc'）；末态顺序=finalStateOrder，只依赖 EventWriter。")
         .def_property_readonly("nVector", &ctpwa::ToyMC::nVector)
         .def_property_readonly("nTheta", &ctpwa::ToyMC::nTheta)
         .def_property_readonly("nParams", &ctpwa::ToyMC::nParams)
@@ -444,7 +446,8 @@ void bind_toymc(pybind11::module_& m)
         pybind11::arg("filename"), pybind11::arg("weights") = pybind11::none(),
         "writeMC(decay_or_config, events, filename, weights=None)：模块级写出"
         "（只依赖最终态信息/EventWriter）；decay_or_config 可为 DecayInfo 或 "
-        "config path。.dat 不支持 weights；.root 写 TTree 'mc' 与可选 weight 分支。");
+        "config path。.dat 不支持 weights；.root 经 rootio 写 TTree 'mc' 与可选 "
+        "weight 分支。");
 
     // ---- PR3 只读诊断（非公共 API；经 ctpwa._internal 暴露） ----
     m.def("toymcBatchPlan",

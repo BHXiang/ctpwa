@@ -2,7 +2,7 @@
 //
 // 本文件由 AnalysisWrite.cu 中原 writeResult 的结果构建/直方图填充段抽出。
 // 只依赖 AnalysisContext 与两个回调（OutputWorkspace、流式振幅重建），
-// 不直接写 ROOT 文件；ROOT 写出仍由 writeResult / RootResultWriter 完成。
+// 不直接写结果文件；结果文件写出仍由 writeResult / RootResultWriter 完成。
 // P1.5 / INV-09：所需 app helper 来自 AppSupport.h，不再反向 include 上层编排头。
 // Phase 2C 复审加固：全量结果（final/partial）与四动量设备缓冲严格按
 // ResultBuilderOps::write_memory_plan（FitExecutionPlan output_* 字段）分配并
@@ -543,8 +543,8 @@ FitResult buildFitResult(const AnalysisContext& ctx,
             for (const auto& pc : plotconfig)
                 if (pc.type == "obs") obshists.push_back(pc);
 
-            // 阶段 4.4b：1D 观测直方图改成"计算侧填 bin 数组，writer 建 TH1F"。
-            // 2D 暂留原路径（下一轮再改）。
+            // 阶段 4.4b：1D/2D 观测直方图都由计算侧填 host bin 数组
+            //（CalculateObsHist 输出 double 数组），writer 只负责编码写出。
             fit_result.plots.clear();
             fit_result.plots.resize(obshists.size());
             for (size_t j = 0; j < obshists.size(); ++j) {
@@ -564,18 +564,30 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 fp.bkg.assign(ncell, 0.0);
                 fp.fit.assign(ncell, 0.0);
             }
-            // 从临时 TH1F/TH2F 把 bin 内容累加进向量（计算仍走原设备路径）
-            auto acc1d = [](std::vector<double>& dst, TH1F* src) {
-                if (!src) return;
-                for (int b = 0; b < (int)dst.size(); ++b)
-                    dst[(size_t)b] += src->GetBinContent(b + 1);
+            // 逐卡把 CalculateObsHist 的 host bin 数组累加进 FitPlot（double）。
+            // 数值口径与旧"每卡先写入 float 直方图、再拷贝进 FitPlot"逐位一致：
+            // 每个 bin 先 static_cast<float> 量化（等价旧直方图 SetBinContent 的
+            // float 存储），再在 FitPlot 的 double 数组上按卡累加。
+            //   * 1D: src 为 [bin]；
+            //   * 2D: src 为 x 最快 [yb*nb_x + xb]（CalculateObsHist 输出），
+            //         dst 为 y 最快 [bx*nb_y + by] —— 必须按坐标映射，不能顺序拷贝。
+            auto acc1d = [](std::vector<double>& dst, const std::vector<double>& src) {
+                if (src.empty()) return;
+                for (int b = 0; b < (int)dst.size(); ++b) {
+                    if ((size_t)b < src.size())
+                        dst[(size_t)b] += static_cast<float>(src[(size_t)b]);
+                }
             };
-            auto acc2d = [](std::vector<double>& dst, TH2F* src, int nb_y) {
-                if (!src) return;
+            auto acc2d = [](std::vector<double>& dst, const std::vector<double>& src, int nb_y) {
+                if (src.empty() || nb_y <= 0) return;
                 const int nb_x = nb_y > 0 ? (int)(dst.size() / (size_t)nb_y) : 0;
                 for (int bx = 0; bx < nb_x; ++bx)
-                    for (int by = 0; by < nb_y; ++by)
-                        dst[(size_t)bx * (size_t)nb_y + (size_t)by] += src->GetBinContent(bx + 1, by + 1);
+                    for (int by = 0; by < nb_y; ++by) {
+                        const size_t k = (size_t)by * (size_t)nb_x + (size_t)bx;
+                        if (k < src.size())
+                            dst[(size_t)bx * (size_t)nb_y + (size_t)by] +=
+                                static_cast<float>(src[k]);
+                    }
             };
             if (!obshists.empty()) {
                 // 防御: 过滤 bins/ranges 维度不足的项(正常解析不会发生; 兜底手写/旧 .so)
@@ -604,72 +616,35 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                     if (ctx.event_layout->events[gpu][1] == 0) continue;
                     ctpwa::ensure_device(gpu);
-                    std::vector<TH1F*> t1(obshists.size(), nullptr);
-                    std::vector<TH2F*> t2(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
+                    std::vector<std::vector<double>> o1d(obshists.size());
+                    std::vector<std::vector<double>> o2d(obshists.size());
                     CalculateObsHist(
                         device_momenta_list[gpu] + ctx.event_layout->events_offsets[gpu][1] * n_particles,
-                        particleToIndex, obshists, data_weights_for_gpu(gpu), t1, t2,
+                        particleToIndex, obshists, data_weights_for_gpu(gpu), o1d, o2d,
                         ctx.event_layout->events[gpu][1], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].data, t2[j], fit_result.plots[j].nbins_y);
-                        else acc1d(fit_result.plots[j].data, t1[j]);
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].data, o2d[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].data, o1d[j]);
                     }
-                    for (auto* h : t1) if (h) delete h;
-                    for (auto* h : t2) if (h) delete h;
                 }
 
                 // ---- 本底直方图 hbkg (与旧格式一致: bkg 事件 × bkg_weights_, 不 Scale) ----
                 if (N_bkg > 0) {
-                    std::vector<TH1F*> obs1d_bkg(obshists.size(), nullptr);
-                    std::vector<TH2F*> obs2d_bkg(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            obs1d_bkg[j] = new TH1F((cfg.name + "_bkg").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            obs2d_bkg[j] = new TH2F((cfg.name + "_bkg").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
                     for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                         if (ctx.event_layout->events[gpu][2] == 0) continue;
                         ctpwa::ensure_device(gpu);
-                        std::vector<TH1F*> t1(obshists.size(), nullptr);
-                        std::vector<TH2F*> t2(obshists.size(), nullptr);
-                        for (size_t j = 0; j < obshists.size(); ++j) {
-                            const auto& cfg = obshists[j];
-                            if (cfg.obs.size() == 1)
-                                t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                            else
-                                t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                        }
+                        std::vector<std::vector<double>> o1d(obshists.size());
+                        std::vector<std::vector<double>> o2d(obshists.size());
                         CalculateObsHist(
                             device_momenta_list[gpu] + ctx.event_layout->events_offsets[gpu][2] * n_particles,
-                            particleToIndex, obshists, (*ctx.bkg_weights)[gpu], t1, t2,
+                            particleToIndex, obshists, (*ctx.bkg_weights)[gpu], o1d, o2d,
                             ctx.event_layout->events[gpu][2], n_particles, motherIdx);
                         for (size_t j = 0; j < obshists.size(); ++j) {
                             if (fit_result.plots[j].nbins > 0)
-                                acc1d(fit_result.plots[j].bkg, t1[j]);
-                            if (fit_result.plots[j].is2d && t2[j])
-                                acc2d(fit_result.plots[j].bkg, t2[j], fit_result.plots[j].nbins_y);
-                            else if (obs2d_bkg[j]) obs2d_bkg[j]->Add(t2[j]);
+                                acc1d(fit_result.plots[j].bkg, o1d[j]);
+                            if (fit_result.plots[j].is2d)
+                                acc2d(fit_result.plots[j].bkg, o2d[j], fit_result.plots[j].nbins_y);
                         }
-                        for (auto* h : t1) if (h) delete h;
-                        for (auto* h : t2) if (h) delete h;
                     }
                 }
 
@@ -677,27 +652,15 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 for (size_t gpu = 0; gpu < device_momenta_list.size(); ++gpu) {
                     if (ctx.event_layout->events[gpu][0] == 0) continue;
                     ctpwa::ensure_device(gpu);
-                    std::vector<TH1F*> t1(obshists.size(), nullptr);
-                    std::vector<TH2F*> t2(obshists.size(), nullptr);
-                    for (size_t j = 0; j < obshists.size(); ++j) {
-                        const auto& cfg = obshists[j];
-                        if (cfg.obs.size() == 1)
-                            t1[j] = new TH1F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
-                        else
-                            t2[j] = new TH2F((cfg.name + "_t").c_str(), "",
-                                cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                    }
+                    std::vector<std::vector<double>> o1d(obshists.size());
+                    std::vector<std::vector<double>> o2d(obshists.size());
                     CalculateObsHist(device_momenta_list[gpu], particleToIndex,
-                        obshists, d_final_result_vec[gpu].data(), t1, t2,
+                        obshists, d_final_result_vec[gpu].data(), o1d, o2d,
                         ctx.event_layout->events[gpu][0], n_particles, motherIdx);
                     for (size_t j = 0; j < obshists.size(); ++j) {
-                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, t2[j], fit_result.plots[j].nbins_y);
-                        else acc1d(fit_result.plots[j].fit, t1[j]);
+                        if (fit_result.plots[j].is2d) acc2d(fit_result.plots[j].fit, o2d[j], fit_result.plots[j].nbins_y);
+                        else acc1d(fit_result.plots[j].fit, o1d[j]);
                     }
-                    for (auto* h : t1) if (h) delete h;
-                    for (auto* h : t2) if (h) delete h;
                 }
                 for (size_t j = 0; j < obshists.size(); ++j) {
                     // 先按 normFactor 缩放，再交给 writer（分波形状稍后单独写）
@@ -705,7 +668,7 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                 }
 
                 // ---- 分波形状: 每个 obs 图 × 每波 |A_i|² 权重 → h_<波名> ----
-                // 阶段 4.4b：同样只填 bin 数组，writer 统一写（writePlotFit 里已有该路径）
+                // 阶段 4.4b：同样只填 host bin 数组，writer 统一写（writePlotFit）
                 for (size_t j = 0; j < obshists.size(); ++j) {
                     auto& fp = fit_result.plots[j];
                     if (fp.nbins <= 0) continue;
@@ -722,25 +685,14 @@ FitResult buildFitResult(const AnalysisContext& ctx,
                         ctpwa::ensure_device(gpu);
                         for (int p = 0; p < npartials; ++p) {
                             std::vector<PlotConfig> one = {cfg};
-                            std::vector<TH1F*> t1(is2 ? 0 : 1, nullptr);
-                            std::vector<TH2F*> t2(is2 ? 1 : 0, nullptr);
-                            std::string tn = cfg.name + "_t" + std::to_string(p);
-                            if (is2)
-                                t2[0] = new TH2F(tn.c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1],
-                                    cfg.bins[1], cfg.ranges[1][0], cfg.ranges[1][1]);
-                            else
-                                t1[0] = new TH1F(tn.c_str(), "",
-                                    cfg.bins[0], cfg.ranges[0][0], cfg.ranges[0][1]);
+                            std::vector<std::vector<double>> o1d(1), o2d(1);
                             double* partial_weight_ptr =
                                 d_partial_result_vec[gpu].data() + (size_t)p * ctx.event_layout->events[gpu][0];
                             CalculateObsHist(device_momenta_list[gpu], particleToIndex,
-                                one, partial_weight_ptr, t1, t2,
+                                one, partial_weight_ptr, o1d, o2d,
                                 ctx.event_layout->events[gpu][0], n_particles, motherIdx);
-                            if (is2) acc2d(fp.partials[(size_t)p], t2[0], fp.nbins_y);
-                            else acc1d(fp.partials[(size_t)p], t1[0]);
-                            if (!t1.empty() && t1[0]) delete t1[0];
-                            if (!t2.empty() && t2[0]) delete t2[0];
+                            if (is2) acc2d(fp.partials[(size_t)p], o2d[0], fp.nbins_y);
+                            else acc1d(fp.partials[(size_t)p], o1d[0]);
                         }
                     }
                     // 与原实现一致：分波形状按 normFactor 缩放后再写

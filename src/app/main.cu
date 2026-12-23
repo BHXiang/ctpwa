@@ -38,6 +38,8 @@
 #include <runtime/Runtime.h>
 #include <ObjectiveBindings.h>
 #include <ToyMCBindings.h>
+#include <rootio/RootIO.h>
+#include <rootio/RootIOPyBindGlue.h>
 
 #include <cstddef>
 #include <cstring>
@@ -331,6 +333,10 @@ static void bind_ctpwa(pybind11::module_& m)
     // torch`) can crash inside pybind's at::Tensor type caster.
     pybind11::module_::import("torch");
 
+    // rootio：注册 Python builder 回调（惰性自举时 import ctpwa.rootio_builder；
+    // 回调首行自行获取 GIL）。必须在任何 rootio I/O 之前完成。
+    ctpwa::rootio::register_rootio_pybind_glue();
+
     m.doc() = "ctpwa";
 
     // 分配 → 启动 1 个工作项的探针 kernel → 同步 → 读回校验。
@@ -375,6 +381,25 @@ static void bind_ctpwa(pybind11::module_& m)
         return d;
     }, "本 .so 的构建信息（backend / precision / complex_bytes / has_cuda / git_revision / build_time）");
 
+    // rootio 运行期状态/惰性自举入口（非公共 API：ctpwa._internal.rootio_info）。
+    // connect=True 时未绑定会触发 ensure_bound()（默认 helper：经 Python builder
+    // 构建/启动常驻 helper；显式 inprocess 需 env + 探针），绑定失败抛 RootIOError
+    // （pybind 转成 RuntimeError）；connect=False 只读当前状态、不触发绑定。
+    m.def("rootio_info", [](bool connect) {
+        const ctpwa::rootio::RootIOStatus st = ctpwa::rootio::rootio_status(connect);
+        pybind11::dict d;
+        d["bound"] = st.bound;
+        d["backend"] = st.backend;
+        d["endpoint"] = st.endpoint;
+        d["root_version"] = st.root_version;
+        d["so_path"] = st.so_path;
+        d["helper_log"] = st.helper_log;
+        return d;
+    }, pybind11::arg("connect") = true,
+       "rootio_info(connect=True): rootio 绑定状态 "
+       "{bound, backend, endpoint, root_version, so_path, helper_log}；"
+       "connect=True 且未绑定时触发 ensure_bound()（失败抛 RuntimeError）");
+
     // ---- DIYMC phase-space generator (native GENBOD) ----
     pybind11::class_<PhaseSpaceGenerator>(m, "PhaseSpaceGenerator")
         .def(pybind11::init<const std::string&, const std::string&>(),
@@ -409,7 +434,7 @@ static void bind_ctpwa(pybind11::module_& m)
              pybind11::arg("events"), pybind11::arg("filename"),
              pybind11::arg("weights") = pybind11::none(),
              "write(events, filename, weights=None): .dat (E px py pz) or "
-             ".root (TTree 'mc' with TLorentzVector branches).");
+             ".root (TTree 'mc' with TLorentzVector branches; written via rootio).");
 
     pybind11::class_<ChainView>(m, "ChainView")
         .def_readonly("name", &ChainView::name)
@@ -1027,19 +1052,24 @@ static void bind_ctpwa(pybind11::module_& m)
              "config legends 规则按展开链顺序解析出的图例名列表 (getLegends())")
         .def("writeResult",
              [](analysis& a, torch::Tensor params, const std::string& filename,
-                int is_saved_weight, std::vector<int> waves, pybind11::object hessian) {
+                int is_saved_weight, std::vector<int> waves, pybind11::object hessian,
+                const std::string& schema_profile) {
                  torch::Tensor h;
                  if (!hessian.is_none()) h = hessian.cast<torch::Tensor>();
-                 a.writeResult(params, filename, is_saved_weight, waves, h);
+                 a.writeResult(params, filename, is_saved_weight, waves, h,
+                               schema_profile);
              },
              pybind11::arg("params"), pybind11::arg("filename"),
              pybind11::arg("is_saved_weight") = 0,
              pybind11::arg("waves") = std::vector<int>(),
              pybind11::arg("hessian") = pybind11::none(),
-             "Save weights/histograms. waves: 可选分波下标子集, 只画 |Σ_{i∈S}A_i·v_i|² 的分布"
-             "（空=全部）; is_saved_weight=1 时额外导出逐事件 TTree. "
+             pybind11::arg("schema_profile") = "1.0",
+             "Save weights/histograms (ROOT objects written via rootio). waves: 可选分波下标子集, "
+             "只画 |Σ_{i∈S}A_i·v_i|² 的分布"
+             "（空=全部）; is_saved_weight=1 时额外导出逐事件 TTree（经 rootio 写出）. "
              "hessian: 可选统一 Hessian, 给了就顺便写 interference_rec_err/"
-             "interference_gen_err（参数误差, 省一次 Hessian 计算）")
+             "interference_gen_err（参数误差, 省一次 Hessian 计算）; "
+             "schema_profile: 输出 schema 版本, 默认 '1.0'（当前仅支持 '1.0'）")
         .def("getHessian", &analysis::getHessian, pybind11::arg("params"),
              "Full Hessian (2n+P)×(2n+P). params: [real(v), imag(v), theta] float64")
         // Phase 4 / G4：统一拟合目标接口（默认含 NLL 项；nuisance 只属于 Objective
@@ -1056,12 +1086,19 @@ static void bind_ctpwa(pybind11::module_& m)
         // [deprecated · 保留到兼容性 PR F4] 逐事例干涉树；与 writeResult 的
         // saved_weight 撞名，后续合并进 writeResult(..., pairs=...)。重构期间保留
         // 功能并走统一 state 协议；删除另开兼容性 PR。
-        .def("writeInterfResult", &analysis::writeInterfResult,
+        .def("writeInterfResult",
+             [](analysis& a, torch::Tensor params, const std::string& filename,
+                const std::vector<std::vector<int>>& pairs,
+                const std::string& schema_profile) {
+                 a.writeInterfResult(params, filename, pairs, schema_profile);
+             },
              pybind11::arg("params"), pybind11::arg("filename"),
              pybind11::arg("pairs"),
-             "[deprecated] 保存指定波对的逐事件干涉形状到 TTree saved_weight "
+             pybind11::arg("schema_profile") = "1.0",
+             "[deprecated] 保存指定波对的逐事件干涉形状到 TTree saved_weight（经 rootio 写出）"
              "(totalweight/weight_<i>/interf_<i>_<j>/末态四动量); pairs=[[i,j],...]。"
-             "后续将合并进 writeResult；重构期间保留并走统一状态协议。")
+             "后续将合并进 writeResult；重构期间保留并走统一状态协议。"
+             "schema_profile: 输出 schema 版本, 默认 '1.0'（当前仅支持 '1.0'）")
         .def("getNDevices", &analysis::getNDevices)
         .def("getDataTensor", &analysis::getDataTensor)
         .def("getPhspTensor", pybind11::overload_cast<>(&analysis::getPhspTensor,
@@ -1221,7 +1258,7 @@ static void bind_ctpwa(pybind11::module_& m)
              pybind11::arg("events"), pybind11::arg("filename"),
              pybind11::arg("weights") = pybind11::none(),
              "writeMC(events, filename, weights=None): .dat (E px py pz) 或 "
-             ".root (TTree 'mc'，TLorentzVector 分支)。")
+             ".root (TTree 'mc'，TLorentzVector 分支；经 rootio 写出)。")
         .def("reCalcAmp", &analysis::reCalcAmp)
         .def("getFreeResParams", &analysis::getFreeResParams)
         .def("isValid", &analysis::isValid);

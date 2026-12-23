@@ -1,9 +1,12 @@
 // src/io/EventWriter.cu — 见 include/io/EventWriter.h
 //
 // 从 PhaseSpaceGenerator::write 原样抽取：.dat（每事件 n_final 行 E px py pz，17 位
-// 有效数字）与 .root（TTree "mc"：每个末态一个 TLorentzVector 分支 + 可选 weight/D）。
-// 只依赖 final_state_order 与事件张量，不依赖 analysis/模型/数据文件。
+// 有效数字）与 .root（经 rootio::write_mc_events 写树 "mc"：每个末态一个四动量
+// 分支 + 可选 weight/D）。只依赖 final_state_order 与事件张量，不依赖
+// analysis/模型/数据文件。
 #include <EventWriter.h>
+
+#include <rootio/RootIO.h>
 
 #include <algorithm>
 #include <cctype>
@@ -12,10 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#include <TFile.h>
-#include <TLorentzVector.h>
-#include <TTree.h>
 
 namespace {
 
@@ -27,6 +26,20 @@ std::string lower_ext(const std::string& s)
     return t;
 }
 
+// rootio 写文件失败文本区分“创建文件失败”与“写入失败”（用于保留旧错误文案）。
+// rootio_write_mc_events 统一返回 ROOTIO_EWRITE，文案形如：
+//   "failed writing ROOT file '<path>': cannot create ROOT file '<path>'"（打开失败）
+//   "failed writing ROOT file '<path>': TTree::Fill failed ..."（写入失败）
+// 不能用裸 "create"/"open" 判断（路径/操作名里可能出现），只认明确短语。
+bool rootioErrorLooksLikeOpenFailure(const std::string& msg)
+{
+    return msg.find("cannot create ROOT file") != std::string::npos ||
+           msg.find("cannot cd to newly created ROOT file") !=
+               std::string::npos ||
+           msg.find("cannot open") != std::string::npos ||
+           msg.find("failed to open") != std::string::npos;
+}
+
 }  // namespace
 
 namespace ctpwa {
@@ -35,6 +48,8 @@ void writeEventFile(const std::vector<std::string>& final_state_order,
     const torch::Tensor& events, const std::string& filename,
     const torch::Tensor& weights)
 {
+    ctpwa::rootio::RootIOOperationScope rootio_scope;
+
     TORCH_CHECK(!final_state_order.empty(),
         "writeEventFile: final_state_order must not be empty");
     {
@@ -93,42 +108,31 @@ void writeEventFile(const std::vector<std::string>& final_state_order,
         return;
     }
 
-    TFile file(filename.c_str(), "RECREATE");
-    if (file.IsZombie())
+    // .root：委托 rootio 写 TTree "mc"（分支顺序 = final_state_order；
+    // momenta 布局 [event][branch][4] = E,px,py,pz；weights 非空才写 weight 分支）。
+    // 空样本（n==0）时 ev.data_ptr 可能为 nullptr；rootio 仍要创建空树/文件，
+    // 传一个非空占位指针避免被过严的指针校验拒绝（n==0 时不会解引用）。
+    double empty_momenta_placeholder = 0.0;
+    const double* momenta_ptr =
+        n > 0 ? ev.data_ptr<double>() : &empty_momenta_placeholder;
+    try {
+        ctpwa::rootio::write_mc_events(filename, "mc",
+            "ctpwa DIYMC phase-space sample", final_state_order, n,
+            momenta_ptr, has_w ? w.data_ptr<double>() : nullptr);
+    } catch (const ctpwa::rootio::RootIOError& e) {
+        const std::string what = e.what();
+        if (rootioErrorLooksLikeOpenFailure(what)) {
+            throw std::runtime_error(
+                "writeEventFile: cannot create ROOT file " + filename + ": " +
+                what);
+        }
         throw std::runtime_error(
-            "writeEventFile: cannot create ROOT file " + filename);
-
-    TTree tree("mc", "ctpwa DIYMC phase-space sample");
-    std::vector<TLorentzVector> lv(nf);
-    std::vector<TLorentzVector*> lvp(nf);
-    for (int a = 0; a < nf; ++a) {
-        lvp[a] = &lv[a];
-        tree.Branch(final_state_order[a].c_str(), "TLorentzVector", &lvp[a]);
+            "writeEventFile: cannot write ROOT file " + filename + ": " + what);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(
+            "writeEventFile: cannot write ROOT file " + filename + ": " +
+            e.what());
     }
-
-    double weight = 1.0;
-    if (has_w) tree.Branch("weight", &weight, "weight/D");
-
-    if (has_w) {
-        auto wacc = w.accessor<double, 1>();
-        for (int64_t i = 0; i < n; ++i) {
-            for (int a = 0; a < nf; ++a)
-                lv[a].SetPxPyPzE(acc[i][a][1], acc[i][a][2], acc[i][a][3],
-                    acc[i][a][0]);
-            weight = wacc[i];
-            tree.Fill();
-        }
-    } else {
-        for (int64_t i = 0; i < n; ++i) {
-            for (int a = 0; a < nf; ++a)
-                lv[a].SetPxPyPzE(acc[i][a][1], acc[i][a][2], acc[i][a][3],
-                    acc[i][a][0]);
-            tree.Fill();
-        }
-    }
-
-    tree.Write();
-    file.Close();
 }
 
 }  // namespace ctpwa
