@@ -76,6 +76,22 @@
 14. **测试隔离修正**：`tests/rootio/test_runtime.py` 的两个进程级 memo 用例在断言
     “首次不命中、第二次命中”前显式清空 `_PROBE_MEMO`/`_SELF_CHECK_MEMO`，避免受前序
     用例（`real_ensure` 等）预热影响而依赖执行顺序。
+15. **集群预检脚本（P4 准备）**：新增 `scripts/cluster/rootio_precheck.sh`：检查
+    python/g++/root-config/ROOT 头文件/libCore/缓存可写性，运行 runtime `--ensure`
+    （编译或命中缓存 + 干净自检 + 产物准入），审计 helper `ldd` 不含 ROOT/Python/torch，
+    可选 `--inprocess-probe` 显式跑同栈探针；输出 PASS/WARN/FAIL 与退出码。按 v0.2.5
+    “本地优先”，集群作业/矩阵验证留待后续集群统一测试阶段。
+
+### 2.1 本轮未实现 / 明确延后的可选项
+
+- **Python/config 层原子写选项**（临时路径 + close 后 rename、符号链接/权限处理）：
+  设计稿 §8.4 将其定为默认输出之外的 Python 层可选能力；本轮默认 `RECREATE` 直写与
+  v1.0 schema 保持不变，未新增该 Python 选项。
+- **schema >1.0 元数据写出**：`rootio_result_open(mode="UPDATE")` 与 C ABI/helper/facade
+  已实现并有测试；Python 层按 `schema_profile` 升版并写自描述元数据/适配旧文件的路径
+  尚未实现（当前 `schema_profile` 仅接受 `"1.0"`）。
+- **集群 precheck 与矩阵**：只准备 `rootio_precheck.sh`；集群登录/计算节点矩阵、X06
+  集群组合与真实作业 smoke 留待后续阶段（本地优先）。
 
 ## 3. 本地验证摘要
 
