@@ -4,6 +4,38 @@
 
 ### Added
 
+- **rootio v2：主扩展去 ROOT 依赖（2026-12-24；设计见 `doc/MAIN_PROGRAM_ROOTIO_REDESIGN.md`）**：
+  - **主扩展零 ROOT**：`setup.py` 不再查 `root-config`/链接 ROOT；`_cpu.so`/`_cuda.so`
+    无 ROOT include/DT_NEEDED/未定义符号。公共头与 `src/`（除包内 `ctpwa/rootio_src/`）
+    不再出现 ROOT 类型；`MassHistConfig`/`AngleHistConfig`/`DalitzHistConfig` 与
+    `CalculateMassHist/AngleHist/DalitzHist` 删除；`RootResultWriter` 去 `TFile*`/`file()`，
+    改为 host 编码 + `rootio::ResultWriter`，`close()` 显式上报写盘错误（析构仅兜底）。
+  - **rootio v2 C ABI（`ctpwa/rootio_src/`，随包源码）**：句柄式 `rootio_reader` /
+    `rootio_result` / `rootio_tgen` + `rootio_write_mc_events` + 版本/自检/诊断；
+    32 字节定长 header helper RPC 协议（fd/UDS 双端点、HELLO 校验、分块帧、上限校验）；
+    写盘错误经 ROOT error-handler 捕获在 `close()` 上报；`saved_weight`/legends/直方图/
+    `TMatrixD`/`integrals` schema 与 v1.0 一致；`rootio_result_open` 支持 `RECREATE`/`UPDATE`。
+  - **默认 helper 后端**：最小 C++ `ctpwa-rootio-helper`（不链接 ROOT/Python/torch，只
+    `dlopen` 运行期编译的 rootio），干净目标 ROOT 环境常驻，孤儿回收（PDEATHSIG + EOF），
+    stderr 日志与错误尾部；`ctpwa/rootio_runtime.py` 独立 runtime（缓存 key 含 libCore
+    build-id、flock 原子发布、暖缓存干净环境自检、产物准入：ABI/SONAME/RPATH/GLIBC/GLIBCXX）；
+    顶层 `ctpwa_rootio_runtime.py` 提供 `ctpwa-rootio-runtime` console 入口（不 import ctpwa）。
+  - **in-process 仅 opt-in**：`CTPWA_ROOTIO_MODE=inprocess` 时先跑真实环境探针（按父进程
+    `/proc/<pid>/maps` 复现已加载 ABI 敏感库）；失败明确报错并建议默认 helper；探针不通过
+    绝不 `dlopen`；异 prefix PyROOT 禁止 inprocess、默认 helper 仍可用。
+  - **模块迁移**：`DataReader`/`BatchIntegrals`/`EventWriter`/`TGenPhaseSpaceSource`/
+    `RootResultWriter`/`AnalysisWrite`/`ResultBuilder`/`Figure` 全部经 rootio facade；
+    直方图保留 GPU 分 bin 与逐卡 `float` 量化 + 2D `y`-fast 布局映射（默认输出逐位兼容）；
+    `AnalysisWrite` 正常路径显式 `close()`（在完成日志/`refreshMemoryLedger()` 之前）；
+    `writeResult`/`writeInterfResult` 新增可选 `schema_profile="1.0"`（未知版本拒绝）。
+  - **行为修复**：`DataReader` `fileinfo` 分支覆盖 off-by-one（`>= 3 + N`，原 `2 + N`
+    越界）独立前置修复；`readWeightValuesFromFile` 的 `expected` 语义与 `DataReader`
+    参数 2/3 角色注释按实现修正。
+  - **测试**：新增 `tests/rootio/`（ABI 13 例、runtime、helper 协议/负向）、
+    `tests/contracts/test_rootio_static.py`、默认 helper 全链路/schema v1.0/写失败注入/
+    inprocess 门禁/`DataReader` ROOT 输入测试；`tests/cpu_backend/test_result_writer.cpp`
+    改为不链 ROOT/Python/torch 的纯 host harness（runtime CLI → helper UDS → `bind(desc)`）。
+
 - **ToyMC GPU 批处理并入（2026-12-21；MERGE_TO_MAIN PR1–PR3）**：
   - **PR1 direct intensity**（`ComputeResults.cu`）：新增 CPU/CUDA 双后端
     `computeTotalIntensityDirect`，按实测工作量在 direct kernel 与旧 cuBLAS

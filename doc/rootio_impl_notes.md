@@ -1,0 +1,105 @@
+# rootio v2 实施记录（对照 `MAIN_PROGRAM_ROOTIO_REDESIGN.md` Draft v0.2.7）
+
+> 日期：2026-12-24；工作分支：`refactor/rootio-v2`（基线 `docs/rootio-redesign` @ `82a9abd`）。
+> 目的：记录实施中的具体接口/实现决策、与设计稿的偏差、以及本地验证结论，便于回溯与复核。
+
+## 1. 交付物地图
+
+| 模块 | 位置 |
+|---|---|
+| rootio v2 C ABI 实现 | `ctpwa/rootio_src/rootio.cpp`、`ctpwa/rootio_src/rootio_abi.h`（权威 ABI 头，随 wheel 分发） |
+| C++ facade 公共头 | `include/rootio/RootIO.h`、`include/rootio/rootio_abi.h`（转发） |
+| helper RPC 协议 | `include/rootio/RootIOProtocol.h`（header-only：32B header、分块帧、payload 编解码、超时） |
+| facade 实现 | `src/rootio/RootIO.cpp`（状态机/RAII/路径/fallback）、`RootIOBackendHelper.cpp`、`RootIOBackendInprocess.cpp`、`RootIOInternal.h` |
+| pybind 胶水 + 回调 | `src/app/RootIOPyBindGlue.cu`、`include/rootio/RootIOPyBindGlue.h`、`ctpwa/rootio_builder.py` |
+| 最小 helper | `src/rootio/helper_main.cpp` → 构建为 `ctpwa/bin/ctpwa-rootio-helper`（`setup.py` 自动构建，随 wheel 分发） |
+| runtime / 入口 | `ctpwa/rootio_runtime.py`（自包含 stdlib）、`ctpwa_rootio_runtime.py`（console `ctpwa-rootio-runtime`） |
+| 迁移的消费者 | `DataReader`、`BatchIntegrals`、`EventWriter`、`TGenPhaseSpaceSource`、`RootResultWriter`、`AnalysisWrite`、`ResultBuilder`、`Figure` |
+| 测试 | `tests/rootio/`（ABI/runtime/helper）、`tests/contracts/test_rootio_static.py`、`tests/functional/test_rootio_e2e.py`、`test_rootio_inprocess.py`、`test_data_reader_root.py`、`tests/cpu_backend/test_result_writer.cpp` + `rootio_test_harness.h` + `verify_result_writer.py` |
+
+## 2. 与设计稿的偏差 / 补充决定
+
+1. **链接库增加 `libMathCore`**（设计稿 §7.1 列了 `Core/RIO/Tree/Hist/Matrix/Physics`）：
+   `TGenPhaseSpace` 在 `libPhysics`，但 `gRandom`/`TRandom3` 在 `libMathCore`；在
+   `-Wl,-z,defs` 下必须显式链接。`root-config` 6.40.02 / 6.42.02 实测均通过；直接
+   `DT_NEEDED` 为 `libCore, libRIO, libTree, libHist, libMatrix, libPhysics, libMathCore`
+   （`--as-needed` 未带入 `Imt/Net/MultiProc`）。
+2. **helper 传输采用“通用分块帧”而非按命令分段**：`RootIOProtocol.h` 的
+   `send_message/recv_message` 自动把任意逻辑 payload 拆成 ≤64MB 的帧（`kFlagMore`），
+   接收端逐帧校验 `payload_len <= max_frame_bytes` 后重组；这样 reader/result/mc/tgen
+   全部命令共享同一套上限保护，无需为每个命令单独定义流式协议。默认
+   `max_frame_bytes=512MB`，可由 `CTPWA_ROOTIO_MAX_FRAME_BYTES` 覆盖；`--io-timeout`
+   通过 `poll` 实施，连接 socket 设为 `O_NONBLOCK`（`MSG_NOSIGNAL` 发送）。
+3. **HELLO 同时承载版本与日志信息**：除协议/ABI/ROOT build/runtime 版本外，回传
+   `helper_log`、`rootio_so`、`helper_pid`、`parent_pid`；client 二次校验并据此在
+   helper 意外退出时读取日志尾部（64KB）拼入错误。
+4. **`rootio_check` 缓存成功结果**：在同一进程内重复调用直接 OK；校验 TROOT/Cling
+   （`ProcessLine("1+1;")`）与 `TLorentzVector` 字典。build/runtime 版本一致性由
+   loader/backend 校验（不放在 `rootio_check` 里，避免每次库版本升级都重编 cache）。
+5. **结果写错误捕获**：`rootio_result_write_*` 及 `rootio_result_close` 通过 RAII
+   ROOT error-handler 捕获 `kError`/`kSysError` 及以上错误，并检查 `Fill/Write` 返回值；
+   一旦出现写错误，句柄被标记，后续 `close()` 仍返回 `ROOTIO_EWRITE` 并带错误摘要。
+   对 `/dev/full`、只读目录、`RLIMIT_FSIZE` 等均有测试。
+6. **`RootResultWriter` 的 plot 目录**：`writePlotTitles` 仅在 `display.size()>=2` 时调用
+   `write_axis_labels`；旧实现在 `display.size()<2` 时仍会 `mkdir` 空目录，现改为由后续
+   直方图写入创建。所有真实 plot 都有 `nbins>0`，默认输出对象/目录一致。
+7. **`DataReader` 读 ROOT 模型**：沿用 `.dat` 语义与“打印错误 + 返回已读部分/空 map”的
+   非抛异常约定；面向 `BatchIntegrals` 的共享 reader 通过可选尾部参数
+   `rootio::Reader* shared_reader` 传入（调用方在同一顶层调用内用栈上 RAII 对象持有，
+   绝不做跨调用 static 缓存）；四动量按 100k 事件分块读取以限制单次传输/缓冲。
+8. **`tgen` 语义**：`TGenPhaseSpaceSource` 保留 2..18 校验、`seed=0` 映射（
+   `0x9E3779B97F4A7C15ULL`，低 32 位生效）、`weightMax` 缓存、跨批 RNG 与 `gRandom`
+   诊断；错误路径先通过 `rootio_tgen_diagnostics` 回读并更新 `lastGRandomSwapped/
+   Restored/gRandomRestoreCount` 再抛错。helper 模式下这些字段是 helper 进程内的计数。
+9. **`schema_profile`**：`writeResult` / `writeInterfResult` 追加尾部可选参数
+   `schema_profile="1.0"`（C++ 默认与 pybind kwarg 均有），目前只接受 `"1.0"`；其它值在
+   任何状态变更/文件创建前抛错。`rootio_result_open(mode="UPDATE")` 已在 ABI/helper/
+   facade 实现并有测试；本轮未新增 Python 层 `schema_profile>1.0` 的写出路径（留给后续
+   schema 版本独立冻结）。
+10. **缓存默认路径与本地验证**：默认 `~/.cache/ctpwa/rootio`（与设计一致）；本机沙箱
+    `$HOME` 只读，因此测试/conftest 使用仓库内 `build/rootio_cache`（
+    `tests/conftest.py` 在未设置 `CTPWA_ROOTIO_CACHE` 时默认为此；也可显式设置环境变量）。
+11. **`setup.py` 构建 helper**：`build_py` 与 `build_ext` 均调用幂等的
+    `build_rootio_helper()`，在打包 package_data 前产出 `ctpwa/bin/ctpwa-rootio-helper`；
+    sdist 通过 `MANIFEST.in` 带 `ctpwa/rootio_src/*`、`ctpwa_rootio_runtime.py` 与
+    `src/rootio/helper_main.cpp`。
+12. **未改动公开 Python API**：`ctpwa.__all__` 不变；新增 `_internal.rootio_info(connect=True)`
+    仅作诊断/测试用；`ctpwa/__init__.py` 只写入 `CTPWA_PYTHON_EXE`/`CTPWA_ROOTIO_RUNTIME`/
+    `CTPWA_ROOTIO_HELPER` 环境变量（`setdefault`，不覆盖用户显式设置）。
+13. **纯 C++ fallback 的 fork 安全门禁（§4.3）**：无 Python 回调且显式
+    `CTPWA_ROOTIO_MODE=inprocess` 时，`ensure_bound()` 需 fork/exec 独立 runtime CLI。
+    `RootIO.cpp` 在 fork 前检查 `/proc/self/maps`（`libcuda/libcudart/libcublas/libc10_cuda`）
+    与 `/proc/self/task` 线程数：若已映射 CUDA 库或多线程（>1），**明确拒绝**并提示在
+    初始化 CUDA/启动线程之前触发自举，或改用显式 `bind(desc)`/helper harness；不会在
+    不安全状态下 fork。Python builder 路径（默认 helper / inprocess 探针）不经过该
+    fallback。
+14. **测试隔离修正**：`tests/rootio/test_runtime.py` 的两个进程级 memo 用例在断言
+    “首次不命中、第二次命中”前显式清空 `_PROBE_MEMO`/`_SELF_CHECK_MEMO`，避免受前序
+    用例（`real_ensure` 等）预热影响而依赖执行顺序。
+
+## 3. 本地验证摘要
+
+- 构建：`CTPWA_BACKEND=cpu` 与 `CTPWA_BACKEND=cuda TORCH_CUDA_ARCH_LIST=12.0` 均可在无 ROOT
+  构建配置下编译；`readelf -d ctpwa/_cpu.so` 无 ROOT `DT_NEEDED`；`nm -u` 无 ROOT 符号。
+- helper：`ldd ctpwa/bin/ctpwa-rootio-helper` 仅 `libstdc++/libgcc_s/libc/libm/ld-linux`。
+- 默认 helper 全链路：`import ctpwa` 不触发 rootio；首次 `.root` I/O 经 Python builder →
+  runtime 编译/缓存 rootio → 启动常驻 helper → HELLO → RPC；主进程 `/proc/self/maps`
+  不含 `libCore`。
+- in-process opt-in：`CTPWA_ROOTIO_MODE=inprocess` 在同 ABI 环境探针通过后 `backend=inprocess`
+  且写出正常；异 prefix 伪 `ROOT` 在 builder 门禁被拒绝并提示改用默认 helper；默认 helper
+  不受其影响。
+- 跨版本：rootio 在 6.40.02 与 6.42.02 下均可编译；ABI 测试与最小读写自检两版本均通过；
+  `test_result_writer`（C++/helper/uproot）与 `test_plot_obs.py`（Python writeResult）在
+  6.42.02 下均通过，6.40/6.42 缓存 key 不同。
+- 回归（本机 CPU，默认 helper）：
+  - `pytest tests/contracts tests/rootio -q`：231 passed（contracts 138 + rootio 93，含
+    host C++ 编译合同、超时/崩溃/探针负向、memo/并发）；
+  - `scripts/run_tests.sh --no-build --profile functional`：590 passed；
+  - `scripts/run_tests.sh --no-build --profile debug-extended`：162 passed, 1 skipped（无 CUDA 设备）；
+  - `bash tests/cpu_backend/build_and_run.sh`：全部目标通过（含纯 host `test_result_writer`
+    → `verify_result_writer.py`、`test_data_reader`、`test_model_host_only` 11975 checks）；
+  - `python scripts/check_test_migration.py --strict`：788/788 covered；
+  - wheel 打包验证：`bdist_wheel` 产出含 `_cpu.so`/`_cuda.so`、`ctpwa/bin/ctpwa-rootio-helper`、
+    `ctpwa/rootio_src/*`、`ctpwa/rootio_runtime.py`、`ctpwa_rootio_runtime.py`；安装到临时
+    target 后从 wheel 内 `rootio_src` 冷编译 rootio、启动 wheel 内 helper 并成功
+    `writeResult`/`ctpwa-rootio-runtime --version`。

@@ -29,22 +29,24 @@ CPU 并打印原因，便于在本地、集群和 CI 环境中使用同一套分
 | 操作系统 | Linux x86_64，glibc ≥ 2.34 | 适用于 AlmaLinux/RHEL 9、Ubuntu 22.04 等 |
 | Python | 3.12 | 当前 PyPI wheel 的构建环境 |
 | PyTorch | 2.12+ | 发布流程使用 `2.12.0+cu126` |
-| ROOT | 6.26+ | 数据读取和结果输出；使用前加载 `thisroot.sh` |
+| ROOT | 6.40 / 6.42（已验证） | 仅 `.root` 数据/结果与 `tgen` 的 rootio 后端使用；主扩展不编译、不链接 ROOT。首次 I/O 时需要 `root-config`、ROOT 头文件与 g++（或预编译同 root 身份的 rootio，见下文） |
+| C++17 编译器（g++） | 源码构建 / 运行期编译 rootio 时需要 | 无预编译 rootio 缓存时，rootio 按目标 ROOT 现场编译并缓存 |
 | NVIDIA GPU | 可选，sm_70 及以上 | 无 GPU 时可使用 CPU 后端 |
 | CUDA Toolkit | 源码构建 CUDA 后端时需要 | 发布构建使用 CUDA 12.9 |
 
 > PyPI wheel 已静态链接 yaml-cpp，使用 wheel 时不需要单独安装 yaml-cpp。
 > 源码编译则需要 C++17 编译器、yaml-cpp；构建 CUDA 后端还需要 CUDA Toolkit。
+> 主扩展本身**不需要** ROOT 头文件或 ROOT 库即可构建；ROOT I/O 由随包分发的
+> rootio 源码在运行期按目标 ROOT 编译（默认在干净的 helper 子进程中加载）。
 
 ## 安装
 
 ### 方式一：从 PyPI 安装
 
-先安装 ROOT 并加载环境，然后安装与当前 wheel 匹配的 PyTorch 和 CTPWA：
+安装与当前 wheel 匹配的 PyTorch 和 CTPWA 即可；导入 `ctpwa` 不要求预先
+`source thisroot.sh`（使用 `.root` 文件或 `tgen` 时才需要 rootio）：
 
 ```bash
-source /path/to/root/bin/thisroot.sh
-
 python -m pip install torch==2.12.0+cu126 \
   --index-url https://download.pytorch.org/whl/cu126
 python -m pip install ctpwa
@@ -69,8 +71,8 @@ print(ctpwa.build_info())  # 精度、复数类型和 CUDA 支持等构建信息
 git clone https://github.com/BHXiang/CTPWA.git
 cd CTPWA
 
-# 示例：使用 conda 提供 ROOT 和 yaml-cpp
-conda install -c conda-forge root yaml-cpp=0.8
+# 源码构建不需要 ROOT；示例：用 conda 提供 yaml-cpp
+conda install -c conda-forge yaml-cpp=0.8
 ```
 
 在仓库中编译开发用扩展：
@@ -103,6 +105,55 @@ export CTPWA_DEVICE=cpu
 
 `CTPWA_DEVICE` 是**运行期**选项，`CTPWA_BACKEND` 是**构建期**选项。CPU 后端适合调试
 和小样本；生产规模拟合通常仍建议使用 GPU。
+
+## rootio 与 ROOT I/O
+
+CTPWA 主扩展（`_cpu.so` / `_cuda.so`）不包含 ROOT 头文件、不链接 ROOT 库；所有
+`.root` 读取/写出与 `TGenPhaseSpace` 采样都经 `rootio` C ABI 完成。rootio 源码随包
+分发（`ctpwa/rootio_src/`），运行期按当前 `root-config` 指向的目标 ROOT 现场编译并
+缓存；ROOT 升级后缓存 key 变化会自动重编，主包无需重发。
+
+默认运行模式是**常驻 helper 子进程**（`ctpwa-rootio-helper`，随 wheel 分发；只
+`dlopen` rootio，不链接 ROOT/Python/torch）：
+
+```text
+主进程（无 ROOT） ── fd/UDS RPC ──► helper（干净目标 ROOT 环境） ──► rootio.so ──► ROOT
+```
+
+因此宿主 Python 的 OpenSSL / GLIBCXX / 已导入 PyROOT 与目标 ROOT 不匹配时，I/O 仍在
+隔离的 helper 中完成；主进程不会加载 ROOT。helper 的 stderr 日志在
+`<cache>/logs/helper-*.log`，失败时会附日志尾部。
+
+常用环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CTPWA_ROOT_CONFIG` | 自动发现 | 指定 `root-config`（严格模式；按 `ROOTSYS`/`CONDA_PREFIX`/`PATH` 查找） |
+| `CTPWA_ROOTIO_CACHE` | `~/.cache/ctpwa/rootio` | rootio 编译产物/helper 日志缓存目录 |
+| `CTPWA_ROOTIO_MODE` | `helper` | `helper`（默认、最稳定）或 `inprocess`（显式 opt-in：同 ABI 栈时省 RPC；启用前必须通过真实环境探针） |
+| `CTPWA_ROOTIO_SO` | — | 指定同目标 ROOT 身份的已编译 rootio（共享缓存/紧急补丁；仍做 ABI/SONAME/RPATH/GLIBC 准入校验） |
+| `CTPWA_ROOTIO_IO_TIMEOUT` | `120` | 批 I/O RPC 超时（秒） |
+| `CTPWA_ROOTIO_BUILD_TIMEOUT` | `300` | 构建 / 自检 / 探针超时（秒） |
+| `CTPWA_ROOTIO_MAX_FRAME_BYTES` | `536870912` | helper 单帧上限（超出自动分块传输） |
+
+说明：
+
+- **首次使用**需要可用的 `root-config`、ROOT 头文件与 g++（TGenPhaseSpace 还需要
+  `libMathCore`）；结果缓存后后续进程直接复用。若计算节点没有编译器/头文件，可在
+  **同目标 ROOT 环境**的登录节点预热共享缓存，或用 `CTPWA_ROOTIO_SO` 指向同 root
+  身份的 `.so`；这不是跨 ROOT 版本的预编译矩阵，目标 ROOT 变化必须重编。
+- **in-process 仅显式 opt-in**：设置 `CTPWA_ROOTIO_MODE=inprocess` 后，runtime 会先在
+  与主进程环境一致的子进程中加载 rootio 并通过真实环境探针（复现已加载的
+  OpenSSL/GLIBCXX/libCore 等库）；探针失败会明确报错，不会在主机进程内冒险
+  `dlopen`。默认 helper 不受宿主已加载 PyROOT 影响。
+- **输出 schema v1.0 冻结**：默认 `writeResult` / `writeInterfResult` 的对象名、分支
+  顺序/类型、直方图 bin（逐卡 float 量化）、矩阵与 `integrals` 语义与旧实现一致；
+  `writeResult(..., schema_profile="1.0")` 为可选参数，目前仅支持 `"1.0"`，未知版本
+  在改状态/写文件前拒绝。
+- **写盘失败可感知**：正常路径显式 `close()` 并检查落盘/`flush` 错误（如满盘、
+  `/dev/full`）；失败会抛异常且不打印成功日志，不会静默产出残缺文件。
+- 公开 Python API 与 `.dat` 输入/输出格式不变；`ROOT` 输入 `fileinfo` 仍支持
+  `[ROOT, 文件, TTree, 分支...]`（分支覆盖需要 `>= 3 + N` 项；畸形短列表回退到粒子名默认分支）。
 
 ## 快速开始
 
