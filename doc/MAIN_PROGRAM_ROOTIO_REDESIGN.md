@@ -1,10 +1,10 @@
 # CTPWA 主程序 ROOT 去依赖与 rootio.so 重设计
 
-> 状态：**Draft v0.2（评审修订稿，尚未实施）**
+> 状态：**Draft v0.2.1（评审修订稿，尚未实施）**
 > 日期：2026-12-24
 > 适用范围：CTPWA 主扩展（`ctpwa._cpu` / `ctpwa._cuda`）、pybind 公共 API、输入/输出/事件/ToyMC 模块、rootio C ABI、运行期加载与部署、测试与 CI
 > 前置依据：[README.md](README.md)（L01–L11、X01–X09 原型验证）、session `cc0f6d47` 评审、X06 固定宿主矩阵、X09 C++ 宿主对照
-> 代码基线：基于 `refactor/model-runtime-m1`（`ac92fb9`）源码逐项核对；Draft v0.1 原样导入基线提交后，Draft v0.2 修订项见 §13 修订记录
+> 代码基线：基于 `refactor/model-runtime-m1`（`ac92fb9`）源码逐项核对；Draft v0.1 原样导入基线提交后，Draft v0.2 修订项见 §13.2，Draft v0.2.1 小修（Fit 架构与触发范围）见 §13.3
 
 ---
 
@@ -21,7 +21,7 @@
    - `setup.py` 删除 ROOT 查找/链接；
    - `include/app/Analysis.h`、`include/output/Figure.cuh` 去掉 ROOT include；
    - 直方图分 bin 改为纯 host 数组/`FitPlot`，`Figure.cu` 不再创建 `TH1F/TH2F`；
-   - `DataReader`/`BatchIntegrals`/`EventWriter`/`RootResultWriter`/`TGenPhaseSpaceSource` 改成调用 rootio C++ facade；facade 在真正进入 ROOT 分支时通过 `ensure_bound()` **惰性自举**（纯 `.dat` 路径绝不触发，也不依赖 Python 预先手动 bind）；
+   - `DataReader`/`BatchIntegrals`/`EventWriter`/`RootResultWriter`/`TGenPhaseSpaceSource` 改成调用 rootio C++ facade；facade 在真正进入 ROOT 分支时通过 `ensure_bound()` **惰性自举**（只有完全无 `.root` 读写/`tgen` 的路径不触发；`.dat` 输入本身不触发，但 Fit 的 `writeResult` 写 `.root` 仍会触发；不依赖 Python 预先手动 bind）；
    - `RootResultWriter` 保留现有公共方法（便于 `AnalysisWrite.cu` 与测试迁移），内部改成 host 编码 + rootio 写入；
    - 公共 Python API 与默认输出 schema 尽量保持不变。
 5. **部署必须分模式**：X06 已证明“固定 CTPWA Python 宿主 + 任意系统 ROOT 切换”不能用当前 in-process 方式无条件保证（OpenSSL 3.5/3.6 混配）。建议：
@@ -161,6 +161,8 @@ _rootio.so（针对目标 root-config 编译、缓存）
   └─ 目标 ROOT 库（libCore/libRIO/libTree/libCling/libNet/...）
 ```
 
+> 以一次 Fit + `writeResult` 为例的旧链路 / 新链路对照见 §4.4。
+
 ### 4.2 主程序与 rootio 的职责边界
 
 | 归属 | 内容 |
@@ -184,7 +186,7 @@ _rootio.so（针对目标 root-config 编译、缓存）
    - 负责：找 `root-config`、校验头文件、计算 key、用 `g++` 编译 rootio.cpp、`flock` 并发保护、临时文件+`os.replace`、暖缓存自检、死缓存清理、返回描述符 `{so_path, root_prefix, root_libdir, root_version, abi}`。
    - 第一阶段不重复造 C++ 构建逻辑；已测试的 Python loader 先投产。若未来需要非 Python 的 C++ 主程序/无 Python 测试，再把构建/缓存迁到 C++ 或独立 `ctpwa-rootio-build` CLI。
 2. **加载/门禁层（C++ facade + Python 预检）**
-   - **C++ facade 惰性自举（`ensure_bound()`，核心机制）**：rootio 的所有 C++ 调用点（`.root` 读取、`.root` 写出、`tgen` 采样）在真正进入 ROOT 分支时先调用 `ensure_bound()`；`.dat` 路径或纯内存数值路径**绝不调用**。`ensure_bound()` 用 `std::call_once`/原子状态保证每进程最多初始化一次：
+   - **C++ facade 惰性自举（`ensure_bound()`，核心机制）**：rootio 的所有 C++ 调用点（`.root` 读取、`.root` 写出、`tgen` 采样）在真正进入 ROOT 分支时先调用 `ensure_bound()`；只有不涉及任何 `.root` 读写/`tgen` 的纯内存或 `.dat` 路径不调用（注意 `.dat` 输入本身不触发，但 Fit 的 `writeResult` 写出 `.root` 仍会触发，见 §4.4）。`ensure_bound()` 用 `std::call_once`/原子状态保证每进程最多初始化一次：
      - 若 Python 已注册 builder 回调（`import ctpwa` 时通过 pybind 注册，回调内完成下述 Python 预检、构建层 `ensure`、backend 选择与环境收敛，返回 `BuildDescriptor`），在持有 GIL 的调用上下文执行该回调；
      - 若未注册 Python 回调（如独立 C++ `main()` 测试二进制，不链 `libpython`），C++ 直接 `fork`/`exec`（不用复杂 pre-exec 回调）运行 `<python> -m ctpwa.rootio_runtime --ensure --json` 子进程获取描述符。`<python>` 优先取环境变量 `CTPWA_PYTHON_EXE`（由 `ctpwa/__init__.py` 在 import 时写入 `sys.executable`），其次取 `python3`；不链 `libpython`、不涉及 GIL。
    - Python builder/回调在构建或 `dlopen` 前完成：
@@ -206,7 +208,99 @@ _rootio.so（针对目标 root-config 编译、缓存）
      - I/O 都是批量操作（整块读取、整棵树写、整批 tgen），helper 通信成本可接受；不在每条事件/微秒级回调路径上使用。
    - 两种 backend 对上层提供相同的 `ctpwa::rootio::Reader/ResultWriter/TGenPhaseSpace` 接口；业务层不感知模式。
 
-> 建议的默认策略：**同 ABI 栈默认 in-process；preflight 失败或显式请求时使用 helper；不要把 in-process 当作“系统 ROOT 任意切换都可用”的承诺。** X06 已证明固定宿主 + 6.40 plain 会失败，这不是调整 loader 代码能消除的（详见 §6.4）。
+> 建议的默认策略：**同 ABI 栈默认 in-process；preflight 失败或显式请求时使用 helper；不要把 in-process 当作“系统 ROOT 任意切换都可用”的承诺。** X06 已证明固定宿主 + 6.40 plain 会失败，这不是调整 loader 代码能消除的（详见 §7.2–§7.3）。
+
+### 4.4 以 Fit 为例：旧链路与新链路
+
+> 这一节把“主程序去 ROOT”映射到现有 Fit 调用链上。用户视角的旧链路可简写为
+> `ConfigParams(ConfigParser) → DecayInfo → Runtime → Analysis → result.root`；
+> 代码中 Runtime 的 `RuntimeSpec/ResolvedRuntimeSpec/FitExecutionPlan/AmplitudeRuntime`
+> 与 `EventData` 的装配在 `analysis::initialize()` 内完成，下面按装配顺序展开。
+
+#### 4.4.1 旧链路（当前代码；主扩展直接链 ROOT）
+
+```text
+config.yml
+  → ConfigParser（ConfigParams：配置/参数）
+  → DecayInfo（静态模型、ParameterPlan）
+  → analysis::initialize()
+        ├─ 读 data / phsp / bkg / *_weights
+        │    DataReader → TFile/TTree/TLorentzVector
+        │    readWeightValuesFromFile → TTree（double）
+        ├─ EventData（host：四动量/权重/Σw/resident 布局）
+        ├─ RuntimeSpec → ResolvedRuntimeSpec → FitExecutionPlan
+        │    → RuntimeBuilder/AmplitudeRuntime（模型展开、常驻 A）
+        └─ AnalysisState（θ/A/Gram）
+  → Fit（getNLL/getHessian/…；数值计算）
+  → writeResult(...)
+        ├─ ResultBuilder/MatrixIntegrator/MatrixErrors → FitResult（host）
+        │    （当前 ResultBuilder 内临时创建 TH1F/TH2F；RootResultWriter 直接建 ROOT 对象）
+        └─ RootResultWriter：TFile/TTree/TH1F/TH2F/TMatrixD/TObjString
+             → result.root
+```
+
+- 旧主扩展 `_cpu.so`/`_cuda.so` 同时承载数值核与全部 ROOT 代码：`setup.py` 注入 `root-config --incdir/--libdir/--libs`，公共头/`.cu` 直接 include ROOT。
+- 外围同样直接依赖 ROOT：`BatchIntegrals`（entries）、`DataReader`（ROOT 四动量/权重）、`EventWriter`（`mc`）、`TGenPhaseSpaceSource`（`TGenPhaseSpace`/`TRandom3`）、`RootResultWriter`（全部结果对象）。
+- 即使输入是 `.dat`，主扩展仍链接 ROOT，且 `writeResult` 仍要写 `.root`。
+
+#### 4.4.2 新链路（rootio 化后的 Fit）
+
+```text
+config.yml
+  → ConfigParser → DecayInfo → RuntimeSpec/FitExecutionPlan/AmplitudeRuntime
+        │                       （不变；纯 host/CUDA，无 ROOT）
+        ▼
+  analysis（主扩展 _cpu/_cuda：无 ROOT include、无 ROOT DT_NEEDED）
+        ├─ 输入 .dat：DataReader 纯 host（不触发 rootio）
+        ├─ 输入 .root：DataReader → rootio::Reader ── C ABI ──► rootio.so
+        │               （四动量、权重、entries 同一边界）
+        ├─ Fit：AnalysisState/AmplitudeRuntime（不变）→ FitResult
+        │       （host：FitPlot/矩阵/树数组/legends；float 量化见 §6.2）
+        ├─ writeResult：RootResultWriter（host 编码，无 TFile）
+        │     → rootio::ResultWriter ── C ABI ──► rootio.so ──► result.root
+        ├─ writeInterfResult / writeMC / ToyMC.write(.root)
+        │     → rootio_result_saved_weight / rootio_write_mc_events
+        └─ TGenPhaseSpaceSource → rootio_tgen ── C ABI ──► rootio.so
+  rootio 运行期（无 ROOT）：rootio_runtime（构建/缓存/preflight）+ ensure_bound()
+        ├─ in-process：主进程 dlopen rootio.so（同 ABI 栈，一进程一套 ROOT）
+        └─ helper：干净目标 ROOT 的常驻 helper；主进程不加载 ROOT，RPC 传句柄/批量数组
+```
+
+- **不变的部分**：`ConfigParser → DecayInfo → RuntimeSpec/FitExecutionPlan/AmplitudeRuntime → analysis` 及 Fit 数值路径不变；`FitResult` 仍是 host-only 数据契约。
+- **变化的部分**：`analysis` 不再 include/链接 ROOT；输入/输出的 ROOT 操作由 rootio C ABI 承担；结果 schema 不变。
+- **Fit 的读写边界**：
+  - 读：`.dat` 输入（且权重为常数/`.dat`）不触发 rootio；`.root` 数据/phsp/bkg/权重在 `analysis::initialize()` 或 `BatchIntegrals` 读取时触发。
+  - 写：`writeResult`/`writeInterfResult` 无论输入是 `.dat` 还是 `.root`，都会写 `.root`，因此在 writer 打开结果文件前触发 rootio。
+  - MC：`writeMC`/`ToyMC.write` 写 `.root` 时走 rootio；写 `.dat` 不触发；`TGenPhaseSpaceSource` 构造/采样走 `rootio_tgen`。
+  - 纯数值 API（`getNLL`/`getHessian`/`getFitFractions` 等）不触发 rootio。
+- **Float 量化/2D 布局**仍由 host 保持（§6.2）；`RootResultWriter` 只做 host 编码与 rootio 调用；rootio 不做分 bin/归一化。
+- **In-process vs helper**：输出 schema 相同；in-process 由主进程内 rootio 写文件；helper 把 `FitResult` 数组/参数传到干净 helper 进程，由 helper 内 rootio 写同一 `result.root`（reader/tgen 同样在 helper）。`ensure_bound()` 只在真正进入上述 ROOT 分支时触发。
+
+旧/新链路逐层对照：
+
+| Fit 阶段 | 旧链路 | 新链路 |
+|---|---|---|
+| 配置/模型 | `ConfigParser` → `DecayInfo` | 不变 |
+| Runtime | `RuntimeSpec` → `FitExecutionPlan` → `AmplitudeRuntime` | 不变（主扩展无 ROOT） |
+| 输入 | `DataReader`/`BatchIntegrals` 直接 `TFile/TTree` | `rootio::Reader`；`.dat` 输入旁路 |
+| Fit | `AnalysisState`/`AmplitudeRuntime` | 不变 |
+| 结果组装 | `FitResult` + 临时 `TH1F/TH2F` | `FitResult`（host；逐卡 float→`FitPlot`，§6.2） |
+| 写出 | `RootResultWriter` 直接建 ROOT 对象 | `RootResultWriter` host 编码 → `rootio_result` |
+| 主扩展 | 含 ROOT include/DT_NEEDED | 无 ROOT；loader/backend 负责 rootio |
+
+触发时机速查（Fit 场景）：
+
+| 调用 | 输入 `.dat` | 输入 `.root` | 触发点 |
+|---|---|---|---|
+| `ctpwa.analysis(config)` | 读入不触发（权重非 ROOT 时） | `analysis::initialize()` 读数据时触发 | 输入 |
+| `getNLL`/`getHessian`… | 不触发 | 不触发 | — |
+| `writeResult` | 写出 `.root` 时触发 | 写出 `.root` 时触发 | 输出 |
+| `writeInterfResult` | 输出触发 | 输出触发 | 输出 |
+| `writeMC`/`ToyMC.write` | `.dat` 不触发；`.root` 触发 | 同左 | 输出 |
+| `TGenPhaseSpaceSource` | 构造/采样触发 | 构造/采样触发 | tgen |
+
+> 因此“纯 `.dat` 路径绝不触发 rootio”只适用于**没有任何 `.root` 读写/tgen** 的流程；
+> 对 Fit 而言，`.dat` 输入只是省掉读入侧 rootio，`writeResult` 仍会在写出侧触发。
 
 ---
 
@@ -490,7 +584,7 @@ void bind(const BuildDescriptor& desc);
 
 // 惰性自举：未显式 bind 时自动完成构建/加载（Python 回调或子进程 CLI fallback，见 §4.3）。
 // 所有 Reader/ResultWriter/TGenPhaseSpace 方法内部在访问 rootio 前自动调用 ensure_bound()，
-// 调用方无需手动 bind，纯 .dat 路径也不会触发本函数。
+// 调用方无需手动 bind；只有无任何 ROOT I/O 的路径不触发（Fit 的 writeResult 因写 .root 仍会触发，见 §4.4）。
 void ensure_bound();
 
 // 访问入口（纯 C++ STL 类型，绝不依赖 pybind11 / torch 头或符号，方便纯 C++ 测试直接链接）
@@ -840,7 +934,7 @@ class TGenPhaseSpace { ... };// create/set_seed/weight_max/generate/diagnostics
 | B1（阻塞） | §10 | **修正阶段顺序矛盾**：P3 退出条件改为“已迁移模块及公共头无 ROOT include”（不含 tgen/ToyMC），“主扩展整体无 ROOT 编译/链接”放到 P4 完成后的 P5 验收 | `TGenPhaseSpaceSource.cu:15-18`、`ToyMCBindings.cu` 到 P4 才迁移，v0.1 的 P3 无法达成全扩展无 ROOT 编译 |
 | B2（阻塞） | §7.1、§10 P1 | **补齐 v2 链接库 `Hist`、`Matrix` 与 `-Wl,-z,defs`**；说明 v2 现场编译耗时预算 3–6s 并更新 CI 超时与 `L03` NEEDED 断言 | v1 `DEFAULT_LIBS` 只有 `Core/RIO/Tree/Physics`，v2 新增 `TH1F/TH2F`（`libHist`）与 `TMatrixD`（`libMatrix`） |
 | B3（阻塞） | §6.1、§9.3 | **明确 wheel `package_data` 打包**：源码放 `ctpwa/rootio_src/`，`setup.py` 加 `package_data`、`MANIFEST.in` 同步，CI 检查 wheel 内容与从安装后 wheel 源码编译 | 现有 `setup.py:484` 写死 `packages=["ctpwa"]` 且无 `package_data`；`MANIFEST.in` 不含 `ctpwa` 下的 `.cpp/.h` |
-| B4（阻塞） | §4.3、§5.7、§6.4、§9.1、§10、§11 | **将手动 `bind()` 改为 C++ `ensure_bound()` 惰性自举**：仅在真正进入 ROOT 路径触发（纯 `.dat` 不触发）；有 Python 回调走回调，无 Python 环境走 `fork/exec` 子进程 `<python> -m ctpwa.rootio_runtime --ensure`（用 `CTPWA_PYTHON_EXE`），facade 不依赖 pybind/torch；改造后的 `test_result_writer` 自身不链 ROOT | `analysis` 经 pybind `pybind11::init` 直接在 C++ 构造内读数据；现有 `test_result_writer` 是不链 `libpython`/`libtorch` 的独立 C++ `main()`（`tests/cpu_backend/build_and_run.sh:233-246`），v0.1 的“未 bind 报错”会挂 |
+| B4（阻塞） | §4.3、§5.7、§6.4、§9.1、§10、§11 | **将手动 `bind()` 改为 C++ `ensure_bound()` 惰性自举**：仅在真正进入 ROOT 路径触发（只有无任何 `.root` 读写/`tgen` 的路径不触发；`.dat` 输入不触发，但 Fit 的 `writeResult` 写 `.root` 仍触发）；有 Python 回调走回调，无 Python 环境走 `fork/exec` 子进程 `<python> -m ctpwa.rootio_runtime --ensure`（用 `CTPWA_PYTHON_EXE`），facade 不依赖 pybind/torch；改造后的 `test_result_writer` 自身不链 ROOT | `analysis` 经 pybind `pybind11::init` 直接在 C++ 构造内读数据；现有 `test_result_writer` 是不链 `libpython`/`libtorch` 的独立 C++ `main()`（`tests/cpu_backend/build_and_run.sh:233-246`），v0.1 的“未 bind 报错”会挂 |
 | B5（阻塞） | §6.2、§5.5、§8.3、§9/§10 | **保留直方图逐卡 `float` 量化与 2D 布局映射**：不新写 CPU 分 bin，直接复用 GPU `hb`；`dst[bx*nb_y+by] += float(hb[by*nx+bx])`；`write_hist2` 写明 `contents[ix*ny+iy]`；A/B 直方图在保留量化时要求逐位一致，去掉量化须改容差为 ~1e-6；2D 按 `(x,y)` 坐标比对 | `Figure.cu:711,729-732` 先 `SetBinContent` 进 float `TH1F/TH2F` 再被 `acc2d`（`ResultBuilder.cu:573-579`）累加进 `y` 最快的 `FitPlot`；v0.1 去掉中间量化后在多卡下会有 ~1e-7 误差，直接撞 `1e-12` 判据 |
 | B6（阻塞） | §5.6、§7.4 | **补全 `tgen` 精确状态契约**：`seed=0` 常量为 `0x9E3779B97F4A7C15ULL` 且截断到 `UInt_t`（`0x7F4A7C15`）；`n==0` 时 `restore_count` 不增、`last_swapped=false`、`last_restored=true`；非空批 guard 内先 `SetDecay` 再 `Generate`，`restore_count` 成功/异常均 +1；`weight_max` 用缓存值；说明 helper 模式 `gRandom` 诊断作用于 helper 内 | `TGenPhaseSpaceSource.cu:35,135,244-307` 与 `tests/scenarios/test_toymc_process.py:175-215` 的 `torch.equal` / `gRandomRestoreCount` 断言 |
 | B7（阻塞） | §4.3、§7.4、§5.6 | **Helper 生命周期与崩溃安全硬约束**：每主进程一个常驻 daemon（严禁每次调用 spawn）；`posix_spawn`/`exec` 立即启动；`PR_SET_PDEATHSIG` + socket EOF 双保险防 SLURM `SIGKILL` 孤儿；所有路径主进程转绝对路径；helper 崩溃不盲目重连续写，writer 需整体重写 `writeResult` | SLURM 强杀不执行 Python `atexit`；句柄式 `result_open/write/close` 与跨批 `tgen` 依赖持久状态 |
@@ -850,3 +944,12 @@ class TGenPhaseSpace { ... };// create/set_seed/weight_max/generate/diagnostics
 | C4（契约） | §5.5 | **所有写函数显式 `cd()` + RAII 保护 `gDirectory`**（含 `new TTree` 之前） | 现行 `writeLegends`/`writeSavedWeight` 依赖 `gDirectory` 恰好停在根目录；与 PyROOT 共存时可能误写用户文件 |
 | C5（契约） | §3、§5.3、§6.3、§10 P0 | **`DataReader` 参数 2/3 真实角色写清**（以 `.cu` 实现为准修正 `.h` 注释）、`expected` 参数真实语义、reader 跨分块复用、错误行为按调用点映射（`BatchIntegrals` 抛 `TORCH_CHECK` vs `DataReader` 非抛返回部分结果）、`read_double` 兼容 `Float_t` 叶、off-by-one 独立前置 commit | `DataReader.h:25-26,35` 注释与 `DataReader.cu:22-52,261-337` 实现不一致；`BatchIntegrals.cu:66-71,96-99,226` |
 | C6（契约） | §7.1、§7.2、§5.1 | **锁外自检的双重检查重建**（抢写锁后先确认是否已被他进程修好）；明确运行时改 `LD_LIBRARY_PATH` 只对 ROOT 懒加载有效、对 glibc `DT_NEEDED` 无效及 `setenv` 进程全局副作用；rootio 入口内部进程级互斥锁保护 `gROOT`/`gDirectory` | L11/X08 实验结论（`L11` 实测裸名 `dlopen` 不受运行期 `LD_LIBRARY_PATH` 影响）与共享缓存并发正确性 |
+
+### 13.3 Draft v0.2.1 小修（2026-12-24）
+
+| 编号 | 涉及小节 | 修订内容 |
+|---|---|---|
+| A1（架构） | §4.1、§4.4 | 新增“以 Fit 为例”的旧/新端到端链路、逐层对照表与触发时机速查表；明确 `ConfigParser → DecayInfo → RuntimeSpec/FitExecutionPlan/AmplitudeRuntime → analysis → FitResult → RootResultWriter → rootio → result.root` 的职责边界 |
+| A2（触发范围） | §0、§4.3、§5.7、§13.2 B4 | 修正“纯 `.dat` 路径绝不触发”的表述：只有**无任何 `.root` 读写/`tgen`** 的路径不触发；`.dat` 输入不触发，但 Fit 的 `writeResult` 写 `.root` 仍会触发 rootio |
+
+> 本小修只补架构与触发范围，不改变 v0.2 已冻结的 ABI / schema 设计；上一轮 review 中涉及的 helper 入口、GIL、`BuildDescriptor`、`PR_SET_PDEATHSIG` 与 close 错误传播等接口问题仍待决策（见 §11）。
