@@ -2015,4 +2015,28 @@ new_invariants:
 - file: tests/functional/test_toymc_gpu_sampler.py
   source: pr3_gpu_sampler
   note: PR3 GPU mask/compaction 与 host RejectionSampler 的 seed/Imax/重判/尾批/统计/weighted 回退 parity，以及 batch 计划诊断。
+- test: tests/contracts/test_write_state_static.py::test_write_paths_explicitly_close_writer_before_log_and_ledger_refresh
+  source: rootio_v2
+  note: rootio redesign：writeResult/writeInterfResult 正常路径显式 close() 且先于完成日志/refreshMemoryLedger（析构仅异常兜底）。
+- file: tests/contracts/test_rootio_static.py
+  source: rootio_v2
+  note: rootio v2 去 ROOT 静态边界（include/src 无 ROOT、setup/MANIFEST 打包 rootio_src、runtime/helper 入口自包含、默认 helper vs inprocess opt-in、IO 模块 facade 迁移、cpu_backend 纯 host harness）。
+- file: tests/functional/test_rootio_e2e.py
+  source: rootio_v2
+  note: rootio 默认 helper 全链路、schema v1.0/schema_profile、写失败注入（无成功日志/半截文件）、helper 干净环境 ldd/maps、tgen gRandom 诊断透传。
+- file: tests/functional/test_rootio_inprocess.py
+  source: rootio_v2
+  note: 默认 helper 与显式 CTPWA_ROOTIO_MODE=inprocess 门禁（异 prefix 伪 ROOT 拒绝/探针/非法 mode）、父进程异常退出后 helper 回收。
+- file: tests/functional/test_data_reader_root.py
+  source: rootio_v2
+  note: DataReader ROOT 输入回归（fileinfo 3+N 修复与 3+N-1 畸形回退、ROOT 四动量/权重 vs DAT NLL 一致）。
+- file: tests/rootio/test_rootio_abi.py
+  source: rootio_v2_rootio_core
+  note: rootio v2 C ABI 独立测试套件（rootio-core 所有；ctypes + uproot 读回，覆盖 reader/mc/result/tgen/失败注入/UPDATE/跨版本）。
+- file: tests/rootio/test_runtime.py
+  source: rootio_v2_runtime_helper
+  note: rootio runtime/loader 测试（runtime-helper 所有；ROOT 发现、cache key/§7.6 准入、干净环境、inprocess 探针、helper 编译/CLI/launcher 不 import ctpwa）。
+- file: tests/rootio/test_helper.py
+  source: rootio_v2_runtime_helper
+  note: 最小 C++ helper 测试（runtime-helper 所有；fd/UDS 端点、HELLO、帧/日志/孤儿回收、stub/real rootio roundtrip）。
 unmapped_new: []

@@ -14,12 +14,17 @@
 | `tests/functional/` | `functional` | “主要功能/API 还对吗？有没有量级退化？”公共 API、数值、写出/ToyMC/Objective、错误路径、宽松 perf/kernel 健康 | 每提交 / PR / 单卡 GPU 门禁 | CPU ≤8–10 min；CUDA ≤15–20 min |
 | `tests/scenarios/` | `scenario` | “3/4 体、trans、identical、chains_exact、fit fraction、state/write/plan 等过程还对吗？” | 合并前 / nightly / 发布前 | CPU ≤20–25 min；GPU 30–45 min |
 | `tests/contracts/` | `contract` | 三层之外：静态源码/include/架构/公共 API 面/文档/构建合同；`cuobjdump` kernel 资源、迁移不变量 | 每次提交 / CI | 通常 <10 s（`test_host_model_boundaries` 的 C++ 编译用例标 `slow`：重编约 1–3 min，二进制新鲜时 <1 s） |
+| `tests/rootio/` | —（rootio 专用；不自动加层 marker） | rootio v2 专项：C ABI、runtime loader/缓存/探针、最小 C++ helper 协议与纯 C++ harness（独立脚本/子进程；默认 helper） | rootio 改动 / 发布前 | ~90 s（93 用例） |
 | `tests/hardware/` | `hardware`（子目录再加 `multigpu`/`audit`/`large_mem`） | opt-in：多卡、40GB、CUDA alloc 审计、native float、真实数据 | 对应硬件门禁 / nightly | 按硬件 |
 
 公共设施：`tests/conftest.py`（全局 fixture / 自动层 marker / 环境快照；不放业务 helper）、
 `tests/support/`（`paths`/`configs`/`params`/`root_io`/`fd`/`ledger`/`static_audit`/`asserts`/
 `artifacts`/`perf`/`multigpu`/`golden`/`provenance`/`reporting`）。
 资产保持在 `tests/configs/`、`tests/data/`、`tests/golden/`、`tests/baselines/`、`tests/cpu_backend/`。
+
+rootio v2 默认走 **helper**（`CTPWA_ROOTIO_MODE` 缺省 = `helper`；in-process 仅显式 opt-in）。
+`tests/conftest.py` 在 `CTPWA_ROOTIO_CACHE` 未设置时默认指向仓库内 `build/rootio_cache`
+（不写可能只读的 `$HOME/.cache`；helper 日志在 `<cache>/logs/`）。
 
 ## 2. 常用命令（从仓库根执行）
 
@@ -63,6 +68,13 @@ bash scripts/verify_all.sh --with-gpu
 CTPWA_DEVICE=cpu CTPWA_QUIET=1 python3 -m pytest tests/debug \
   -m "debug_core and not cuda_required and not multigpu and not hardware and not large_mem and not native_float and not real_data" \
   -q --tb=short
+
+# rootio v2 专项（ABI / runtime / helper；独立于三层，~90 s；默认 helper）
+python3 -m pytest tests/rootio -q
+
+# 纯 host C++ 测试（含 test_result_writer/test_data_reader：runtime CLI → helper → bind，
+# 不链 ROOT/Python/torch；writer 输出由 verify_result_writer.py 用 uproot 读回）
+bash tests/cpu_backend/build_and_run.sh
 
 # 精确定位
 CTPWA_DEVICE=cpu CTPWA_QUIET=1 python3 -m pytest tests/debug/test_numerics_smoke.py -x --tb=long
@@ -136,11 +148,13 @@ CUDA：`not cpu_only and not multigpu and not hardware and not large_mem and not
 | 多卡卡数增量 / 事件切分 / batch cap | — | `tests/hardware/multigpu/` + `scripts/run_tests_multigpu.sh` |
 | 40GB 显存 / CUDA alloc 审计 / float / real data | — | 用例：`tests/hardware/audit/`、`scenarios/test_native_float.py`、`scenarios/test_real_data.py`、`tests/hardware/test_memory_monitor.py`；流程/opt-in 说明：`tests/hardware/{float,real_data}/README.md`、`run_tests_float.sh`、集群 job |
 | 静态架构 / 迁移完整性 | — | `tests/contracts/`（`check_test_migration.py --strict` 核对映射） |
+| rootio / 去 ROOT 边界 / helper | — | `tests/rootio/`（ABI/runtime/helper）；`contracts/test_rootio_static.py`、`functional/test_rootio_e2e.py`、`test_rootio_inprocess.py`、`test_data_reader_root.py` |
 
 ## 6. 新增/迁移测试 checklist
 
 - **位置**：放到正确层目录（`debug/`、`functional/`、`scenarios/`）；静态/AST/文档检查放 `contracts/`；
-  硬件专项放 `hardware/`。文件名 `test_<领域>_<主对象>.py`，docstring 首行写“层 + 抓什么 bug + 所需环境”。
+  rootio v2 专项（C ABI/runtime/helper）放 `rootio/`；硬件专项放 `hardware/`。文件名
+  `test_<领域>_<主对象>.py`，docstring 首行写“层 + 抓什么 bug + 所需环境”。
 - **marker**：L1 核心用例标 `debug_core`；只有确实需要时标 `cpu_only`/`cuda_required`（后端通用是默认）；
   慢/统计/内部/性能分别标 `slow`/`statistical`/`internal`/`perf`；`hardware/` 子目录自动加 marker。
 - **fixture**：纯查询/重复求值用 `make_analysis`（session 共享只读；teardown 会兜底恢复

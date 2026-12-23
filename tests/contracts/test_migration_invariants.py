@@ -6,8 +6,9 @@
 * 旧测试清单：迁移期来自 ``git show HEAD:tests/test_*.py``，旧根文件删除/提交后
   （或 fresh clone / 仅同步 tests+scripts）回退到入库快照
   ``tests/baselines/old_test_functions.json``（73 文件/569 函数）；
-* 新目录 ``tests/{debug,functional,scenarios,contracts,hardware}/**/test_*.py``
-  的静态 AST（收集 ``def test_*``）。
+* 新目录 ``tests/{debug,functional,scenarios,contracts,hardware,rootio}/**/test_*.py``
+  的静态 AST（收集 ``def test_*``）；``tests/rootio/`` 是 rootio v2 专用测试
+  （不来自旧根测试迁移），在 ``new_invariants`` 里以 file 级条目登记。
 
 校验内容：
   1. 73 个旧文件全部有归属，旧文件函数集合与 HEAD 一致；每个旧测试要么有非空
@@ -40,7 +41,7 @@ OLD_SNAPSHOT = TESTS_DIR / "baselines" / "old_test_functions.json"
 _OLD_FILE_RE = re.compile(r"^tests/test_[^/]+\.py$")
 _OLD_TEST_DEF_RE = re.compile(r"^def (test_\w+)\s*\(", re.M)
 _TARGET_RE = re.compile(r"^(tests/[A-Za-z0-9_./-]+\.py)::([A-Za-z_]\w*)$")
-_NEW_DIRS = ("debug", "functional", "scenarios", "contracts", "hardware")
+_NEW_DIRS = ("debug", "functional", "scenarios", "contracts", "hardware", "rootio")
 _ALLOWED_LAYERS = ("debug", "functional", "scenario", "contracts", "hardware")
 
 

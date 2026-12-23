@@ -3,7 +3,9 @@
 保留 3 个静态源审用例（来自 ``tests/test_m2_write_interf.py``）：
 
   1. ``FitSnapshot`` 是内部 compute 作用域，必须在 ``RootResultWriter`` 构造前关闭；
-     两条写出路径都带故障注入点（``CTPWA_TEST_FAIL_WRITE_INTERF/RESULT``）。
+     两条写出路径都带故障注入点（``CTPWA_TEST_FAIL_WRITE_INTERF/RESULT``）；rootio
+     化后正常路径必须在完成日志/``refreshMemoryLedger()`` 之前**显式**调
+     ``writer.close()``（幂等、可抛写盘错误；析构只做异常兜底，不作为正常关闭点）。
   2. ``writeInterfResult`` / ``buildFitResult`` 的设备/主机缓冲必须由 RAII 所有者
      （``DevBuffer`` / ``std::vector``）管理，不得出现裸 ``cudaMalloc`` / ``new[]``。
   3. 全量写出缓冲（output_full）入 FitExecutionPlan、峰值上报与 legacy window helper
@@ -107,6 +109,74 @@ def test_write_paths_close_snapshot_before_writer():
         tail = body[writer_pos:]
         assert "snap." not in tail and "snap_events" not in tail, (
             f"{sig}: snapshot/EventData view still used after Writer construction"
+        )
+
+
+def test_write_paths_explicitly_close_writer_before_log_and_ledger_refresh():
+    """rootio 化：写出正常路径显式 close()，且在完成日志 / refreshMemoryLedger() 之前。
+
+    ``ResultWriter::close()`` 是写盘错误的显式上报点（幂等、可抛）；析构只应做异常
+    兜底。若把 close 留在析构，写盘失败（满盘、/dev/full、close 阶段 EIO）会被吞掉，
+    ``refreshMemoryLedger()``/完成日志也会在文件真正落盘之前执行。这里从源码锁定：
+
+    * 两条写出路径（writeResult / writeInterfResult）都在写完之后显式调
+      ``<writer>.close()``；
+    * close 位于函数顶层（不在 if/try 分支里，避免异常/条件路径绕过）；
+    * close 之后不再调用 writer 的任何 write* 方法（不写已关闭句柄）；
+    * close 在 ``refreshMemoryLedger()`` 之前，且在写完之后的任何 ``std::cout``
+      完成日志之前；
+    * 两处 ``close()`` 调用均未被 try/catch 吞掉（顶层即保证）。
+    """
+    raw = read_repo(ANALYSIS_WRITE_CU)
+    source = strip_comments_and_strings(raw)
+    for sig in (
+        r"void\s+analysis::writeResult\s*\(",
+        r"void\s+analysis::writeInterfResult\s*\(",
+    ):
+        body = _function_body(source, sig)
+        m = re.search(r"RootResultWriter\s+(\w+)\s*\(", body)
+        assert m, f"{sig}: RootResultWriter construction not found"
+        writer = m.group(1)
+        writer_pos = m.start()
+        close_re = re.compile(rf"\b{re.escape(writer)}\s*\.\s*close\s*\(\s*\)")
+        close_hits = list(close_re.finditer(body))
+        assert close_hits, (
+            f"{sig}: normal write path must explicitly call {writer}.close() "
+            "(rootio close reports flush/write errors; destructor is fallback only)"
+        )
+        close_pos = close_hits[0].start()
+        assert close_pos > writer_pos, f"{sig}: close() appears before writer construction"
+        assert _brace_stack_at(body, close_pos) == [], (
+            f"{sig}: {writer}.close() must be on the normal top-level path (not inside "
+            "if/try/loop), otherwise write errors can be skipped or swallowed"
+        )
+        # close 必须在写完之后：至少有一次 writer.write*，且最后一次在 close 之前。
+        write_re = re.compile(rf"\b{re.escape(writer)}\s*\.\s*(write\w+)\s*\(")
+        write_hits = list(write_re.finditer(body))
+        assert write_hits, f"{sig}: no {writer}.write* calls found"
+        last_write_pos = max(h.start() for h in write_hits)
+        assert close_pos > last_write_pos, (
+            f"{sig}: {writer}.close() occurs before the last write"
+            f" ({write_hits[-1].group(1)}); no writes may follow close()"
+        )
+        # close 之后不得再有 writer.write*（防止写已关闭句柄）。
+        late_writes = [h.group(1) for h in write_hits if h.start() > close_pos]
+        assert not late_writes, (
+            f"{sig}: writer methods called after close(): {late_writes}"
+        )
+        # 显式 close 必须先于 refreshMemoryLedger()（账本在 close 之后才反映真实落盘）。
+        ledger_hits = list(re.finditer(r"\brefreshMemoryLedger\s*\(\s*\)", body))
+        assert ledger_hits, f"{sig}: refreshMemoryLedger() call not found"
+        first_ledger = ledger_hits[0].start()
+        assert close_pos < first_ledger, (
+            f"{sig}: {writer}.close() must precede refreshMemoryLedger()"
+        )
+        # 完成日志（std::cout）在 close 之后：失败时不会先打印成功信息。
+        cout_hits = list(re.finditer(r"\bstd::cout\b", body))
+        early_cout = [h for h in cout_hits if writer_pos < h.start() < close_pos]
+        assert not early_cout, (
+            f"{sig}: std::cout completion log printed before {writer}.close(); "
+            "write/close errors would be reported after success output"
         )
 
 

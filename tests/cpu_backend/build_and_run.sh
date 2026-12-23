@@ -2,6 +2,8 @@
 # build_and_run.sh — 构建并运行 CPU 后端基础层单测
 #
 # 只依赖 g++ + OpenMP + torch 的头文件 + yaml-cpp（不需要 CUDA、不需要 GPU、不需要 BLAS）。
+# rootio 纯 host 测试（test_result_writer / test_data_reader）自身不链 ROOT，但运行期
+# 经 helper 访问目标 ROOT（root-config / CTPWA_ROOT_CONFIG），缓存默认 build/rootio_cache。
 # 用法:
 #   bash tests/cpu_backend/build_and_run.sh
 #   bash tests/cpu_backend/build_and_run.sh --pure-host-only  # 仅模型层纯 host 单测（无 torch/CUDA）
@@ -23,6 +25,12 @@ PY_INC="-I$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["include"]
 PREFIX="${CONDA_PREFIX:-$(python3 -c 'import sys; print(sys.prefix)' 2>/dev/null || true)}"
 
 mkdir -p "${OUT}"
+
+# rootio 运行期 fixture：缓存/日志落在仓库 build/ 下（不依赖可写 $HOME/.cache）；
+# 运行期入口用独立脚本（不用 python -m ctpwa.*）；ROOT 由 runtime 按目标环境发现。
+export CTPWA_ROOTIO_CACHE="${CTPWA_ROOTIO_CACHE:-${ROOT}/build/rootio_cache}"
+export CTPWA_PYTHON_EXE="${CTPWA_PYTHON_EXE:-$(command -v python3 || true)}"
+export CTPWA_ROOTIO_RUNTIME="${CTPWA_ROOTIO_RUNTIME:-${ROOT}/ctpwa/rootio_runtime.py}"
 
 # ---- 模型层纯 host 单测（M1 底座修复）----
 # 明确不传 torch / CUDA 的 include 或 lib：
@@ -208,10 +216,7 @@ echo "[build] ${CXX} -> ${OUT}/test_decay_desc"
     "${ROOT}/tests/cpu_backend/test_decay_desc.cpp" \
     -o "${OUT}/test_decay_desc"
 
-# RootResultWriter 的独立写出/读回需要 ROOT
-ROOT_INC="$(root-config --incdir 2>/dev/null || echo "")"
-if [[ -n "${ROOT_INC}" ]]; then
-    echo "[build] ${CXX} -> ${OUT}/test_rejection_sampler"
+echo "[build] ${CXX} -> ${OUT}/test_rejection_sampler"
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
     -DCTPWA_DOUBLE_COMPLEX \
     -I"${ROOT}/include" -I"${ROOT}/include/io" \
@@ -230,23 +235,67 @@ if [[ -n "${ROOT_INC}" ]]; then
 echo "[run] test_rejection_sampler"
 "${OUT}/test_rejection_sampler"
 
-echo "[build] ${CXX} -> ${OUT}/test_result_writer"
-    "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
-        -DCTPWA_DOUBLE_COMPLEX \
-        -I"${ROOT}/include" -I"${ROOT}/include/device" -I"${ROOT}/include/output" \
-        -I"${ROOT}/include/amplitude" -I"${ROOT}/include/cpu_shims" \
-        -I"${ROOT_INC}" ${TORCH_INC} ${PY_INC} \
+# RootResultWriter 独立写出/读回（rootio v2）：纯 host 二进制，不 include/link
+# ROOT、Python 或 torch。harness 先调独立 runtime CLI（ctpwa/rootio_runtime.py
+# --ensure --format tsv）构建/定位 rootio.so，再起最小 C++ helper（UDS + 干净环境）
+# 并显式 bind(desc)；二进制不能读 ROOT 文件，由 verify_result_writer.py（uproot）
+# 读回校验 schema v1.0 / 数值 / 2D 布局。无需 root-config。
+build_test_result_writer() {
+    local workdir="${OUT}/rootio_harness"
+    mkdir -p "${workdir}"
+    echo "[build] ${CXX} -> ${OUT}/test_result_writer (pure host: no ROOT/torch/Python link)"
+    "${CXX}" -std=c++17 -O2 -pthread \
+        -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX \
+        -I"${ROOT}/include/cpu_shims" \
+        -I"${ROOT}/include" \
+        -I"${ROOT}/include/amplitude" \
+        -I"${ROOT}/include/device" \
+        -I"${ROOT}/include/output" \
+        -I"${ROOT}/include/rootio" \
+        -I"${ROOT}/tests/cpu_backend" \
         -x c++ "${ROOT}/src/output/RootResultWriter.cu" -x none \
-        -x c++ "${ROOT}/src/device/AllocLedger.cu" -x none \
-        "${ROOT}/src/device/Backend.cpp" \
+        "${ROOT}/src/rootio/RootIO.cpp" \
+        "${ROOT}/src/rootio/RootIOBackendHelper.cpp" \
+        "${ROOT}/src/rootio/RootIOBackendInprocess.cpp" \
         "${ROOT}/tests/cpu_backend/test_result_writer.cpp" \
-        $(root-config --libs) -lCore -lRIO -lHist -lTree -lMatrix -lPhysics \
+        -ldl \
         -o "${OUT}/test_result_writer"
     echo "[run] test_result_writer"
-    "${OUT}/test_result_writer" "${OUT}/test_result_writer.root"
-else
-    echo "[skip] root-config 不可用，跳过 test_result_writer"
-fi
+    CTPWA_ROOTIO_TEST_WORKDIR="${workdir}" \
+        "${OUT}/test_result_writer" "${OUT}/test_result_writer.root" "${ROOT}"
+    echo "[verify] verify_result_writer.py (uproot)"
+    python3 "${ROOT}/tests/cpu_backend/verify_result_writer.py" \
+        "${OUT}/test_result_writer.root" "${OUT}/test_result_writer.root.interf.root"
+}
+build_test_result_writer
+
+# DataReader 的 ROOT 输入回归（fileinfo 3+N 修复/畸形回退/权重/初态合成）：
+# 同样纯 host 二进制（不 include/link ROOT/Python/torch），harness 走 helper。
+build_test_data_reader() {
+    local workdir="${OUT}/rootio_harness"
+    mkdir -p "${workdir}"
+    echo "[build] ${CXX} -> ${OUT}/test_data_reader (pure host: no ROOT/torch/Python link)"
+    "${CXX}" -std=c++17 -O2 -pthread \
+        -DCTPWA_BACKEND_CPU -DCTPWA_DOUBLE_COMPLEX \
+        -I"${ROOT}/include/cpu_shims" \
+        -I"${ROOT}/include" \
+        -I"${ROOT}/include/amplitude" \
+        -I"${ROOT}/include/device" \
+        -I"${ROOT}/include/io" \
+        -I"${ROOT}/include/rootio" \
+        -I"${ROOT}/tests/cpu_backend" \
+        -x c++ "${ROOT}/src/io/DataReader.cu" -x none \
+        "${ROOT}/src/rootio/RootIO.cpp" \
+        "${ROOT}/src/rootio/RootIOBackendHelper.cpp" \
+        "${ROOT}/src/rootio/RootIOBackendInprocess.cpp" \
+        "${ROOT}/tests/cpu_backend/test_data_reader.cpp" \
+        -ldl \
+        -o "${OUT}/test_data_reader"
+    echo "[run] test_data_reader"
+    CTPWA_ROOTIO_TEST_WORKDIR="${workdir}" \
+        "${OUT}/test_data_reader" "${workdir}" "${ROOT}"
+}
+build_test_data_reader
 
 echo "[build] ${CXX} -> ${OUT}/test_event_counts"
 "${CXX}" -std=c++17 -O2 -DCTPWA_BACKEND_CPU \
