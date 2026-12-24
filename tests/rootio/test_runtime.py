@@ -722,6 +722,9 @@ def test_self_check_cli_success_and_mismatch(rt, real_desc, real_env, root_stub_
     assert p.returncode == 0, p.stderr
     res = _parse_json_stdout(p)
     assert res["ok"] is True
+    # 产物自检必须在最小 C++ helper 中执行（不能回退到宿主 Python ctypes；见 P0）
+    assert res["runner"] == "helper", res
+    assert res.get("helper_path") and os.path.isfile(res["helper_path"]), res
     assert res["abi_version"] == "rootio-abi/2.0" and res["abi_major"] == 2
     assert res["root_build_version"] == real_desc["root_version"]
     assert res["root_runtime_version"] == real_desc["root_version"]
@@ -846,6 +849,87 @@ def test_self_check_cleans_dirty_environment(rt, real_desc, real_env):
     res = _parse_json_stdout(p)
     assert res["ok"] is True
     assert res["root_build_version"] == real_desc["root_version"]
+
+
+def test_self_check_uses_helper_not_host_python(rt, real_desc, real_env):
+    """产物自检必须走 helper 进程（--self-check），不能是宿主 Python ctypes（P0）。
+
+    宿主 Python 的 DT_RPATH 会污染间接依赖解析；若自检仍在宿主 Python 里 dlopen，
+    “宿主与目标 ROOT 库栈不同”会被误判为坏缓存。这里锁定 runner 与 helper 路径。
+    """
+    rt._SELF_CHECK_MEMO.clear()
+    res = rt.self_check_so(
+        real_desc["so_path"],
+        real_desc["root_version"],
+        real_desc["root_prefix"],
+        real_desc["root_libdir"],
+        env=real_env,
+    )
+    assert res["ok"] is True, res
+    assert res["runner"] == "helper", res
+    assert os.path.isfile(res["helper_path"])
+    # 输出 JSON 仍是 helper 自己产出的（含 minimal_io 回环结果）
+    assert res["checks"]["minimal_io"]["ok"] is True
+    # 不再 spawn 宿主 Python 的 --self-check-so 子进程：runner 字段与 helper 路径为证
+    assert res.get("helper_path") != sys.executable
+
+
+def test_p0_helper_self_check_survives_mismatched_host_root_stack(rt, root640_config, tmp_path):
+    """P0 回归：CTPWA Python（带 OpenSSL 3.5 + DT_RPATH）+ 目标 conda ROOT 6.40（OpenSSL 3.6）。
+
+    旧实现用宿主 Python ctypes 自检：python 可执行文件的旧式 DT_RPATH=$ORIGIN/../lib
+    会把间接依赖 libcrypto 抢解析到 CTPWA env 的 3.5，root640 的 libssl 需要
+    OPENSSL_3.6.0 → 自检假阴性、默认 helper 根本起不来。修复后自检在最小 C++ helper
+    中执行（无 Python RPATH），应能构建/准入成功。
+    """
+    target_version = _rt.run_root_config("--version", root_config=root640_config)
+    assert target_version, "root640 root-config --version failed"
+    env = _rt.base_env(tmp_path / "cache", CTPWA_ROOT_CONFIG=root640_config)
+    desc = rt.ensure_rootio(env=env)
+    assert desc["mode"] == "helper"
+    assert desc["root_version"] == target_version
+    assert os.path.isfile(desc["so_path"])
+    # 直接自检也必须由 helper 完成且通过
+    sc = rt.self_check_so(
+        desc["so_path"],
+        target_version,
+        desc["root_prefix"],
+        desc["root_libdir"],
+        env=env,
+        use_memo=False,
+    )
+    assert sc["ok"] is True, sc
+    assert sc["runner"] == "helper"
+    assert sc["root_build_version"] == target_version
+    assert "not under target root_libdir" not in (sc.get("error") or "")
+
+
+def test_p0_inprocess_mismatched_stack_reports_probe_not_selfcheck(rt, root640_config, tmp_path):
+    """P0 相关：异库栈下 in-process opt-in 应由真实环境探针明确拒绝，而不是坏缓存。
+
+    默认 helper 的产物自检在 helper 中已通过；in-process 路径再跑真实环境探针，
+    发现宿主 Python 实际无法加载目标 ROOT 栈（OPENSSL_3.6.0），应给出 probe/helper
+    指引，绝不能先报 "freshly built rootio failed clean self-check"。
+    """
+    # 只有宿主 OpenSSL < 3.6（本机 CTPWA env 为 3.5）才构成“异库栈”；
+    # 若宿主已升级到 3.6，in-process 可能合法通过，跳过此负向断言。
+    import ssl
+
+    if ssl.OPENSSL_VERSION_INFO[:2] >= (3, 6):
+        pytest.skip(
+            f"host OpenSSL {ssl.OPENSSL_VERSION} >= 3.6; mismatched-stack scenario not exercised"
+        )
+    env = _rt.base_env(tmp_path / "cache", CTPWA_ROOT_CONFIG=root640_config)
+    artifact = rt.ensure_rootio(env=env)
+    assert artifact["mode"] == "helper"
+    with pytest.raises(Exception) as ei:
+        rt.ensure_rootio(mode="inprocess", parent_pid=os.getpid(), env=env)
+    msg = str(ei.value)
+    low = msg.lower()
+    assert "freshly built rootio failed" not in msg, msg
+    assert "clean self-check" not in msg, msg
+    assert ("probe" in low or "in-process" in low) and "helper" in low, msg
+    assert "OPENSSL_3.6.0" in msg or "libcrypto" in msg, msg
 
 
 # ---------------------------------------------------------------------------

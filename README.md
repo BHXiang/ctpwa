@@ -142,10 +142,14 @@ CTPWA 主扩展（`_cpu.so` / `_cuda.so`）不包含 ROOT 头文件、不链接 
   `libMathCore`）；结果缓存后后续进程直接复用。若计算节点没有编译器/头文件，可在
   **同目标 ROOT 环境**的登录节点预热共享缓存，或用 `CTPWA_ROOTIO_SO` 指向同 root
   身份的 `.so`；这不是跨 ROOT 版本的预编译矩阵，目标 ROOT 变化必须重编。
+- **产物自检在最小 C++ helper 的干净目标 ROOT 环境中执行**（不经宿主 Python
+  `ctypes`，避免宿主 Python 可执行文件的 `DT_RPATH` 把间接依赖 `libcrypto` 抢解析到
+  宿主 OpenSSL，从而误杀“宿主与目标 ROOT 库栈不同”的正确构建）。
 - **in-process 仅显式 opt-in**：设置 `CTPWA_ROOTIO_MODE=inprocess` 后，runtime 会先在
   与主进程环境一致的子进程中加载 rootio 并通过真实环境探针（复现已加载的
   OpenSSL/GLIBCXX/libCore 等库）；探针失败会明确报错，不会在主机进程内冒险
-  `dlopen`。默认 helper 不受宿主已加载 PyROOT 影响。
+  `dlopen`；若宿主已映射的 `libssl`/`libcrypto` 与目标 ROOT 自带的同名库不同，探针会
+  拒绝 in-process 并提示使用默认 helper。默认 helper 不受宿主已加载 PyROOT 影响。
 - **输出 schema v1.0 冻结**：默认 `writeResult` / `writeInterfResult` 的对象名、分支
   顺序/类型、直方图 bin（逐卡 float 量化）、矩阵与 `integrals` 语义与旧实现一致；
   `writeResult(..., schema_profile="1.0")` 为可选参数，目前仅支持 `"1.0"`，未知版本

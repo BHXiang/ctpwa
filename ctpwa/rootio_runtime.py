@@ -1814,7 +1814,17 @@ _SELF_CHECK_MEMO: dict = {}
 
 def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: str = "",
                   *, env=None, timeout=None, use_memo: bool = True) -> dict:
-    """在干净环境子进程中 dlopen + 校验缓存产物（防死缓存/依赖消失）。"""
+    """在最小 C++ helper 的干净环境子进程中校验产物（防死缓存/依赖消失）。
+
+    为什么不用宿主 Python 的 ctypes 做自检（P0）：
+      conda 的 ``python3`` 可执行文件自带旧式 ``DT_RPATH=$ORIGIN/../lib``，该 RPATH
+      会继承给间接依赖，并抢在目标 ROOT 的 RPATH/LD_LIBRARY_PATH 之前解析
+      ``libcrypto``/``libssl`` 等库。用宿主 Python 自检时，“宿主 env 与目标 ROOT
+      库栈不同”（默认 helper 本要隔离的典型场景）会把正确构建误判成坏缓存。
+      因此默认 helper 模式的产物准入自检改由最小 C++ helper ``--self-check`` 在
+      干净目标 ROOT 环境中完成（helper 无 Python RPATH，与真正运行 rootio 的进程
+      一致）。in-process opt-in 的宿主环境验证仍由 ``run_inprocess_probe`` 负责。
+    """
     env = dict(os.environ if env is None else env)
     if timeout is None:
         timeout = _env_float(env, "CTPWA_ROOTIO_SELF_CHECK_TIMEOUT", 120.0)
@@ -1823,6 +1833,39 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
         st = os.stat(so_path)
     except OSError as exc:
         return {"ok": False, "error": f"cannot stat {so_path}: {exc}", "so_path": so_path}
+
+    cache_root = cache_root_dir(None, env)
+    try:
+        helper = find_helper_binary(compile_if_missing=True, cache_dir=cache_root, env=env)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "runner": "helper",
+            "so_path": so_path,
+            "expect_version": expect_version,
+            "root_prefix": root_prefix,
+            "root_libdir": root_libdir,
+            "error": f"artifact self-check requires ctpwa-rootio-helper: {exc}",
+        }
+    if not helper:
+        return {
+            "ok": False,
+            "runner": "helper",
+            "so_path": so_path,
+            "expect_version": expect_version,
+            "root_prefix": root_prefix,
+            "root_libdir": root_libdir,
+            "error": (
+                "artifact self-check requires ctpwa-rootio-helper binary; "
+                "set CTPWA_ROOTIO_HELPER or build/install the helper"
+            ),
+        }
+    try:
+        hst = os.stat(helper)
+        helper_id = (os.path.realpath(helper), hst.st_size, hst.st_mtime_ns)
+    except OSError:
+        helper_id = (helper, None, None)
+
     env_fp = tuple(
         env.get(k, "") for k in ("LD_LIBRARY_PATH", "LD_PRELOAD", "ROOTSYS", "ROOT_INCLUDE_PATH")
     )
@@ -1834,6 +1877,7 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
         root_prefix,
         root_libdir,
         env_fp,
+        helper_id,
     )
     if use_memo and memo_key in _SELF_CHECK_MEMO:
         cached = dict(_SELF_CHECK_MEMO[memo_key])
@@ -1845,18 +1889,15 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
         child_env.pop(key, None)
     if root_prefix:
         child_env["ROOTSYS"] = root_prefix
-    cache_root = cache_root_dir(None, env)
     tmp_base = _safe_tmpdir(cache_root, env)
     child_env["TMPDIR"] = tmp_base
     cmd = [
-        sys.executable,
-        str(_SELF_PATH),
-        "--self-check-so",
+        helper,
+        "--self-check",
+        "--rootio-so",
         so_path,
         "--expect-version",
         expect_version,
-        "--root-prefix",
-        root_prefix,
     ]
     if root_libdir:
         cmd += ["--root-libdir", root_libdir]
@@ -1879,13 +1920,16 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
                 continue
         error = (p.stderr or "").strip()[-800:]
     except subprocess.TimeoutExpired:
-        error = f"self-check timed out after {timeout:.0f}s"
+        error = f"helper self-check timed out after {timeout:.0f}s"
     except OSError as exc:
-        error = f"failed to spawn self-check subprocess: {exc}"
+        error = f"failed to spawn helper self-check ('{helper}'): {exc}"
     elapsed = round(time.monotonic() - t0, 3)
 
     res = {
         "ok": False,
+        "mode": "self-check",
+        "runner": "helper",
+        "helper_path": helper,
         "so_path": so_path,
         "expect_version": expect_version,
         "root_prefix": root_prefix,
@@ -1897,19 +1941,30 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
     }
     if isinstance(parsed, dict):
         res.update({k: v for k, v in parsed.items() if k not in ("ok", "elapsed_seconds")})
+        res["runner"] = "helper"
+        res["helper_path"] = helper
+        res["root_prefix"] = root_prefix
+        res["root_libdir"] = root_libdir
         res["ok"] = bool(returncode == 0 and parsed.get("ok"))
         if not res["ok"]:
             res["error"] = (
                 parsed.get("error")
                 or "; ".join(parsed.get("failures") or [])
                 or stderr_tail.strip()[-800:]
-                or f"self-check exited with code {returncode}"
+                or f"helper self-check exited with code {returncode}"
             )
     elif returncode == 0:
         res["ok"] = False
-        res["error"] = "self-check produced no parseable JSON output"
+        res["error"] = "helper self-check produced no parseable JSON output"
     else:
-        res["error"] = error or f"self-check exited with code {returncode}"
+        if returncode is not None and returncode < 0:
+            sig = _signal_name(returncode)
+            res["error"] = (
+                f"helper self-check terminated by {sig} (returncode={returncode})"
+                + (f"; stderr tail: {error}" if error else "")
+            )
+        else:
+            res["error"] = error or f"helper self-check exited with code {returncode}"
     if use_memo:
         _SELF_CHECK_MEMO[memo_key] = dict(res)
     return res
@@ -2028,11 +2083,24 @@ def _looks_like_root_libdir(dirpath: str, cache: dict) -> bool:
 def classify_mapped_libs(entries: list, root_prefix: str = "", root_libdir: str = "") -> dict:
     """从父进程 maps 提取 ABI 敏感库：按映射顺序去重，排除 libc/可执行文件/匿名映射。"""
     target_libdir_real = os.path.realpath(root_libdir) if root_libdir else ""
+    # 目标 ROOT libdir 自带的 OpenSSL（conda ROOT 常见）：若宿主进程已映射另一份
+    # libssl/libcrypto，in-process 会把宿主 OpenSSL 与目标 ROOT 混用（旧式 SONAME
+    # 相同但符号版本可能不同，如 3.5 vs 目标需要的 OPENSSL_3.6.0），必须拒绝。
+    target_openssl: dict = {}
+    if target_libdir_real and os.path.isdir(target_libdir_real):
+        try:
+            for name in os.listdir(target_libdir_real):
+                if name.startswith("libssl.so") or name.startswith("libcrypto.so"):
+                    rp = os.path.realpath(os.path.join(target_libdir_real, name))
+                    target_openssl[os.path.basename(rp)] = rp
+        except OSError:
+            target_openssl = {}
     rootdir_cache: dict = {}
     preload = []
     seen = set()
     mapped_libc = []
     foreign_libcores = []
+    foreign_openssl = []
     unreproducible = []
     skipped_deleted = []
     for ent in entries:
@@ -2077,6 +2145,20 @@ def classify_mapped_libs(entries: list, root_prefix: str = "", root_libdir: str 
                 skipped_deleted.append(clean)
             continue
         rp = os.path.realpath(clean)
+        if (
+            (base_real.startswith("libssl.so") or base_real.startswith("libcrypto.so"))
+            and target_libdir_real
+            and dirpath != target_libdir_real
+            and base_real in target_openssl
+            and os.path.realpath(target_openssl[base_real]) != rp
+        ):
+            foreign_openssl.append(
+                {
+                    "host": clean,
+                    "host_real": rp,
+                    "target": target_openssl[base_real],
+                }
+            )
         if rp in seen:
             continue
         seen.add(rp)
@@ -2085,6 +2167,7 @@ def classify_mapped_libs(entries: list, root_prefix: str = "", root_libdir: str 
         "preload": preload,
         "mapped_libc": mapped_libc,
         "foreign_libcores": foreign_libcores,
+        "foreign_openssl": foreign_openssl,
         "unreproducible": unreproducible,
         "skipped_deleted": skipped_deleted,
         "target_libdir_real": target_libdir_real,
@@ -2200,6 +2283,7 @@ def run_inprocess_probe(
     res["preloaded"] = list(cm["preload"])
     res["mapped_libc"] = list(cm["mapped_libc"])
     res["foreign_libcores"] = list(cm["foreign_libcores"])
+    res["foreign_openssl"] = list(cm.get("foreign_openssl") or [])
 
     preflight = []
     if cm["foreign_libcores"]:
@@ -2209,6 +2293,21 @@ def run_inprocess_probe(
             + ", ".join(uniq)
             + f" (target root_libdir={info.get('libdir')}); refusing inprocess "
             "(one process may only use one ROOT)"
+        )
+    if cm.get("foreign_openssl"):
+        pairs = []
+        for item in cm["foreign_openssl"]:
+            host = item.get("host_real") or item.get("host")
+            target = item.get("target")
+            if host and target:
+                pairs.append(f"{os.path.basename(host)} host='{host}' target='{target}'")
+        preflight.append(
+            "parent process maps OpenSSL libraries from a non-target directory "
+            "while target ROOT ships its own libssl/libcrypto: "
+            + "; ".join(pairs)
+            + f" (target root_libdir={info.get('libdir')}); in-process would mix "
+            "OpenSSL stacks (e.g. host 3.5 vs target needing OPENSSL_3.6.0); "
+            "refusing inprocess (use the default helper mode)"
         )
     if cm["unreproducible"]:
         uniq = sorted(set(cm["unreproducible"]))
@@ -3671,12 +3770,14 @@ def _cli_self_check(args) -> int:
         return 2
     root_prefix = args.root_prefix or ""
     root_libdir = args.root_libdir or ""
-    result = run_so_checks(
+    # 产物自检在最小 C++ helper 的干净环境中执行（不经宿主 Python ctypes）：
+    # 见 self_check_so 的 P0 说明。--probe-run 仍走 Python 真实环境探针。
+    result = self_check_so(
         so,
         expect_version,
         root_prefix,
         root_libdir,
-        mode="self-check",
+        use_memo=False,
     )
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     return 0 if result.get("ok") else 1

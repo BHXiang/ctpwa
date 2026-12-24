@@ -81,6 +81,31 @@
     （编译或命中缓存 + 干净自检 + 产物准入），审计 helper `ldd` 不含 ROOT/Python/torch，
     可选 `--inprocess-probe` 显式跑同栈探针；输出 PASS/WARN/FAIL 与退出码。按 v0.2.5
     “本地优先”，集群作业/矩阵验证留待后续集群统一测试阶段。
+16. **P0 修复：默认 helper 产物自检改在最小 C++ helper 内完成**：复查发现 conda
+    `python3` 可执行文件带旧式 `DT_RPATH=$ORIGIN/../lib`，会传给间接依赖并抢先解析
+    `libcrypto`；原 `self_check_so` 用宿主 Python `ctypes` 做“干净环境自检”，在
+    “宿主 Python（OpenSSL 3.5）+ 目标 conda ROOT（OpenSSL 3.6）”场景下把正确构建误判
+    为坏缓存（`OPENSSL_3.6.0 not found`，默认 helper 起不来）。修复：
+    - `ctpwa-rootio-helper --self-check --rootio-so <abs> [--expect-version V] [--root-libdir D]`
+      一次性干净环境自检（dlopen + ABI/版本/libCore 检查 + `rootio_check` + 最小
+      TLV/weight 读写回环），输出单行 JSON；不经宿主 Python 进程；
+    - `rootio_runtime.self_check_so` 统一调用 helper（memo key 含 helper 身份），
+      freshly built / 热缓存 / `CTPWA_ROOTIO_SO` 准入全部走同一路径；`--self-check-so`
+      CLI 同样委托 helper；`--probe-run` 仍保留 Python 真实环境探针；
+    - `run_inprocess_probe` 增加 OpenSSL 冲突预检：父进程映射的 `libssl/libcrypto`
+      若来自非目标目录、且目标 ROOT libdir 自带同名库，则拒绝 in-process（避免
+      host 3.5 与目标需要 3.6 的混用），错误信息指向默认 helper；
+    - 新增回归：`tests/rootio/test_runtime.py`（自检 runner=helper、root640 异栈
+      ensure/self-check、异栈 inprocess 报探针而非坏缓存）、
+      `tests/functional/test_rootio_inprocess.py`（root640 异栈默认 helper 全链路
+      writeResult）。
+17. **`RootIOError` 携带错误码**：`RootIOError(int code, msg)` + `code()`（取值同
+    `rootio_abi.h` 的 `ROOTIO_E*`；0 表示未分类）。helper/in-process backend 在
+    C ABI 返回非零时保留 rc；`DataReader` / `BatchIntegrals` 改为按 `code()` 区分
+    ENOTFOUND（缺树）与 EIO/ETYPE，删除错误文本嗅探（`rootioErrorIsMissingTree`）。
+18. **测试辅助修正**：`tests/functional/test_rootio_e2e.py::_root_libdir()` 与
+    `tests/rootio/_fixtures.py::root_config_path` 优先读取 `CTPWA_ROOT_CONFIG`（与
+    runtime `discover_root_config` 一致），避免用非默认 ROOT 跑测试时取错期望 libdir。
 
 ### 2.1 本轮未实现 / 明确延后的可选项
 
@@ -103,19 +128,32 @@
   不含 `libCore`。
 - in-process opt-in：`CTPWA_ROOTIO_MODE=inprocess` 在同 ABI 环境探针通过后 `backend=inprocess`
   且写出正常；异 prefix 伪 `ROOT` 在 builder 门禁被拒绝并提示改用默认 helper；默认 helper
-  不受其影响。
+  不受其影响。异库栈（宿主 OpenSSL 3.5 + conda ROOT 6.40 OpenSSL 3.6）下，默认 helper
+  自检通过；in-process 探针按外源 OpenSSL 冲突预检拒绝并提示 helper（不再先报坏缓存）。
 - 跨版本：rootio 在 6.40.02 与 6.42.02 下均可编译；ABI 测试与最小读写自检两版本均通过；
   `test_result_writer`（C++/helper/uproot）与 `test_plot_obs.py`（Python writeResult）在
   6.42.02 下均通过，6.40/6.42 缓存 key 不同。
-- 回归（本机 CPU，默认 helper）：
-  - `pytest tests/contracts tests/rootio -q`：231 passed（contracts 138 + rootio 93，含
-    host C++ 编译合同、超时/崩溃/探针负向、memo/并发）；
+- 回归（本机 CPU，默认 helper；P0 修复后重跑）：
+  - `pytest tests/contracts tests/rootio -q`：234 passed（含 root640 异栈自检/ensure/
+    inprocess 负向、helper runner 锁定、host C++ 编译合同、超时/崩溃/探针/memo/并发）；
   - `scripts/run_tests.sh --no-build --profile functional`：590 passed；
+  - `scripts/run_tests_parallel.sh tests/scenarios`（JOBS=3）：211 passed, 7 skipped, 0 failed；
   - `scripts/run_tests.sh --no-build --profile debug-extended`：162 passed, 1 skipped（无 CUDA 设备）；
   - `bash tests/cpu_backend/build_and_run.sh`：全部目标通过（含纯 host `test_result_writer`
     → `verify_result_writer.py`、`test_data_reader`、`test_model_host_only` 11975 checks）；
-  - `python scripts/check_test_migration.py --strict`：788/788 covered；
+  - `python scripts/check_test_migration.py --strict`：792/792 covered；
   - wheel 打包验证：`bdist_wheel` 产出含 `_cpu.so`/`_cuda.so`、`ctpwa/bin/ctpwa-rootio-helper`、
     `ctpwa/rootio_src/*`、`ctpwa/rootio_runtime.py`、`ctpwa_rootio_runtime.py`；安装到临时
-    target 后从 wheel 内 `rootio_src` 冷编译 rootio、启动 wheel 内 helper 并成功
-    `writeResult`/`ctpwa-rootio-runtime --version`。
+    target 后：① 6.40 默认 ROOT 下从 wheel 内 `rootio_src` 冷编译、`writeResult` 成功；
+    ② **P0 回归**：`CTPWA_ROOT_CONFIG=.../envs/root640`（OpenSSL 3.6）+ CTPWA Python
+    （OpenSSL 3.5）下用 wheel 内 helper/runtime 冷编译并成功 `writeResult`，主进程 maps
+    无 `libCore`。
+- GPU 运行态（gpu-jobs，RTX 5060 8 GB / sm_120，root 6.40.02）：
+  - 冒烟：CUDA 后端 + CUDA context 初始化后默认 helper 正常、主进程无 `libCore`；in-process
+    opt-in 通过探针（默认 root 自身不带 OpenSSL 冲突）；
+  - `test_rootio_e2e`/`test_rootio_inprocess`/`test_data_reader_root`/`test_plot_obs`：18 passed；
+  - `test_toymc_process`/`test_identical`/`test_fit_fraction_api`：32 passed；
+  - 完整 `functional-cuda` 在 8 GB 卡上跑到 363 passed 后于 `test_precision_modes` 因显存
+    被 session 级 analysis 缓存占满（7680/8151 MiB、可用 0 MiB）而失败；单跑 precision
+    12 passed、`perf_smoke+precision` 32 passed——属测试夹具/8 GB 显存容量问题，非 rootio
+    缺陷；完整 GPU 回归需 ≥16 GB 卡或清理 session 级显存缓存。

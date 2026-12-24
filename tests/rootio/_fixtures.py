@@ -32,9 +32,15 @@ def rt():
 
 @pytest.fixture(scope="session")
 def root_config_path():
-    rc = shutil.which("root-config", path=os.environ.get("PATH", ""))
+    # 与 runtime 同优先级：显式 CTPWA_ROOT_CONFIG 优先于 PATH。
+    explicit = os.environ.get("CTPWA_ROOT_CONFIG", "").strip()
+    rc = os.path.expanduser(explicit) if explicit else shutil.which(
+        "root-config", path=os.environ.get("PATH", "")
+    )
     if not rc:
         pytest.skip("root-config not available on PATH")
+    if not os.path.isfile(rc):
+        pytest.skip(f"CTPWA_ROOT_CONFIG={rc!r} is not a file")
     return rc
 
 
@@ -80,6 +86,19 @@ def root642_config():
     p = _rt.REPO_ROOT / "tmp" / "rootio_autobuild" / "envs" / "root642" / "bin" / "root-config"
     if not p.is_file():
         pytest.skip("cross-version ROOT 6.42 env not available")
+    return str(p)
+
+
+@pytest.fixture(scope="session")
+def root640_config():
+    """conda-forge ROOT 6.40（OpenSSL 3.6，与本机 CTPWA Python 的 3.5 不同）的 root-config。
+
+    用于 P0 回归：宿主 Python 的 DT_RPATH 会抢解析 libcrypto；默认 helper 自检必须
+    在最小 C++ helper 里做，不能被误杀。setup 环境不存在时 skip（tmp/ 未入库）。
+    """
+    p = _rt.REPO_ROOT / "tmp" / "rootio_autobuild" / "envs" / "root640" / "bin" / "root-config"
+    if not p.is_file():
+        pytest.skip("conda-forge ROOT 6.40 env (tmp/rootio_autobuild/envs/root640) not available")
     return str(p)
 
 

@@ -159,11 +159,17 @@ Notes:
   a compiler/headers, warm the shared cache from a node with the **same target ROOT**, or
   point `CTPWA_ROOTIO_SO` at a rootio built for the same ROOT identity. This is not a
   cross-version prebuilt matrix: changing ROOT requires rebuilding.
+- **Artifact self-check runs in a minimal C++ helper** with a clean target-ROOT
+  environment (not via host Python `ctypes`), so the host Python executable's
+  `DT_RPATH` cannot hijack indirect `libcrypto` resolution and falsely reject a valid
+  build when the host and target ROOT library stacks differ.
 - **In-process is opt-in only**: with `CTPWA_ROOTIO_MODE=inprocess`, the runtime first
   loads rootio in a subprocess that reproduces the main process environment (preloading
   the already-mapped OpenSSL/GLIBCXX/libCore libraries). If the probe fails, it reports a
-  clear error instead of risking `dlopen` in the host process. The default helper is
-  unaffected by a foreign PyROOT in the host.
+  clear error instead of risking `dlopen` in the host process. If the host maps
+  `libssl`/`libcrypto` from a non-target directory while the target ROOT ships its own,
+  the probe rejects in-process mode and points to the default helper. The default helper
+  is unaffected by a foreign PyROOT in the host.
 - **Output schema v1.0 is frozen**: default `writeResult` / `writeInterfResult` object
   names, branch order/types, histogram bins (per-card float quantization), matrices and
   `integrals` match the previous implementation. `writeResult(..., schema_profile="1.0")`

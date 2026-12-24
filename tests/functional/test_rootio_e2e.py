@@ -126,8 +126,13 @@ def _helper_alive(pid: int) -> bool:
 
 
 def _root_libdir() -> str | None:
-    rc = shutil.which("root-config")
+    # 与 rootio_runtime.discover_root_config 同优先级：显式 CTPWA_ROOT_CONFIG
+    # 优先于 PATH（否则用 CTPWA_ROOT_CONFIG 指向非默认 ROOT 跑本测试时会拿错期望 libdir）。
+    rc = os.environ.get("CTPWA_ROOT_CONFIG") or shutil.which("root-config")
     if not rc:
+        return None
+    rc = os.path.expanduser(rc)
+    if not os.path.isfile(rc):
         return None
     try:
         return subprocess.check_output([rc, "--libdir"], text=True).strip()

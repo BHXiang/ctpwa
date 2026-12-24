@@ -167,6 +167,52 @@ print("INFO:" + json.dumps({k: info.get(k) for k in ("bound","backend","endpoint
     assert info["backend"] == "helper", f"默认应走 helper: {info}"
 
 
+def test_default_helper_succeeds_with_mismatched_host_root_stack(tmp_path):
+    """P0 回归：CTPWA Python（OpenSSL 3.5 + DT_RPATH）+ 目标 conda ROOT 6.40（OpenSSL 3.6）。
+
+    旧实现用宿主 Python ctypes 做产物自检，会被 Python 可执行文件的 DT_RPATH 抢解析
+    libcrypto → 报 `OPENSSL_3.6.0 not found` 假阴性，默认 helper 根本起不来。修复后
+    默认 helper 自检在最小 C++ helper 中完成，应完整跑通 writeResult。
+    """
+    rc = REPO_ROOT / "tmp" / "rootio_autobuild" / "envs" / "root640" / "bin" / "root-config"
+    if not rc.is_file():
+        pytest.skip("conda-forge ROOT 6.40 env (tmp/rootio_autobuild/envs/root640) not available")
+    expected_version = subprocess.check_output([str(rc), "--version"], text=True).strip()
+    cfg = _small_eff2_cfg(tmp_path)
+    out = tmp_path / "mismatched_stack.root"
+    code = _SMALL_SETUP + """
+import ssl
+print("OPENSSL:" + ssl.OPENSSL_VERSION)
+ana = ctpwa.analysis(sys.argv[1])
+dev = "cpu" if ctpwa.backend() == "cpu" else "cuda:0"
+p = make_params(ana, dev)
+ana.writeResult(p, sys.argv[2], 0)
+info = ctpwa._internal.rootio_info()
+print("INFO:" + json.dumps({k: info.get(k) for k in ("bound","backend","root_version","helper_log")}))
+"""
+    proc = _run_py(
+        code,
+        [str(cfg), str(out)],
+        {
+            "CTPWA_ROOTIO_MODE": None,
+            "CTPWA_ROOT_CONFIG": str(rc),
+            "CTPWA_ROOTIO_CACHE": str(tmp_path / "root640_cache"),
+            "CTPWA_DEVICE": "cpu",
+        },
+        timeout=300,
+    )
+    assert proc.returncode == 0, (
+        f"异库栈默认 helper 失败（P0 回归）:\nstdout:\n{proc.stdout[-3000:]}\n"
+        f"stderr:\n{proc.stderr[-3000:]}"
+    )
+    assert out.exists() and out.stat().st_size > 0
+    info_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("INFO:")]
+    assert info_lines, proc.stdout[-2000:]
+    info = json.loads(info_lines[-1][len("INFO:") :])
+    assert info["backend"] == "helper", info
+    assert info["root_version"] == expected_version, info
+
+
 # ---------------------------------------------------------------------------
 # 2) 显式 inprocess + 异 prefix 伪 ROOT：必须明确拒绝
 # ---------------------------------------------------------------------------

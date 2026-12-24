@@ -22,6 +22,10 @@
  *   ctpwa-rootio-helper --rootio-so <abs> --parent-pid <pid>
  *                       (--fd <n> | --uds <path>)
  *                       [--log-file <path>] [--max-frame-bytes <n>] [--io-timeout <sec>]
+ *   ctpwa-rootio-helper --self-check --rootio-so <abs> [--expect-version <v>]
+ *                       [--root-libdir <dir>]
+ *       （一次性干净环境产物自检；不经过宿主 Python，输出单行 JSON；供 runtime
+ *        默认 helper 模式 / 外部 rootio.so 准入使用，见 §7.1/§7.6）
  */
 #include <rootio/RootIOProtocol.h>
 #include <rootio/rootio_abi.h>
@@ -39,6 +43,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -99,6 +106,10 @@ struct Options {
     std::string log_file;
     uint64_t max_frame_bytes = proto::kDefaultMaxFrameBytes;
     double io_timeout_sec = static_cast<double>(proto::kDefaultIoTimeoutSec);
+    /* 一次性自检模式：不启动 RPC 服务、不需要 parent/fd/uds。 */
+    bool self_check = false;
+    std::string expect_version;
+    std::string root_libdir;
 };
 
 void print_usage(FILE* out)
@@ -108,11 +119,18 @@ void print_usage(FILE* out)
         "(--fd <n> | --uds <path>)\n"
         "                           [--log-file <path>] "
         "[--max-frame-bytes <n>] [--io-timeout <sec>]\n"
+        "       ctpwa-rootio-helper --self-check --rootio-so <abs>\n"
+        "                           [--expect-version <ver>] "
+        "[--root-libdir <dir>]\n"
         "\n"
         "Rootio RPC helper daemon (CTPWA rootio v2). Loads the rootio C ABI shared\n"
         "object given by --rootio-so (built beforehand by ctpwa-rootio-runtime) and\n"
         "serves the binary protocol from include/rootio/RootIOProtocol.h over the\n"
-        "inherited fd or a unix domain socket.\n");
+        "inherited fd or a unix domain socket.\n"
+        "\n"
+        "--self-check runs a one-shot clean-environment artifact admission check\n"
+        "(dlopen + ABI/version/libCore checks + rootio_check + minimal TLV/weight\n"
+        "roundtrip) and prints a single JSON line; it never loads host Python.\n");
 }
 
 bool parse_u64(const char* s, uint64_t* out)
@@ -220,6 +238,16 @@ int parse_args(int argc, char** argv, Options* opt)
                 return 2;
             }
             opt->io_timeout_sec = t;
+        } else if (arg == "--self-check") {
+            opt->self_check = true;
+        } else if (arg == "--expect-version") {
+            const char* v = need_value("--expect-version");
+            if (!v) return 2;
+            opt->expect_version = v;
+        } else if (arg == "--root-libdir") {
+            const char* v = need_value("--root-libdir");
+            if (!v) return 2;
+            opt->root_libdir = v;
         } else {
             std::fprintf(stderr, "ctpwa-rootio-helper: unknown argument '%s'\n", arg.c_str());
             return 2;
@@ -229,6 +257,12 @@ int parse_args(int argc, char** argv, Options* opt)
         std::fprintf(stderr, "ctpwa-rootio-helper: --rootio-so is required\n");
         return 2;
     }
+    if (opt->rootio_so[0] != '/') {
+        std::fprintf(stderr, "ctpwa-rootio-helper: --rootio-so must be an absolute path: '%s'\n",
+                     opt->rootio_so.c_str());
+        return 2;
+    }
+    if (opt->self_check) return 0;
     if (opt->parent_pid <= 0) {
         std::fprintf(stderr, "ctpwa-rootio-helper: --parent-pid is required\n");
         return 2;
@@ -237,15 +271,10 @@ int parse_args(int argc, char** argv, Options* opt)
         std::fprintf(stderr, "ctpwa-rootio-helper: exactly one of --fd or --uds is required\n");
         return 2;
     }
-    if (opt->rootio_so[0] != '/') {
-        std::fprintf(stderr, "ctpwa-rootio-helper: --rootio-so must be an absolute path: '%s'\n",
-                     opt->rootio_so.c_str());
-        return 2;
-    }
     return 0;
 }
 
-bool redirect_log(const std::string& path, std::string* err)
+bool redirect_log(const std::string& path, std::string* err, bool include_stdout = true)
 {
     if (path.empty()) return true;
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
@@ -253,7 +282,7 @@ bool redirect_log(const std::string& path, std::string* err)
         *err = "cannot open --log-file '" + path + "': " + std::strerror(errno);
         return false;
     }
-    ::dup2(fd, STDOUT_FILENO);
+    if (include_stdout) ::dup2(fd, STDOUT_FILENO);
     ::dup2(fd, STDERR_FILENO);
     if (fd > STDERR_FILENO) ::close(fd);
     return true;
@@ -370,6 +399,368 @@ bool load_api(void* lib, RootIOApi* api, std::string* missing)
     ok &= LOAD_FIELD(tgen_destroy, "rootio_tgen_destroy");
 #undef LOAD_FIELD
     return ok;
+}
+
+/* ---------------------------------------------------------------------------
+ * 一次性干净环境产物自检（--self-check）
+ *
+ * 为什么放在 helper 里而不是宿主 Python：
+ *   conda 的 python3 可执行文件带旧式 DT_RPATH=$ORIGIN/../lib，会传递给间接依赖
+ *   并抢在 LD_LIBRARY_PATH / 目标 ROOT 的 RPATH 之前解析 libcrypto 等库；用它做
+ *   “干净环境自检”会把“宿主 ROOT 与目标 ROOT 库栈不同”的正确构建误判为坏缓存
+ *   （P0）。helper 是纯 C++ 最小进程（无 Python RPATH），与真正运行 rootio 的进程
+ *   一致；因此默认 helper 模式的产物准入自检统一由 helper --self-check 完成。
+ * ------------------------------------------------------------------------- */
+
+struct SelfCheckReport {
+    bool ok = false;
+    bool dlopen_ok = false;
+    bool minimal_io_checked = false;
+    bool minimal_io_ok = false;
+    int abi_major = 0;
+    std::string abi_version;
+    std::string root_build_version;
+    std::string root_runtime_version;
+    std::string libcore_path;
+    std::vector<std::string> failures;
+    std::vector<std::string> io_errors;
+    std::string error;
+    double elapsed_seconds = 0.0;
+};
+
+std::string selfcheck_env_or_empty(const char* name)
+{
+    const char* v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string();
+}
+
+std::string json_escape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    return out;
+}
+
+std::string json_string(const std::string& s)
+{
+    return "\"" + json_escape(s) + "\"";
+}
+
+std::string join_errors(const std::vector<std::string>& items)
+{
+    std::string s;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) s += "; ";
+        s += items[i];
+    }
+    return s;
+}
+
+bool path_is_under_dir(const std::string& file_path, const std::string& dir_path)
+{
+    if (file_path.empty() || dir_path.empty()) return false;
+    char real_file[PATH_MAX];
+    char real_dir[PATH_MAX];
+    if (::realpath(file_path.c_str(), real_file) == nullptr) return false;
+    if (::realpath(dir_path.c_str(), real_dir) == nullptr) return false;
+    std::string parent(real_file);
+    const size_t slash = parent.rfind('/');
+    if (slash == std::string::npos) return false;
+    parent = (slash == 0) ? std::string("/") : parent.substr(0, slash);
+    std::string target(real_dir);
+    while (target.size() > 1 && target.back() == '/') target.pop_back();
+    return parent == target;
+}
+
+bool file_is_nonempty(const std::string& path)
+{
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+/* 与 runtime Python _minimal_io_check 同口径：rootio_check 之后再验证
+ * write_mc_events → reader entries/TLV/weight 的最小读写回环。 */
+bool run_selfcheck_minimal_io(RootIOApi* api, std::vector<std::string>* errors)
+{
+    char err[kErrCap];
+    err[0] = '\0';
+    std::string base = selfcheck_env_or_empty("TMPDIR");
+    if (base.empty()) base = "/tmp";
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    std::string tmpl = base + "/ctpwa-rootio-selfcheck-XXXXXX";
+    std::vector<char> tbuf(tmpl.begin(), tmpl.end());
+    tbuf.push_back('\0');
+    char* dir = ::mkdtemp(tbuf.data());
+    if (dir == nullptr) {
+        errors->push_back(std::string("cannot create self-check temp dir under '") + base +
+                          "': " + std::strerror(errno));
+        return false;
+    }
+    const std::string dir_s(dir);
+    const std::string path = dir_s + "/rootio_selfcheck_mc.root";
+
+    const char* branches[] = {"pi+", "pi-"};
+    const int n_branches = 2;
+    const int64_t n_events = 2;
+    const double momenta[16] = {
+        0.5, 0.1, 0.2, 0.3,
+        0.4, -0.1, 0.0, 0.2,
+        0.6, 0.2, 0.1, 0.4,
+        0.45, -0.2, 0.1, 0.1,
+    };
+    const double weights[2] = {1.25, 2.5};
+
+    int rc = api->write_mc_events(path.c_str(), "events", "ctpwa selfcheck",
+                                  branches, n_branches, n_events, momenta, weights,
+                                  err, sizeof(err));
+    if (rc != 0) {
+        errors->push_back("rootio_write_mc_events failed (rc=" + std::to_string(rc) +
+                          "): " + (err[0] ? std::string(err) : std::string("(no message)")));
+    } else if (!file_is_nonempty(path)) {
+        errors->push_back("write_mc_events did not create a non-empty file: " + path);
+    }
+
+    if (!errors->empty()) {
+        ::unlink(path.c_str());
+        ::rmdir(dir_s.c_str());
+        return false;
+    }
+
+    rootio_reader* handle = nullptr;
+    err[0] = '\0';
+    rc = api->reader_open(path.c_str(), "events", &handle, err, sizeof(err));
+    if (rc != 0 || handle == nullptr) {
+        errors->push_back("rootio_reader_open failed (rc=" + std::to_string(rc) +
+                          "): " + (err[0] ? std::string(err) : std::string("(no message)")));
+        ::unlink(path.c_str());
+        ::rmdir(dir_s.c_str());
+        return false;
+    }
+
+    constexpr double kTol = 1e-9;
+    int64_t entries = 0;
+    err[0] = '\0';
+    rc = api->reader_entries(handle, &entries, err, sizeof(err));
+    if (rc != 0 || entries != n_events) {
+        errors->push_back("rootio_reader_entries: rc=" + std::to_string(rc) +
+                          " entries=" + std::to_string(static_cast<long long>(entries)) +
+                          " expected=" + std::to_string(static_cast<long long>(n_events)) +
+                          (err[0] ? std::string(" ") + err : std::string()));
+    }
+
+    double out[16] = {0};
+    err[0] = '\0';
+    rc = api->reader_read_tlv_block(handle, branches, n_branches, 0, n_events,
+                                    out, err, sizeof(err));
+    if (rc != 0) {
+        errors->push_back("rootio_reader_read_tlv_block failed (rc=" + std::to_string(rc) +
+                          "): " + (err[0] ? std::string(err) : std::string("(no message)")));
+    } else {
+        bool mismatch = false;
+        for (size_t i = 0; i < 16; ++i) {
+            if (std::fabs(out[i] - momenta[i]) > kTol) {
+                errors->push_back("TLV readback mismatch at index " + std::to_string(i) +
+                                  ": got " + std::to_string(out[i]) +
+                                  ", expected " + std::to_string(momenta[i]));
+                mismatch = true;
+                break;
+            }
+        }
+        (void)mismatch;
+    }
+
+    double wout[2] = {0};
+    err[0] = '\0';
+    rc = api->reader_read_double(handle, "weight", 0, n_events, wout, err, sizeof(err));
+    if (rc != 0) {
+        errors->push_back("rootio_reader_read_double failed (rc=" + std::to_string(rc) +
+                          "): " + (err[0] ? std::string(err) : std::string("(no message)")));
+    } else {
+        for (size_t i = 0; i < 2; ++i) {
+            if (std::fabs(wout[i] - weights[i]) > kTol) {
+                errors->push_back("weight readback mismatch at index " + std::to_string(i) +
+                                  ": got " + std::to_string(wout[i]) +
+                                  ", expected " + std::to_string(weights[i]));
+                break;
+            }
+        }
+    }
+
+    api->reader_close(&handle);
+    ::unlink(path.c_str());
+    ::rmdir(dir_s.c_str());
+    return errors->empty();
+}
+
+std::string render_selfcheck_json(const Options& opt, const SelfCheckReport& rep)
+{
+    const std::string root_prefix = selfcheck_env_or_empty("ROOTSYS");
+    std::string out;
+    out.reserve(1024 + rep.failures.size() * 128);
+    out += "{";
+    out += "\"ok\":" + std::string(rep.ok ? "true" : "false");
+    out += ",\"mode\":\"self-check\",\"runner\":\"helper\"";
+    out += ",\"so_path\":" + json_string(opt.rootio_so);
+    out += ",\"expect_version\":" + json_string(opt.expect_version);
+    out += ",\"expect_abi_version\":" + json_string(ROOTIO_ABI_VERSION);
+    out += ",\"root_prefix\":" + json_string(root_prefix);
+    out += ",\"root_libdir\":" + json_string(opt.root_libdir);
+    out += ",\"dlopen\":" + std::string(rep.dlopen_ok ? "true" : "false");
+    out += ",\"abi_version\":" + json_string(rep.abi_version);
+    out += ",\"abi_major\":" + std::to_string(rep.abi_major);
+    out += ",\"root_build_version\":" + json_string(rep.root_build_version);
+    out += ",\"root_runtime_version\":" + json_string(rep.root_runtime_version);
+    out += ",\"libcore_path\":" + json_string(rep.libcore_path);
+    out += ",\"checks\":{\"minimal_io\":{\"ok\":";
+    out += rep.minimal_io_ok ? "true" : "false";
+    out += ",\"errors\":[";
+    for (size_t i = 0; i < rep.io_errors.size(); ++i) {
+        if (i != 0) out += ",";
+        out += json_string(rep.io_errors[i]);
+    }
+    out += "]}}";
+    out += ",\"failures\":[";
+    for (size_t i = 0; i < rep.failures.size(); ++i) {
+        if (i != 0) out += ",";
+        out += json_string(rep.failures[i]);
+    }
+    out += "]";
+    out += ",\"error\":" + json_string(rep.error);
+    char elapsed[64];
+    std::snprintf(elapsed, sizeof(elapsed), "%.3f", rep.elapsed_seconds);
+    out += ",\"elapsed_seconds\":";
+    out += elapsed;
+    out += "}";
+    return out;
+}
+
+int run_self_check(const Options& opt)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    SelfCheckReport rep;
+    void* lib = ::dlopen(opt.rootio_so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) {
+        const char* derr = ::dlerror();
+        const std::string msg = "dlopen failed for " + opt.rootio_so + ": " +
+                                (derr != nullptr ? std::string(derr) : std::string("(no dlerror)"));
+        rep.failures.push_back(msg);
+    } else {
+        rep.dlopen_ok = true;
+        RootIOApi api;
+        std::string missing;
+        if (!load_api(lib, &api, &missing)) {
+            rep.failures.push_back("rootio.so is missing required C ABI symbols: " + missing);
+        } else {
+            const char* av = api.abi_version();
+            const char* bv = api.root_build_version();
+            const char* rv = api.runtime_root_version();
+            rep.abi_version = av != nullptr ? av : "";
+            rep.abi_major = api.abi_major();
+            rep.root_build_version = bv != nullptr ? bv : "";
+            rep.root_runtime_version = rv != nullptr ? rv : "";
+
+            char pathbuf[4096];
+            pathbuf[0] = '\0';
+            char err[kErrCap];
+            err[0] = '\0';
+            const int lrc = api.runtime_libcore_path(pathbuf, sizeof(pathbuf), err, sizeof(err));
+            if (lrc != 0) {
+                rep.failures.push_back(
+                    "runtime_libcore_path failed (rc=" + std::to_string(lrc) + "): " +
+                    (err[0] ? std::string(err) : std::string("(no message)")));
+            } else {
+                rep.libcore_path = pathbuf;
+                if (!opt.root_libdir.empty() &&
+                    !path_is_under_dir(rep.libcore_path, opt.root_libdir)) {
+                    rep.failures.push_back(
+                        "runtime libCore path '" + rep.libcore_path +
+                        "' is not under target root_libdir '" + opt.root_libdir + "'");
+                }
+            }
+
+            if (rep.abi_major != ROOTIO_ABI_MAJOR) {
+                rep.failures.push_back(
+                    "abi_major mismatch: got " + std::to_string(rep.abi_major) +
+                    ", expected " + std::to_string(ROOTIO_ABI_MAJOR));
+            }
+            if (rep.abi_version != std::string(ROOTIO_ABI_VERSION)) {
+                rep.failures.push_back(
+                    "abi_version mismatch: got '" + rep.abi_version + "', expected '" +
+                    std::string(ROOTIO_ABI_VERSION) + "'");
+            }
+            if (!opt.expect_version.empty()) {
+                if (rep.root_build_version != opt.expect_version) {
+                    rep.failures.push_back(
+                        "root_build_version mismatch: got '" + rep.root_build_version +
+                        "', expected '" + opt.expect_version + "'");
+                }
+                if (rep.root_runtime_version != opt.expect_version) {
+                    rep.failures.push_back(
+                        "root_runtime_version mismatch: got '" + rep.root_runtime_version +
+                        "', expected '" + opt.expect_version + "'");
+                }
+            }
+            if (!rep.root_build_version.empty() &&
+                rep.root_build_version != rep.root_runtime_version) {
+                rep.failures.push_back(
+                    "root build/runtime version mismatch: build='" +
+                    rep.root_build_version + "', runtime='" +
+                    rep.root_runtime_version + "'");
+            }
+
+            if (rep.failures.empty()) {
+                err[0] = '\0';
+                const int crc = api.check(err, sizeof(err));
+                if (crc != 0) {
+                    rep.failures.push_back(
+                        "rootio_check failed (rc=" + std::to_string(crc) + "): " +
+                        (err[0] ? std::string(err) : std::string("(no message)")));
+                }
+            }
+            if (rep.failures.empty()) {
+                rep.minimal_io_checked = true;
+                rep.minimal_io_ok = run_selfcheck_minimal_io(&api, &rep.io_errors);
+                if (!rep.minimal_io_ok) {
+                    for (const auto& e : rep.io_errors) rep.failures.push_back(e);
+                }
+            }
+        }
+        /* 不 dlclose：与常驻 helper 一样避免 ROOT/Cling 全局析构顺序问题；进程退出回收。 */
+    }
+
+    rep.ok = rep.failures.empty();
+    if (!rep.ok) {
+        rep.error = join_errors(rep.failures);
+        if (rep.error.empty()) rep.error = "self-check failed";
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    rep.elapsed_seconds =
+        std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+
+    const std::string json = render_selfcheck_json(opt, rep);
+    std::fputs(json.c_str(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+    return rep.ok ? 0 : 1;
 }
 
 /* ---- 请求/响应辅助 ---- */
@@ -1483,6 +1874,13 @@ int main(int argc, char** argv)
     if (parse_rc != 0) {
         print_usage(stderr);
         return 2;
+    }
+
+    if (opt.self_check) {
+        log_line("self-check mode: rootio_so=%s expect_version=%s root_libdir=%s",
+                 opt.rootio_so.c_str(), opt.expect_version.c_str(),
+                 opt.root_libdir.c_str());
+        return run_self_check(opt);
     }
 
     std::string log_err;

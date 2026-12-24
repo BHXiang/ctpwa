@@ -57,6 +57,17 @@
     更新 `computeAmpsKernel` max_stack 18320→18336。
 
 ### Fixed
+- **rootio P0：默认 helper 产物自检误杀（2026-12-24）**：原干净环境自检用宿主 Python
+  `ctypes` 加载 rootio；conda `python3` 的旧式 `DT_RPATH=$ORIGIN/../lib` 会抢解析间接
+  依赖 `libcrypto`，在“宿主 Python（OpenSSL 3.5）+ 目标 conda ROOT（OpenSSL 3.6）”
+  时把正确构建误判为坏缓存（`OPENSSL_3.6.0 not found`），默认 helper 无法启动。
+  现由最小 C++ helper `--self-check` 在干净目标 ROOT 环境完成 freshly built / 热缓存 /
+  `CTPWA_ROOTIO_SO` 产物准入自检；`--self-check-so` CLI 同步委托 helper；`--probe-run`
+  仍为 Python 真实环境探针。另：in-process 探针新增 OpenSSL 冲突预检（宿主与目标
+  ROOT 自带 libssl/libcrypto 不同则拒绝并指向 helper）；`RootIOError` 携带 `ROOTIO_E*`
+  错误码，`DataReader`/`BatchIntegrals` 改为按码分流（删除错误文本嗅探）；
+  `test_rootio_e2e._root_libdir()`/`rootio` fixture 优先读取 `CTPWA_ROOT_CONFIG`。
+  新增 root640 异栈 helper 自检/默认 helper 全链路 P0 回归测试。
 - **native float 构建**（`BatchIntegrals.cu`）：upcast 工作区缓冲类型由
   `DevBuffer<cuDoubleComplex>` 改为 `DevBuffer<ctComplex>`（double/hybrid 下等价，
   `CTPWA_COMPLEX=float` 下 `ctComplex=float2` 不再编译失败）；float `.so` 构建与
