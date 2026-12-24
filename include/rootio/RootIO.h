@@ -12,6 +12,8 @@
  */
 #pragma once
 
+#include <rootio/rootio_abi.h>   // ROOTIO_E* 错误码 / ABI 常量（纯 C，无 ROOT 依赖）
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,7 +25,16 @@ namespace ctpwa::rootio {
 
 class RootIOError : public std::runtime_error {
 public:
-    explicit RootIOError(const std::string& what) : std::runtime_error(what) {}
+    /* code: 0 = 未分类/非 ROOT I/O 错误；否则为 ROOTIO_E*（见 rootio_abi.h）。
+     * 上层可用 code() 精确区分 ENOTFOUND/EIO/ETYPE/EWRITE，无需嗅探错误文本。 */
+    explicit RootIOError(const std::string& what)
+        : std::runtime_error(what), code_(0) {}
+    RootIOError(int code, const std::string& what)
+        : std::runtime_error(what), code_(code) {}
+    int code() const noexcept { return code_; }
+
+private:
+    int code_ = 0;
 };
 
 /* 由 Python builder 回调或纯 C++ harness（bind）填充的绑定描述符。 */

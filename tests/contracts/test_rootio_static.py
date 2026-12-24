@@ -897,6 +897,10 @@ def test_migrated_io_modules_use_rootio_facade():
     ):
         assert tok in dr_cu or tok in dr_nc, f"DataReader.cu 缺少迁移契约 {tok!r}"
     assert "TFile::Open" not in dr_nc and "TLorentzVector" not in dr_cu
+    # 缺树/打不开文件按 RootIOError::code() 分流，不再嗅探错误文本。
+    assert "ROOTIO_ENOTFOUND" in dr_nc and "rootioErrorIsMissingTree" not in dr_nc, (
+        "DataReader.cu 应按 ROOTIO_ENOTFOUND 错误码分流（不得回到字符串嗅探）"
+    )
 
     # BatchIntegrals：ROOT entries 走 Reader；四动量/权重同顶层调用复用 reader。
     bi_cu = _code(SRC_DIR / "fit" / "BatchIntegrals.cu")
@@ -907,6 +911,9 @@ def test_migrated_io_modules_use_rootio_facade():
     ):
         assert tok in bi_cu or tok in bi_nc, f"BatchIntegrals.cu 缺少迁移契约 {tok!r}"
     assert "root_reader" in bi_cu and "root_reader.open(" in bi_cu
+    assert "ROOTIO_ENOTFOUND" in bi_nc, (
+        "BatchIntegrals.cu 应按 ROOTIO_ENOTFOUND 错误码区分缺树（不得返回字符串嗅探）"
+    )
 
     # EventWriter：.root 走 rootio::write_mc_events；分支顺序/标题/可选 weight 保持。
     ew_cu = _code(SRC_DIR / "io" / "EventWriter.cu")

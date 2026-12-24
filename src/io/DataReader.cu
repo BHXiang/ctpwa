@@ -24,43 +24,14 @@ namespace {
 // 载荷（全量读取数百万事件时不至于一次分配/传输超大数组）；结果与逐事件读一致。
 constexpr int64_t kRootReadChunkEvents = 100000;
 
-// 从 rootio 错误文本区分“找不到 TTree”与“打不开文件”。实际 rootio 文案：
-//   file 打不开: "rootio_reader_open: cannot open ROOT file '<path>'"
-//   树不存在:   "rootio_reader_open: TTree '<tree>' not found in '<path>'"
-//   对象非树:   "rootio_reader_open: object '<tree>' ... is not a TTree (...)"
-//   树名为空:   "rootio_reader_open: tree name is null or empty (path='...')"
-// 后端还会包一层 "rootio helper/inprocess reader_open: ... [ROOTIO_E...]"。
-// 文件路径本身可能含 "tree"/"TTree" 字样，因此优先匹配明确文案，再退回泛化判断。
-bool rootioErrorIsMissingTree(const std::string& msg)
+// 打开失败按 rootio 错误码分流（不再嗅探错误文本）：
+//   ROOTIO_ENOTFOUND：TTree 不存在；树名为空（EINVAL）同样按缺树报告；
+//   ROOTIO_EIO / ROOTIO_ETYPE / 其它：按“打不开 ROOT 文件”报告（与旧行为一致：
+//   对象存在但不是 TTree 时旧实现也走 Cannot open 分支）。
+bool rootioOpenErrorIsMissingTree(const ctpwa::rootio::RootIOError& e,
+                                  const std::string& treeName)
 {
-    // 1) 明确缺树 / 树名非法
-    if (msg.find("TTree '") != std::string::npos &&
-        msg.find("not found") != std::string::npos)
-        return true;
-    if (msg.find("tree name is null or empty") != std::string::npos)
-        return true;
-    // 2) 对象存在但不是 TTree（类型错误）：按“打不开 ROOT 文件”报告
-    if (msg.find("is not a TTree") != std::string::npos)
-        return false;
-    // 3) 明确文件打开失败（优先于路径中偶然出现的 tree 字样）
-    if (msg.find("cannot open") != std::string::npos ||
-        msg.find("Cannot open") != std::string::npos ||
-        msg.find("failed to open") != std::string::npos ||
-        msg.find("Failed to open") != std::string::npos)
-        return false;
-    // 4) 其它/测试替身文案兜底
-    if (msg.find("TTree") != std::string::npos)
-        return true;
-    const bool mentions_tree = msg.find("tree") != std::string::npos;
-    if (!mentions_tree)
-        return false;
-    return msg.find("not found") != std::string::npos ||
-           msg.find("Not found") != std::string::npos ||
-           msg.find("no such") != std::string::npos ||
-           msg.find("No such") != std::string::npos ||
-           msg.find("does not exist") != std::string::npos ||
-           msg.find("missing") != std::string::npos ||
-           msg.find("Missing") != std::string::npos;
+    return e.code() == ROOTIO_ENOTFOUND || treeName.empty();
 }
 
 }  // namespace
@@ -231,9 +202,9 @@ std::map<std::string, std::vector<LorentzVector>> readMomentaFromDat(
             {
                 local_reader.open(filename, treeName);
             }
-            catch (const std::exception& e)
+            catch (const ctpwa::rootio::RootIOError& e)
             {
-                if (rootioErrorIsMissingTree(e.what()))
+                if (rootioOpenErrorIsMissingTree(e, treeName))
                 {
                     std::cerr << "Error: Cannot find TTree " << treeName
                         << " in file " << filename << std::endl;
@@ -243,6 +214,13 @@ std::map<std::string, std::vector<LorentzVector>> readMomentaFromDat(
                     std::cerr << "Error: Cannot open ROOT file " << filename
                         << std::endl;
                 }
+                return fullMomenta;
+            }
+            catch (const std::exception& e)
+            {
+                (void)e;
+                std::cerr << "Error: Cannot open ROOT file " << filename
+                    << std::endl;
                 return fullMomenta;
             }
         }
@@ -410,9 +388,9 @@ std::vector<double> readWeightValuesFromFile(
             {
                 local_reader.open(filename, treeName);
             }
-            catch (const std::exception& e)
+            catch (const ctpwa::rootio::RootIOError& e)
             {
-                if (rootioErrorIsMissingTree(e.what()))
+                if (rootioOpenErrorIsMissingTree(e, treeName))
                 {
                     std::cerr << "Error: Cannot find TTree " << treeName
                         << " in file " << filename << std::endl;
@@ -422,6 +400,13 @@ std::vector<double> readWeightValuesFromFile(
                     std::cerr << "Error: Cannot open ROOT file " << filename
                         << std::endl;
                 }
+                return weights;
+            }
+            catch (const std::exception& e)
+            {
+                (void)e;
+                std::cerr << "Error: Cannot open ROOT file " << filename
+                    << std::endl;
                 return weights;
             }
         }

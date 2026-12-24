@@ -1123,7 +1123,7 @@ private:
         fd_ = -1;
         dead_ = true;
         dead_message_ = msg;
-        throw RootIOError(msg);
+        throw RootIOError(rc, msg);
     }
 
     void ensure_alive_locked() const
@@ -1236,10 +1236,11 @@ private:
             if (handshake) {
                 fail_handshake_rc_locked(head.rc, head.err);
             }
-            throw RootIOError(std::string("rootio helper ") + op + ": " +
-                              (head.err.empty() ? std::string("operation failed")
-                                                : head.err) +
-                              " [" + format_rc(head.rc) + "]");
+            throw RootIOError(
+                head.rc,
+                std::string("rootio helper ") + op + ": " +
+                    (head.err.empty() ? std::string("operation failed") : head.err) +
+                    " [" + format_rc(head.rc) + "]");
         }
         if ((resp_flags & proto::kFlagError) != 0) {
             const std::string reason =

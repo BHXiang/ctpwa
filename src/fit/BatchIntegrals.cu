@@ -23,39 +23,6 @@
 
 namespace ctpwa {
 
-namespace {
-
-// 从 rootio 错误文本区分“找不到 TTree”与“打不开文件”（与 DataReader.cu 同口径；
-// 优先匹配 rootio 明确文案，避免路径里偶然出现 "tree"/"TTree" 造成误判）。
-bool rootioErrorIsMissingTree(const std::string& msg)
-{
-    if (msg.find("TTree '") != std::string::npos &&
-        msg.find("not found") != std::string::npos)
-        return true;
-    if (msg.find("tree name is null or empty") != std::string::npos)
-        return true;
-    if (msg.find("is not a TTree") != std::string::npos)
-        return false;
-    if (msg.find("cannot open") != std::string::npos ||
-        msg.find("Cannot open") != std::string::npos ||
-        msg.find("failed to open") != std::string::npos ||
-        msg.find("Failed to open") != std::string::npos)
-        return false;
-    if (msg.find("TTree") != std::string::npos)
-        return true;
-    if (msg.find("tree") == std::string::npos)
-        return false;
-    return msg.find("not found") != std::string::npos ||
-           msg.find("Not found") != std::string::npos ||
-           msg.find("no such") != std::string::npos ||
-           msg.find("No such") != std::string::npos ||
-           msg.find("does not exist") != std::string::npos ||
-           msg.find("missing") != std::string::npos ||
-           msg.find("Missing") != std::string::npos;
-}
-
-}  // namespace
-
 double computeFileBatchIntegrals(
     const BatchIntegralCtx& ctx,
     const std::string& file_key,
@@ -103,12 +70,16 @@ double computeFileBatchIntegrals(
                 "[", file_key, "] ROOT 输入需要 TTree 名: [ROOT, 文件, TTree]");
             try {
                 root_reader.open(file, fileinfo[2]);
-            } catch (const std::exception& e) {
+            } catch (const ctpwa::rootio::RootIOError& e) {
                 const std::string what = e.what();
-                if (rootioErrorIsMissingTree(what)) {
+                if (e.code() == ROOTIO_ENOTFOUND || fileinfo[2].empty()) {
                     TORCH_CHECK(false, "[", file_key, "] ROOT 文件 ", file,
                         " 里找不到 TTree ", fileinfo[2], ": ", what);
                 }
+                TORCH_CHECK(false, "[", file_key, "] 打不开 ROOT 文件 ", file,
+                    ": ", what);
+            } catch (const std::exception& e) {
+                const std::string what = e.what();
                 TORCH_CHECK(false, "[", file_key, "] 打不开 ROOT 文件 ", file,
                     ": ", what);
             }

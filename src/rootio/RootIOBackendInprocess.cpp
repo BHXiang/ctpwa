@@ -218,7 +218,7 @@ public:
         err[0] = '\0';
         const int rc =
             api_.reader_open(path.c_str(), tree.c_str(), &h, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         if (h == nullptr) {
             throw RootIOError(std::string("rootio inprocess ") + op +
                               ": rootio_reader_open returned OK but null handle");
@@ -237,7 +237,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.reader_entries(h, &entries, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         if (entries < 0) {
             throw RootIOError(std::string("rootio inprocess ") + op +
                               ": negative entries returned (" +
@@ -287,7 +287,7 @@ public:
         const int rc = api_.reader_read_tlv_block(
             h, names, static_cast<int>(branches.size()), offset, count, out_ptr, err,
             sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void reader_read_double(uint64_t handle, const std::string& branch,
@@ -312,7 +312,7 @@ public:
         err[0] = '\0';
         const int rc = api_.reader_read_double(h, branch.c_str(), offset, count,
                                                out_ptr, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void reader_close(uint64_t handle) override
@@ -338,7 +338,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.result_open(path.c_str(), mode.c_str(), &h, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         if (h == nullptr) {
             throw RootIOError(std::string("rootio inprocess ") + op +
                               ": rootio_result_open returned OK but null handle");
@@ -368,7 +368,7 @@ public:
         const int rc = api_.result_write_legends(h, names,
                                                  static_cast<int>(legends.size()), err,
                                                  sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_saved_weight(uint64_t handle,
@@ -409,7 +409,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.result_write_saved_weight(h, &c, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_axis_labels(uint64_t handle, const std::string& dir,
@@ -423,7 +423,7 @@ public:
         err[0] = '\0';
         const int rc = api_.result_write_axis_labels(h, dir.c_str(), xlabel.c_str(),
                                                      ylabel.c_str(), err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_hist1(uint64_t handle, const std::string& dir,
@@ -447,7 +447,7 @@ public:
         err[0] = '\0';
         const int rc = api_.result_write_hist1(h, dir.c_str(), name.c_str(), nbins, lo,
                                                hi, data, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_hist2(uint64_t handle, const std::string& dir,
@@ -476,7 +476,7 @@ public:
         const int rc = api_.result_write_hist2(h, dir.c_str(), name.c_str(), nx, lox,
                                                hix, ny, loy, hiy, data, err,
                                                sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_matrix(uint64_t handle, const std::string& name, int n,
@@ -500,7 +500,7 @@ public:
         err[0] = '\0';
         const int rc = api_.result_write_matrix(h, name.c_str(), n, data, err,
                                                 sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_write_integrals(uint64_t handle, double N_rec, double W_rec,
@@ -518,7 +518,7 @@ public:
         err[0] = '\0';
         const int rc = api_.result_write_integrals(h, N_rec, W_rec, N_gen, W_gen,
                                                    n_partials, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     void result_close(uint64_t handle) override
@@ -535,7 +535,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.result_close(&h, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     // ---- write_mc_events ----
@@ -583,7 +583,7 @@ public:
                                             tree_title.c_str(), names,
                                             static_cast<int>(branches.size()), n_events,
                                             mom, weights, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     // ---- tgen ----
@@ -606,7 +606,7 @@ public:
         const int rc = api_.tgen_create(mother_mass, masses,
                                         static_cast<int>(daughter_masses.size()),
                                         seed, &h, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         if (h == nullptr) {
             throw RootIOError(std::string("rootio inprocess ") + op +
                               ": rootio_tgen_create returned OK but null handle");
@@ -624,7 +624,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.tgen_set_seed(h, seed, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     double tgen_weight_max(uint64_t handle) override
@@ -636,7 +636,7 @@ public:
         char err[2048];
         err[0] = '\0';
         const int rc = api_.tgen_weight_max(h, &v, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         return v;
     }
 
@@ -668,7 +668,7 @@ public:
         err[0] = '\0';
         const int rc = api_.tgen_generate(h, n_events, mom, bw, trials, err,
                                           sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
     }
 
     TGenDiagnostics tgen_diagnostics(uint64_t handle) override
@@ -683,7 +683,7 @@ public:
         err[0] = '\0';
         const int rc = api_.tgen_diagnostics(h, &last_swapped, &last_restored,
                                              &restore_count, err, sizeof(err));
-        if (rc != 0) throw RootIOError(op_error(op, rc, err));
+        if (rc != 0) throw RootIOError(rc, op_error(op, rc, err));
         TGenDiagnostics d;
         d.last_swapped = last_swapped != 0;
         d.last_restored = last_restored != 0;
