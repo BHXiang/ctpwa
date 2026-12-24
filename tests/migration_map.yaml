@@ -167,7 +167,7 @@ old_files:
       - tests/functional/test_config_validation.py::test_legacy_plot_map_still_accepted
       test_analysis_raises_runtime_error_on_invalid_configs:
       - tests/functional/test_config_validation.py::test_analysis_raises_runtime_error_on_invalid_configs
-    notes: 89 例（44 函数，含参数化）全量在 functional/test_config_validation.py；debug/test_config_errors.py 为 debug 层新命名失败模式 smoke（new_invariants）。
+    notes: 122 例（55 函数，含参数化）全量在 functional/test_config_validation.py（含空 JP 块/空中间态跳过语义新增 11 函数，见 new_invariants）；debug/test_config_errors.py 为 debug 层新命名失败模式 smoke（new_invariants）。
     backend: cpu+cuda
   tests/test_constraints.py:
     layer: scenario
@@ -2006,6 +2006,39 @@ new_invariants:
 - test: tests/contracts/test_provenance_contract.py::test_collect_provenance_records_cuda_build_targets
   source: contracts_extension
   note: QA follow-up：collect_provenance 记录 CUDA build_targets（so_path/exists/source/arches/mtime）。
+- test: tests/functional/test_config_validation.py::test_empty_jp_block_ignored_while_other_jp_kept_expanded
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：expanded 的 [J,P] 值 []/null 只忽略该块，同链其它非空 JP 块仍产生振幅（warning 不进 errors）。
+- test: tests/functional/test_config_validation.py::test_chain_with_only_empty_jp_skipped_other_chain_kept_expanded
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：被使用中间态全空（空 JP 块 / R_xxx 的 []/null）→ 跳过整条 chain，其它 chain 正常保留。
+- test: tests/functional/test_config_validation.py::test_unused_empty_intermediate_pruned_without_killing_chain
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：未被 decay steps 使用的空中间态只剪条目、不误杀 chain。
+- test: tests/functional/test_config_validation.py::test_all_chains_empty_jp_model_invalid_and_analysis_raises
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：所有 chain 被跳过时 DecayInfo 仍 invalid 并给出明确模型错误、analysis 抛 RuntimeError。
+- test: tests/functional/test_config_validation.py::test_empty_jp_block_ignored_while_other_jp_kept_compact
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义（compact 格式）：显式 JP 空块只忽略该块，其余非空块仍展开。
+- test: tests/functional/test_config_validation.py::test_compact_auto_detect_empty_jp_ignored
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义（compact auto-detect）：空列表项按空 JP 块忽略，非空条目仍生效。
+- test: tests/functional/test_config_validation.py::test_compact_chain_with_empty_jp_skipped_other_kept
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义（compact 多 channel）：R_KK JP 为空 → 该 chain 跳过，其它 channel chain 保留。
+- test: tests/functional/test_config_validation.py::test_chain_filter_sees_pruned_chain_list
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：空 JP 剪枝在 Constraints.chains 过滤前完成，过滤计数/结果与模型一致。
+- test: tests/functional/test_config_validation.py::test_empty_jp_blocks_do_not_swallow_non_empty_jp_errors
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：非空 JP 块的未知共振/未知粒子等硬错误不被吞掉（含被跳过 chain 里与空 JP 无关的错误）。
+- test: tests/functional/test_config_validation.py::test_undeclared_intermediate_keeps_hard_error
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义：从未声明的中间态不按空 JP 跳过，保留旧的未知粒子/中间态硬错误（expanded/compact）。
+- test: tests/functional/test_config_validation.py::test_real_config_analysis_constructs_with_empty_jp_block
+  source: empty_jp_skip_chain
+  note: 空 JP 块跳过语义（真实数据最小 analysis）：追加空 JP 块振幅数/名称不变；因空 JP 被跳过的 chain 不参与振幅。
 - file: tests/functional/test_intensity_direct_paths.py
   source: pr1_direct_intensity
   note: PR1 direct 总强度 vs 旧 cuBLAS 独立对照、自动分发阈值/回退与 ToyMC 权重一致性。

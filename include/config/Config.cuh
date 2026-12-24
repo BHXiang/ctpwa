@@ -205,6 +205,11 @@ private:
 
   std::vector<Particle> particles_;
   std::vector<DecayChainConfig> decay_chains_;
+  // 解析阶段因"显式声明但为空的 JP 块/中间态"被跳过整条 chain 的配置（不进入
+  // 物理模型展开）。跳过本身只打印 stderr warning、不进 errors_；validateModel()
+  // 用它在全部 chain 被跳过时给出可诊断的模型级错误，并保留检查这些链里与空 JP
+  // 无关的硬错误（未知共振态/粒子连续性等），避免吞掉非法配置。
+  std::vector<DecayChainConfig> empty_jp_skipped_chains_;
   std::string config_file_;                    // 配置文件路径（供解析相对路径）
   std::vector<std::string> chain_filter_;      // Constraints.chains 子串过滤; 空 = 全跑
   std::vector<std::string> chain_exact_filter_; // Constraints.chains_exact: TFPWA 式精确整链串过滤; 空 = 不启用
