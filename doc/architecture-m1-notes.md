@@ -61,6 +61,11 @@
 - 未声明的可选节点缺失仍允许（如未写 `Plot`、未写 `bkg`）。
 - 构造器捕获全部解析异常（`YAML::Exception`、`std::runtime_error` 等），不得留下半解析状态。
 - 不在 `ConfigParser` 阶段检查 `Data` 指向的 `.dat`/`.root` 是否存在（运行期由 DataReader 检查）。
+- 空 JP 块/空中间态（2026-12-24 调整，替代 M1 初版 fail-fast）：显式空 JP 块只忽略该块，
+  同链其它非空 JP 保留；被 chain 实际使用的中间态剪完为空时跳过整条 chain（warning，不进
+  `errors()`）；未被使用的空中间态只剪条目。非空 JP 块的真实错误（未知共振、J/P 不匹配、
+  类型/粒子连续性等）仍硬报错，被跳过链内的无关硬错误也会被 `validateModel()` 检查；若
+  所有 chain 被跳过，模型仍 invalid（`analysis` 抛 `RuntimeError`）。
 
 `analysis` 对无效配置显式抛 `std::runtime_error`（`DecayInfo` 保持可查询的 `isValid()`/`errors()`，
 便于 host-only 诊断和 PhaseSpaceGenerator）。这是与旧行为（打印 warning 并返回半初始化对象）的

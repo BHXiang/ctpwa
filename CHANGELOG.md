@@ -57,6 +57,15 @@
     更新 `computeAmpsKernel` max_stack 18320→18336。
 
 ### Fixed
+- **空 JP 块 / 空中间态改为跳过 chain（2026-12-24）**：`DecayChains` 中显式空 JP 块
+  （`- [J: .., P: ..]: []`、null 或空 auto-detect 块）只忽略该块并打印 warning，同链
+  其它非空 JP 保留；`intermediates.R_xxx: []`/null（expanded 顶层 `R_xxx` 同理）按
+  “显式声明但为空”处理。chain 实际使用的中间态剪完为空时跳过整条 chain（warning，
+  不再报 `JP block has no resonances` 等错误）；未被使用的空中间态不误杀 chain。
+  非空 JP 块的未知共振/非法 J/P/类型错误仍硬报错（被跳过链内的无关硬错误也保留）；
+  若所有 chain 都被跳过，`DecayInfo` 仍 invalid 且 `analysis` 抛 `RuntimeError`。
+  回归见 `tests/functional/test_config_validation.py`（含 compact/expanded、全空模型、
+  chain filter 与真实数据 analysis 构造）。
 - **rootio P0：默认 helper 产物自检误杀（2026-12-24）**：原干净环境自检用宿主 Python
   `ctypes` 加载 rootio；conda `python3` 的旧式 `DT_RPATH=$ORIGIN/../lib` 会抢解析间接
   依赖 `libcrypto`，在“宿主 Python（OpenSSL 3.5）+ 目标 conda ROOT（OpenSSL 3.6）”
