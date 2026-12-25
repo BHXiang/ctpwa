@@ -69,6 +69,11 @@
 - **默认 helper 产物自检误杀（P0）**：干净环境自检改由最小 C++ helper 执行，修复
   “宿主 Python（OpenSSL 3.5）+ 目标 ROOT（OpenSSL 3.6）”被误判为坏缓存；in-process
   探针增加 OpenSSL 冲突预检；相关跨栈回归已并入测试。
+- **helper 自检的 C++ 运行库基线**：自检子进程不再把 `LD_LIBRARY_PATH` 完全清空，
+  而是指向仅含目标 ROOT env `libstdc++/libgcc_s` 等 C++ 运行库的临时窄目录
+  （不继承宿主路径、不整体暴露 root_libdir，保留 libCore 路径校验）。修复 AlmaLinux 9
+  系统 libstdc++（GCC 11）缺少 `GLIBCXX_3.4.31`、导致 conda ROOT 6.40/6.42 的
+  libCore 在 helper 自检 `dlopen` 阶段失败的问题。
 - **空 JP 块 / 空中间态改为跳过 chain**：显式空 JP 块或空中间态不再导致整条 chain
   误报错；仅忽略空块，链内无可用共振态时跳过整条 chain（warning）；非空块的未知
   共振/非法 J/P/类型错误仍硬报错；全空模型仍 invalid。

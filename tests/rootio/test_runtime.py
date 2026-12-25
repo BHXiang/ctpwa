@@ -826,7 +826,7 @@ def test_self_check_memoized_per_process(rt, real_desc, real_env):
 
 
 def test_self_check_cleans_dirty_environment(rt, real_desc, real_env):
-    """自检子进程必须剥离 LD_LIBRARY_PATH/LD_PRELOAD/ROOT_INCLUDE_PATH 并设 ROOTSYS。"""
+    """自检子进程必须剥离宿主 LD_LIBRARY_PATH/LD_PRELOAD/ROOT_INCLUDE_PATH 并设 ROOTSYS。"""
     dirty_env = dict(real_env)
     dirty_env["LD_LIBRARY_PATH"] = "/nonexistent/ld_dir"
     dirty_env["LD_PRELOAD"] = "/nonexistent/preload_nope.so"
@@ -849,6 +849,69 @@ def test_self_check_cleans_dirty_environment(rt, real_desc, real_env):
     res = _parse_json_stdout(p)
     assert res["ok"] is True
     assert res["root_build_version"] == real_desc["root_version"]
+
+
+def test_self_check_child_env_uses_target_root_libdir(rt, real_desc, real_env, monkeypatch):
+    """自检 helper 的 LD_LIBRARY_PATH 指向只含目标 C++ 运行库的窄目录。
+
+    回归：AlmaLinux 9 系统 libstdc++（GCC 11）缺少 conda ROOT libCore 需要的
+    GLIBCXX_3.4.31；若自检子进程清空 LD_LIBRARY_PATH，helper 启动时加载系统
+    libstdc++，随后 dlopen 目标 libCore 会失败。但也不能把完整 root_libdir 放入
+    LD_LIBRARY_PATH（会掩盖 libCore 路径校验）；应只暴露 libstdc++/libgcc_s 等。
+    """
+    captured = {}
+    orig_run = rt.subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if any(str(x) == "--self-check" for x in cmd):
+            env = dict(kwargs.get("env") or {})
+            captured["env"] = env
+            ld = env.get("LD_LIBRARY_PATH", "")
+            captured["ld"] = ld
+            if ld:
+                captured["ld_is_dir"] = os.path.isdir(ld)
+                captured["entries"] = sorted(os.listdir(ld))
+            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}\n', "")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(rt.subprocess, "run", fake_run)
+    dirty = dict(real_env)
+    dirty["LD_LIBRARY_PATH"] = "/nonexistent/host_ld"
+    dirty["LD_PRELOAD"] = "/nonexistent/preload.so"
+    dirty["ROOT_INCLUDE_PATH"] = "/nonexistent/root_include"
+    dirty["LD_AUDIT"] = "/nonexistent/audit.so"
+    rt._SELF_CHECK_MEMO.clear()
+    rt.self_check_so(
+        real_desc["so_path"],
+        real_desc["root_version"],
+        real_desc["root_prefix"],
+        real_desc["root_libdir"],
+        env=dirty,
+        use_memo=False,
+    )
+    child_env = captured["env"]
+    ld = captured["ld"]
+    assert ld and ld != real_desc["root_libdir"], child_env
+    assert captured.get("ld_is_dir") is True
+    assert "/nonexistent/host_ld" not in ld
+    # 窄目录只能有 C++ 运行库，不能把目标 ROOT 的 libCore 等整体塞进来
+    assert "libCore.so.6.40" not in captured.get("entries", [])
+    for key in ("LD_PRELOAD", "ROOT_INCLUDE_PATH", "LD_AUDIT"):
+        assert key not in child_env, (key, child_env)
+
+
+def test_selfcheck_ld_dir_exposes_target_cxx_runtime(rt, root640_config, tmp_path):
+    """窄 LD 目录必须提供目标 ROOT env 的 libstdc++（而非只指向系统旧库）。"""
+    libdir = _rt.run_root_config("--libdir", root_config=root640_config)
+    assert libdir
+    d = tmp_path / "ld"
+    d.mkdir()
+    n = rt._prepare_selfcheck_ld_dir(libdir, str(d))
+    assert n >= 1
+    assert os.path.realpath(d / "libstdc++.so.6") == os.path.realpath(
+        os.path.join(libdir, "libstdc++.so.6")
+    )
+    assert not (d / "libCore.so.6.40").exists()
 
 
 def test_self_check_uses_helper_not_host_python(rt, real_desc, real_env):

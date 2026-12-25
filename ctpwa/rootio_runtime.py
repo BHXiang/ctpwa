@@ -1811,6 +1811,40 @@ def run_so_checks(
 
 _SELF_CHECK_MEMO: dict = {}
 
+_SELFCHECK_RUNTIME_LIBS = (
+    "libstdc++.so.6",
+    "libgcc_s.so.1",
+    "libatomic.so.1",
+    "libgomp.so.1",
+)
+
+
+def _prepare_selfcheck_ld_dir(root_libdir: str, dest_dir: str) -> int:
+    """为 helper 自检构造窄 LD_LIBRARY_PATH 目录：只放目标 ROOT env 的 C++ 运行库。
+
+    不能把整个 root_libdir 放进 LD_LIBRARY_PATH：那样 dlopen 一个用错 ROOT 构建的
+    rootio.so 时，目标 libCore 可能抢先匹配，掩盖 helper 的 libCore 路径检查。只提供
+    libstdc++/libgcc_s 等运行时，既能让 helper 与目标 libCore 拿到足够新的 GLIBCXX，
+    又保留 rootio.so RPATH 对 libCore 的选择。
+    """
+    linked = 0
+    for name in _SELFCHECK_RUNTIME_LIBS:
+        src = Path(root_libdir) / name
+        if not src.exists():
+            continue
+        dst = Path(dest_dir) / name
+        try:
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            dst.symlink_to(os.path.realpath(src))
+        except OSError:
+            try:
+                shutil.copy2(os.path.realpath(src), dst)
+            except OSError:
+                continue
+        linked += 1
+    return linked
+
 
 def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: str = "",
                   *, env=None, timeout=None, use_memo: bool = True) -> dict:
@@ -1824,6 +1858,14 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
       因此默认 helper 模式的产物准入自检改由最小 C++ helper ``--self-check`` 在
       干净目标 ROOT 环境中完成（helper 无 Python RPATH，与真正运行 rootio 的进程
       一致）。in-process opt-in 的宿主环境验证仍由 ``run_inprocess_probe`` 负责。
+
+    注意：不能把 LD_LIBRARY_PATH 完全清空。helper 是 C++ 二进制，启动时就会加载
+    libstdc++；目标 conda ROOT 的 libCore 往往要求比系统（如 AlmaLinux 9 GCC 11
+    libstdc++）更新的 GLIBCXX（如 3.4.31）。因此 child env 的 LD_LIBRARY_PATH 指向
+    一个只含目标 root_libdir 的 libstdc++/libgcc_s 等 C++ 运行库的临时目录：
+      * 不继承宿主库路径，也不把目标 root_libdir 整体放进搜索路径（否则 dlopen
+        错误构建的 rootio 时可能被目标 libCore 抢先匹配，掩盖 libCore 路径校验）；
+      * helper 启动和 dlopen 目标 libCore 都能拿到足够新的 libstdc++。
     """
     env = dict(os.environ if env is None else env)
     if timeout is None:
@@ -1891,6 +1933,15 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
         child_env["ROOTSYS"] = root_prefix
     tmp_base = _safe_tmpdir(cache_root, env)
     child_env["TMPDIR"] = tmp_base
+    runtime_ld_dir = ""
+    if root_libdir:
+        try:
+            os.makedirs(tmp_base, exist_ok=True)
+            runtime_ld_dir = tempfile.mkdtemp(prefix="selfcheck_ld_", dir=tmp_base)
+            _prepare_selfcheck_ld_dir(root_libdir, runtime_ld_dir)
+            child_env["LD_LIBRARY_PATH"] = runtime_ld_dir
+        except OSError:
+            runtime_ld_dir = ""
     cmd = [
         helper,
         "--self-check",
@@ -1923,6 +1974,9 @@ def self_check_so(so_path, expect_version: str, root_prefix: str, root_libdir: s
         error = f"helper self-check timed out after {timeout:.0f}s"
     except OSError as exc:
         error = f"failed to spawn helper self-check ('{helper}'): {exc}"
+    finally:
+        if runtime_ld_dir:
+            shutil.rmtree(runtime_ld_dir, ignore_errors=True)
     elapsed = round(time.monotonic() - t0, 3)
 
     res = {

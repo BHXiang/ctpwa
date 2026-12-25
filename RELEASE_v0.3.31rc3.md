@@ -57,7 +57,10 @@ python -m pip install ctpwa
   目标 rootio；`ctpwa_rootio_runtime.py` 提供独立 `ctpwa-rootio-runtime` 入口。
 - **兼容性修复**：`DataReader` `fileinfo` 分支覆盖 off-by-one（`>= 3 + N`）；
   默认 helper 产物自检改在 helper 内完成（修复异 OpenSSL 栈误杀）；`RootIOError`
-  携带 `ROOTIO_E*` 错误码并按码分流。
+  携带 `ROOTIO_E*` 错误码并按码分流；helper 自检子进程通过只含目标 ROOT env
+  `libstdc++/libgcc_s` 的窄 `LD_LIBRARY_PATH` 启动（不继承宿主、不整体暴露
+  root_libdir），避免 AlmaLinux 9 系统 libstdc++ 缺少 `GLIBCXX_3.4.31` 时 conda ROOT
+  libCore 在自检阶段 dlopen 失败。
 
 ### 2.2 配置与拟合修复
 
