@@ -39,7 +39,10 @@
   无 ROOT 安装冒烟 + ROOT 6.40.02/6.42.02 独立环境 helper 全链路冒烟
   （`scripts/ci/wheel_smoke.py`）；`publish` 依赖 build 与全部 smoke，且只在 tag 触发。
   wheel 审计按完整 `Tag: cp312-cp312-manylinux_2_34_x86_64` 解析 platform 后缀，并校验
-  文件名标签（修复把带 ABI 前缀的 wheel tag 误报为缺失）。
+  文件名标签（修复把带 ABI 前缀的 wheel tag 误报为缺失）。冒烟步骤不再从仓库根执行
+  `python -c "import ctpwa"`（`-c` 会把 cwd 放进 `sys.path`，命中未构建 `_cpu/_cuda.so`
+  的源码树）；改由 `wheel_smoke.py` 以脚本路径导入并断言模块来自已安装 wheel，冒烟
+  失败时输出 `::error::` 尾部摘要；wheel artifact 提前上传，便于冒烟失败时复现。
 
 ### Fixed
 

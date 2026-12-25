@@ -236,21 +236,38 @@ jobs:
             --expect-tag manylinux_2_34_x86_64
           ls -lh wheelhouse/
 
-      # ---- 3b. no-root 冒烟：安装 wheel 后导入/数值路径/惰性 rootio（本 job 无 ROOT）----
-      - name: Install wheel and no-root smoke
-        run: |
-          export PATH=/opt/conda/envs/build/bin:$PATH
-          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
-          pip install -q "$WHEEL"
-          python -c "import ctpwa; print('installed:', ctpwa.__version__, ctpwa.__file__)"
-          python scripts/ci/wheel_smoke.py --mode no-root --repo-root "$PWD"
-
-      # ---- 4. 上传产物到 artifact（供 smoke-root / publish job 下载）----
+      # ---- 3b. 上传产物到 artifact（供 smoke-root / publish job 下载）----
+      # 提前到 no-root 冒烟之前：即使后续冒烟失败，也能下载同一 wheel 本地复现；
+      # publish 仍由 needs(smoke-root) 门禁，失败不会被发布。
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: ctpwa-wheel
           path: wheelhouse/
+
+      # ---- 3c. no-root 冒烟：安装 wheel 后导入/数值路径/惰性 rootio（本 job 无 ROOT）----
+      - name: Install wheel and no-root smoke
+        shell: bash
+        run: |
+          export PATH=/opt/conda/envs/build/bin:$PATH
+          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
+          # 注意: 不能从仓库根执行 `python -c "import ctpwa"`——python -c 会把 cwd
+          # 放到 sys.path[0]，命中源码树 ctpwa/（CI checkout 未构建 _cpu.so/_cuda.so），
+          # 而不是刚安装的 wheel。wheel_smoke.py 以脚本路径启动，且会断言
+          # ctpwa.__file__ 不在仓库源码树内。
+          set +e
+          (
+            set -e
+            pip install -q "$WHEEL"
+            python scripts/ci/wheel_smoke.py --mode no-root --repo-root "$PWD"
+          ) 2>&1 | tee "$RUNNER_TEMP/no_root_smoke.log"
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            TAIL="$(tail -25 "$RUNNER_TEMP/no_root_smoke.log" | tr '\n' '|' | cut -c1-1500)"
+            echo "::error::no-root smoke failed rc=$RC tail[$TAIL]"
+            exit "$RC"
+          fi
 
   # ---------------------------------------------------------------------------
   # ROOT 运行期全链路冒烟：Python/torch 环境与目标 ROOT 环境**分离**（模拟用户
@@ -286,23 +303,38 @@ jobs:
       #   py   — Python 3.12 + torch + uproot + 已安装 wheel（无 ROOT）
       #   root — 仅目标 ROOT（6.40.02 / 6.42.02），不进入 PATH 的 Python 环境
       - name: Install Python/torch env and target ROOT env
+        shell: bash
         run: |
-          curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-            -o /tmp/miniconda.sh
-          bash /tmp/miniconda.sh -b -p /opt/conda
-          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/py \
-            --override-channels -c conda-forge python=3.12
-          /opt/conda/envs/py/bin/pip install -q "torch==2.12.0+cu126" \
-            --index-url https://download.pytorch.org/whl/cu126
-          /opt/conda/envs/py/bin/pip install -q uproot
-          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
-          /opt/conda/envs/py/bin/pip install -q "$WHEEL"
-          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/root \
-            --override-channels -c conda-forge root=${{ matrix.root }} python=3.12
-          /opt/conda/envs/root/bin/root-config --version
-          /opt/conda/envs/py/bin/python -c "import ctpwa; print('smoke import:', ctpwa.__version__, ctpwa.__file__)"
+          set +e
+          (
+            set -e
+            curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
+              -o /tmp/miniconda.sh
+            bash /tmp/miniconda.sh -b -p /opt/conda
+            /opt/conda/bin/conda create -y -q -p /opt/conda/envs/py \
+              --override-channels -c conda-forge python=3.12
+            /opt/conda/envs/py/bin/pip install -q "torch==2.12.0+cu126" \
+              --index-url https://download.pytorch.org/whl/cu126
+            /opt/conda/envs/py/bin/pip install -q uproot
+            WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
+            /opt/conda/envs/py/bin/pip install -q "$WHEEL"
+            /opt/conda/bin/conda create -y -q -p /opt/conda/envs/root \
+              --override-channels -c conda-forge root=${{ matrix.root }} python=3.12
+            /opt/conda/envs/root/bin/root-config --version
+            # 不能从仓库根 `python -c "import ctpwa"`（cwd 会在 sys.path[0]，命中源码树）；
+            # 切到 RUNNER_TEMP 下做安装自检；后续 wheel_smoke.py 还会再断言模块路径。
+            (cd "$RUNNER_TEMP" && /opt/conda/envs/py/bin/python -c "import ctpwa; print('smoke import:', ctpwa.__version__, ctpwa.__file__)")
+          ) 2>&1 | tee "$RUNNER_TEMP/root_env_setup_${{ matrix.root }}.log"
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            TAIL="$(tail -25 "$RUNNER_TEMP/root_env_setup_${{ matrix.root }}.log" | tr '\n' '|' | cut -c1-1500)"
+            echo "::error::root env setup (${{ matrix.root }}) failed rc=$RC tail[$TAIL]"
+            exit "$RC"
+          fi
 
       - name: Wheel smoke with ROOT ${{ matrix.root }} (helper + cold build)
+        shell: bash
         env:
           CTPWA_DEVICE: cpu
           CTPWA_QUIET: "1"
@@ -311,11 +343,20 @@ jobs:
         run: |
           export PATH=/opt/conda/envs/py/bin:/opt/conda/envs/root/bin:$PATH
           rm -rf "$CTPWA_ROOTIO_CACHE"
+          set +e
           /opt/conda/envs/py/bin/python scripts/ci/wheel_smoke.py \
             --mode root \
             --repo-root "$PWD" \
             --expect-root-version "${{ matrix.root }}" \
-            --out-dir "$RUNNER_TEMP/wheel-smoke-${{ matrix.root }}"
+            --out-dir "$RUNNER_TEMP/wheel-smoke-${{ matrix.root }}" \
+            2>&1 | tee "$RUNNER_TEMP/root_smoke_${{ matrix.root }}.log"
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            TAIL="$(tail -25 "$RUNNER_TEMP/root_smoke_${{ matrix.root }}.log" | tr '\n' '|' | cut -c1-1500)"
+            echo "::error::root smoke (${{ matrix.root }}) failed rc=$RC tail[$TAIL]"
+            exit "$RC"
+          fi
 
   # 发布 job: 必须用原生 runner——gh-action-pypi-publish 是 Docker action，
   # 容器 job 里无法运行（实测 create-docker-action.py 找不到）。

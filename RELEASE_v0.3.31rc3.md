@@ -87,11 +87,15 @@ python -m pip install ctpwa
   解析 platform 后缀，并校验 wheel 文件名标签。
 - **无 ROOT 冒烟**：构建环境安装 wheel 后运行 `scripts/ci/wheel_smoke.py --mode no-root`
   （导入/后端/惰性 rootio/`.dat` 数值路径/`ctpwa-rootio-runtime --version|--help`）。
+  注意不能从仓库根 `python -c "import ctpwa"`：`-c` 会把 cwd 加入 `sys.path`，命中
+  源码树（CI checkout 未构建 `_cpu/_cuda.so`），而不是已安装 wheel；安装自检改在
+  `$RUNNER_TEMP` 或 `wheel_smoke.py` 内完成并断言模块路径。
 - **目标 ROOT 冒烟矩阵**：独立 Python/torch 环境与独立 ROOT 环境（6.40.02、6.42.02），
   在全新 cache 冷编译 wheel 内 rootio，验证 helper 隔离、ROOT 输入 NLL 与 DAT 一致、
   `writeResult` v1.0 schema（uproot 读回）。
 - **发布门禁**：`publish` 依赖 build + 全部 smoke-root 成功，且仅在 tag 触发时上传
-  PyPI；`workflow_dispatch` 只跑构建与冒烟，不发布。
+  PyPI；`workflow_dispatch` 只跑构建与冒烟，不发布。wheel artifact 在冒烟前上传，
+  冒烟失败时输出 `::error::` 尾部摘要，便于下载同一 wheel 本地复现。
 
 ## 3. 合并范围与验证
 
