@@ -488,7 +488,7 @@ except Exception:
 
 setup(
     name="ctpwa",
-    version="0.3.31rc2",
+    version="0.3.31rc3",
     author="Benhou Xiang",
     description="CUDA-Torch Partial Wave Analysis",
     long_description=_long_desc,

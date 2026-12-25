@@ -5,6 +5,84 @@
 
 ## [Unreleased]
 
+## [v0.3.31rc3] - 2026-12-25
+
+> 预览版（Release Candidate）：将 `refactor/rootio-v2` 合并入 main。主扩展与 rootio
+> helper 不再编译/链接 ROOT；ROOT 文件 I/O 由随包 rootio 源码按目标 ROOT（6.40 / 6.42）
+> 现场编译，默认在干净 helper 子进程中运行。并入空 JP 块跳过、多卡 Hessian 预检与
+> peer 同步、rootio TLorentzVector/写盘修复，并重做 wheel 构建 CI。
+
+### Added
+
+- **rootio v2 合入主程序（2026-12-24/25）**：
+  - **主扩展零 ROOT**：`setup.py` 不再查找/链接 ROOT；`_cpu.so`/`_cuda.so` 无 ROOT
+    include/DT_NEEDED/未定义符号。`RootResultWriter` 等经 rootio facade 完成 I/O；
+    `MassHistConfig`/`AngleHistConfig`/`DalitzHistConfig` 与对应 `Calculate*Hist` 删除。
+  - **随包 rootio 源码 + 运行期编译**：`ctpwa/rootio_src/` 提供句柄式 C ABI
+    （reader/result/tgen、`rootio_write_mc_events`、版本/自检/诊断），输出 schema 保持
+    v1.0 兼容；`ctpwa/rootio_runtime.py` 负责目标 ROOT 发现、缓存 key、flock 原子发布、
+    暖缓存干净环境自检与产物准入（ABI/SONAME/RPATH/GLIBC/GLIBCXX）。
+  - **默认 helper 后端**：最小 C++ `ctpwa-rootio-helper` 随 wheel 分发（不链接
+    ROOT/Python/torch，只 `dlopen` 目标 rootio）；`ctpwa_rootio_runtime.py` 提供独立
+    `ctpwa-rootio-runtime` console 入口（不 import ctpwa）。
+  - **in-process 仅显式 opt-in**：`CTPWA_ROOTIO_MODE=inprocess` 先跑真实环境探针；
+    失败明确报错并建议默认 helper，异 prefix PyROOT / OpenSSL 冲突不会自动降级。
+  - **模块迁移**：`DataReader`/`BatchIntegrals`/`EventWriter`/`TGenPhaseSpaceSource`/
+    `RootResultWriter`/`AnalysisWrite`/`ResultBuilder`/`Figure` 全经 rootio；直方图保留
+    GPU 分 bin、逐卡 float 量化与 2D y-fast 布局映射；`writeResult`/`writeInterfResult`
+    新增可选 `schema_profile="1.0"`（未知版本拒绝）。
+  - **错误与行为修复**：`DataReader` `fileinfo` 分支覆盖 off-by-one（`>= 3 + N`）；
+    `RootIOError` 携带 `ROOTIO_E*` 错误码，`DataReader`/`BatchIntegrals` 按码分流
+    （删除错误文本嗅探）；`readWeightValuesFromFile` 的 expected 语义与参数角色注释按
+    实现修正。
+- **CI / 发布流水线**：零 ROOT 构建 + wheel 内容/ELF 审计（`scripts/ci/wheel_audit.py`）+
+  无 ROOT 安装冒烟 + ROOT 6.40.02/6.42.02 独立环境 helper 全链路冒烟
+  （`scripts/ci/wheel_smoke.py`）；`publish` 依赖 build 与全部 smoke，且只在 tag 触发。
+
+### Fixed
+
+- **多卡 Hessian 显存预检与 peer 同步（2026-12-25）**：
+  - 显存预检改用 `GpuMemoryPlan::precheck_peak_bytes()`（常驻区 + Hessian 阶段第二份
+    runtime cache + 各阶段瞬态峰值 max），不再把互斥的 19 region 预算直接求和；
+    `total_bytes()` 仍用于 MemoryLedger 对账；`hessian_transient` segment 预算按实际
+    `hess_fast && 2<=n_polar<=10` 路径选 fast/fallback；写出阶段默认计入 `writeResult`
+    的 result 全量分支，`writeInterfResult` 的完整 `output_full` 由
+    `precheck_peak_bytes(true)` 覆盖；`nll_workspace`/`hessian_workspace` 常驻项在后续
+    phase 不再漏计。
+  - 3 卡 `getHessian`：`FullHessian` vv 段在复用/释放 `hess_peer_buf` 前同步；
+    `multi_gpu_add_peer` 统一在异步 `daxpy` 返回前同步，覆盖 unified Hessian /
+    CouplingHessian / PhspGram，修复 primary 上的异步 illegal access。
+- **rootio TLorentzVector 对象分支读取**：ROOT `TLeafObject::ReadBasket` 会 delete 当前
+  对象，原先把 `std::vector<TLorentzVector>` 元素地址交给 `SetBranchAddress` 会触发
+  helper `free(): invalid pointer`。改为每分支独立堆对象、先复位分支地址再释放；
+  `saved_weight` 写完后 `File::Flush()`，写盘错误在本次 write 调用即暴露。
+- **默认 helper 产物自检误杀（P0）**：干净环境自检改由最小 C++ helper 执行，修复
+  “宿主 Python（OpenSSL 3.5）+ 目标 ROOT（OpenSSL 3.6）”被误判为坏缓存；in-process
+  探针增加 OpenSSL 冲突预检；相关跨栈回归已并入测试。
+- **空 JP 块 / 空中间态改为跳过 chain**：显式空 JP 块或空中间态不再导致整条 chain
+  误报错；仅忽略空块，链内无可用共振态时跳过整条 chain（warning）；非空块的未知
+  共振/非法 J/P/类型错误仍硬报错；全空模型仍 invalid。
+
+### Changed
+
+- **构建/运行环境**：ROOT 不再是构建依赖；`ctpwa.build_info()` 移除构建期
+  `root_version`（目标 ROOT 版本由 `ctpwa._internal.rootio_info()` /
+  `ctpwa-rootio-runtime --ensure` 提供）；同一 wheel 可服务 ROOT 6.40 / 6.42 目标环境。
+  README 同步更新安装、rootio/helper 模式与环境变量。
+- **合并范围**：只合并主程序、example、CI 与 tests 相关代码；`doc/` 下开发/测试设计
+  与实施文档及 `tests/README.md` 更新保留在开发分支，不随 main 发布。
+
+### Tests
+
+- 新增 `tests/rootio/`（ABI/runtime/helper 协议与负向）、
+  `tests/contracts/test_rootio_static.py`、`tests/functional/test_rootio_e2e.py`、
+  `test_rootio_inprocess.py`、`test_data_reader_root.py`；`test_result_writer.cpp` 改为
+  不链 ROOT/Python/torch 的纯 host harness（runtime CLI → helper → bind descriptor）。
+- 合并后本地验证：`tests/cpu_backend/build_and_run.sh` 全通过；`tests/contracts`
+  138 项、rootio/functional/plan/plot 255 项通过；GPU（RTX 5060）rootio/数据读取/绘图
+  18 项通过；`check_test_migration.py --strict` 803/803；新构建 wheel 通过
+  `wheel_audit`、no-root 冒烟以及 ROOT 6.40.02 / 6.42.02 冒烟。
+
 ## [v0.3.31rc2] - 2026-12-22
 
 > 预览版（Release Candidate）：在 rc1 基础上固定 wheel 构建的 ROOT 版本，修复 CI 自动升级到 ROOT 6.42 后 wheel 在 6.40 环境上加载不兼容 ABI 的问题。数值计算逻辑无变化。
