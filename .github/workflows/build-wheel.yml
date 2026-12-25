@@ -60,12 +60,14 @@ jobs:
       # ---- 0. 基础工具: git/gcc/cmake/binutils（容器精简，编译前补齐）----
       # 注意: 不装 curl——almalinux:9 内置 curl-minimal（与完整 curl 包互斥），
       #        curl 命令由 curl-minimal 提供，后续步骤直接用。
-      # ninja 用 conda 装（AlmaLinux 9 默认 repo 无 ninja-build，需 EPEL）。
+      # ninja 用 pip 装（AlmaLinux 9 默认 repo 无 ninja-build；不用 conda 版 ninja，
+      # 因为 conda-forge ninja 会带入 libstdcxx>=14，导致 wheel 误链 GLIBCXX_3.4.30+）。
       # binutils 供 wheel 审计（readelf/nm）与 helper 依赖检查使用。
       - name: Install base tools
         run: |
           dnf install -y -q git gcc-c++ cmake binutils
           gcc --version | head -1
+          g++ --version | head -1
           curl --version | head -1
           cmake --version | head -1
           readelf --version | head -1
@@ -104,19 +106,29 @@ jobs:
       # ---- 2. miniconda: Python 3.12 + torch(cu126) + 构建工具（**不装 ROOT**）----
       # 主扩展与 rootio helper 构建均不依赖 ROOT；这里显式验证构建环境里没有
       # root-config / ROOTSYS，保证 wheel 确实在零 ROOT 条件下产出。
+      # 关键：构建环境不能出现 conda-forge 的 libstdc++.so（带 GLIBCXX_3.4.30+）：
+      # Alma9 系统 g++ 是 GCC 11，如果链接到 conda 新 libstdc++，wheel 会在纯 Alma9
+      # 目标环境导入失败。ninja 改用 pip 包，避免 conda-forge ninja 拉入 libstdcxx>=14。
       - name: Install miniconda and build deps (no ROOT)
         run: |
           curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
             -o /tmp/miniconda.sh
           bash /tmp/miniconda.sh -b -p /opt/conda
-          # ninja: torch cpp_extension 在 dlink=True 时强制要求（缺了会直接 abort）
+          # 只装 python；**不要**在 conda 环境里装 ninja/root 等会拉入 libstdcxx 的包
           /opt/conda/bin/conda create -y -q -p /opt/conda/envs/build \
             --override-channels -c conda-forge \
-            python=3.12 ninja
+            python=3.12
           /opt/conda/envs/build/bin/pip install -q "torch==2.12.0+cu126" \
             --index-url https://download.pytorch.org/whl/cu126
-          /opt/conda/envs/build/bin/pip install -q wheel auditwheel
+          /opt/conda/envs/build/bin/pip install -q wheel auditwheel ninja
           /opt/conda/envs/build/bin/python -c "import torch; print('torch', torch.__version__)"
+          /opt/conda/envs/build/bin/ninja --version
+          # 链接基线断言：conda build env 不得带 libstdc++.so（系统 g++11 应链 Alma9 libstdc++）
+          if compgen -G "/opt/conda/envs/build/lib/libstdc++.so*" > /dev/null; then
+            echo "::error::conda build env 不应包含 libstdc++.so*（会让 wheel 误链 GLIBCXX_3.4.30+）"
+            ls -l /opt/conda/envs/build/lib/libstdc++.so*
+            exit 1
+          fi
           # 零 ROOT 断言（构建机不应有 root-config/ROOTSYS）
           if command -v root-config >/dev/null 2>&1 || [ -x /opt/conda/envs/build/bin/root-config ]; then
             echo "::error::构建环境不应安装 ROOT（发现 root-config）"
@@ -229,6 +241,7 @@ jobs:
           # 验证: 产物最低 glibc 符号版本必须是 2.34（manylinux_2_34 合法性的依据）
           auditwheel show "$WHEEL"
           # wheel 内容/ELF 审计：必需文件、entry point、无 ROOT NEEDED/符号、helper 只链系统库
+          # 同时检查 GLIBCXX ≤ 3.4.29 / GLIBC ≤ 2.34（AlmaLinux 9 系统基线，防误链 conda 新库）
           # 注：--expect-tag 传 platform 后缀；WHEEL 内实际是 cp312-cp312-manylinux_2_34_x86_64
           python scripts/ci/wheel_audit.py \
             --wheel "$WHEEL" \
@@ -300,8 +313,9 @@ jobs:
           path: wheelhouse/
 
       # 两个独立 conda env：
-      #   py   — Python 3.12 + torch + uproot + 已安装 wheel（无 ROOT）
-      #   root — 仅目标 ROOT（6.40.02 / 6.42.02），不进入 PATH 的 Python 环境
+      #   py      — Python 3.12 + torch + uproot + 已安装 wheel（无 ROOT）
+      #   rootenv — 仅目标 ROOT（6.40.02 / 6.42.02），不进入 PATH 的 Python 环境
+      # 注意：conda 把环境名 "root" 作为保留名（base 别名），必须用 rootenv 等其它名字。
       - name: Install Python/torch env and target ROOT env
         shell: bash
         run: |
@@ -318,9 +332,9 @@ jobs:
             /opt/conda/envs/py/bin/pip install -q uproot
             WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
             /opt/conda/envs/py/bin/pip install -q "$WHEEL"
-            /opt/conda/bin/conda create -y -q -p /opt/conda/envs/root \
+            /opt/conda/bin/conda create -y -q -p /opt/conda/envs/rootenv \
               --override-channels -c conda-forge root=${{ matrix.root }} python=3.12
-            /opt/conda/envs/root/bin/root-config --version
+            /opt/conda/envs/rootenv/bin/root-config --version
             # 不能从仓库根 `python -c "import ctpwa"`（cwd 会在 sys.path[0]，命中源码树）；
             # 切到 RUNNER_TEMP 下做安装自检；后续 wheel_smoke.py 还会再断言模块路径。
             (cd "$RUNNER_TEMP" && /opt/conda/envs/py/bin/python -c "import ctpwa; print('smoke import:', ctpwa.__version__, ctpwa.__file__)")
@@ -338,10 +352,10 @@ jobs:
         env:
           CTPWA_DEVICE: cpu
           CTPWA_QUIET: "1"
-          CTPWA_ROOT_CONFIG: /opt/conda/envs/root/bin/root-config
+          CTPWA_ROOT_CONFIG: /opt/conda/envs/rootenv/bin/root-config
           CTPWA_ROOTIO_CACHE: /tmp/ctpwa-rootio-cache
         run: |
-          export PATH=/opt/conda/envs/py/bin:/opt/conda/envs/root/bin:$PATH
+          export PATH=/opt/conda/envs/py/bin:/opt/conda/envs/rootenv/bin:$PATH
           rm -rf "$CTPWA_ROOTIO_CACHE"
           set +e
           /opt/conda/envs/py/bin/python scripts/ci/wheel_smoke.py \

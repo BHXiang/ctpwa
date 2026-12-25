@@ -43,6 +43,11 @@
   `python -c "import ctpwa"`（`-c` 会把 cwd 放进 `sys.path`，命中未构建 `_cpu/_cuda.so`
   的源码树）；改由 `wheel_smoke.py` 以脚本路径导入并断言模块来自已安装 wheel，冒烟
   失败时输出 `::error::` 尾部摘要；wheel artifact 提前上传，便于冒烟失败时复现。
+  另修两处 AlmaLinux 9 环境问题：目标 ROOT 环境改名 `rootenv`（conda 把 `root` 作为
+  保留环境名）；build 环境改用 pip 版 `ninja` 并断言 conda env 无 `libstdc++.so*`，
+  避免 `ninja` 的 conda-forge `libstdcxx-16` 被链接进 wheel（rootio v2 的
+  `std::condition_variable::wait` 会因此要求 `GLIBCXX_3.4.30`，而 Alma9 系统 libstdc++
+  只到 3.4.29）。`wheel_audit.py` 增加 `GLIBCXX ≤ 3.4.29` / `GLIBC ≤ 2.34` 基线检查。
 
 ### Fixed
 

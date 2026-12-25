@@ -8,10 +8,15 @@
      不含 ROOT C++ 符号（主扩展构建期/运行期都不依赖 ROOT）。
   3. ``ctpwa/bin/ctpwa-rootio-helper`` 只依赖基础系统库（libc/libstdc++/libgcc_s/
      libm/libdl），不得链接 ROOT / Python / torch。
+  4. 所有打包 ELF 的 GLIBCXX 版本需求 ≤ AlmaLinux 9 系统 libstdc++（GCC 11，
+     GLIBCXX_3.4.29），GLIBC 版本需求 ≤ 2.34（manylinux_2_34 基线）。防止构建环境
+     误链 conda 的新 libstdc++/libc（例如 conda ninja 带入 libstdcxx-16）。
 
 用法:
     python scripts/ci/wheel_audit.py --wheel wheelhouse/ctpwa-*.whl \
         [--expect-version 0.3.31rc3] [--expect-tag manylinux_2_34_x86_64]
+
+诊断用: ``--allow-missing-cuda`` 允许 CPU-only wheel（不检查 ``_cuda.so``）。
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ REQUIRED_ROOTIO_SYMBOLS = (
     "rootio_result_open",
     "rootio_write_mc_events",
 )
+
+# 发布 wheel 的运行时基线：AlmaLinux 9 / RHEL 9（glibc 2.34，系统 GCC 11 libstdc++）。
+GLIBCXX_MAX = (3, 4, 29)
+GLIBC_MAX = (2, 34)
 
 # 允许 helper 依赖的基础系统库（AlmaLinux 9 / glibc 2.34）。
 HELPER_ALLOWED_NEEDED = {
@@ -94,10 +103,43 @@ def _undefined_symbols(path: Path) -> list[str]:
     return [ln.strip() for ln in out.splitlines() if ln.strip()]
 
 
+def _max_version_symbol(path: Path, prefix: str) -> tuple[int, ...] | None:
+    """从 `objdump -T` 中提取前缀（GLIBCXX/GLIBC）的最高版本号。"""
+    out = _run(["objdump", "-T", str(path)])
+    pat = re.compile(r"\b" + re.escape(prefix) + r"_(\d+(?:\.\d+)+)\b")
+    versions = []
+    for m in pat.finditer(out):
+        versions.append(tuple(int(x) for x in m.group(1).split(".")))
+    return max(versions) if versions else None
+
+
+def _fmt_ver(v: tuple[int, ...] | None) -> str:
+    return ".".join(str(x) for x in v) if v else "none"
+
+
+def _check_runtime_baseline(path: Path, label: str) -> None:
+    gxx = _max_version_symbol(path, "GLIBCXX")
+    glibc = _max_version_symbol(path, "GLIBC")
+    if gxx is not None and gxx > GLIBCXX_MAX:
+        raise SystemExit(
+            f"[audit] {label} 需要 GLIBCXX_{_fmt_ver(gxx)}，超过 Alma9 基线 "
+            f"GLIBCXX_{_fmt_ver(GLIBCXX_MAX)}（常见原因：构建环境误链 conda libstdc++）"
+        )
+    if glibc is not None and glibc > GLIBC_MAX:
+        raise SystemExit(
+            f"[audit] {label} 需要 GLIBC_{_fmt_ver(glibc)}，超过 manylinux_2_34 基线 "
+            f"GLIBC_{_fmt_ver(GLIBC_MAX)}"
+        )
+    print(
+        f"[audit] {label}: GLIBCXX≤{_fmt_ver(gxx)}, GLIBC≤{_fmt_ver(glibc)} ✓"
+    )
+
+
 def audit_wheel(
     wheel: Path,
     expect_version: str | None = None,
     expect_tag: str | None = None,
+    allow_missing_cuda: bool = False,
 ) -> None:
     if not wheel.is_file():
         raise SystemExit(f"[audit] wheel 不存在: {wheel}")
@@ -105,10 +147,13 @@ def audit_wheel(
 
     with zipfile.ZipFile(wheel) as zf:
         names = set(zf.namelist())
-        missing = sorted(REQUIRED_FILES - names)
+        required = set(REQUIRED_FILES)
+        if allow_missing_cuda:
+            required.discard("ctpwa/_cuda.so")
+        missing = sorted(required - names)
         if missing:
             raise SystemExit(f"[audit] wheel 缺少必需文件: {missing}")
-        print(f"[audit] 必需文件齐全 ({len(REQUIRED_FILES)} 项)")
+        print(f"[audit] 必需文件齐全 ({len(required)} 项)")
 
         # rootio 源码必须是真的实现（不是占位文件）
         src = zf.read("ctpwa/rootio_src/rootio.cpp").decode("utf-8", "replace")
@@ -172,12 +217,12 @@ def audit_wheel(
 
         with tempfile.TemporaryDirectory(prefix="ctpwa_wheel_audit_") as td:
             root = Path(td)
-            for member in REQUIRED_FILES:
+            for member in required:
                 zf.extract(member, root)
-            _audit_extracted(root)
+            _audit_extracted(root, allow_missing_cuda=allow_missing_cuda)
 
 
-def _audit_extracted(root: Path) -> None:
+def _audit_extracted(root: Path, *, allow_missing_cuda: bool = False) -> None:
     # ---- helper：只依赖基础系统库 ----
     helper = root / "ctpwa/bin/ctpwa-rootio-helper"
     needed = _needed(helper)
@@ -187,9 +232,13 @@ def _audit_extracted(root: Path) -> None:
             f"[audit] ctpwa-rootio-helper 链接了不允许的库: {bad} (NEEDED={needed})"
         )
     print(f"[audit] helper NEEDED={needed} ✓")
+    _check_runtime_baseline(helper, "helper")
 
     # ---- 主扩展：无 ROOT NEEDED / 无 ROOT 未定义符号 ----
-    for rel in ("ctpwa/_cpu.so", "ctpwa/_cuda.so"):
+    ext_rels = ["ctpwa/_cpu.so"]
+    if not allow_missing_cuda:
+        ext_rels.append("ctpwa/_cuda.so")
+    for rel in ext_rels:
         so = root / rel
         nd = _needed(so)
         root_libs = [lib for lib in nd if ROOT_LIB_RE.match(lib)]
@@ -204,6 +253,7 @@ def _audit_extracted(root: Path) -> None:
         print(
             f"[audit] {rel}: NEEDED={len(nd)} 项, 无 ROOT 库/符号 ✓"
         )
+        _check_runtime_baseline(so, rel)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -215,10 +265,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="期望的 platform tag（如 manylinux_2_34_x86_64）或完整 wheel tag",
     )
+    parser.add_argument(
+        "--allow-missing-cuda",
+        action="store_true",
+        help="诊断用：允许 CPU-only wheel（不检查 _cuda.so）",
+    )
     args = parser.parse_args(argv)
-    if shutil.which("readelf") is None or shutil.which("nm") is None:
-        raise SystemExit("[audit] 需要 binutils（readelf/nm）")
-    audit_wheel(args.wheel, args.expect_version, args.expect_tag)
+    if (
+        shutil.which("readelf") is None
+        or shutil.which("nm") is None
+        or shutil.which("objdump") is None
+    ):
+        raise SystemExit("[audit] 需要 binutils（readelf/nm/objdump）")
+    audit_wheel(
+        args.wheel,
+        args.expect_version,
+        args.expect_tag,
+        allow_missing_cuda=args.allow_missing_cuda,
+    )
     print("[audit] ALL CHECKS PASSED")
     return 0
 

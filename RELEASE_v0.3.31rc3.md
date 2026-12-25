@@ -96,6 +96,11 @@ python -m pip install ctpwa
 - **发布门禁**：`publish` 依赖 build + 全部 smoke-root 成功，且仅在 tag 触发时上传
   PyPI；`workflow_dispatch` 只跑构建与冒烟，不发布。wheel artifact 在冒烟前上传，
   冒烟失败时输出 `::error::` 尾部摘要，便于下载同一 wheel 本地复现。
+- **AlmaLinux 9 运行库基线**：build 环境使用 pip 版 `ninja` 且断言 conda env 无
+  `libstdc++.so*`，避免 conda-forge `libstdcxx-16` 被链入主扩展（rootio v2 的
+  `std::condition_variable::wait` 否则会要求 `GLIBCXX_3.4.30`，超过 Alma9 系统
+  libstdc++ 的 3.4.29）；`wheel_audit.py` 强制检查 `GLIBCXX ≤ 3.4.29`、`GLIBC ≤ 2.34`。
+  smoke-root 的目标 ROOT 环境名改为 `rootenv`（conda 保留 `root` 环境名）。
 
 ## 3. 合并范围与验证
 

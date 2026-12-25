@@ -10,6 +10,8 @@
     helper 启动、`writeResult` v1.0 schema（uproot 读回）、ROOT 输入四动量读取与 DAT
     的 NLL 一致性；主进程不得加载 libCore。
 
+诊断用 ``--allow-cpu-only`` 允许 CPU-only wheel（不检查 `_cuda.so` 存在）。
+
 用法（由 CI 或本地在仓库根执行）:
   python scripts/ci/wheel_smoke.py --mode no-root --repo-root .
   python scripts/ci/wheel_smoke.py --mode root --repo-root . \
@@ -94,7 +96,7 @@ def _run_runtime(args: list[str], *, env: dict[str, str] | None = None,
     return p.stdout
 
 
-def _check_import_location(repo_root: Path) -> Path:
+def _check_import_location(repo_root: Path, allow_cpu_only: bool = False) -> Path:
     mod = Path(ctpwa.__file__).resolve()
     src = (repo_root / "ctpwa").resolve()
     print(f"[wheel-smoke] ctpwa module: {mod}")
@@ -106,7 +108,8 @@ def _check_import_location(repo_root: Path) -> Path:
     # 注意: 发布 wheel 同时带 _cpu.so / _cuda.so，但激活 CPU 模块时 build_info()
     # 的 has_cuda 反映当前模块（False）；CUDA 后端存在性由 wheel_audit + 下面文件检查。
     _check((mod.parent / "_cpu.so").is_file(), "_cpu.so 随 wheel 安装")
-    _check((mod.parent / "_cuda.so").is_file(), "_cuda.so 随 wheel 安装")
+    if not allow_cpu_only:
+        _check((mod.parent / "_cuda.so").is_file(), "_cuda.so 随 wheel 安装")
     _check(ctpwa.backend() in ("cpu", "cuda"), f"backend() = {ctpwa.backend()}")
     return mod
 
@@ -265,9 +268,9 @@ def _check_schema(out_sw: Path, ana, n_phsp: int) -> None:
         print(f"[wheel-smoke]   ok: integrals npartials=2 W_rec={float(iv['W_rec']):.4g}")
 
 
-def run_no_root(repo_root: Path) -> None:
+def run_no_root(repo_root: Path, allow_cpu_only: bool = False) -> None:
     print("[wheel-smoke] mode=no-root")
-    _check_import_location(repo_root)
+    _check_import_location(repo_root, allow_cpu_only=allow_cpu_only)
     _check(shutil.which("root-config") is None, "构建环境无 root-config（验证零 ROOT 构建）")
     _check(not os.environ.get("ROOTSYS"), "ROOTSYS 未设置")
 
@@ -296,9 +299,14 @@ def run_no_root(repo_root: Path) -> None:
     print("[wheel-smoke] no-root PASS")
 
 
-def run_root(repo_root: Path, expect_root_version: str, out_dir: Path) -> None:
+def run_root(
+    repo_root: Path,
+    expect_root_version: str,
+    out_dir: Path,
+    allow_cpu_only: bool = False,
+) -> None:
     print(f"[wheel-smoke] mode=root (expect ROOT {expect_root_version})")
-    _check_import_location(repo_root)
+    _check_import_location(repo_root, allow_cpu_only=allow_cpu_only)
 
     root_cfg = os.environ.get("CTPWA_ROOT_CONFIG") or shutil.which("root-config")
     if not root_cfg:
@@ -395,18 +403,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--expect-root-version", default="")
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument(
+        "--allow-cpu-only",
+        action="store_true",
+        help="诊断用：允许 CPU-only wheel（不检查 _cuda.so 存在）",
+    )
     args = parser.parse_args(argv)
     repo_root = args.repo_root.resolve()
     if not (repo_root / "tests" / "configs" / "eff2.yml").is_file():
         _fail(f"--repo-root 不是 ctpwa 仓库根: {repo_root}")
     if args.mode == "no-root":
-        run_no_root(repo_root)
+        run_no_root(repo_root, allow_cpu_only=args.allow_cpu_only)
     else:
         if not args.expect_root_version:
             _fail("--mode root 需要 --expect-root-version")
         if args.out_dir is None:
             args.out_dir = Path(tempfile.mkdtemp(prefix="ctpwa_wheel_smoke_"))
-        run_root(repo_root, args.expect_root_version, args.out_dir.resolve())
+        run_root(
+            repo_root,
+            args.expect_root_version,
+            args.out_dir.resolve(),
+            allow_cpu_only=args.allow_cpu_only,
+        )
     print("[wheel-smoke] ALL CHECKS PASSED")
     return 0
 
