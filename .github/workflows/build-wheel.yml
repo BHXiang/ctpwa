@@ -1,25 +1,32 @@
-# GitHub Actions: manylinux_2_34 wheel 构建 + 发布
+# GitHub Actions: manylinux_2_34 wheel 构建 + 无 ROOT / ROOT 双环境冒烟 + 发布
 #
 # 触发方式:
-#   1. 打 tag:  git tag v0.4.0 && git push origin v0.4.0
+#   1. 打 tag:  git tag v0.3.31rc3 && git push origin v0.3.31rc3
+#      → build（零 ROOT 构建 + wheel 审计 + no-root 冒烟）→ smoke-root（ROOT 6.40/6.42
+#        helper 全链路）→ publish（仅 tag 触发，上传 PyPI）
 #   2. 手动:   Actions 页面 → build-wheel → Run workflow
+#      → 只跑 build + smoke-root 验证（publish 因非 tag 自动跳过）
 #
 # 产物:
 #   - manylinux_2_34_x86_64 wheel（含 sm_70~sm_120 共 8 个 SASS 变体）
 #   - 上传到 PyPI（需配置 secret: PYPI_API_TOKEN）
 #
 # 安装（目标机器）:
-#   # 系统依赖: CUDA 12.9 runtime、与 wheel 构建版本一致的 ROOT（当前 6.40.02）；
-#   #           yaml-cpp 已静态打包进 wheel，无需安装
+#   # 系统依赖: Python 3.12 + PyTorch 2.12+（发布用 torch==2.12.0+cu126）；
+#   #           GPU 用户还需匹配的 NVIDIA 驱动/CUDA runtime；yaml-cpp 已静态打包进 wheel。
+#   # 主扩展与 helper 不编译/不链接 ROOT；导入 ctpwa、纯 .dat 数值路径、无 GPU 环境都
+#   # 不需要 ROOT。只有 .root 数据/结果或 tgen 的 rootio 后端首次使用时，需要目标机器
+#   # 提供 ROOT（已验证 6.40 / 6.42）、ROOT 头文件、root-config 与 g++，rootio 会按
+#   # 目标 ROOT 现场编译并缓存；默认在干净的 helper 子进程中加载，不污染主进程。
 #   pip install torch==2.12.0+cu126 --index-url https://download.pytorch.org/whl/cu126
 #   pip install ctpwa
 #
 # 注意: 构建在 almalinux:9 容器（glibc 2.34）中进行——manylinux 标签必须 <=
 #       构建环境的最低 glibc 符号版本，产物才能标 manylinux_2_34。覆盖:
 #       AlmaLinux 9.8 / RHEL 9 / Rocky 9（glibc 2.34）以及 Ubuntu 22.04+（2.35）。
-#       ROOT 库不打包。本 wheel 与构建时 ROOT 6.40.02 的 C++ ABI 绑定；conda-forge
-#       ROOT 的 SONAME 不带版本号，运行时加载到其它 ROOT 版本会静默 ABI 错配。
-#       目标环境必须提供匹配版本（建议在该 ctpwa 的 conda env 中安装 root=6.40.02）。
+#       **构建环境不安装 ROOT**：主扩展（_cpu.so/_cuda.so）与 ctpwa-rootio-helper
+#       均为零 ROOT 依赖；rootio 源码随 wheel 分发，由 smoke-root job 在独立的目标
+#       ROOT 环境（6.40.02 / 6.42.02）里现场编译并跑通读取/写出全链路。
 #       sm_70（V100）需 CUDA 12.x 工具链（13.x 已移除 Volta）；sm_120（RTX 50 系）
 #       需 driver >= 570。cu126 是 PyTorch 官方保留旧架构的 legacy 构建，仅存在于
 #       download.pytorch.org（PyPI 没有）。
@@ -50,32 +57,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ---- 0. 基础工具: git/gcc/cmake（容器精简，编译前补齐）----
+      # ---- 0. 基础工具: git/gcc/cmake/binutils（容器精简，编译前补齐）----
       # 注意: 不装 curl——almalinux:9 内置 curl-minimal（与完整 curl 包互斥），
       #        curl 命令由 curl-minimal 提供，后续步骤直接用。
       # ninja 用 conda 装（AlmaLinux 9 默认 repo 无 ninja-build，需 EPEL）。
+      # binutils 供 wheel 审计（readelf/nm）与 helper 依赖检查使用。
       - name: Install base tools
         run: |
-          dnf install -y -q git gcc-c++ cmake
+          dnf install -y -q git gcc-c++ cmake binutils
           gcc --version | head -1
           curl --version | head -1
           cmake --version | head -1
+          readelf --version | head -1
 
-      # ---- 0b. 版本一致性: tag 名必须等于 setup.py 版本（防 400 重传）----
+      # ---- 0b. 版本一致性: tag 名 / setup.py / ctpwa.__version__ 必须一致 ----
       - name: Check version matches tag
         run: |
           VER=$(grep -oP 'version="\K[^"]+' setup.py | head -1)
-          # workflow_dispatch 在分支上手动跑时没有 tag，跳过校验（用于做资源测量实验）
+          INIT_VER=$(grep -oP '__version__ = "\K[^"]+' ctpwa/__init__.py | head -1)
+          if [ "$VER" != "$INIT_VER" ]; then
+            echo "::error::setup.py version $VER != ctpwa/__init__.py __version__ $INIT_VER"
+            exit 1
+          fi
+          # workflow_dispatch 在分支上手动跑时没有 tag，跳过 tag 校验（用于资源/流程测量）
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            echo "非 tag 触发（${GITHUB_REF_TYPE}:${GITHUB_REF_NAME}），跳过版本校验；当前 setup.py 版本 $VER"
+            echo "非 tag 触发（${GITHUB_REF_TYPE}:${GITHUB_REF_NAME}），跳过 tag 校验；当前版本 $VER"
             exit 0
           fi
           TAG="${GITHUB_REF_NAME#v}"
           if [ "$TAG" != "$VER" ]; then
-            echo "ERROR: tag $TAG != setup.py version $VER —— 同步 setup.py 版本号后重打 tag"
+            echo "::error::tag $TAG != setup.py version $VER —— 同步版本号后重打 tag"
             exit 1
           fi
-          echo "version $VER matches tag ✓"
+          echo "version $VER matches tag & __version__ ✓"
 
       # ---- 1. CUDA 12.9 toolkit（NVIDIA rhel9 repo，nvcc + runtime headers）----
       # sm_70（V100）需要 CUDA 12.x（13.x 移除 Volta）；sm_120 需 >= 12.8 → 12.9 全设备覆盖
@@ -87,11 +101,10 @@ jobs:
           /usr/local/cuda-12.9/bin/nvcc --version | tail -1
           /usr/local/cuda-12.9/bin/nvcc --list-gpu-arch | grep -E "compute_70|compute_80|compute_120"
 
-      # ---- 2. miniconda: Python 3.12 + ROOT + torch(cu126) ----
-      # 用 conda-forge 单独建 build env（--override-channels 排除 defaults 源）：
-      # miniconda base 默认混 defaults 源，与 conda-forge 的 root 依赖链
-      # （libxml2/icu 等）solve 冲突。一次 create 统一 solve 更稳。
-      - name: Install miniconda and deps
+      # ---- 2. miniconda: Python 3.12 + torch(cu126) + 构建工具（**不装 ROOT**）----
+      # 主扩展与 rootio helper 构建均不依赖 ROOT；这里显式验证构建环境里没有
+      # root-config / ROOTSYS，保证 wheel 确实在零 ROOT 条件下产出。
+      - name: Install miniconda and build deps (no ROOT)
         run: |
           curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
             -o /tmp/miniconda.sh
@@ -99,23 +112,27 @@ jobs:
           # ninja: torch cpp_extension 在 dlink=True 时强制要求（缺了会直接 abort）
           /opt/conda/bin/conda create -y -q -p /opt/conda/envs/build \
             --override-channels -c conda-forge \
-            python=3.12 root=6.40.02 ninja
+            python=3.12 ninja
           /opt/conda/envs/build/bin/pip install -q "torch==2.12.0+cu126" \
             --index-url https://download.pytorch.org/whl/cu126
-          /opt/conda/envs/build/bin/pip install -q auditwheel
+          /opt/conda/envs/build/bin/pip install -q wheel auditwheel
           /opt/conda/envs/build/bin/python -c "import torch; print('torch', torch.__version__)"
-          ROOT_VER=$(/opt/conda/envs/build/bin/root-config --version)
-          echo "ROOT version: $ROOT_VER"
-          if [ "$ROOT_VER" != "6.40.02" ]; then
-            echo "::error::ROOT version $ROOT_VER != pinned 6.40.02; wheel ABI would not match target environments"
+          # 零 ROOT 断言（构建机不应有 root-config/ROOTSYS）
+          if command -v root-config >/dev/null 2>&1 || [ -x /opt/conda/envs/build/bin/root-config ]; then
+            echo "::error::构建环境不应安装 ROOT（发现 root-config）"
             exit 1
           fi
+          if [ -n "${ROOTSYS:-}" ]; then
+            echo "::error::构建环境 ROOTSYS 应为空，实际: $ROOTSYS"
+            exit 1
+          fi
+          echo "build env verified: no ROOT ✓"
 
       # ---- 2b. yaml-cpp 0.8.0 源码静态编译 → /usr/local ----
       # 静态链接进 ctpwa.so（setup.py 的 library_dirs 末尾 /usr/local/lib 兜底），
       # wheel 自包含 yaml-cpp，目标机器无需安装（与本地 conda 动态链接不冲突——
-      # 本机 conda 的 libyaml-cpp.so 优先命中）。ROOT/CUDA runtime/torch 太大，
-      # 仍由目标机器环境提供。
+      # 本机 conda 的 libyaml-cpp.so 优先命中）。CUDA runtime/torch 太大，
+      # 仍由目标机器环境提供（ROOT 也不需要，详见文件头说明）。
       - name: Build static yaml-cpp
         run: |
           curl -sSL https://github.com/jbeder/yaml-cpp/archive/refs/tags/0.8.0.tar.gz \
@@ -152,7 +169,6 @@ jobs:
         shell: bash
         env:
           CUDA_HOME: /usr/local/cuda-12.9
-          ROOTSYS: /opt/conda/envs/build
           # 无 GPU runner 上 torch 检测不到架构 → 显式指定（空格分隔）
           # 7.0 = V100, 12.0 = RTX 50 系（Blackwell）
           TORCH_CUDA_ARCH_LIST: "7.0 7.5 8.0 8.6 8.9 9.0 10.0 12.0"
@@ -166,9 +182,7 @@ jobs:
           # PATH 必须在 bash 内展开（workflow env 的 $PATH 是字面量，
           # 会污染 runner 的 shell 查找 → exec: bash not found）
           export PATH=/opt/conda/envs/build/bin:$PATH
-          # 手动改 manylinux 标签（只改 WHEEL 元数据和文件名，不碰 ELF）
-          # 失败时把错误行写进 ::error:: annotation —— 无 token 也能从
-          # check-runs/annotations API 读到根因（日志下载需要 admin 权限）
+          VER=$(grep -oP 'version="\K[^"]+' setup.py | head -1)
           # 后台采样：磁盘 & 可用内存，每 20 s 一行（构建失败时能看出是不是资源耗尽）
           ( while :; do
               echo "$(date +%H:%M:%S) disk=$(df -Pm / | awk 'NR==2{print $4}')MB free=$(awk '/MemAvailable/{printf "%d", $2/1024}' /proc/meminfo)MB";
@@ -211,21 +225,103 @@ jobs:
           os.remove(src)
           PYEOF
           mkdir -p wheelhouse && mv dist/ctpwa-*.whl wheelhouse/
+          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
           # 验证: 产物最低 glibc 符号版本必须是 2.34（manylinux_2_34 合法性的依据）
-          auditwheel show wheelhouse/ctpwa-*.whl
+          auditwheel show "$WHEEL"
+          # wheel 内容/ELF 审计：必需文件、entry point、无 ROOT NEEDED/符号、helper 只链系统库
+          python scripts/ci/wheel_audit.py \
+            --wheel "$WHEEL" \
+            --expect-version "$VER" \
+            --expect-tag manylinux_2_34_x86_64
           ls -lh wheelhouse/
 
-      # ---- 4. 上传产物到 artifact（供 publish job 下载）----
+      # ---- 3b. no-root 冒烟：安装 wheel 后导入/数值路径/惰性 rootio（本 job 无 ROOT）----
+      - name: Install wheel and no-root smoke
+        run: |
+          export PATH=/opt/conda/envs/build/bin:$PATH
+          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
+          pip install -q "$WHEEL"
+          python -c "import ctpwa; print('installed:', ctpwa.__version__, ctpwa.__file__)"
+          python scripts/ci/wheel_smoke.py --mode no-root --repo-root "$PWD"
+
+      # ---- 4. 上传产物到 artifact（供 smoke-root / publish job 下载）----
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: ctpwa-wheel
           path: wheelhouse/
 
+  # ---------------------------------------------------------------------------
+  # ROOT 运行期全链路冒烟：Python/torch 环境与目标 ROOT 环境**分离**（模拟用户
+  # “conda Python/OpenSSL 栈 + 另一 prefix ROOT” 的真实场景，验证默认 helper 隔离与
+  # 异栈自检 P0）。wheel 在目标 ROOT 上现场编译 rootio_src，再跑通 ROOT 读取与
+  # writeResult v1.0；matrix 覆盖 README 声明已验证的 6.40/6.42。
+  # ---------------------------------------------------------------------------
+  smoke-root:
+    needs: build
+    runs-on: ubuntu-22.04
+    container:
+      image: almalinux:9
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ["6.40.02", "6.42.02"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install base tools
+        run: |
+          dnf install -y -q git gcc-c++ binutils
+          gcc --version | head -1
+
+      - name: Download wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ctpwa-wheel
+          path: wheelhouse/
+
+      # 两个独立 conda env：
+      #   py   — Python 3.12 + torch + uproot + 已安装 wheel（无 ROOT）
+      #   root — 仅目标 ROOT（6.40.02 / 6.42.02），不进入 PATH 的 Python 环境
+      - name: Install Python/torch env and target ROOT env
+        run: |
+          curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
+            -o /tmp/miniconda.sh
+          bash /tmp/miniconda.sh -b -p /opt/conda
+          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/py \
+            --override-channels -c conda-forge python=3.12
+          /opt/conda/envs/py/bin/pip install -q "torch==2.12.0+cu126" \
+            --index-url https://download.pytorch.org/whl/cu126
+          /opt/conda/envs/py/bin/pip install -q uproot
+          WHEEL=$(ls -1 wheelhouse/ctpwa-*.whl | head -1)
+          /opt/conda/envs/py/bin/pip install -q "$WHEEL"
+          /opt/conda/bin/conda create -y -q -p /opt/conda/envs/root \
+            --override-channels -c conda-forge root=${{ matrix.root }} python=3.12
+          /opt/conda/envs/root/bin/root-config --version
+          /opt/conda/envs/py/bin/python -c "import ctpwa; print('smoke import:', ctpwa.__version__, ctpwa.__file__)"
+
+      - name: Wheel smoke with ROOT ${{ matrix.root }} (helper + cold build)
+        env:
+          CTPWA_DEVICE: cpu
+          CTPWA_QUIET: "1"
+          CTPWA_ROOT_CONFIG: /opt/conda/envs/root/bin/root-config
+          CTPWA_ROOTIO_CACHE: /tmp/ctpwa-rootio-cache
+        run: |
+          export PATH=/opt/conda/envs/py/bin:/opt/conda/envs/root/bin:$PATH
+          rm -rf "$CTPWA_ROOTIO_CACHE"
+          /opt/conda/envs/py/bin/python scripts/ci/wheel_smoke.py \
+            --mode root \
+            --repo-root "$PWD" \
+            --expect-root-version "${{ matrix.root }}" \
+            --out-dir "$RUNNER_TEMP/wheel-smoke-${{ matrix.root }}"
+
   # 发布 job: 必须用原生 runner——gh-action-pypi-publish 是 Docker action，
   # 容器 job 里无法运行（实测 create-docker-action.py 找不到）。
+  # 只在 tag 触发时发布；workflow_dispatch 只验证构建/冒烟，不发布。
   publish:
-    needs: build
+    needs: [build, smoke-root]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
