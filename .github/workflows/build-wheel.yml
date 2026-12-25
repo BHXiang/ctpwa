@@ -229,6 +229,7 @@ jobs:
           # 验证: 产物最低 glibc 符号版本必须是 2.34（manylinux_2_34 合法性的依据）
           auditwheel show "$WHEEL"
           # wheel 内容/ELF 审计：必需文件、entry point、无 ROOT NEEDED/符号、helper 只链系统库
+          # 注：--expect-tag 传 platform 后缀；WHEEL 内实际是 cp312-cp312-manylinux_2_34_x86_64
           python scripts/ci/wheel_audit.py \
             --wheel "$WHEEL" \
             --expect-version "$VER" \

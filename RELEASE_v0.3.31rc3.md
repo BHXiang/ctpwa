@@ -83,7 +83,8 @@ python -m pip install ctpwa
   `2.12.0+cu126`、静态 yaml-cpp 与 manylinux_2_34 标签重写。
 - **wheel 审计**：新增 `scripts/ci/wheel_audit.py`，断言 wheel 内含 `_cpu.so`/`_cuda.so`、
   rootio 源码、helper 与独立 runtime 入口；主扩展无 ROOT DT_NEEDED/未定义符号；
-  helper 仅链接基础系统库。
+  helper 仅链接基础系统库；WHEEL 标签按完整 `cp312-cp312-manylinux_2_34_x86_64`
+  解析 platform 后缀，并校验 wheel 文件名标签。
 - **无 ROOT 冒烟**：构建环境安装 wheel 后运行 `scripts/ci/wheel_smoke.py --mode no-root`
   （导入/后端/惰性 rootio/`.dat` 数值路径/`ctpwa-rootio-runtime --version|--help`）。
 - **目标 ROOT 冒烟矩阵**：独立 Python/torch 环境与独立 ROOT 环境（6.40.02、6.42.02），

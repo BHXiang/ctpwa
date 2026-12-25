@@ -131,15 +131,30 @@ def audit_wheel(
             )
         print("[audit] entry_points ctpwa-rootio-runtime ✓")
 
-        # WHEEL 标签（CI 已把 linux_x86_64 改写为 manylinux_2_34_x86_64）
+        # WHEEL 标签（CI 已把 linux_x86_64 改写为 manylinux_2_34_x86_64）。
+        # 注意 WHEEL 里写的是完整 tag：Tag: cp312-cp312-manylinux_2_34_x86_64，
+        # 不是裸 platform；因此按 platform 后缀匹配，并同时检查文件名。
         wheels = [n for n in names if n.endswith(".dist-info/WHEEL")]
         if not wheels:
             raise SystemExit("[audit] wheel 缺少 dist-info/WHEEL")
         wheel_meta = zf.read(wheels[0]).decode("utf-8", "replace")
-        if expect_tag and f"Tag: {expect_tag}" not in wheel_meta:
-            raise SystemExit(
-                f"[audit] WHEEL 标签缺少 {expect_tag!r}:\n{wheel_meta}"
-            )
+        if expect_tag:
+            tags = re.findall(r"^Tag:\s*(\S+)\s*$", wheel_meta, re.M)
+            def _tag_matches(tag: str) -> bool:
+                # 允许传完整 tag（cp312-cp312-manylinux_...）或 platform 后缀
+                return tag == expect_tag or tag.endswith("-" + expect_tag)
+            if not any(_tag_matches(t) for t in tags):
+                raise SystemExit(
+                    f"[audit] WHEEL Tag 不匹配期望 {expect_tag!r}；实际 tags={tags}\n"
+                    + wheel_meta
+                )
+            if not wheel.name.endswith(expect_tag + ".whl") and not wheel.name.endswith(
+                "-" + expect_tag + ".whl"
+            ):
+                raise SystemExit(
+                    f"[audit] wheel 文件名 {wheel.name!r} 未带期望的标签 {expect_tag!r}"
+                )
+            print(f"[audit] WHEEL tags={tags}, filename tag ✓")
 
         # METADATA 版本（可选）
         metas = [n for n in names if n.endswith(".dist-info/METADATA")]
@@ -195,7 +210,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", required=True, type=Path)
     parser.add_argument("--expect-version", default=None)
-    parser.add_argument("--expect-tag", default=None)
+    parser.add_argument(
+        "--expect-tag",
+        default=None,
+        help="期望的 platform tag（如 manylinux_2_34_x86_64）或完整 wheel tag",
+    )
     args = parser.parse_args(argv)
     if shutil.which("readelf") is None or shutil.which("nm") is None:
         raise SystemExit("[audit] 需要 binutils（readelf/nm）")
