@@ -272,6 +272,11 @@ void multi_gpu_add_peer(int src_dev, const T* src, int dst_dev, T* dst,
         throw std::runtime_error("multi_gpu_add_peer: peer_copy failed");
     DeviceGuard guard(dst_dev);
     MultiGpuStorage<T>::add_scaled_inplace(dst, scratch.data(), n, alpha);
+    // add_scaled_inplace 走 hw::daxpy（CUDA 下异步）；调用方紧接着可能复用同一
+    // scratch、或在其析构时释放它（FullHessian vv / unified Hessian / PhspGram
+    // 的 3-GPU peer 归并都是这种模式）。在返回前完成本次累加，避免下一张卡的
+    // peer_copy 覆盖仍在读取的 scratch，或 release 后异步写已释放显存。
+    (void)cudaDeviceSynchronize();
 }
 
 }  // namespace ctpwa

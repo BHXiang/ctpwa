@@ -57,6 +57,24 @@
     更新 `computeAmpsKernel` max_stack 18320→18336。
 
 ### Fixed
+- **多卡 Hessian 显存预检与 peer 同步（2026-12-25）**：
+  - `FullHessian` vv 段 remote peer 归并在复用/释放 `hess_peer_buf` 前同步，修复 3 卡
+    `getHessian` 时 primary 上的异步 illegal access；`multi_gpu_add_peer` 统一在异步
+    `daxpy` 返回前同步，同时覆盖 unified Hessian / CouplingHessian / PhspGram；
+  - 显存预检改用 `GpuMemoryPlan::precheck_peak_bytes()`（常驻区 + Hessian 阶段第二份
+    runtime cache + 各阶段瞬态峰值 max），不再把互斥的 19 region 预算直接求和；
+    `total_bytes()` 仍用于 MemoryLedger 对账；错误信息按真实 MiB 打印，并暴露
+    `precheckPeakBytes` / `precheckInterfPeakBytes` 诊断字段；
+  - `hessian_transient` 的 segment 预算按实际执行路径选 `fast`/`fallback`（含默认
+    `hess_fast` 与 `n_polar∉[2,10]` 时内部回退到 legacy 的判定）；写出阶段默认计入
+    `writeResult` 的 result 全量分支，`writeInterfResult` 完整 `output_full` 由
+    `precheck_peak_bytes(true)` 覆盖；`nll_workspace`/`hessian_workspace` 常驻项在
+    后续 phase 中不再漏计。
+- **rootio TLorentzVector 对象分支读取（2026-12-25）**：ROOT `TLeafObject::ReadBasket`
+  会 delete 当前对象，原先把 `std::vector<TLorentzVector>` 元素地址交给
+  `SetBranchAddress` 会被 ROOT 当作独立对象 delete，导致 helper `free(): invalid
+  pointer`。改为每分支独立堆 `TLorentzVector`、在 `BranchStatusGuard` 复位分支地址后
+  释放；`saved_weight` 写完后 `TFile::Flush()`，使写盘错误在本次 write 调用即暴露。
 - **空 JP 块 / 空中间态改为跳过 chain（2026-12-24）**：`DecayChains` 中显式空 JP 块
   （`- [J: .., P: ..]: []`、null 或空 auto-detect 块）只忽略该块并打印 warning，同链
   其它非空 JP 保留；`intermediates.R_xxx: []`/null（expanded 顶层 `R_xxx` 同理）按

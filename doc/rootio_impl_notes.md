@@ -106,6 +106,14 @@
 18. **测试辅助修正**：`tests/functional/test_rootio_e2e.py::_root_libdir()` 与
     `tests/rootio/_fixtures.py::root_config_path` 优先读取 `CTPWA_ROOT_CONFIG`（与
     runtime `discover_root_config` 一致），避免用非默认 ROOT 跑测试时取错期望 libdir。
+19. **TLorentzVector 对象分支读取修复（2026-12-25）**：ROOT `TLeafObject::ReadBasket`
+    会 delete 当前对象；原 `rootio_reader_read_tlv_block` 把 `std::vector<TLorentzVector>`
+    元素地址交给 `SetBranchAddress`，ROOT 会把它当独立对象 delete → helper
+    `free(): invalid pointer`。现每分支分配独立堆 `TLorentzVector`，`BranchStatusGuard`
+    先复位分支地址、`TlvBuffer` 后释放；`rootio_result_write_saved_weight` 在
+    `TTree::Write` 后 `TFile::Flush()`，让写盘错误在本次 write 调用即暴露。回归：
+    `tests/rootio` + `tests/functional/test_data_reader_root.py` +
+    `test_result_writer`/`test_data_reader`（纯 host harness）全部通过。
 
 ### 2.1 本轮未实现 / 明确延后的可选项
 

@@ -448,10 +448,13 @@ include/调用；`tests/cpu_backend/{test_precheck_plan.cpp,test_memory_layout.c
 - **`DeviceInfo::free_memory_known`**（默认 true）：`detect()` 查询失败/不可用置 false 且
   `free_memory=0`；CPU 伪设备正常为 true；
 - **`checkCapacity(const FitExecutionPlan&, warn_fraction=0.8)`**：先 `plan.validate()`；
-  每卡 need = `plan.per_gpu[g].total_bytes()`（gram 已归 gram_device）；条件不满足显式 FAIL：
+  每卡 need = `plan.per_gpu[g].precheck_peak_bytes()`（2026-12-25 起：常驻区 +
+  Hessian 阶段第二份 runtime cache + 各阶段瞬态峰值 max；不是 19-region 求和；
+  `total_bytes()` 仍用于账本对账；写出阶段默认按 writeResult result 分支，
+  writeInterf 完整 output_full 通过 `precheck_peak_bytes(true)` 暴露）；条件不满足显式 FAIL：
   - 设备缺失 → `(device missing)`；不可用 → `(device unavailable)`；
   - `free_memory_known=false` 或 `free_memory==0` → `(free memory query failed)`；
-  - `need > free` → FAIL（`failing_buffer` 为最大 region 名）；
+  - `need > free` → FAIL（`failing_buffer` 为最大 region 名；明细仍列 19 region 预算）；
   - `need > warn_fraction*free` → WARN；
   - **任何情况下都不回退 `total_memory`**；
 - **纯 host 可测入口** `evaluate_plan_capacity(plan, devices, warn_fraction)`：C++ fake

@@ -186,7 +186,8 @@ private:
 //     或测试构造的 fake DeviceInfo 向量（含 free_memory_known=false / free=0）；
 //   * 每张卡 need = plan.per_gpu[g].precheck_peak_bytes()（常驻区 + Hessian
 //     阶段额外 runtime cache + 各阶段瞬态峰值的 max；gram 已归到 gram_device；
-//     不是 19-region 总和；默认不计仅 writeInterfResult 使用的 output_full）；
+//     不是 19-region 总和；写出阶段默认按 writeResult 的 result 分支计，
+//     writeInterfResult 的完整 output_full 通过 precheck_peak_bytes(true) 查看）；
 //   * 设备缺失 / 不可用 / free_memory_known=false / free_memory==0 → FAIL
 //     （failing_buffer 分别为 "(device missing)" / "(device unavailable)" /
 //      "(free memory query failed)"），任何情况下都不使用 total_memory 兜底；
