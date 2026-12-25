@@ -978,6 +978,23 @@ int rootio_reader_read_tlv_block(rootio_reader* r,
         const std::size_t n_unique = unique_names.size();
 
         ErrorCapture cap;
+        // BranchStatusGuard 的析构会调用 ResetBranchAddresses；它必须在
+        // SetBranchAddress 目标存储销毁之前执行（因此 guard 放在内层作用域，
+        // 下面的 TlvBuffer 放在外层）。
+        // TLeafObject 读取 TLorentzVector 时会 delete 当前对象再按对象分支
+        // 协议重新装载；把它指向 vector 元素（栈到堆的批量存储）会被 ROOT
+        // 当作独立对象 delete，触发 `free(): invalid pointer`。每个分支必须
+        // 拥有独立的堆对象；ptrs 仍保持为 SetBranchAddress 的指针槽。
+        struct TlvBuffer {
+            std::vector<TLorentzVector*> ptrs;
+            explicit TlvBuffer(std::size_t n) : ptrs(n, nullptr) {
+                for (auto& p : ptrs) p = new TLorentzVector();
+            }
+            ~TlvBuffer() {
+                for (auto p : ptrs) delete p;
+            }
+        } tlv(n_unique);
+        auto& ptrs = tlv.ptrs;
         {
             BranchStatusGuard guard(r->tree);
 
@@ -1004,10 +1021,7 @@ int rootio_reader_read_tlv_block(rootio_reader* r,
                 branch_ptrs[u] = br;
             }
 
-            std::vector<TLorentzVector> storage(n_unique);
-            std::vector<TLorentzVector*> ptrs(n_unique, nullptr);
             for (std::size_t u = 0; u < n_unique; ++u) {
-                ptrs[u] = &storage[u];
                 const Int_t rc = r->tree->SetBranchAddress(
                     unique_names[u].c_str(), &ptrs[u]);
                 if (rc != 0) {
@@ -1035,7 +1049,7 @@ int rootio_reader_read_tlv_block(rootio_reader* r,
                 for (int b = 0; b < n_branches; ++b) {
                     const std::size_t u =
                         slot_to_unique[static_cast<std::size_t>(b)];
-                    const TLorentzVector& lv = storage[u];
+                    const TLorentzVector& lv = *ptrs[u];
                     double* dst =
                         out + ((static_cast<std::size_t>(i) *
                                     static_cast<std::size_t>(n_branches) +
@@ -1836,6 +1850,11 @@ int rootio_result_write_saved_weight(rootio_result* f,
                         if (written <= 0) {
                             ctx.note("TTree::Write returned " +
                                      std::to_string(written));
+                        } else if (h->file != nullptr) {
+                            // 把 TTree/TFile 缓冲落到磁盘，确保 RLIMIT_FSIZE /
+                            // 写盘失败在本次 write 调用就反映到 kWriteError，
+                            // 而不是等到 result_close 才被发现。
+                            h->file->Flush();
                         }
                     }
                 }
