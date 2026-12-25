@@ -247,6 +247,8 @@ pybind11::dict fit_plan_info_dict(const ctpwa::FitExecutionPlan& p)
         g["nBkg"] = gpu.n_bkg;
         g["nResident"] = gpu.n_resident;
         g["totalBytes"] = gpu.total_bytes();
+        g["precheckPeakBytes"] = gpu.precheck_peak_bytes();
+        g["precheckInterfPeakBytes"] = gpu.precheck_peak_bytes(true);
         g["residentABytes"] = gpu.resident_a_bytes;
         g["slTablePeakBytes"] = gpu.sl_table_peak_bytes;
         g["slTableAuxBytes"] = gpu.sl_table_aux_bytes;

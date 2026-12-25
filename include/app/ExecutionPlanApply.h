@@ -376,6 +376,8 @@ inline pybind11::dict fitPlanDict(const FitExecutionPlan& plan)
         item["nBkg"] = gpu.n_bkg;
         item["nResident"] = gpu.n_resident;
         item["totalBytes"] = gpu.total_bytes();
+        item["precheckPeakBytes"] = gpu.precheck_peak_bytes();
+        item["precheckInterfPeakBytes"] = gpu.precheck_peak_bytes(true);
         item["residentABytes"] = gpu.resident_a_bytes;
         item["slTablePeakBytes"] = gpu.sl_table_peak_bytes;
         item["slTableAuxBytes"] = gpu.sl_table_aux_bytes;

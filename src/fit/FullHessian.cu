@@ -272,6 +272,11 @@ torch::Tensor getHessian(FullHessianCtx& ctx, const torch::Tensor& params)
                 if (gpu != ctx.primary_dev) {
                     ctpwa::multi_gpu_add_peer<double>(gpu, d_hess_gpu,
                         ctx.primary_dev, d_hess_ext, (size_t)hess_sz, 1.0, hess_peer_buf);
+                    // multi_gpu_add_peer 的 daxpy 是异步的；下一位 remote 卡复用
+                    // hess_peer_buf 前必须等本次累加完成，否则会覆盖仍在读取的
+                    // scratch（3 卡时表现为 primary 上的异步 illegal access）。
+                    ctpwa::ensure_device(ctx.primary_dev);
+                    (void)cudaDeviceSynchronize();
                 }
             }
             // vv 段结束：释放 P2P scratch，后续约束投影阶段 primary 上至多

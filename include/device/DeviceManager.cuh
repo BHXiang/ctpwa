@@ -163,8 +163,8 @@ public:
                                   int n_particles, bool has_bkg, int n_theta = 0,
                                   double warn_fraction = 0.8) const;
 
-    // Phase 2C / B3：用 FitExecutionPlan 的 per-GPU 总预算（含 gram 所在卡、
-    // 所有 region）对比 detect() 的空闲显存快照。要求每张涉及设备
+    // Phase 2C / B3：用 FitExecutionPlan 的 per-GPU 预检峰值（常驻区 + 阶段
+    // 瞬态 max；gram 已在 gram_device）对比 detect() 的空闲显存快照。要求每张涉及设备
     // free_memory_known=true 且 free_memory>0；否则显式 FAIL（failing_buffer
     // 为 "(free memory query failed)"），绝不回退 total_memory。
     CapacityResult checkCapacity(const ctpwa::FitExecutionPlan& plan,
@@ -184,7 +184,9 @@ private:
 // 纯 host 可测的容量预检入口（Phase 2C / B3）：
 //   * 输入 plan 来自 buildFitExecutionPlan，devices 可来自 DeviceManager::detect()
 //     或测试构造的 fake DeviceInfo 向量（含 free_memory_known=false / free=0）；
-//   * 每张卡 need = plan.per_gpu[g].total_bytes()（plan 已把 gram 归到 gram_device）；
+//   * 每张卡 need = plan.per_gpu[g].precheck_peak_bytes()（常驻区 + Hessian
+//     阶段额外 runtime cache + 各阶段瞬态峰值的 max；gram 已归到 gram_device；
+//     不是 19-region 总和；默认不计仅 writeInterfResult 使用的 output_full）；
 //   * 设备缺失 / 不可用 / free_memory_known=false / free_memory==0 → FAIL
 //     （failing_buffer 分别为 "(device missing)" / "(device unavailable)" /
 //      "(free memory query failed)"），任何情况下都不使用 total_memory 兜底；

@@ -328,7 +328,7 @@ HessTransientExpected expected_hessian_transient(
     const std::size_t seg_upcast = hybrid ? sc * pol * a * 16 : 0;
     const std::size_t seg_misc = 4096 + 2 * ext * 16 + hess_out;
     HessTransientExpected out;
-    out.segment = vv_total + seg_upcast + std::max(fast, fallback) +
+    out.segment = vv_total + seg_upcast + (p.policy.hess_fast ? fast : fallback) +
                   static_cast<std::size_t>(n_seg) * 8 + seg_misc;
     if (p.n_theta > 0) {
         auto call = [&](int n_ev, bool db) -> std::size_t {
@@ -1832,8 +1832,14 @@ void test_device_manager_b3(const fs::path& configs)
     const auto layout = make_layout(*prog, {{10, 20, 0}});
     ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
     const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
-    const std::size_t need = plan.per_gpu[0].total_bytes();
+    const std::size_t need = plan.per_gpu[0].precheck_peak_bytes();
     PLAN_CHECK(need > 0);
+    // 预检额外计入 Hessian 阶段的第二份 runtime cache；它不在 region 明细
+    // 的 total_bytes 里，因此这里只检查单卡区块账本仍为正值。
+    PLAN_CHECK(plan.per_gpu[0].total_bytes() > 0);
+    // 仅 writeInterfResult 使用的 output_full 不计入默认预检；显式打开后
+    // 峰值不得下降（用于确认可选写出路径没有被静默并入普通 fit 准入）。
+    PLAN_CHECK(plan.per_gpu[0].precheck_peak_bytes(true) >= need);
 
     // 正常：free 充足 → OK；80% 阈值 → WARN；不足 → FAIL
     {
@@ -1863,7 +1869,8 @@ void test_device_manager_b3(const fs::path& configs)
         PLAN_CHECK(fail.available_bytes == static_cast<double>(need - 1));
         PLAN_CHECK(!fail.failing_buffer.empty());
         PLAN_CHECK(fail.breakdown.size() == plan.per_gpu[0].regions.size());
-        // v2.2：预检 breakdown 覆盖 19 region（含 batch_api_cache），且总和 == need。
+        // v2.2：预检 breakdown 覆盖 19 region（含 batch_api_cache），且总和 ==
+        // total_bytes；need 是阶段并发峰值，不是 region 明细总和。
         {
             bool found_batch_api = false;
             double bsum = 0.0;
@@ -1877,7 +1884,8 @@ void test_device_manager_b3(const fs::path& configs)
             }
             PLAN_CHECK(found_batch_api);
             PLAN_CHECK(plan.per_gpu[0].batch_api_cache_bytes > 0);
-            PLAN_CHECK(bsum == static_cast<double>(need));
+            PLAN_CHECK(bsum ==
+                       static_cast<double>(plan.per_gpu[0].total_bytes()));
         }
         // 最大 region 作为 failing_buffer
         const ctpwa::RegionBudget* worst = nullptr;
