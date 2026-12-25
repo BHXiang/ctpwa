@@ -62,6 +62,19 @@ if _REQUESTED not in ("auto", "cuda", "cpu"):
 
 _QUIET = _os.environ.get("CTPWA_QUIET", "") not in ("", "0", "false", "False")
 
+# ---- rootio 运行期入口定位（仅写环境变量；不改变公共 API） ----
+# C++ facade（纯 C++ fallback）/ runtime launch_helper 通过这些环境变量定位当前
+# 解释器、包内自包含 runtime 脚本（不 import ctpwa）与随包 helper 二进制。
+# 不触发任何 ROOT I/O；用户显式设置的值优先（setdefault）。
+_os.environ.setdefault("CTPWA_PYTHON_EXE", _sys.executable)
+_CTPWA_PKG_DIR = _os.path.dirname(_os.path.abspath(__file__))
+_CTPWA_ROOTIO_RUNTIME = _os.path.join(_CTPWA_PKG_DIR, "rootio_runtime.py")
+if _os.path.isfile(_CTPWA_ROOTIO_RUNTIME):
+    _os.environ.setdefault("CTPWA_ROOTIO_RUNTIME", _CTPWA_ROOTIO_RUNTIME)
+_CTPWA_ROOTIO_HELPER = _os.path.join(_CTPWA_PKG_DIR, "bin", "ctpwa-rootio-helper")
+if _os.path.isfile(_CTPWA_ROOTIO_HELPER):
+    _os.environ.setdefault("CTPWA_ROOTIO_HELPER", _CTPWA_ROOTIO_HELPER)
+
 
 def _say(msg):
     if not _QUIET:

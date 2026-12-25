@@ -2,8 +2,12 @@
 # 但被 main.cu #include 的 .cu 和头文件不会自动包含——必须显式列出，
 # 否则其他机器 pip install 编译失败。
 recursive-include ctpwa *.py
+# rootio 源码随包分发（运行期按目标 ROOT 现场编译；不是预编译版本矩阵）
+recursive-include ctpwa/rootio_src *.cpp *.h
+include ctpwa_rootio_runtime.py
 recursive-include include *.cuh *.h
-recursive-include src *.cu *.cuh *.h
+# src/rootio/helper_main.cpp 等纯 C++ 源也需进 sdist（wheel 里是预编 helper 二进制）
+recursive-include src *.cu *.cuh *.h *.cpp
 # 内部设计稿/调研笔记不属于发布物（GitHub 上也不再跟踪 doc/）
 prune doc
 recursive-include example *.py *.yml *.md

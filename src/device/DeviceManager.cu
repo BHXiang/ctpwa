@@ -441,7 +441,7 @@ DeviceManager::CapacityResult DeviceManager::checkCapacity(
     for (const ctpwa::GpuMemoryPlan& gpu : plan.per_gpu) {
         DeviceDemand d;
         d.device = gpu.device;
-        d.bytes = static_cast<double>(gpu.total_bytes());
+        d.bytes = static_cast<double>(gpu.precheck_peak_bytes());
         d.breakdown = plan_breakdown(gpu);
         demands.push_back(std::move(d));
     }
@@ -460,7 +460,7 @@ DeviceManager::CapacityResult evaluate_plan_capacity(
     for (const ctpwa::GpuMemoryPlan& gpu : plan.per_gpu) {
         DeviceDemand d;
         d.device = gpu.device;
-        d.bytes = static_cast<double>(gpu.total_bytes());
+        d.bytes = static_cast<double>(gpu.precheck_peak_bytes());
         d.breakdown = plan_breakdown(gpu);
         demands.push_back(std::move(d));
     }

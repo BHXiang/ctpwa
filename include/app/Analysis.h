@@ -94,12 +94,6 @@
 #include <Parameters.cuh>
 #include <ComputeBF.cuh>
 
-#include <TFile.h>
-#include <TLorentzVector.h>
-#include <TMatrixD.h>
-#include <TObjString.h>
-#include <TTree.h>
-
 #include <utility>
 
 
@@ -230,28 +224,33 @@ public:
     }
 
     // waves: 可选, 只画选中分波子集 |Σ_{i∈S} A_i·v_i|² 的分布（空=全部=现状）。
-    // 实现: kernel 用 mask 覆盖每事件总值 + 子集积分, 下游(直方图/TTree/归一化)不变。
+    // 实现: kernel 用 mask 覆盖每事件总值 + 子集积分, 下游(直方图/saved_weight 树/归一化)不变。
+    // schema_profile: 输出 schema 版本；默认 "1.0"（当前唯一支持值，默认输出/对象/
+    //   顺序与 v1.0 冻结契约一致）。其他值在任何状态/文件变更前抛 std::runtime_error。
     void writeResult(torch::Tensor params, const std::string& filename,
                      const int is_saved_weight = 0,
                      const std::vector<int>& waves = {},
-                     torch::Tensor hessian_in = torch::Tensor());
+                     torch::Tensor hessian_in = torch::Tensor(),
+                     const std::string& schema_profile = "1.0");
 
     // =====================================================================
     // writeInterfResult [deprecated]: 保存指定波对的逐事件干涉形状。
-    //   输出 TTree saved_weight: totalweight / weight_<i>(全部分波) /
+    //   输出 saved_weight 树: totalweight / weight_<i>(全部分波) /
     //   interf_<i>_<j>(只含选中对) / 末态粒子四动量。
     //   容量 = len(pairs) × N_phsp（用户按需选择, 不会因全波数×大MC爆显存）。
     //   pairs: [[i,j], ...] 波对(partial 索引, 与 weight_<i> 分支序一致)。
+    //   schema_profile: 同 writeResult，默认 "1.0"；仅支持 "1.0"，其他值抛错。
     // =====================================================================
     // ---------------------------------------------------------------------
     // [deprecated · 自 v0.3.22 标记，M2/2B 起正式标 deprecated] 或合并进
-    // writeResult(..., pairs=[[i,j],...])。逐事例干涉形状 TTree；而且它把树也
+    // writeResult(..., pairs=[[i,j],...])。逐事例干涉形状树；而且它把树也
     // 命名成 "saved_weight"，与 writeResult 的逐事例树重名，读文件时容易拿错。
     // M2/2B 保留功能（统一 ensure A/Gram + snapshot），删除另开兼容性 PR。
     // 目前 example/ 与 tests/ 仅 test_state_interleaving 作状态回归调用。
     // ---------------------------------------------------------------------
     void writeInterfResult(torch::Tensor params, const std::string& filename,
-                           const std::vector<std::vector<int>>& pairs);
+                           const std::vector<std::vector<int>>& pairs,
+                           const std::string& schema_profile = "1.0");
 
 
     // data/bkg 段 Hessian 贡献（多 GPU 循环内逐卡调用）。float-A 模式按窗口上转

@@ -1,43 +1,155 @@
-// tests/cpu_backend/test_result_writer.cpp — RootResultWriter 的独立写出/读回（阶段 5）
+// tests/cpu_backend/test_result_writer.cpp — RootResultWriter 的纯 host 独立单测（rootio v2）
 //
-// 方案 §7.3 的验收："固定结果可独立写出并读回比较"。
-// 这里**不构造 analysis、不碰 GPU**，只喂一个手工构造的 host FitResult，验证：
-//   * ROOT 对象名与类型（legends / saved_weight / interference_* / *_err / integrals / <obs>）
-//   * writeDerivedResults 消费 FitResult 内的矩阵/误差矩阵/integrals，数值逐项一致
-//   * writeInterfWeights 消费 FitResult.interf_weights（逐事件干涉权重树）
-//   * FitResult 的参数/元信息字段（host-only 载体）可承载完整结果
+// 设计要求（doc/MAIN_PROGRAM_ROOTIO_REDESIGN.md §6.4 / §9.1）：
+//   * 本二进制**不 include / 不链接任何 ROOT、Python、torch**；只链接纯 host 的
+//     RootResultWriter + rootio facade（RootIO.cpp/RootIOBackendHelper.cpp/
+//     RootIOBackendInprocess.cpp）+ 本测试；
+//   * 默认 helper 模式：由 `rootio_test_harness.h` 先调独立 runtime CLI
+//     （ctpwa/rootio_runtime.py --ensure --format tsv）构建/定位 rootio.so，再启动最小
+//     C++ helper（UDS 端点 + 干净环境），最后显式 `ctpwa::rootio::bind(desc)`；
+//   * 二进制本身无法读 ROOT 文件：schema/数值读回校验由
+//     `tests/cpu_backend/verify_result_writer.py`（uproot）在 build_and_run.sh 里完成；
+//   * 仍然覆盖：writeResult 路径（legends / saved_weight / 1D+2D plots / 矩阵 / 误差 /
+//     integrals）、writeInterfWeights 路径、显式 close() 幂等、写失败负向路径，以及
+//     “无 bind()/未 opt-in 时明确报错（不自动改走 in-process）”。
+//
+// 构建/运行（由 tests/cpu_backend/build_and_run.sh 调用）：
+//   test_result_writer <out.root> [repo_root]
 #include <FitResult.h>
 #include <RootResultWriter.h>
 
-#include <TFile.h>
-#include <TH1F.h>
-#include <TMatrixD.h>
-#include <TTree.h>
+#include <rootio/RootIO.h>
+
+#include "rootio_test_harness.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
-static int failures = 0;
-static void check(bool ok, const std::string& what)
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const std::string& what)
 {
-    if (!ok) { std::printf("  ❌ %s\n", what.c_str()); ++failures; }
-    else     { std::printf("  ✅ %s\n", what.c_str()); }
+    if (!ok) {
+        std::printf("  ❌ %s\n", what.c_str());
+        ++failures;
+    } else {
+        std::printf("  ✅ %s\n", what.c_str());
+    }
 }
 
-static bool near(double a, double b, double tol = 1e-12)
+bool near(double a, double b, double tol = 1e-12)
 {
     return std::abs(a - b) < tol;
 }
+
+std::string parent_dir(const std::string& path)
+{
+    const auto pos = path.find_last_of('/');
+    if (pos == std::string::npos) return ".";
+    if (pos == 0) return "/";
+    return path.substr(0, pos);
+}
+
+bool main_process_maps_has(const std::string& needle)
+{
+    std::ifstream in("/proc/self/maps");
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+}  // namespace
 
 int main(int argc, char** argv)
 {
     const std::string path = (argc > 1) ? argv[1] : "test_result_writer.root";
     const std::string interf_path = path + ".interf.root";
-    std::printf("[test_result_writer] %s\n", path.c_str());
+    const std::string repo_root = (argc > 2) ? argv[2] : "";
+    const std::string out_dir = parent_dir(path);
+    std::printf("[test_result_writer] root=%s interf=%s\n",
+                path.c_str(), interf_path.c_str());
+    ::unlink(path.c_str());
+    ::unlink(interf_path.c_str());
 
-    // ---- 构造一个三条分波、两个事件的假结果 ----
+    // ------------------------------------------------------------------
+    // 0) 无 bind() 且未显式 opt-in：默认 helper 路径必须明确报错（不自动 inprocess）
+    // ------------------------------------------------------------------
+    {
+        char old_mode_buf[256];
+        const char* old_mode = std::getenv("CTPWA_ROOTIO_MODE");
+        bool had_mode = old_mode != nullptr;
+        if (had_mode) {
+            std::snprintf(old_mode_buf, sizeof(old_mode_buf), "%s", old_mode);
+            ::unsetenv("CTPWA_ROOTIO_MODE");
+        }
+        check(!ctpwa::rootio::is_bound(),
+              "pure C++ binary starts with rootio unbound");
+        const std::string probe_path = path + ".unbound_probe.root";
+        ::unlink(probe_path.c_str());
+        bool threw = false;
+        std::string msg;
+        try {
+            ctpwa::RootResultWriter w(probe_path);
+            w.writeLegends({"x"});
+            w.close();
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        check(threw,
+              "unbound RootResultWriter without bind() throws (default helper never "
+              "silently falls back to in-process)");
+        const bool guidance = msg.find("bind(desc)") != std::string::npos ||
+                              msg.find("CTPWA_ROOTIO_MODE=inprocess") != std::string::npos ||
+                              msg.find("plain C++") != std::string::npos;
+        check(guidance,
+              "unbound error explains harness bind()/explicit inprocess opt-in");
+        check(!ctpwa::rootio::test::path_is_file(probe_path),
+              "unbound failure produces no output file");
+        ::unlink(probe_path.c_str());
+        if (had_mode) ::setenv("CTPWA_ROOTIO_MODE", old_mode_buf, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // 1) 启动 harness：runtime CLI --ensure → helper (UDS, clean env) → bind(desc)
+    // ------------------------------------------------------------------
+    ctpwa::rootio::test::HarnessOptions hopt;
+    hopt.repo_root = repo_root;
+    ctpwa::rootio::test::RootIOHarness harness(hopt);
+    try {
+        harness.start();
+    } catch (const std::exception& e) {
+        std::printf("  ❌ harness start failed: %s\n", e.what());
+        std::printf("[test_result_writer] harness startup failed\n");
+        return 2;
+    }
+    check(ctpwa::rootio::is_bound(), "harness brought facade to Bound state");
+    {
+        const auto st = ctpwa::rootio::rootio_status(false);
+        check(st.backend == "helper", "bound backend is 'helper'");
+        check(st.endpoint.rfind("uds:", 0) == 0, "bound endpoint is uds:<path>");
+        check(!st.so_path.empty() && !st.root_version.empty(),
+              "bound descriptor reports so_path/root_version");
+        check(ctpwa::rootio::test::path_is_file(harness.helper_log()),
+              "helper log file exists");
+        check(!main_process_maps_has("libCore"),
+              "main process /proc/self/maps has no libCore (ROOT only in helper)");
+    }
+
+    // ------------------------------------------------------------------
+    // 2) 构造 host FitResult/SavedWeightInputs fixture（与旧 ROOT-linked 测试同值）
+    // ------------------------------------------------------------------
     ctpwa::FitResult r;
     r.resize(2, 3);
     r.total = {10.0, 20.0};
@@ -47,12 +159,12 @@ int main(int argc, char** argv)
     r.phsp_integral = 40.0;
     r.legends = {"wave_A", "wave_B", "wave_C"};
 
-    // 参数与元信息（完整统一参数向量 [Re, Im, θ] + names）
     r.parameters.values = {0.5, 0.25, 1.0195, 0.0045, 1.66, 0.125, 0.0, 0.0};
     r.parameters.names = {"c0", "c1", "theta0", "theta1", "theta2", "theta3"};
     r.parameters.n_vector = 2;
     r.parameters.n_theta = 4;
 
+    // 1D plot：m_KK（带 xlabel/ylabel）
     ctpwa::FitResult::FitPlot plot;
     plot.name = "m_KK";
     plot.nbins = 4;
@@ -63,6 +175,22 @@ int main(int argc, char** argv)
     plot.partial_names = {"wave_A", "wave_B", "wave_C"};
     plot.partials = {{1.0, 1.0, 1.0, 1.0}, {2.0, 2.0, 2.0, 2.0}, {0.0, 0.0, 0.0, 0.0}};
     r.plots.push_back(plot);
+
+    // 2D plot：m2d（x 快慢布局 y-fast：index = bx*nb_y + by；不写轴标签）
+    ctpwa::FitResult::FitPlot plot2d;
+    plot2d.name = "m2d";
+    plot2d.is2d = true;
+    plot2d.nbins = 2;
+    plot2d.nbins_y = 3;
+    plot2d.lo = 0.0; plot2d.hi = 2.0;
+    plot2d.lo_y = 0.0; plot2d.hi_y = 3.0;
+    // bx=0: by=0,1,2 -> 1,2,3 ; bx=1: by=0,1,2 -> 4,5,6
+    plot2d.data = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    plot2d.bkg  = {0.5, 1.0, 1.5, 2.0, 2.5, 3.0};
+    plot2d.fit  = {2.0, 4.0, 6.0, 8.0, 10.0, 12.0};
+    plot2d.partial_names = {"wave_A"};
+    plot2d.partials = {{1.0, 1.0, 1.0, 2.0, 2.0, 2.0}};
+    r.plots.push_back(plot2d);
 
     // 干涉矩阵（原始积分；writer 按 W 归一化）
     r.have_rec = true;
@@ -109,8 +237,12 @@ int main(int argc, char** argv)
     sw.n_mom = 1;
     sw.mom_host = {{1.0, 2.0, 3.0, 4.0}, {5.0, 6.0, 7.0, 8.0}};
 
-    // ---- 写出：writeResult 路径（legends / saved_weight / plots / 派生结果）----
-    {
+    // ------------------------------------------------------------------
+    // 3) writeResult 路径（legends / saved_weight / plots / 派生结果）+ 显式 close()
+    // ------------------------------------------------------------------
+    bool result_ok = true;
+    std::string result_err;
+    try {
         ctpwa::RootResultWriter w(path);
         w.writePlotTitles("m_KK", {"M(K+K-)", "Events"});
         w.writeLegends(r.legends);
@@ -118,129 +250,109 @@ int main(int argc, char** argv)
         w.writePlotData(plot);
         w.writePlotBkg(plot);
         w.writePlotFit(plot);
+        // 2D plot：display.size()<2 → 不写 axis labels（只写直方图）
+        w.writePlotTitles("m2d", {});
+        w.writePlotData(plot2d);
+        w.writePlotBkg(plot2d);
+        w.writePlotFit(plot2d);
         w.writeDerivedResults(r);
+        w.close();
+        // 幂等：显式 close 后再次 close 必须成功且不重复关闭句柄。
+        w.close();
+    } catch (const std::exception& e) {
+        result_ok = false;
+        result_err = e.what();
     }
+    check(result_ok,
+          "writeResult path writes + explicit close() (idempotent)" +
+              (result_ok ? std::string() : ": " + result_err));
+    check(ctpwa::rootio::test::path_is_file(path), "writeResult output file exists");
 
-    // ---- 写出：writeInterfResult 路径（saved_weight + 干涉对）----
-    {
+    // ------------------------------------------------------------------
+    // 4) writeInterfWeights 路径（saved_weight + 干涉对）+ 显式 close()
+    // ------------------------------------------------------------------
+    bool interf_ok = true;
+    std::string interf_err;
+    try {
         ctpwa::RootResultWriter w(interf_path);
         w.writeInterfWeights(r, sw);
+        w.close();
+        w.close();
+    } catch (const std::exception& e) {
+        interf_ok = false;
+        interf_err = e.what();
     }
+    check(interf_ok,
+          "writeInterfWeights path writes + explicit close() (idempotent)" +
+              (interf_ok ? std::string() : ": " + interf_err));
+    check(ctpwa::rootio::test::path_is_file(interf_path),
+          "writeInterfWeights output file exists");
 
-    // ---- 读回并逐项比较（writeDerivedResults）----
-    TFile* f = TFile::Open(path.c_str(), "READ");
-    check(f != nullptr && !f->IsZombie(), "文件可打开");
-
-    auto* legends = dynamic_cast<TTree*>(f->Get("legends"));
-    check(legends != nullptr, "legends 树存在");
-    check(f->Get("saved_weight") != nullptr, "saved_weight 树存在");
-    check(f->Get("interference_rec") != nullptr, "interference_rec 存在");
-    check(f->Get("interference_gen") != nullptr, "interference_gen 存在");
-    check(f->Get("interference_rec_err") != nullptr, "interference_rec_err 存在");
-    check(f->Get("interference_gen_err") != nullptr, "interference_gen_err 存在");
-    check(f->Get("integrals") != nullptr, "integrals 树存在");
-
-    auto* hd = dynamic_cast<TH1F*>(f->Get("m_KK/hdata"));
-    auto* hb = dynamic_cast<TH1F*>(f->Get("m_KK/hbkg"));
-    auto* hf = dynamic_cast<TH1F*>(f->Get("m_KK/hfit"));
-    check(hd != nullptr && hb != nullptr && hf != nullptr, "m_KK 下 hdata/hbkg/hfit 都在");
-    if (hd && hb && hf) {
-        check(hd->GetNbinsX() == 4, "hdata bin 数 = 4");
-        check(near(hd->GetBinContent(2), 2.0), "hdata[1] = 2.0");
-        check(near(hb->GetBinContent(4), 2.0), "hbkg[3] = 2.0");
-        check(near(hf->GetBinContent(3), 6.0), "hfit[2] = 6.0");
-    }
-    auto* hw = dynamic_cast<TH1F*>(f->Get("m_KK/h_wave_B"));
-    check(hw != nullptr && near(hw->GetBinContent(1), 2.0),
-          "分波形状 h_wave_B[0] = 2.0");
-
-    auto* m = dynamic_cast<TMatrixD*>(f->Get("interference_rec"));
-    check(m != nullptr, "interference_rec 是 TMatrixD");
-    if (m) {
-        check(near((*m)[0][0], 0.1), "矩阵对角 = 1.0/10");
-        check(near((*m)[0][1], 0.05), "矩阵非对角 = 0.5/10（对称）");
-        check(near((*m)[1][0], 0.05), "矩阵另一侧也填了");
-    }
-    auto* mg = dynamic_cast<TMatrixD*>(f->Get("interference_gen"));
-    check(mg != nullptr, "interference_gen 是 TMatrixD");
-    if (mg) {
-        check(near((*mg)[0][0], 4.0 / 20.0), "gen 矩阵对角 = 4.0/20");
-        check(near((*mg)[0][1], 0.3 / 20.0), "gen 矩阵非对角 = 0.3/20");
-    }
-    auto* er = dynamic_cast<TMatrixD*>(f->Get("interference_rec_err"));
-    check(er != nullptr, "interference_rec_err 是 TMatrixD");
-    if (er) {
-        check(near((*er)[0][0], 1.0) && near((*er)[1][2], 6.0) && near((*er)[2][2], 9.0),
-              "rec 误差矩阵按行主序写出");
-    }
-    auto* eg = dynamic_cast<TMatrixD*>(f->Get("interference_gen_err"));
-    check(eg != nullptr, "interference_gen_err 是 TMatrixD");
-    if (eg) {
-        check(near((*eg)[0][0], 9.0) && near((*eg)[1][2], 4.0) && near((*eg)[2][2], 1.0),
-              "gen 误差矩阵按行主序写出");
-    }
-
-    // integrals 的分支值
-    auto* it = dynamic_cast<TTree*>(f->Get("integrals"));
-    if (it) {
-        double n_rec = 0, w_rec = 0, n_gen = 0, w_gen = 0;
-        int np = 0;
-        it->SetBranchAddress("N_rec", &n_rec);
-        it->SetBranchAddress("W_rec", &w_rec);
-        it->SetBranchAddress("N_gen", &n_gen);
-        it->SetBranchAddress("W_gen", &w_gen);
-        it->SetBranchAddress("npartials", &np);
-        it->GetEntry(0);
-        check(near(n_rec, 100.0) && near(w_rec, 10.0), "integrals N_rec/W_rec");
-        check(near(n_gen, 200.0) && near(w_gen, 20.0), "integrals N_gen/W_gen");
-        check(np == 3, "integrals npartials = 3");
-    }
-
-    f->Close();
-    delete f;
-
-    // ---- 读回并逐项比较（writeInterfWeights 使用 FitResult.interf_weights）----
-    TFile* fi = TFile::Open(interf_path.c_str(), "READ");
-    check(fi != nullptr && !fi->IsZombie(), "interf 文件可打开");
-    if (fi) {
-        auto* tree = dynamic_cast<TTree*>(fi->Get("saved_weight"));
-        check(tree != nullptr, "interf saved_weight 树存在");
-        if (tree) {
-            double tw = 0.0;
-            double wA = 0.0, wB = 0.0, wC = 0.0, i01 = 0.0, i12 = 0.0;
-            double px = 0.0, py = 0.0, pz = 0.0, en = 0.0;
-            tree->SetBranchAddress("totalweight", &tw);
-            tree->SetBranchAddress("weight_wave_A", &wA);
-            tree->SetBranchAddress("weight_wave_B", &wB);
-            tree->SetBranchAddress("weight_wave_C", &wC);
-            tree->SetBranchAddress("interf_0_1", &i01);
-            tree->SetBranchAddress("interf_1_2", &i12);
-            tree->SetBranchAddress("Kp_px", &px);
-            tree->SetBranchAddress("Kp_py", &py);
-            tree->SetBranchAddress("Kp_pz", &pz);
-            tree->SetBranchAddress("Kp_E", &en);
-            check(tree->GetEntries() == 2, "interf saved_weight 有 2 个事件");
-            tree->GetEntry(0);
-            check(near(tw, 5.0), "interf totalweight[0] = 10*0.5");
-            check(near(wA, 0.5) && near(wB, 1.5) && near(wC, 2.5),
-                  "interf per-partial weights[0] 带 normFactor");
-            check(near(i01, 0.05) && near(i12, 0.15),
-                  "interf 对权重[0] = interf_weights * normFactor");
-            // LorentzVector 顺序为 (E, Px, Py, Pz)：{1,2,3,4} → E=1,Px=2,Py=3,Pz=4
-            check(near(px, 2.0) && near(py, 3.0) && near(pz, 4.0) && near(en, 1.0),
-                  "interf 动量分支[0]");
-            tree->GetEntry(1);
-            check(near(tw, 10.0), "interf totalweight[1] = 20*0.5");
-            check(near(wA, 1.0) && near(wB, 2.0) && near(wC, 3.0),
-                  "interf per-partial weights[1] 带 normFactor");
-            check(near(i01, 0.1) && near(i12, 0.2),
-                  "interf 对权重[1] = interf_weights * normFactor");
+    // ------------------------------------------------------------------
+    // 5) 负向：写失败必须抛异常、不得静默成功 / 不得留下部分文件
+    // ------------------------------------------------------------------
+    {
+        const std::string bad_path = out_dir + "/__ctpwa_no_such_dir__/bad.root";
+        ::unlink(bad_path.c_str());
+        bool threw = false;
+        std::string msg;
+        try {
+            ctpwa::RootResultWriter w(bad_path);
+            w.writeLegends({"x"});
+            w.close();
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
         }
-        fi->Close();
-        delete fi;
+        check(threw, "write to nonexistent directory throws (no silent success)");
+        check(!ctpwa::rootio::test::path_is_file(bad_path),
+              "failed open leaves no partial output file");
+        if (!threw) std::printf("    (unexpected success)\n");
+    }
+    {
+        // /dev/full：若环境允许打开，则写/close 阶段必须报错（ROOTIO_EWRITE 等）。
+        if (::access("/dev/full", W_OK) == 0) {
+            bool threw = false;
+            std::string msg;
+            try {
+                ctpwa::RootResultWriter w("/dev/full");
+                w.writeLegends({"x"});
+                w.close();
+            } catch (const std::exception& e) {
+                threw = true;
+                msg = e.what();
+            }
+            check(threw, "/dev/full write/close fails loudly (no silent success)");
+        } else {
+            std::printf("  (skip) /dev/full not writable in this environment\n");
+        }
+    }
+    {
+        // 失败后 facade 仍可继续工作（错误不被缓存成永久 Failed，或恰好由 helper 错误恢复）。
+        const std::string recover_path = path + ".recover.root";
+        ::unlink(recover_path.c_str());
+        bool ok = false;
+        std::string err;
+        try {
+            ctpwa::RootResultWriter w(recover_path);
+            w.writeLegends({"recover"});
+            w.close();
+            ok = true;
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        check(ok, "facade remains usable after a writer open failure" +
+                      (ok ? std::string() : ": " + err));
+        ::unlink(recover_path.c_str());
     }
 
-    if (failures) { std::printf("[test_result_writer] %d 项失败\n", failures); return 1; }
+    // 显式关闭 harness（kill/wait helper、unlink socket）。析构还会再兜底一次。
+    harness.stop();
+
+    if (failures) {
+        std::printf("[test_result_writer] %d 项失败\n", failures);
+        return 1;
+    }
     std::printf("[test_result_writer] all checks passed\n");
     return 0;
 }

@@ -312,6 +312,13 @@ struct GpuMemoryPlan {
     std::size_t theta_bytes = 0;
 
     std::vector<RegionBudget> regions;
+    // 预检用的并发峰值上界：常驻区 + Hessian 阶段额外 runtime cache +
+    // max(初始化/Gram scratch, NLL+Hessian, scan, 写出, batch API)。
+    // 不是 regions 总和；total_bytes() 仍用于账本对账。
+    // 写出阶段默认按 writeResult 的 result 分支（final+partial+momenta+misc）+
+    // output_workspace + batch_a 计；include_write_interf=true 时改用完整
+    // output_full（覆盖 writeInterfResult 的 interf pairs/upcast 分支）。
+    std::size_t precheck_peak_bytes(bool include_write_interf = false) const;
     std::size_t total_bytes() const;
 };
 

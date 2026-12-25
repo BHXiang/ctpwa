@@ -1211,10 +1211,12 @@ GramWorkspaceBudget gram_workspace_for_gpu(int n_phsp, int n_polar, int n_amp,
 //   seg: nSeg=max(n_data,n_bkg); sc=min(seg_chunk,nSeg)
 //        fast     = 2*sc*p*a*16 + sc*p*16 + sc*8 + 2*a²*16
 //        fallback = sc*a²*16 + sc*4*a²*8（legacy chunk 由 policy 封顶）
+//        实际路径：hess_fast && 2<=p<=10 走 fast；否则 fallback
+//        （computeDataHessianContribFast 对 n_polar 不支持时内部回退到 legacy）
 //        upcast   = hybrid ? sc*p*a*16 : 0
 //        weights  = nSeg*8（bkg HessianContrib 的 d_w_own）
 //        misc     = 4096 + 2*ext*16 + hessian_output
-//        seg_total= vv_total + upcast + max(fast,fallback) + weights + misc
+//        seg_total= vv_total + upcast + (fast_ok ? fast : fallback) + weights + misc
 //   unified（P>0；静态系数来自 FitStaticModel::uh_sum_*）：
 //     对 db(nEv=n_data+n_bkg) 与 phsp(nEv=n_phsp) 分别 ch=min(uh_chunk,nEv)；
 //     ch>0 时：
@@ -1238,7 +1240,7 @@ struct HessianTransientBudget {
 HessianTransientBudget hessian_transient_for_gpu(
     const FitStaticModel& model, int n_data, int n_bkg, int n_phsp, int n_amp,
     int n_polar, int n_theta, bool float_amps, bool is_primary, int n_gpus,
-    int seg_chunk, int uh_chunk)
+    int seg_chunk, int uh_chunk, bool hess_fast)
 {
     HessianTransientBudget out;
     const std::size_t a = static_cast<std::size_t>(std::max(0, n_amp));
@@ -1262,8 +1264,11 @@ HessianTransientBudget hessian_transient_for_gpu(
     const std::size_t seg_weights =
         static_cast<std::size_t>(n_seg) * kDoubleBytes;
     const std::size_t seg_misc = 4096 + 2 * ext * 16 + hessian_output;
+    // 与 computeDataHessianContribFast 的实际路径一致：n_polar 不在 [2,10] 时
+    // 即使 hess_fast=true 也会内部回退到 legacy 路径，不能按 fast 低估。
+    const bool fast_ok = hess_fast && n_polar >= 2 && n_polar <= 10;
     const std::size_t seg_ws =
-        seg_upcast + std::max(fast, fallback) + seg_weights + seg_misc;
+        seg_upcast + (fast_ok ? fast : fallback) + seg_weights + seg_misc;
     out.segment = vv_total + seg_ws;
 
     std::size_t uh_total = 0;
@@ -1856,6 +1861,49 @@ std::size_t GpuMemoryPlan::total_bytes() const
     return total;
 }
 
+std::size_t GpuMemoryPlan::precheck_peak_bytes(bool include_write_interf) const
+{
+    // 预检用并发峰值上界（不是 region 总和）：常驻区 + 各执行阶段的瞬态区峰值。
+    // 这些阶段不会同时发生（初始化/ Gram、NLL/Hessian、scan、写出、batch API），
+    // 因此取阶段内之和、阶段之间取 max。所有区域仍按 total_bytes() 与
+    // MemoryLedger 对账；本方法只用于 admission（避免把互斥的 19 个预算相加）。
+    // nll_workspace / hessian_workspace 在首次 NLL/Hessian 后常驻，后续 scan/write/
+    // batch API 阶段仍占用，因此统一计入常驻上界（不再只在 fit_hessian 里计一次）。
+    const std::size_t persistent =
+        resident_a_bytes + sl_table_peak_bytes + sl_table_aux_bytes +
+        runtime_cache_bytes + nll_workspace_bytes + hessian_workspace_bytes +
+        gram_bytes + gram_double_bytes + input_weights_bytes + theta_bytes;
+    // 实测 iter-239 的 getHessian 阶段在 NLL 的 runtime cache 之外还会再持有
+    // 一份同量级的缓存（MemoryLedger 的 19-region 明细未单列它；2026-12-25
+    // 3×A100 实测 Hessian 后 used 31,160 MiB，按单份 runtime_cache 计仅
+    // 20,595 MiB）。
+    // 这里把这份 Hessian 侧缓存计入常驻上界，使预检覆盖 Hessian 阶段；否则
+    // 预检会低于真实峰值。3×V100-32GB 总显存约 32.47 GiB（34.07 GB），
+    // 预检约 30.45 GiB：可通过，但余量较小（WARN）。
+    const std::size_t hessian_runtime_cache = runtime_cache_bytes;
+    const std::size_t init_scratch =
+        sl_scratch_peak_bytes + gram_workspace_bytes;
+    const std::size_t fit_hessian = hessian_transient_bytes;
+    const std::size_t scan = scan_workspace_bytes + scan_runtime_cache_bytes +
+                             batch_a_bytes;
+    // writeResult 会在 buildFitResult 中同时持有全量 result/partial/momenta 缓冲
+    // （output_full 的 result 分支）与 output_workspace；writeInterfResult 才使用
+    // output_full 的 interf 分支（pairs/upcast，通常更大）。默认按 writeResult 的
+    // result 分支计；include_write_interf=true 时按完整 output_full 上界计。
+    // 流式 writeResult 还会经 evaluateBatchStorage 使用 batch_a，非流式虽不用但
+    // 量级较小，统一计入以覆盖流式路径。
+    const std::size_t write_result_full =
+        output_result_final_bytes + output_result_partial_bytes +
+        output_momenta_bytes + output_misc_bytes;
+    const std::size_t write =
+        output_workspace_bytes + batch_a_bytes +
+        (include_write_interf ? output_full_bytes : write_result_full);
+    const std::size_t batch_api = batch_api_cache_bytes + batch_a_bytes;
+    const std::size_t transient = std::max(
+        {init_scratch, fit_hessian, scan, write, batch_api});
+    return persistent + hessian_runtime_cache + transient;
+}
+
 std::size_t FitExecutionPlan::total_bytes() const
 {
     std::size_t total = 0;
@@ -2081,7 +2129,7 @@ FitExecutionPlan buildFitExecutionPlan(const RuntimeSpec& spec,
                 model, n_data, n_bkg, n_phsp, n_amp, n_polar, n_theta,
                 resolved.float_amps, g == fit.primary_device, n_gpus,
                 policy.hessian_segment_chunk_events,
-                policy.hessian_unified_chunk_events);
+                policy.hessian_unified_chunk_events, policy.hess_fast);
             gpu.hessian_segment_chunk_events = policy.hessian_segment_chunk_events;
             gpu.hessian_unified_chunk_events = policy.hessian_unified_chunk_events;
             gpu.hessian_segment_transient_bytes = hb.segment;
@@ -2399,7 +2447,7 @@ void FitExecutionPlan::validate() const
                 model_proj, gpu.n_data, gpu.n_bkg, gpu.n_phsp, n_amplitudes,
                 n_polar, n_theta, resolved.float_amps, g == primary_device,
                 n_gpus, hessian_segment_chunk_events,
-                hessian_unified_chunk_events);
+                hessian_unified_chunk_events, policy.hess_fast);
             if (gpu.hessian_segment_transient_bytes != hb.segment ||
                 gpu.hessian_unified_transient_bytes != hb.unified ||
                 gpu.hessian_transient_bytes != hb.total)

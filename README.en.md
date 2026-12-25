@@ -39,25 +39,27 @@ can therefore be used on local machines, computing clusters, and CI systems.
 | Operating system | Linux x86_64, glibc ≥ 2.34 | AlmaLinux/RHEL 9, Ubuntu 22.04, and compatible systems |
 | Python | 3.12 | Build environment of the current PyPI wheel |
 | PyTorch | 2.12+ | The release process uses `2.12.0+cu126` |
-| ROOT | 6.40.02 | Data input and result output; the current PyPI wheel is built against conda-forge 6.40.02, and the target environment must use the same version (ROOT does not guarantee C++ ABI compatibility across minor releases) |
+| ROOT | 6.40 / 6.42 (tested) | Only the rootio backend for `.root` input/output and `tgen` uses ROOT; the main extensions neither compile nor link against ROOT. First use needs `root-config`, ROOT headers, and g++ (or a prebuilt rootio matching the same ROOT identity; see below) |
+| C++17 compiler (g++) | Needed to build from source / compile rootio at runtime | Without a prebuilt rootio cache, rootio is compiled and cached on demand for the target ROOT |
 | NVIDIA GPU | Optional, sm_70 or newer | The CPU backend works without a GPU |
 | CUDA Toolkit | Required when building the CUDA backend from source | Release builds use CUDA 12.9 |
 
 > PyPI wheels statically link yaml-cpp, so wheel users do not need to install it separately.
 > Source builds require a C++17 compiler and yaml-cpp. Building the CUDA backend also
 > requires the CUDA Toolkit.
+> The main extensions do **not** need ROOT headers or ROOT libraries to build. ROOT I/O
+> goes through the bundled rootio sources, compiled at runtime against the target ROOT
+> and loaded (by default) in a clean helper subprocess.
 
 ## Installation
 
 ### Option 1: Install from PyPI
 
-Install ROOT with the same version used to build the current wheel (currently 6.40.02)
-and load its environment, then install the PyTorch version used by the
-current wheel and CTPWA itself:
+Install the PyTorch version used by the current wheel and CTPWA itself; importing
+`ctpwa` does not require `source thisroot.sh` (rootio is only needed for `.root` files
+or `tgen`):
 
 ```bash
-source /path/to/root/bin/thisroot.sh
-
 python -m pip install torch==2.12.0+cu126 \
   --index-url https://download.pytorch.org/whl/cu126
 python -m pip install ctpwa
@@ -82,8 +84,8 @@ print(ctpwa.build_info())  # Precision, complex type, CUDA support, and other bu
 git clone https://github.com/BHXiang/CTPWA.git
 cd CTPWA
 
-# Example: use conda to provide ROOT and yaml-cpp
-conda install -c conda-forge root=6.40.02 yaml-cpp=0.8
+# Building from source does not require ROOT; e.g. use conda for yaml-cpp
+conda install -c conda-forge yaml-cpp=0.8
 ```
 
 Build the extension in the repository for development:
@@ -117,6 +119,68 @@ export CTPWA_DEVICE=cpu
 `CTPWA_DEVICE` is a **runtime** option, while `CTPWA_BACKEND` is a **build-time** option.
 The CPU backend is useful for debugging and small samples; GPUs are recommended for
 production-scale fits.
+
+## rootio and ROOT I/O
+
+The CTPWA main extensions (`_cpu.so` / `_cuda.so`) contain no ROOT headers and link no
+ROOT libraries. All `.root` reading/writing and `TGenPhaseSpace` sampling go through the
+rootio C ABI. The rootio source is shipped with the package (`ctpwa/rootio_src/`); it is
+compiled and cached at runtime against the target ROOT selected by `root-config`. A ROOT
+upgrade changes the cache key and triggers a rebuild automatically, without re-releasing
+CTPWA.
+
+The default mode is a **resident helper subprocess** (`ctpwa-rootio-helper`, shipped in
+the wheel; it only `dlopen`s rootio and links no ROOT/Python/torch):
+
+```text
+main process (no ROOT) ── fd/UDS RPC ──► helper (clean target ROOT env) ──► rootio.so ──► ROOT
+```
+
+Host Python's OpenSSL / GLIBCXX / imported PyROOT therefore never need to match the
+target ROOT: I/O happens in the isolated helper and the main process never loads ROOT.
+Helper stderr logs live under `<cache>/logs/helper-*.log`; errors include the log tail.
+
+Common environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CTPWA_ROOT_CONFIG` | auto-discovery | Explicit `root-config` (strict; otherwise discovered from `ROOTSYS`/`CONDA_PREFIX`/`PATH`) |
+| `CTPWA_ROOTIO_CACHE` | `~/.cache/ctpwa/rootio` | Cache for compiled rootio artifacts and helper logs |
+| `CTPWA_ROOTIO_MODE` | `helper` | `helper` (default, most stable) or `inprocess` (explicit opt-in; requires a real-environment probe to pass) |
+| `CTPWA_ROOTIO_SO` | — | Use a precompiled rootio built for the same target ROOT (shared cache/hotfix; admission checks still apply) |
+| `CTPWA_ROOTIO_IO_TIMEOUT` | `120` | Batch I/O RPC timeout (seconds) |
+| `CTPWA_ROOTIO_BUILD_TIMEOUT` | `300` | Build / self-check / probe timeout (seconds) |
+| `CTPWA_ROOTIO_MAX_FRAME_BYTES` | `536870912` | Helper single-frame limit (larger payloads are chunked automatically) |
+
+Notes:
+
+- **First use** requires a usable `root-config`, ROOT headers, and g++ (`TGenPhaseSpace`
+  also needs `libMathCore`); results are cached for subsequent processes. On nodes without
+  a compiler/headers, warm the shared cache from a node with the **same target ROOT**, or
+  point `CTPWA_ROOTIO_SO` at a rootio built for the same ROOT identity. This is not a
+  cross-version prebuilt matrix: changing ROOT requires rebuilding.
+- **Artifact self-check runs in a minimal C++ helper** with a clean target-ROOT
+  environment (not via host Python `ctypes`), so the host Python executable's
+  `DT_RPATH` cannot hijack indirect `libcrypto` resolution and falsely reject a valid
+  build when the host and target ROOT library stacks differ.
+- **In-process is opt-in only**: with `CTPWA_ROOTIO_MODE=inprocess`, the runtime first
+  loads rootio in a subprocess that reproduces the main process environment (preloading
+  the already-mapped OpenSSL/GLIBCXX/libCore libraries). If the probe fails, it reports a
+  clear error instead of risking `dlopen` in the host process. If the host maps
+  `libssl`/`libcrypto` from a non-target directory while the target ROOT ships its own,
+  the probe rejects in-process mode and points to the default helper. The default helper
+  is unaffected by a foreign PyROOT in the host.
+- **Output schema v1.0 is frozen**: default `writeResult` / `writeInterfResult` object
+  names, branch order/types, histogram bins (per-card float quantization), matrices and
+  `integrals` match the previous implementation. `writeResult(..., schema_profile="1.0")`
+  is an optional argument; only `"1.0"` is supported today and unknown versions are
+  rejected before any state change or file creation.
+- **Write failures are observable**: the normal path explicitly `close()`s and checks
+  flush/write errors (full disk, `/dev/full`, etc.); failures raise without printing a
+  success message and never silently leave a truncated result file.
+- Public Python APIs and `.dat` input/output formats are unchanged; `ROOT` input
+  `fileinfo` still accepts `[ROOT, file, TTree, branches...]` (branch overrides require
+  `>= 3 + N` entries; a malformed short list falls back to the default particle-name branches).
 
 ## Quick start
 

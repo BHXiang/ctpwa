@@ -18,10 +18,60 @@ _LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 
 
 def strip_comments(text: str) -> str:
-    """去掉 C/C++ 注释（保留字符串/换行结构，静态正则审计用）。"""
-    text = _BLOCK_COMMENT_RE.sub("", text)
-    text = _LINE_COMMENT_RE.sub("", text)
-    return text
+    """去掉 C/C++ 注释（保留字符串内容与换行结构，静态正则审计用）。
+
+    单遍状态机：先识别字符串/字符字面量与注释，避免 ``//`` 注释里的 ``/*``
+    （如 ``NULL/*p``）把后续代码/``#include`` 误当块注释吞掉。
+    """
+    out: list[str] = []
+    state = "code"
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if state == "code":
+            if c == '"':
+                state = "str"
+                out.append(c)
+                i += 1
+            elif c == "'":
+                state = "chr"
+                out.append(c)
+                i += 1
+            elif c == "/" and i + 1 < n and text[i + 1] == "/":
+                state = "line"
+                out.append("  ")
+                i += 2
+            elif c == "/" and i + 1 < n and text[i + 1] == "*":
+                state = "block"
+                out.append("  ")
+                i += 2
+            else:
+                out.append(c)
+                i += 1
+        elif state == "line":
+            if c == "\n":
+                state = "code"
+                out.append(c)
+            i += 1
+        elif state == "block":
+            if c == "*" and i + 1 < n and text[i + 1] == "/":
+                state = "code"
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+        else:  # str / chr
+            quote = '"' if state == "str" else "'"
+            if c == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+            else:
+                out.append(c)
+                i += 1
+                if c == quote:
+                    state = "code"
+    return "".join(out)
 
 
 def mask_strings(text: str) -> str:
@@ -107,6 +157,28 @@ def includes(path: Path | str) -> list[str]:
 
 def norm_include(inc: str) -> str:
     return inc.replace("\\", "/")
+
+
+_ROOT_HEADER_RE = re.compile(
+    r"^(?:T[A-Z]\w*|Rtypes\w*|RVersion|RConfigure|RConfig|Riostream|RStrstream|"
+    r"DllImport|Api|ESTLType)(?:\.h)?$"
+)
+_ROOT_HEADER_DIR_RE = re.compile(r"^(?:Math|ROOT|Fit)/.+\.(?:h|hpp|hh)$")
+
+
+@lru_cache(maxsize=1)
+def _local_header_basenames() -> frozenset[str]:
+    files, _ = build_local_include_index()
+    return frozenset(Path(p).name for p in files)
+
+
+def is_root_include(inc: str) -> bool:
+    """``#include`` 目标是否是 ROOT 头（排除仓库自己的同名 T* 头，如 TGenPhaseSpaceSource.h）。"""
+    n = norm_include(inc)
+    base = Path(n).name
+    if base in _local_header_basenames():
+        return False
+    return bool(_ROOT_HEADER_RE.match(base) or _ROOT_HEADER_DIR_RE.match(n))
 
 
 def rel_repo_path(path: Path | str) -> str:

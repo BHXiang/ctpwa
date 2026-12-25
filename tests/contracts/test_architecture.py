@@ -33,6 +33,7 @@ from support.paths import INCLUDE_DIR, REPO_ROOT, SRC_DIR, TESTS_DIR
 from support.static_audit import (
     includes,
     is_analysis_header,
+    is_root_include,
     norm_include,
     read_repo,
     read_text,
@@ -529,6 +530,14 @@ def test_fit_result_is_host_only():
 
 
 def test_root_result_writer_consumes_only_host_fit_result():
+    """rootio redesign：Writer 只消费 host FitResult，经 rootio facade 写出，不碰 ROOT。
+
+    - 仍禁止 state/torch/CUDA/analysis 等非 host 依赖；
+    - 禁止 ROOT include / ROOT 类型 / ``TFile`` / ``file()``：ROOT I/O 全部在
+      rootio helper/so 侧，主程序 writer 只做 host 编码；
+    - 必须经 ``<rootio/RootIO.h>`` + ``rootio::ResultWriter`` 写出（host 编码后交
+      facade），并保留显式 ``close()``（幂等；AnalysisWrite 正常路径显式调）。
+    """
     hdr = INCLUDE_DIR / "output" / "RootResultWriter.h"
     src = SRC_DIR / "output" / "RootResultWriter.cu"
     assert hdr.exists() and src.exists(), "missing RootResultWriter.{h,cu}"
@@ -541,6 +550,19 @@ def test_root_result_writer_consumes_only_host_fit_result():
     for p in (hdr, src):
         bad = [i for i in includes(p) if forbidden_inc.search(i)]
         assert not bad, f"{rel_repo_path(p)} must be host-only / FitResult-only; forbidden includes: {bad}"
+
+    root_types = (
+        "TFile", "TTree", "TDirectory", "TBranch", "TLeaf", "TH1F", "TH2F", "TH1",
+        "TH2", "TMatrixD", "TObjString", "TLorentzVector", "TROOT", "TString",
+        "TRandom", "TRandom3", "TGenPhaseSpace", "TGraph", "TF1", "TObjArray",
+    )
+    root_type_re = re.compile(r"\b(?:" + "|".join(root_types) + r")\b")
+    for p in (hdr, src):
+        bad_root_inc = [i for i in includes(p) if is_root_include(i)]
+        assert not bad_root_inc, (
+            f"{rel_repo_path(p)} must not include ROOT headers (ROOT I/O is delegated to "
+            f"the rootio facade): {bad_root_inc}"
+        )
 
     for p in (hdr, src):
         code = _code(p)
@@ -564,8 +586,16 @@ def test_root_result_writer_consumes_only_host_fit_result():
             assert not re.search(pat, code), (
                 f"{rel_repo_path(p)} must not reference {token} (Writer only consumes host FitResult)"
             )
+        assert not root_type_re.search(code), (
+            f"{rel_repo_path(p)} must not reference ROOT class types "
+            f"({sorted(set(root_type_re.findall(code)))}); ROOT I/O belongs to rootio"
+        )
 
     code_hdr = _code(hdr)
+    # TFile 句柄不再属于 Writer；file() 访问器随 TFile 一并删除（rootio facade 持有句柄）。
+    assert not re.search(r"\bfile\s*\(\s*\)", code_hdr), (
+        "RootResultWriter.h must not expose file() (TFile handle belongs to the rootio facade)"
+    )
     items = _parse_items(
         _extract_body(code_hdr, r"\bclass\s+RootResultWriter\b"), default_access="private"
     )
@@ -575,6 +605,9 @@ def test_root_result_writer_consumes_only_host_fit_result():
             r"FitSnapshot|AnalysisState|EventData|torch|Tensor|DevBuffer|MultiGpuStorage|cuda",
             m,
         ), f"RootResultWriter holds non-host/state member: {m}"
+        assert not root_type_re.search(m), (
+            f"RootResultWriter holds ROOT-typed member (must be host/rootio handle): {m}"
+        )
 
     methods = _method_headers(items)
     assert methods, "RootResultWriter has no methods"
@@ -583,6 +616,10 @@ def test_root_result_writer_consumes_only_host_fit_result():
         assert token not in method_text, (
             f"RootResultWriter method signature references {token}; Writer must only take host FitResult"
         )
+    assert not root_type_re.search(method_text), (
+        "RootResultWriter method signature exposes ROOT types "
+        f"({sorted(set(root_type_re.findall(method_text)))})"
+    )
     # The per-event writers receive the host FitResult carrier.
     assert re.search(r"writeSavedWeight\s*\(\s*const\s+FitResult\s*&", method_text), (
         "RootResultWriter::writeSavedWeight must take FitResult const&"
@@ -605,9 +642,22 @@ def test_root_result_writer_consumes_only_host_fit_result():
     assert interf_sigs and "std::vector" not in interf_sigs[0], (
         "writeInterfWeights must not accept side-channel std::vector arguments"
     )
+    assert any(re.search(r"\bclose\s*\(\s*\)", h) for _, h, _, _ in methods), (
+        "RootResultWriter must declare explicit close() (idempotent; AnalysisWrite calls it "
+        "before completion logging / refreshMemoryLedger)"
+    )
 
-    # Writer implementation must actually consume the new FitResult fields.
+    # Writer implementation must actually consume the new FitResult fields, and delegate
+    # every write operation to the rootio facade (host encoding in writer, ROOT I/O in rootio).
     src_code = _code(src)
+    src_incs = [norm_include(i) for i in includes(src)]
+    assert any(i.endswith("RootIO.h") for i in src_incs), (
+        "RootResultWriter.cu must include the rootio facade header (<rootio/RootIO.h>); "
+        f"includes={src_incs}"
+    )
+    assert re.search(r"\b(?:ctpwa::)?rootio::ResultWriter\b", src_code), (
+        "RootResultWriter.cu must write through rootio::ResultWriter (facade)"
+    )
     for token in (
         "writeDerivedResults",
         "result.have_rec",
@@ -621,6 +671,19 @@ def test_root_result_writer_consumes_only_host_fit_result():
         assert token in src_code, (
             f"RootResultWriter.cu does not consume FitResult carrier token {token!r}"
         )
+    for facade_method in (
+        "write_legends",
+        "write_saved_weight",
+        "write_axis_labels",
+        "write_hist1",
+        "write_hist2",
+        "write_matrix",
+        "write_integrals",
+        "close",
+    ):
+        assert facade_method in src_code, (
+            f"RootResultWriter.cu must delegate {facade_method!r} to rootio::ResultWriter"
+        )
 
 
 def test_analysis_write_delegates_writing_to_output_layer():
@@ -633,6 +696,10 @@ def test_analysis_write_delegates_writing_to_output_layer():
     assert any(i.endswith("RootResultWriter.h") for i in incs), (
         "AnalysisWrite.cu should delegate writing to RootResultWriter"
     )
+    assert not [i for i in incs if is_root_include(i)], (
+        "AnalysisWrite.cu must not include ROOT headers directly; all ROOT I/O goes through "
+        "RootResultWriter -> rootio facade"
+    )
 
     code = _code(path)
     assert re.search(r"\bFitResult\b", code), "AnalysisWrite.cu does not use the FitResult carrier"
@@ -640,11 +707,26 @@ def test_analysis_write_delegates_writing_to_output_layer():
         "AnalysisWrite.cu does not construct RootResultWriter"
     )
     # ROOT object/tree creation belongs to the output layer, not app/.
-    for token in ("TTree", "TFile", "TH1F", "TH2F", "TMatrixD", "TObjString", "TLorentzVector"):
+    for token in (
+        "TTree", "TFile", "TDirectory", "TH1F", "TH2F", "TMatrixD", "TObjString",
+        "TLorentzVector", "TROOT", "TString",
+    ):
         assert not re.search(rf"\b{token}\b", code), (
             f"AnalysisWrite.cu directly uses ROOT class {token}; writing must be delegated to output/"
         )
     assert not re.search(r"\bnew\s+(?:TTree|TFile|TH1F|TH2F|TMatrixD)\b", code)
+
+    # rootio redesign：正常写出路径必须显式 close()（幂等，可抛写盘错误）——析构只做异常兜底；
+    # 顺序（close 在完成日志/refreshMemoryLedger 之前）由 test_write_state_static.py 锁定。
+    for sig in (
+        r"\bvoid\s+analysis::writeResult\s*\(",
+        r"\bvoid\s+analysis::writeInterfResult\s*\(",
+    ):
+        body = _extract_body(code, sig)
+        assert re.search(r"\.\s*close\s*\(\s*\)", body), (
+            f"AnalysisWrite {sig}: normal write path must explicitly call writer.close() "
+            "(before completion log / refreshMemoryLedger); destructor is fallback only"
+        )
 
     # P2B.4: derived results are carried by FitResult; AnalysisWrite must not
     # bypass it with mi.P_diag / err_tensors calls into the writer.

@@ -121,8 +121,9 @@ def test_initialize_orders_events_plan_precheck_runtime_alloc():
     )
     assert p_adopt < p_verify, "最终 ledger.verify() 必须在 adoptCaches 之后"
 
-    # The precheck failure message reports the plan per-GPU total (not MemoryLayout).
-    assert "fit_plan_.per_gpu" in code and "total_bytes()" in code
+    # The precheck failure message reports the plan per-GPU precheck peak
+    # (not MemoryLayout and not the region sum).
+    assert "fit_plan_.per_gpu" in code and "precheck_peak_bytes()" in code
     assert "CTPWA_SKIP_MEM_CHECK" in raw
 
     # No free-memory query in the app initialization path.

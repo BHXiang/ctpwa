@@ -29,6 +29,11 @@ for _p in (str(REPO_ROOT), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+# rootio 运行期 fixture：缓存/日志落在仓库 build/ 下（本机 $HOME/.cache 可能只读；
+# 受限环境里 /tmp 也可能不跨调用持久，仓库内 build/ 可写且可复现）。只设默认值，
+# 不覆盖用户/CI 显式设置的 CTPWA_ROOTIO_CACHE。
+os.environ.setdefault("CTPWA_ROOTIO_CACHE", str(REPO_ROOT / "build" / "rootio_cache"))
+
 from support import artifacts, reporting  # noqa: E402
 from support.params import make_params  # noqa: E402
 from support.paths import CONFIGS_DIR, DATA_DIR  # noqa: E402

@@ -250,6 +250,15 @@ static bool parseJpSequence(const YAML::Node &jp_node, int &spin_2j1,
     return true;
 }
 
+// JP 块的人类可读标签（告警用）；spin_2j1 为内部记号的 2J+1。
+static std::string jpBlockLabel(int spin_2j1, int parity)
+{
+    const int two_j = spin_2j1 - 1;
+    const std::string js = (two_j % 2 == 0) ? std::to_string(two_j / 2)
+                                            : std::to_string(two_j) + "/2";
+    return "J=" + js + ", P=" + (parity > 0 ? "+1" : "-1");
+}
+
 // chains_exact 单项基本语法检查：形如 "[a->b+c, b->d+e]"。
 static bool isChainExactPattern(const std::string &pat, std::string &err)
 {
@@ -1001,29 +1010,53 @@ bool ConfigParser::validateModel(std::vector<std::string> *out) const
     };
 
     if (decay_chains_.empty()) {
-        if (!chain_filter_.empty() || !chain_exact_filter_.empty())
+        std::string skipped_names;
+        for (const auto &sk : empty_jp_skipped_chains_)
+            skipped_names += (skipped_names.empty() ? "" : ", ") + sk.name;
+        const bool has_filter =
+            !chain_filter_.empty() || !chain_exact_filter_.empty();
+        if (!skipped_names.empty()) {
+            // 全部 chain 都被空 JP 块/空中间态跳过：给出明确模型级错误
+            // （analysis 仍会因模型无效抛 RuntimeError），避免静默无模型。
+            if (has_filter)
+                addModelError("Constraints chain filter selected no decay chains");
+            if (has_filter)
+                addModelError("decay chains skipped because of empty JP blocks/"
+                              "intermediates: " + skipped_names);
+            else
+                addModelError("all decay chains were skipped because they only "
+                              "contain empty JP blocks/intermediates: " +
+                              skipped_names);
+        } else if (has_filter) {
             addModelError("Constraints chain filter selected no decay chains");
-        else
+        } else {
             addModelError("DecayChains is empty or missing (model has no decay chains)");
-        if (out) out->insert(out->end(), errs.begin(), errs.end());
-        return false;
+        }
     }
 
     std::set<std::string> particle_names;
     for (const auto &p : particles_) particle_names.insert(p.name);
 
-    for (const auto &chain : decay_chains_) {
+    // 逐链模型校验。skip_empty_jp=true 用于已因空 JP 被跳过的链：空 JP 本身是
+    // warning 语义，不再报 "no spin/JP definitions"/"JP block has no resonances"；
+    // 但该链里与空 JP 无关的硬错误（未知共振态、J/P 不一致、粒子连续性等）仍
+    // 照常报告，避免"跳过整条 chain"吞掉非法配置。
+    auto validateChain = [&](const DecayChainConfig &chain, bool skip_empty_jp) {
         const std::string ctx = "DecayChains." + (chain.name.empty() ? "<unnamed>" : chain.name);
         if (chain.decay_steps.empty())
             addModelError(ctx + ": chain has no decay steps");
 
         // 该链声明的中间态（展开格式的顶层 R_* 键 / 紧凑格式 intermediates）
+        // 注意：保留链的显式空 JP 块/空中间态已在 parseDecayChains() 末尾剪掉，
+        // 因此下面 "no spin/JP definitions" / "JP block has no resonances" 对保留链
+        // 只会作为内部不变量触发。
         std::set<std::string> intermediate_names;
         for (const auto &rc : chain.resonance_chains) {
             intermediate_names.insert(rc.intermediate);
             if (rc.spin_chains.empty()) {
-                addModelError(ctx + ": intermediate '" + rc.intermediate +
-                              "' has no spin/JP definitions");
+                if (!skip_empty_jp)
+                    addModelError(ctx + ": intermediate '" + rc.intermediate +
+                                  "' has no spin/JP definitions");
                 continue;
             }
             for (const auto &sc : rc.spin_chains) {
@@ -1033,8 +1066,9 @@ bool ConfigParser::validateModel(std::vector<std::string> *out) const
                     continue;
                 }
                 if (sc.resonances.empty()) {
-                    addModelError(ctx + ": intermediate '" + rc.intermediate +
-                                  "' JP block has no resonances");
+                    if (!skip_empty_jp)
+                        addModelError(ctx + ": intermediate '" + rc.intermediate +
+                                      "' JP block has no resonances");
                     continue;
                 }
                 for (const auto &rname : sc.resonances) {
@@ -1073,7 +1107,10 @@ bool ConfigParser::validateModel(std::vector<std::string> *out) const
             checkName(step.mother);
             for (const auto &d : step.daughters) checkName(d);
         }
-    }
+    };
+
+    for (const auto &chain : decay_chains_) validateChain(chain, false);
+    for (const auto &chain : empty_jp_skipped_chains_) validateChain(chain, true);
 
     if (out) out->insert(out->end(), errs.begin(), errs.end());
     return errs.empty();
@@ -1576,6 +1613,56 @@ void ConfigParser::parseData(const YAML::Node &node)
     }
 }
 
+// 空 JP 块收尾（逐 chain）：
+//   1) 丢弃 resonances.empty() 的 spin_chain（防御性；解析器不再创建空共振列表）；
+//   2) 由 decay_steps 的 mother/daughters（排除已声明粒子名）确定 chain 实际使用
+//      的中间态；若某个被使用中间态被"显式声明"过（有 resonance_chains 条目）但
+//      剪掉空 JP 后已无任何 spin_chain → 返回 false（整条 chain 跳过）；
+//   3) 未被该 chain 使用、或已多余的空中间态声明只从该链剪掉，不误杀 chain；
+//   4) 从未声明过（原本就没有 resonance_chains 条目）的中间态不在这里处理，
+//      保留给 validateModel() 的 "unknown particle/intermediate" 硬错误。
+static bool pruneEmptyJpForChain(DecayChainConfig &dc,
+                                 const std::set<std::string> &particle_names,
+                                 std::vector<std::string> &empty_used_out)
+{
+    for (auto &rc : dc.resonance_chains) {
+        rc.spin_chains.erase(
+            std::remove_if(rc.spin_chains.begin(), rc.spin_chains.end(),
+                           [](const SpinChainConfig &sc) {
+                               return sc.resonances.empty();
+                           }),
+            rc.spin_chains.end());
+    }
+
+    std::set<std::string> used;
+    auto noteUsed = [&](const std::string &nm) {
+        if (!particle_names.count(nm)) used.insert(nm);
+    };
+    for (const auto &step : dc.decay_steps) {
+        noteUsed(step.mother);
+        for (const auto &d : step.daughters) noteUsed(d);
+    }
+
+    std::set<std::string> declared, usable;
+    for (const auto &rc : dc.resonance_chains) {
+        declared.insert(rc.intermediate);
+        if (!rc.spin_chains.empty()) usable.insert(rc.intermediate);
+    }
+    empty_used_out.clear();
+    for (const auto &nm : used)
+        if (declared.count(nm) && !usable.count(nm))
+            empty_used_out.push_back(nm);
+    if (!empty_used_out.empty()) return false;
+
+    dc.resonance_chains.erase(
+        std::remove_if(dc.resonance_chains.begin(), dc.resonance_chains.end(),
+                       [](const ResonanceChainConfig &rc) {
+                           return rc.spin_chains.empty();
+                       }),
+        dc.resonance_chains.end());
+    return true;
+}
+
 void ConfigParser::parseDecayChains(const YAML::Node &node)
 {
     // Build set of known particle names for compact format detection
@@ -1838,10 +1925,20 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                         res_chain.intermediate = int_name;
 
                         const YAML::Node &entries = res_node.second;
-                        if (!entries || entries.IsNull() || !entries.IsSequence() ||
-                            entries.size() == 0) {
-                            addError(ictx + ": requires a non-empty sequence of "
-                                     "spin/JP entries");
+                        if (!entries || entries.IsNull() ||
+                            (entries.IsSequence() && entries.size() == 0)) {
+                            // 空中间态声明（R_xxx: [] / R_xxx: null）：只记录为
+                            // "显式声明但为空"，由末尾 pruneEmptyJpForChain 决定
+                            // 是否跳过整条 chain；这里不报错。
+                            std::cerr << "Warning: ignoring empty JP block list for "
+                                         "intermediate '"
+                                      << int_name << "' in " << process_ctx
+                                      << std::endl;
+                            res_chain_map[int_name] = res_chain;
+                            continue;
+                        }
+                        if (!entries.IsSequence()) {
+                            addError(ictx + ": must be a sequence of spin/JP entries");
                             res_chain_map[int_name] = res_chain;
                             continue;
                         }
@@ -1849,6 +1946,13 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                         for (const auto &spin_node : entries) {
                             if (spin_node.IsMap()) {
                                 // Explicit JP: {[J:1,P:-1]: [phi1680]}
+                                // 空 mapping（- {}）没有 J/P 键：不是"空 JP 块"（空块指
+                                // 值为 []/null），按缺失 J/P 的非法结构硬报错。
+                                if (spin_node.size() == 0) {
+                                    addError(ictx + ": JP block is empty (missing J and P; "
+                                             "expected mapping like [J: 1, P: -1]: [res])");
+                                    continue;
+                                }
                                 for (const auto &spin_pair : spin_node) {
                                     int spin_2j1 = 0, parity = 0;
                                     std::string jerr;
@@ -1858,14 +1962,22 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                                         continue;
                                     }
                                     if (!spin_pair.second ||
-                                        !spin_pair.second.IsSequence()) {
-                                        addError(ictx + ": JP block value must be a "
-                                                 "sequence of resonance names");
+                                        spin_pair.second.IsNull() ||
+                                        (spin_pair.second.IsSequence() &&
+                                         spin_pair.second.size() == 0)) {
+                                        // 空 JP 块（[J: .., P: ..]: [] 或 null）：
+                                        // 仅忽略本块，同链其它非空 JP 块继续生效。
+                                        std::cerr << "Warning: ignoring empty JP block "
+                                                     "for intermediate '"
+                                                  << int_name << "' in " << process_ctx
+                                                  << " ("
+                                                  << jpBlockLabel(spin_2j1, parity)
+                                                  << ")" << std::endl;
                                         continue;
                                     }
-                                    if (spin_pair.second.size() == 0) {
-                                        addError(ictx + ": JP block has an empty "
-                                                 "resonance list");
+                                    if (!spin_pair.second.IsSequence()) {
+                                        addError(ictx + ": JP block value must be a "
+                                                 "sequence of resonance names");
                                         continue;
                                     }
                                     std::vector<std::string> rnames;
@@ -1892,7 +2004,12 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                                 // Auto-detect: [[phi1680]] / [[phi1680, phi2170]]
                                 // Group resonances by (J, P) from the Resonances section
                                 if (spin_node.size() == 0) {
-                                    addError(ictx + ": auto-detect resonance list is empty");
+                                    // 空 auto-detect 块（R_xxx: [[]] 或空列表项）按空 JP 块忽略。
+                                    std::cerr << "Warning: ignoring empty JP block for "
+                                                 "intermediate '"
+                                              << int_name << "' in " << process_ctx
+                                              << " (auto-detect resonance list is empty)"
+                                              << std::endl;
                                     continue;
                                 }
                                 std::map<std::pair<int, int>,
@@ -2577,9 +2694,17 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                 ResonanceChainConfig res_chain;
                 res_chain.intermediate = key;
                 const YAML::Node &entries = res_node.second;
-                if (!entries || entries.IsNull() || !entries.IsSequence() ||
-                    entries.size() == 0) {
-                    addError(ictx + ": must be a non-empty sequence of "
+                if (!entries || entries.IsNull() ||
+                    (entries.IsSequence() && entries.size() == 0)) {
+                    // 空中间态声明（R_xxx: [] / R_xxx: null）不报错：保留一个空的
+                    // resonance_chains 标记"显式声明但为空"，末尾统一剪枝/跳过 chain。
+                    std::cerr << "Warning: ignoring empty JP block list for intermediate '"
+                              << key << "' in " << process_ctx << std::endl;
+                    chain.resonance_chains.push_back(res_chain);
+                    continue;
+                }
+                if (!entries.IsSequence()) {
+                    addError(ictx + ": must be a sequence of "
                              "[J: .., P: ..]: [res...] entries");
                     chain.resonance_chains.push_back(res_chain);
                     continue;
@@ -2590,6 +2715,13 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                                  "[J: 1, P: -1]: [res]");
                         continue;
                     }
+                    // 空 mapping（- {}）没有 J/P 键：不是"空 JP 块"（空块指值为
+                    // []/null），按缺失 J/P 的非法结构硬报错。
+                    if (spin_node.size() == 0) {
+                        addError(ictx + ": JP block is empty (missing J and P; "
+                                 "expected mapping like [J: 1, P: -1]: [res])");
+                        continue;
+                    }
                     for (const auto &spin_pair : spin_node) {
                         int spin_2j1 = 0, parity = 0;
                         std::string jerr;
@@ -2597,9 +2729,20 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
                             addError(ictx + ": " + jerr);
                             continue;
                         }
-                        if (!spin_pair.second || !spin_pair.second.IsSequence() ||
-                            spin_pair.second.size() == 0) {
-                            addError(ictx + ": JP block value must be a non-empty "
+                        if (!spin_pair.second || spin_pair.second.IsNull() ||
+                            (spin_pair.second.IsSequence() &&
+                             spin_pair.second.size() == 0)) {
+                            // 空 JP 块（[J: .., P: ..]: [] 或 null）：仅忽略本块，
+                            // 同链其它非空 JP 块仍生效。
+                            std::cerr << "Warning: ignoring empty JP block for "
+                                         "intermediate '"
+                                      << key << "' in " << process_ctx << " ("
+                                      << jpBlockLabel(spin_2j1, parity) << ")"
+                                      << std::endl;
+                            continue;
+                        }
+                        if (!spin_pair.second.IsSequence()) {
+                            addError(ictx + ": JP block value must be a "
                                      "sequence of resonance names");
                             continue;
                         }
@@ -2652,6 +2795,34 @@ void ConfigParser::parseDecayChains(const YAML::Node &node)
             decay_chains_.resize(chain_start);
             addError(process_ctx + ": unknown exception");
         }
+    }
+
+    // ---- 空 JP 块收尾 ----
+    // 在 compact 链名统一生成之后、Constraints 链过滤器之前执行：过滤器的计数/
+    // 匹配与 DecayInfo/analysis 看到的链列表一致（不会出现"过滤器保留了 3 条，
+    // 但后面有链因空 JP 无法展开"的错位）。被跳过的 chain 只打印 stderr warning，
+    // 不写 errors_；只有全部 chain 都被跳过时，validateModel() 才用
+    // empty_jp_skipped_chains_ 给出模型级错误。
+    empty_jp_skipped_chains_.clear();
+    {
+        std::vector<DecayChainConfig> kept;
+        kept.reserve(decay_chains_.size());
+        for (auto &dc : decay_chains_) {
+            std::vector<std::string> empty_used;
+            if (pruneEmptyJpForChain(dc, particle_names, empty_used)) {
+                kept.push_back(std::move(dc));
+                continue;
+            }
+            for (const auto &nm : empty_used) {
+                std::cerr << "Warning: skipping decay chain '" << dc.name
+                          << "': empty JP block for intermediate '" << nm << "'"
+                          << std::endl;
+            }
+            // 保留原样（含空中间态条目）供 validateModel 检查该链里与空 JP 无关的
+            // 硬错误；该链不会进入 DecayInfo/analysis 的物理模型展开。
+            empty_jp_skipped_chains_.push_back(std::move(dc));
+        }
+        decay_chains_ = std::move(kept);
     }
 }
 

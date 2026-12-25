@@ -378,14 +378,16 @@ void analysis::initialize(std::string config_file)
                             ? &fit_plan_.per_gpu[static_cast<std::size_t>(fd)]
                             : nullptr;
                     const std::size_t fd_total =
-                        fd_plan ? fd_plan->total_bytes() : 0u;
+                        fd_plan ? fd_plan->precheck_peak_bytes() : 0u;
                     const int fd_events = fd_plan ? fd_plan->n_resident : 0;
                     std::cerr << "ERROR: 内存预检失败——GPU " << fd
                               << " 无法承载数据: " << cap.failing_buffer
-                              << " 预计总计 " << fd_total / 1e6
-                              << " MiB，可用 " << cap.available_bytes / 1e6
+                              << " 预检峰值 " << fd_total / 1048576.0
+                              << " MiB，可用 " << cap.available_bytes / 1048576.0
                               << " MiB（事件数 " << fd_events
-                              << "）。请减少事件数或使用多 GPU。" << std::endl;
+                              << "）。请减少事件数或使用多 GPU。"
+                              << "（下列 region 为预算明细，预检取阶段并发峰值，"
+                                 "不是明细总和）" << std::endl;
                     for (const auto& [name, bytes] : cap.breakdown) {
                         std::cerr << "    - " << name << ": "
                                   << bytes / 1048576.0 << " MiB" << std::endl;

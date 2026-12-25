@@ -9,6 +9,10 @@
 !ctpwa/**
 # 但包里的编译产物不入库
 ctpwa/*.so
+# rootio helper 由 setup.py 构建（随 wheel 分发，但构建产物不入库）
+ctpwa/bin/
+# 顶层独立 runtime 入口（console script `ctpwa-rootio-runtime` 的目标模块）
+!ctpwa_rootio_runtime.py
 !setup.py
 !example/
 !example/**
@@ -43,6 +47,7 @@ tests/outputs/
 tests/_gen_float_mode/
 tests/_gen_*.yml
 tests/__pycache__/
+tests/**/__pycache__/
 tests/data/real_*
 tests/.pytest_cache/
 !.github/

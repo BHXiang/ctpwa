@@ -51,7 +51,7 @@ OLD_SNAPSHOT = REPO_ROOT / "tests" / "baselines" / "old_test_functions.json"
 _OLD_FILE_RE = re.compile(r"^tests/test_[^/]+\.py$")
 _OLD_TEST_DEF_RE = re.compile(r"^def (test_\w+)\s*\(", re.M)
 _NODEID_OLD_ROOT_RE = re.compile(r"^tests/test_[^/]+\.py::")
-_NEW_DIRS = ("debug", "functional", "scenarios", "contracts", "hardware")
+_NEW_DIRS = ("debug", "functional", "scenarios", "contracts", "hardware", "rootio")
 _TARGET_RE = re.compile(r"^(tests/[A-Za-z0-9_./-]+\.py)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)$")
 _ALLOWED_LAYERS = ("debug", "functional", "scenario", "contracts", "hardware")
 
@@ -251,7 +251,11 @@ def _normalize_invariant_file(raw) -> tuple[str | None, str | None]:
     if not isinstance(file_rel, str) or not file_rel.strip():
         return None, f"file 级 new_invariants 条目缺少非空 file: {raw!r}"
     file_rel = file_rel.strip()
-    if not re.match(r"^tests/(debug|functional|scenarios|contracts|hardware)/[A-Za-z0-9_./-]+\.py$", file_rel):
+    if not re.match(
+        r"^tests/(debug|functional|scenarios|contracts|hardware|rootio)/"
+        r"[A-Za-z0-9_./-]+\.py$",
+        file_rel,
+    ):
         return None, f"file 级条目格式应为 tests/<dir>/<file>.py: {file_rel!r}"
     return file_rel, None
 

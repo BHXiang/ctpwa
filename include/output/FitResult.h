@@ -29,8 +29,8 @@ struct FitResult {
     double data_integral = 0.0;   // 数据侧总量（saved_weight 的 total_weight 用它）
     double norm_factor = 1.0;     // partial → 份额的换算因子
 
-    // ---- 观测直方图（1D）----
-    // 计算侧填 bin 内容（host 数组），writer 只负责建 TH1F 并写文件——
+    // ---- 观测直方图（1D/2D）----
+    // 计算侧填 bin 内容（host 数组），writer 只负责经 rootio 编码并写结果文件——
     // 这样 output/ 完全不需要设备动量或 analysis 状态。
     struct FitPlot {
         std::string name;              // 目录名（= PlotConfig.name）
@@ -66,7 +66,7 @@ struct FitResult {
     };
     FitParameters parameters;
 
-    // ---- 干涉矩阵（原始积分；writer 按相干总额 W 归一化后写 TMatrixD）----
+    // ---- 干涉矩阵（原始积分；writer 按相干总额 W 归一化后经 rootio 写矩阵对象）----
     // diag[i] = Σw|A_i|²；off[i*n+j] = Σw·2Re(A_i A_j*)（i<j；行主序 n×n）；
     // N = 样本 Σw；W = 相干总额 Σ_i diag + Σ_{i<j} off（= Σw|ΣA|²）。
     struct FitInterferenceMatrix {
@@ -82,7 +82,7 @@ struct FitResult {
     bool have_truth = false;    // 产生侧产生了矩阵（phsp_truth 存在，即便为空文件）
 
     // ---- 误差矩阵（行主序 n×n；空 = 不写该对象）----
-    // name 为 ROOT 对象名（"interference_rec_err" / "interference_gen_err"）。
+    // name 为输出矩阵对象名（"interference_rec_err" / "interference_gen_err"）。
     struct FitMatrixBlock {
         std::string name;
         int n = 0;

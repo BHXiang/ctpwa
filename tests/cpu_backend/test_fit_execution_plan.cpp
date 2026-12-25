@@ -328,7 +328,8 @@ HessTransientExpected expected_hessian_transient(
     const std::size_t seg_upcast = hybrid ? sc * pol * a * 16 : 0;
     const std::size_t seg_misc = 4096 + 2 * ext * 16 + hess_out;
     HessTransientExpected out;
-    out.segment = vv_total + seg_upcast + std::max(fast, fallback) +
+    const bool fast_ok = p.policy.hess_fast && p.n_polar >= 2 && p.n_polar <= 10;
+    out.segment = vv_total + seg_upcast + (fast_ok ? fast : fallback) +
                   static_cast<std::size_t>(n_seg) * 8 + seg_misc;
     if (p.n_theta > 0) {
         auto call = [&](int n_ev, bool db) -> std::size_t {
@@ -1823,6 +1824,75 @@ DeviceInfo fake_device(int index, std::size_t total, std::size_t free_b,
     return d;
 }
 
+// ---------------------------------------------------------------------------
+// 8b) precheck_peak_bytes：阶段峰值口径（含 writeResult result 分支与 Hessian 路径）
+// ---------------------------------------------------------------------------
+void test_precheck_peak_and_hessian_path_ranges(const fs::path& configs)
+{
+    std::printf("[8b] precheck_peak_bytes phase envelope & Hessian path ranges\n");
+
+    // ---- 合成 GpuMemoryPlan：覆盖常驻、Hessian 第二份 runtime cache、各阶段峰 ----
+    {
+        ctpwa::GpuMemoryPlan g;
+        g.resident_a_bytes = 100;
+        g.sl_table_peak_bytes = 200;
+        g.sl_table_aux_bytes = 300;
+        g.runtime_cache_bytes = 400;
+        g.nll_workspace_bytes = 50;
+        g.hessian_workspace_bytes = 60;
+        g.gram_bytes = 70;
+        g.gram_double_bytes = 80;
+        g.input_weights_bytes = 90;
+        g.theta_bytes = 10;
+        g.sl_scratch_peak_bytes = 11;
+        g.gram_workspace_bytes = 12;
+        g.hessian_transient_bytes = 13;
+        g.scan_workspace_bytes = 14;
+        g.scan_runtime_cache_bytes = 15;
+        g.batch_a_bytes = 16;
+        g.output_workspace_bytes = 20;
+        g.output_result_final_bytes = 21;
+        g.output_result_partial_bytes = 22;
+        g.output_momenta_bytes = 23;
+        g.output_misc_bytes = 24;
+        g.output_full_bytes = 1000;   // writeInterf 分支（远大于 writeResult result）
+        g.batch_api_cache_bytes = 17;
+        const std::size_t persistent =
+            100 + 200 + 300 + 400 + 50 + 60 + 70 + 80 + 90 + 10;
+        const std::size_t hessian_rc = 400;
+        // writeResult：output_workspace + batch_a + result branch
+        const std::size_t write_result = 20 + 16 + (21 + 22 + 23 + 24);
+        const std::size_t write_interf = 20 + 16 + 1000;
+        PLAN_CHECK(g.precheck_peak_bytes(false) ==
+                   persistent + hessian_rc + write_result);
+        PLAN_CHECK(g.precheck_peak_bytes(true) ==
+                   persistent + hessian_rc + write_interf);
+        PLAN_CHECK(g.precheck_peak_bytes(true) > g.precheck_peak_bytes(false));
+        // total_bytes() 只对 buildFitExecutionPlan 填充的 regions 求和；
+        // 合成 plan 未填 regions → 0，确认预检峰值不依赖 total_bytes。
+        PLAN_CHECK(g.total_bytes() == 0);
+    }
+
+    // ---- n_polar 不在 [2,10] 时：即使 hess_fast=true 也必须按 fallback 预估 ----
+    {
+        const auto prog = build_program((configs / "pol81.yml").string());
+        PLAN_CHECK(prog != nullptr);
+        if (prog) {
+            const auto layout = make_layout(*prog, {{10, 10, 0}});
+            ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
+            const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
+            plan.validate();
+            check_plan_invariants(plan, "pol81-precheck");
+            PLAN_CHECK(plan.n_polar == 81);
+            PLAN_CHECK(plan.policy.hess_fast);   // 默认 fast 开关为 true
+            const auto& gpu = plan.per_gpu[0];
+            const auto eh = expected_hessian_transient(plan, gpu, true);
+            PLAN_CHECK(gpu.hessian_segment_transient_bytes == eh.segment);
+            PLAN_CHECK(gpu.hessian_transient_bytes == eh.total);
+        }
+    }
+}
+
 void test_device_manager_b3(const fs::path& configs)
 {
     std::printf("[8] B3 / DeviceManager evaluate_plan_capacity & checkCapacity\n");
@@ -1832,8 +1902,14 @@ void test_device_manager_b3(const fs::path& configs)
     const auto layout = make_layout(*prog, {{10, 20, 0}});
     ctpwa::RuntimeSpec spec = make_fit_spec(1, 0);
     const auto plan = ctpwa::buildFitExecutionPlan(spec, *prog, layout);
-    const std::size_t need = plan.per_gpu[0].total_bytes();
+    const std::size_t need = plan.per_gpu[0].precheck_peak_bytes();
     PLAN_CHECK(need > 0);
+    // 预检额外计入 Hessian 阶段的第二份 runtime cache；它不在 region 明细
+    // 的 total_bytes 里，因此这里只检查单卡区块账本仍为正值。
+    PLAN_CHECK(plan.per_gpu[0].total_bytes() > 0);
+    // 仅 writeInterfResult 使用的 output_full 不计入默认预检；显式打开后
+    // 峰值不得下降（用于确认可选写出路径没有被静默并入普通 fit 准入）。
+    PLAN_CHECK(plan.per_gpu[0].precheck_peak_bytes(true) >= need);
 
     // 正常：free 充足 → OK；80% 阈值 → WARN；不足 → FAIL
     {
@@ -1863,7 +1939,8 @@ void test_device_manager_b3(const fs::path& configs)
         PLAN_CHECK(fail.available_bytes == static_cast<double>(need - 1));
         PLAN_CHECK(!fail.failing_buffer.empty());
         PLAN_CHECK(fail.breakdown.size() == plan.per_gpu[0].regions.size());
-        // v2.2：预检 breakdown 覆盖 19 region（含 batch_api_cache），且总和 == need。
+        // v2.2：预检 breakdown 覆盖 19 region（含 batch_api_cache），且总和 ==
+        // total_bytes；need 是阶段并发峰值，不是 region 明细总和。
         {
             bool found_batch_api = false;
             double bsum = 0.0;
@@ -1877,7 +1954,8 @@ void test_device_manager_b3(const fs::path& configs)
             }
             PLAN_CHECK(found_batch_api);
             PLAN_CHECK(plan.per_gpu[0].batch_api_cache_bytes > 0);
-            PLAN_CHECK(bsum == static_cast<double>(need));
+            PLAN_CHECK(bsum ==
+                       static_cast<double>(plan.per_gpu[0].total_bytes()));
         }
         // 最大 region 作为 failing_buffer
         const ctpwa::RegionBudget* worst = nullptr;
@@ -2052,6 +2130,7 @@ int main(int argc, char** argv)
         test_chunks_and_env(configs);
         test_fixed_theta_budgets(configs);
         test_sl_keep_rules(configs, tmpdir);
+        test_precheck_peak_and_hessian_path_ranges(configs);
         test_device_manager_b3(configs);
     } catch (const std::exception& e) {
         std::printf("  FAIL unexpected exception: %s\n", e.what());

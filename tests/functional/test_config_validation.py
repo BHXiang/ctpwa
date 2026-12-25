@@ -6,6 +6,8 @@
 - Particles / Data / Constraints / Resonances / DecayChains 基本结构校验；
 - 显式外部文件（Resonances、Constraints.chains/chains_exact）缺失/空/非法 fail-fast；
 - 无链/空链、未知共振态、过滤后空链等模型级错误；
+- 空 JP 块 / 空中间态跳过语义：只忽略空块、被使用中间态为空则跳过整条 chain
+  （warning，不报错）、全部跳过时模型仍 invalid；非空 JP 块非法仍硬错误；
 - Plot 非法显式项 fail-fast，legacy mass/cosbeta/dalitz 仍接受；
 - 不在 ConfigParser 阶段检查 Data 指向的 .dat/.root 是否存在；
 - tests/configs 与 example/config.yml 的兼容性扫描。
@@ -28,7 +30,12 @@ from pathlib import Path
 import pytest
 
 import ctpwa
-from support.configs import write_config
+from support.configs import (
+    absolutize_data_paths,
+    read_config,
+    replace_exact,
+    write_config,
+)
 from support.paths import CONFIGS_DIR, EXAMPLE_DIR
 
 EXAMPLE_CONFIG = EXAMPLE_DIR / "config.yml"
@@ -71,6 +78,17 @@ Resonances:
     model: BWR
     parameters: [1.66, 0.125]
     free: [0, 1]
+"""
+
+# compact 格式（intermediates: + R_KK:）的等价最小链
+_COMPACT_CHAINS = """\
+DecayChains:
+  chain1:
+    Jpsi: [[eta, R_KK]]
+    R_KK: [Kp, Km]
+    intermediates:
+      R_KK:
+        - [J: 1, P: -1]: [phi1680]
 """
 
 
@@ -657,8 +675,34 @@ DecayChains:
         ),
         (
             "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
-            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1, P: -1]: []\n",
-            "non-empty sequence of resonance names",
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1, P: -1]: phi1680\n",
+            "jp block value must be a sequence of resonance names",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1, P: -1]: [null]\n",
+            "must be a non-empty string",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK: {}\n",
+            "must be a sequence of [j: .., p: ..]",
+        ),
+        # 空 JP 块不能掩盖 JP 键本身的非法（非法 J/P、缺失 J/P 仍是硬错误）
+        (
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1]: []\n",
+            "missing p",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1, P: 0]: []\n",
+            "invalid p in jp block",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - {}\n",
+            "missing j and p",
         ),
         (
             "DecayChains:\n  chain1:\n    Jpsi: [eta, R_KK]\n    R_KK: [Kp, Km]\n"
@@ -672,8 +716,18 @@ DecayChains:
         ),
         (
             "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
-            "    intermediates:\n      R_KK: []\n",
-            "requires a non-empty sequence",
+            "    intermediates:\n      R_KK: \"bogus\"\n",
+            "must be a sequence of spin/jp entries",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n        - [J: 0]: []\n",
+            "missing p",
+        ),
+        (
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n        - {}\n",
+            "missing j and p",
         ),
     ],
 )
@@ -914,3 +968,423 @@ def test_analysis_raises_runtime_error_on_invalid_configs(tmp_path):
             path = _write(tmp_path, text, f"invalid_{index}_{label}.yml")
         with pytest.raises(RuntimeError, match="invalid config"):
             ctpwa.analysis(str(path))
+
+
+# ============================================================
+# 11) 空 JP 块 / 空中间态：跳过 chain（用户确认语义）
+#   空 JP 块只忽略该块；被 chain 使用的中间态剪完为空 → 整条 chain 跳过（warning）；
+#   全部 chain 被跳过 → DecayInfo 仍 invalid（模型级错误）/ analysis 抛 RuntimeError。
+#   非空 JP 块的真实错误仍是硬错误。
+# ============================================================
+
+def _chain_names(info):
+    return [chain.name for chain in info.chains()]
+
+
+def test_empty_jp_block_ignored_while_other_jp_kept_expanded(tmp_path, capfd):
+    """expanded: [J,P]: [] / null 只忽略该块，同链其它非空 JP 块仍展开。"""
+    base_info = ctpwa.decayinfo(str(_write(tmp_path, _config(), "base.yml")))
+    assert base_info.isValid(), base_info.errors()
+    assert base_info.nAmplitudes() > 0
+
+    chains = _CHAINS.replace(
+        "      - [J: 1, P: -1]: [phi1680]\n",
+        "      - [J: 1, P: -1]: [phi1680]\n"
+        "      - [J: 0, P: +1]: []\n"
+        "      - [J: 2, P: -1]:\n",
+    )
+    capfd.readouterr()
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(chains=chains), "cfg.yml")))
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert _chain_names(info) == ["chain1"]
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert info.nAmplitudes() == base_info.nAmplitudes()
+    # 两个空 JP 块只打印 stderr warning，且不引入任何振幅。
+    assert cap.err.count("ignoring empty JP block") == 2
+    assert "R_KK" in cap.err
+    assert "J=0, P=+1" in cap.err and "J=2, P=-1" in cap.err
+
+
+@pytest.mark.parametrize(
+    "bad_rkk",
+    [
+        "    R_bad:\n      - [J: 1, P: -1]: []\n",
+        "    R_bad: []\n",
+        "    R_bad:\n",
+    ],
+)
+def test_chain_with_only_empty_jp_skipped_other_chain_kept_expanded(
+    tmp_path, capfd, bad_rkk
+):
+    """expanded: 被使用中间态全空（[]/null/空 JP 块）→ 跳过整条 chain，其它链正常。"""
+    base_info = ctpwa.decayinfo(str(_write(tmp_path, _config(), "base.yml")))
+    assert base_info.isValid(), base_info.errors()
+    assert base_info.nAmplitudes() > 0
+
+    chains = _CHAINS + (
+        "  chain2:\n"
+        "    decay:\n"
+        "      - Jpsi: [Kp, R_bad]\n"
+        "      - R_bad: [Km, eta]\n"
+        + bad_rkk
+    )
+    capfd.readouterr()
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(chains=chains), "cfg.yml")))
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert _chain_names(info) == ["chain1"]
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert "skipping decay chain 'chain2'" in cap.err
+    assert "empty JP block for intermediate 'R_bad'" in cap.err
+
+
+@pytest.mark.parametrize(
+    "unused",
+    [
+        "    R_unused: []\n",
+        "    R_unused:\n",
+        "    R_unused:\n      - [J: 0, P: +1]: []\n",
+    ],
+)
+def test_unused_empty_intermediate_pruned_without_killing_chain(
+    tmp_path, capfd, unused
+):
+    """未被 decay steps 使用的空中间态只剪掉条目，不应误杀 chain。"""
+    base_info = ctpwa.decayinfo(str(_write(tmp_path, _config(), "base.yml")))
+    assert base_info.isValid(), base_info.errors()
+    assert base_info.nAmplitudes() > 0
+
+    capfd.readouterr()
+    info = ctpwa.decayinfo(
+        str(_write(tmp_path, _config(chains=_CHAINS + unused), "cfg.yml"))
+    )
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert _chain_names(info) == ["chain1"]
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert "R_unused" in cap.err
+    assert "ignoring empty JP block" in cap.err
+    assert "skipping decay chain" not in cap.err
+
+
+@pytest.mark.parametrize(
+    "label,chains",
+    [
+        (
+            "expanded_explicit",
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n      - [J: 1, P: -1]: []\n",
+        ),
+        (
+            "expanded_list",
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK: []\n",
+        ),
+        (
+            "expanded_null",
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n",
+        ),
+        (
+            "compact_explicit",
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n        - [J: 1, P: -1]: []\n",
+        ),
+        (
+            "compact_list",
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK: []\n",
+        ),
+        (
+            "compact_null",
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n",
+        ),
+        (
+            "compact_auto_empty",
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n        - []\n",
+        ),
+    ],
+)
+def test_all_chains_empty_jp_model_invalid_and_analysis_raises(tmp_path, label, chains):
+    """所有 chain 都被空 JP 跳过：模型仍 invalid（明确错误），analysis 抛 RuntimeError。"""
+    info, _, _ = _assert_invalid(
+        tmp_path,
+        _config(chains=chains),
+        "skipped",
+        "empty jp",
+        "chain1",
+        from_analysis=True,
+        name=f"all_empty_jp_{label}.yml",
+    )
+    assert info.nAmplitudes() == 0
+
+
+def test_empty_jp_block_ignored_while_other_jp_kept_compact(tmp_path, capfd):
+    """compact: 显式 JP 空块（[] / null）只忽略该块，其余非空块仍展开。"""
+    base_info = ctpwa.decayinfo(
+        str(_write(tmp_path, _config(chains=_COMPACT_CHAINS), "base.yml"))
+    )
+    assert base_info.isValid(), base_info.errors()
+    assert base_info.nAmplitudes() > 0
+
+    chains = _COMPACT_CHAINS.replace(
+        "        - [J: 1, P: -1]: [phi1680]\n",
+        "        - [J: 1, P: -1]: [phi1680]\n"
+        "        - [J: 0, P: +1]: []\n"
+        "        - [J: 2, P: -1]:\n",
+    )
+    capfd.readouterr()
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(chains=chains), "cfg.yml")))
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert _chain_names(info) == ["chain1_R_KK"]
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert info.nAmplitudes() == base_info.nAmplitudes()
+    assert cap.err.count("ignoring empty JP block") == 2
+    assert "R_KK" in cap.err
+
+
+@pytest.mark.parametrize(
+    "entries,needle",
+    [
+        # auto-detect 空块被忽略，非空 auto-detect 块保留（与显式 [J,P] 同一模型）
+        ("        - [phi1680]\n        - []\n", "auto-detect resonance list is empty"),
+        # 显式空 JP 块 + 非空 auto-detect 块混合
+        ("        - [J: 0, P: +1]: []\n        - [phi1680]\n", "ignoring empty JP block"),
+    ],
+)
+def test_compact_auto_detect_empty_jp_ignored(tmp_path, capfd, entries, needle):
+    """compact auto-detect：空列表项按空 JP 块忽略，非空条目仍生效。"""
+    base_info = ctpwa.decayinfo(
+        str(_write(tmp_path, _config(chains=_COMPACT_CHAINS), "base.yml"))
+    )
+    assert base_info.isValid(), base_info.errors()
+    chains = _COMPACT_CHAINS.replace(
+        "      R_KK:\n        - [J: 1, P: -1]: [phi1680]\n",
+        "      R_KK:\n" + entries,
+    )
+    capfd.readouterr()
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(chains=chains), "cfg.yml")))
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert needle in cap.err
+
+
+_COMPACT_TWO_CHANNELS = """\
+DecayChains:
+  chain1:
+    Jpsi:
+      - [eta, R_KK]
+      - [Kp, R_Keta]
+    R_KK: [Kp, Km]
+    R_Keta: [Km, eta]
+    intermediates:
+{rkk_entry}      R_Keta:
+        - [J: 1, P: -1]: [phi1680]
+"""
+
+_COMPACT_ONLY_KETA = """\
+DecayChains:
+  chain1:
+    Jpsi:
+      - [Kp, R_Keta]
+    R_Keta: [Km, eta]
+    intermediates:
+      R_Keta:
+        - [J: 1, P: -1]: [phi1680]
+"""
+
+
+@pytest.mark.parametrize(
+    "rkk_entry",
+    [
+        "      R_KK: []\n",
+        "      R_KK:\n",
+        "      R_KK:\n        - [J: 1, P: -1]: []\n",
+        "      R_KK:\n        - []\n",
+    ],
+)
+def test_compact_chain_with_empty_jp_skipped_other_kept(tmp_path, capfd, rkk_entry):
+    """compact: R_KK（含 decay mode）JP 为空 → 整条 R_KK chain 跳过，R_Keta chain 保留。"""
+    base_info = ctpwa.decayinfo(
+        str(_write(tmp_path, _config(chains=_COMPACT_ONLY_KETA), "base.yml"))
+    )
+    assert base_info.isValid(), base_info.errors()
+    assert base_info.nAmplitudes() > 0
+
+    chains = _COMPACT_TWO_CHANNELS.format(rkk_entry=rkk_entry)
+    capfd.readouterr()
+    info = ctpwa.decayinfo(str(_write(tmp_path, _config(chains=chains), "cfg.yml")))
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert list(info.errors()) == []
+    assert _chain_names(info) == ["chain1_R_Keta"]
+    assert list(info.amplitudeNames()) == list(base_info.amplitudeNames())
+    assert "skipping decay chain 'chain1_R_KK'" in cap.err
+    assert "R_KK" in cap.err
+
+
+def test_chain_filter_sees_pruned_chain_list(tmp_path, capfd):
+    """空 JP 跳过的 chain 在 Constraints.chains 过滤前移除：过滤计数/结果一致。"""
+    chains = _CHAINS + (
+        "  chain2:\n"
+        "    decay:\n"
+        "      - Jpsi: [Kp, R_bad]\n"
+        "      - R_bad: [Km, eta]\n"
+        "    R_bad:\n"
+        "      - [J: 1, P: -1]: []\n"
+    )
+    constraints = 'Constraints:\n  chains: ["chain1"]\n'
+    capfd.readouterr()
+    info = ctpwa.decayinfo(
+        str(
+            _write(
+                tmp_path,
+                _config(chains=chains, constraints=constraints),
+                "cfg.yml",
+            )
+        )
+    )
+    cap = capfd.readouterr()
+
+    assert info.isValid(), info.errors()
+    assert _chain_names(info) == ["chain1"]
+    assert "Chain filter: 1/1 chains selected" in cap.out
+    assert "skipping decay chain 'chain2'" in cap.err
+
+
+def test_empty_jp_blocks_do_not_swallow_non_empty_jp_errors(tmp_path):
+    """空 JP 块可忽略，但非空 JP 块的未知共振/未知粒子仍是硬错误（含被跳过链里的）。"""
+    cases = [
+        (
+            "unknown_res_alongside_empty",
+            "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+            "      - R_KK: [Kp, Km]\n    R_KK:\n"
+            "      - [J: 1, P: -1]: [no_such_res]\n"
+            "      - [J: 0, P: +1]: []\n",
+            ["unknown resonance", "no_such_res"],
+        ),
+        (
+            "compact_unknown_res_alongside_empty",
+            "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n"
+            "    intermediates:\n      R_KK:\n"
+            "        - [J: 1, P: -1]: [no_such_res]\n"
+            "        - [J: 0, P: +1]: []\n",
+            ["unknown resonance", "no_such_res"],
+        ),
+        (
+            "skipped_chain_unknown_res_elsewhere",
+            _CHAINS
+            + "  chain2:\n    decay:\n      - Jpsi: [Kp, R_bad]\n"
+            "      - R_bad: [Km, eta]\n    R_bad:\n"
+            "      - [J: 1, P: -1]: []\n"
+            "    R_other:\n      - [J: 1, P: -1]: [no_such_res]\n",
+            ["unknown resonance", "no_such_res"],
+        ),
+        (
+            "skipped_chain_unknown_particle",
+            _CHAINS
+            + "  chain2:\n    decay:\n      - Jpsi: [Kp, R_bad]\n"
+            "      - R_bad: [Kx, eta]\n    R_bad:\n"
+            "      - [J: 1, P: -1]: []\n",
+            ["unknown particle/intermediate", "kx"],
+        ),
+    ]
+    for index, (label, chains, needles) in enumerate(cases):
+        _assert_invalid(
+            tmp_path,
+            _config(chains=chains),
+            *needles,
+            name=f"hard_error_{index}_{label}.yml",
+            from_analysis=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "chains",
+    [
+        # expanded：顶层没有 R_KK 条目（从未声明）
+        "DecayChains:\n  chain1:\n    decay:\n      - Jpsi: [eta, R_KK]\n"
+        "      - R_KK: [Kp, Km]\n",
+        # compact：没有 intermediates 条目（从未声明）
+        "DecayChains:\n  chain1:\n    Jpsi: [[eta, R_KK]]\n    R_KK: [Kp, Km]\n",
+    ],
+)
+def test_undeclared_intermediate_keeps_hard_error(tmp_path, chains):
+    """从未声明的中间态不按空 JP 跳过，保留旧的未知粒子/中间态硬错误。"""
+    _assert_invalid(
+        tmp_path,
+        _config(chains=chains),
+        "unknown particle/intermediate",
+        "r_kk",
+        from_analysis=True,
+    )
+
+
+def test_real_config_analysis_constructs_with_empty_jp_block(tmp_path, capfd):
+    """真实数据最小 analysis：追加空 JP 块不改变模型；因空 JP 跳过的 chain 不参与振幅。"""
+    base_text = absolutize_data_paths(read_config("simple"))
+    base_cfg = write_config(tmp_path / "simple_base.yml", base_text)
+    extra_empty_cfg = write_config(
+        tmp_path / "simple_extra_empty_jp.yml",
+        replace_exact(
+            base_text,
+            "      - [J: 1, P: -1]: [phi1680]\n",
+            "      - [J: 1, P: -1]: [phi1680]\n"
+            "      - [J: 0, P: +1]: []\n",
+            count=1,
+        ),
+    )
+    skipped_chain_cfg = write_config(
+        tmp_path / "simple_skipped_chain.yml",
+        replace_exact(
+            base_text,
+            "\nResonances:\n",
+            "\n  chain2:\n    decay:\n      - Jpsi: [Kp, R_Keta]\n"
+            "      - R_Keta: [Km, eta]\n    R_Keta:\n"
+            "      - [J: 1, P: -1]: []\n\nResonances:\n",
+            count=1,
+        ),
+    )
+
+    base = ctpwa.analysis(str(base_cfg))
+    try:
+        base_nv = base.getNVector()
+        base_nt = base.getNFreeTheta()
+        base_names = list(base.getAmplitudeNames())
+        assert base_nv > 0
+
+        for index, cfg in enumerate((extra_empty_cfg, skipped_chain_cfg)):
+            capfd.readouterr()
+            ana = ctpwa.analysis(str(cfg))
+            cap = capfd.readouterr()
+            try:
+                assert ana.getNVector() == base_nv
+                assert ana.getNFreeTheta() == base_nt
+                assert list(ana.getAmplitudeNames()) == base_names
+            finally:
+                ana.release()
+            # 空 JP 块只打印 warning，不改变模型；被跳过链不进入分析。
+            assert "ignoring empty JP block" in cap.err
+            if index == 1:
+                assert "skipping decay chain 'chain2'" in cap.err
+
+        assert _chain_names(ctpwa.decayinfo(str(extra_empty_cfg))) == ["chain1"]
+        assert _chain_names(ctpwa.decayinfo(str(skipped_chain_cfg))) == ["chain1"]
+    finally:
+        base.release()
