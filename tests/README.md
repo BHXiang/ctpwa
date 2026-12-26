@@ -1,10 +1,7 @@
 # tests/ 测试体系速查（三层 + 外围门禁）
 
-设计依据：[doc/pytest-development-guide.md](../doc/pytest-development-guide.md)（v4）；
-旧 73 个根目录测试文件的逐项映射与不变量：[migration_map.yaml](migration_map.yaml)；
-迁移实施记录与验证结果：[doc/pytest-migration-report.md](../doc/pytest-migration-report.md)。
-独立 QA 审计与未决项：[doc/pytest-qa-notes.md](../doc/pytest-qa-notes.md)；Track B 物理覆盖说明：
-[doc/pytest-trackb-notes.md](../doc/pytest-trackb-notes.md)。
+旧 73 个根目录测试文件的逐项映射与不变量：[migration_map.yaml](migration_map.yaml)。
+历史设计/实施/QA 文档不随 main 发布（历史记录见 [CHANGELOG.md](../CHANGELOG.md)）。
 
 ## 1. 目录与分层
 

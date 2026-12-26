@@ -271,8 +271,8 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 原始积分     M_ij = interference_*[i][j] × W_*
 ```
 
-要原始积分就乘回 `W`。分支比换算见
-[doc/branching_fraction_recipe.md](doc/branching_fraction_recipe.md)。
+要原始积分就乘回 `W`。分支比换算按同一积分口径处理；历史说明见
+[CHANGELOG.md](CHANGELOG.md)。
 读取这两张表：`python3 example/read_interference.py weight_best.root`（逐波 F_i±σ、
 完整矩阵、闭合检验、ε̄/ε_i，`--bf-total` 还能直接算 BF_i）。
 
@@ -483,9 +483,8 @@ bash scripts/verify_all.sh --with-gpu
   双卡 CI 必须 `--require-multigpu`（卡数不足或 `multigpu` 用例 skip>0 均非零失败）；
   软预算默认 20 min，超预算/阶段超时记 `TIMEOUT` 并保留阶段现场与完整日志。
 - **旧测试迁移**：原 `tests/test_*.py` 已按映射迁移/拆分到上述目录并退役（73 个旧文件）；
-  逐项映射与不变量见 `tests/migration_map.yaml`，设计/编写规范见
-  [doc/pytest-development-guide.md](doc/pytest-development-guide.md)，实施记录见
-  [doc/pytest-migration-report.md](doc/pytest-migration-report.md)。
+  逐项映射与不变量见 `tests/migration_map.yaml`，测试体系速查见
+  [tests/README.md](tests/README.md)；历史设计/实施文档不随 main 发布。
 - 开发约定、双后端实现和调试方法见仓库中的源码与测试。
   提交发布前应在 CUDA 和 CPU 后端上分别完成相应测试。2×A100-40GB 真实多卡验证已归档
   （job 1216779/1231296，见 [CHANGELOG.md](CHANGELOG.md) 顶部条目）。

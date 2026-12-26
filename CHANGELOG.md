@@ -1,7 +1,8 @@
 # Changelog
 
 > 说明：历史条目中引用的内部开发文档（`ARCHITECTURE_REFACTOR_PLAN.md`、`doc/architecture-*.md`）
-> 仅保留在开发分支 `refactor/model-runtime-m1`，不随 main 发布；本文件保留原始提交记录文本。
+> 仅保留在开发分支，不随 main 发布；`doc/`、`MODULARIZATION.md` 与 `RELEASE_*.md` 已从 main
+> 移除（保留在开发分支/历史发布 tag）。本文件保留原始提交记录文本。
 
 ## [Unreleased]
 
@@ -84,8 +85,9 @@
   `root_version`（目标 ROOT 版本由 `ctpwa._internal.rootio_info()` /
   `ctpwa-rootio-runtime --ensure` 提供）；同一 wheel 可服务 ROOT 6.40 / 6.42 目标环境。
   README 同步更新安装、rootio/helper 模式与环境变量。
-- **合并范围**：只合并主程序、example、CI 与 tests 相关代码；`doc/` 下开发/测试设计
-  与实施文档及 `tests/README.md` 更新保留在开发分支，不随 main 发布。
+- **合并范围**：只合并主程序、example、CI 与 tests 相关代码；开发/测试设计文档
+  （`doc/`、`MODULARIZATION.md`）与历史发布说明（`RELEASE_*.md`）不随 main 发布，
+  已从 main 移除（保留在开发分支/历史发布 tag）；`tests/README.md` 随 tests 保留。
 
 ### Tests
 

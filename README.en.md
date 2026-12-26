@@ -298,7 +298,8 @@ per-wave efficiency      ε_i = (P_ii/N_rec)/(T_ii/N_gen)
 raw integrals            M_ij = interference_*[i][j] × W_*
 ```
 
-See [doc/branching_fraction_recipe.md](doc/branching_fraction_recipe.md).
+Branching-fraction conversion follows the same integral normalization; see
+[CHANGELOG.md](CHANGELOG.md) for historical notes.
 Read the two tables with `python3 example/read_interference.py weight_best.root`
 (per-wave F_i±σ, full matrix, closure check, ε̄/ε_i, and `--bf-total` for BF_i).
 

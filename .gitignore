@@ -20,8 +20,11 @@ ctpwa/bin/
 !README.md
 !README.en.md
 !CHANGELOG.md
-!RELEASE_*.md
 !LICENSE
+# 开发/测试设计文档与历史发布说明不随 main 发布（保留在开发分支/发布 tag）
+doc/
+MODULARIZATION.md
+RELEASE_*.md
 !tests/
 !tests/**
 !scripts/
@@ -38,13 +41,6 @@ ctpwa/bin/
 !scripts/bench_free_params.py
 !scripts/cluster/
 !scripts/cluster/**
-!doc/
-# 仅本次 pytest 重构新增文档入库；历史未跟踪草稿保持忽略
-!doc/pytest-development-guide.md
-!doc/pytest-refactor-execution-notes.md
-!doc/pytest-migration-report.md
-!doc/pytest-trackb-notes.md
-!doc/pytest-qa-notes.md
 tests/outputs/
 tests/_gen_float_mode/
 tests/_gen_*.yml
