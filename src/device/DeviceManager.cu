@@ -46,9 +46,9 @@ struct DeviceDemand {
 
 // 容量判据公共实现（B3：free 查询未知/free==0/设备不可用/缺失一律显式 FAIL，
 // 不回退 total_memory）。只检查 demands 涉及的设备；其余设备 usage 记 0。
-// Phase 2C v2.1（CTPWA_SKIP_MEM_CHECK 语义）：
+// Phase 2C v2.1（容量预检语义）：
 //   * capacity_known=false：任一所需设备容量未知（缺失/不可用/free 查询失败/
-//     free==0/无设备）；此时 skip_allowed=false（不得被 CTPWA_SKIP_MEM_CHECK 绕过）；
+//     free==0/无设备）；此时 skip_allowed=false（调用方必须显式报错）；
 //   * skip_allowed=true：仅当全部所需设备容量已知且 overall==FAIL（need>free）时；
 //   * OK/WARN：capacity_known=true、skip_allowed=false。
 DeviceManager::CapacityResult evaluate_demands(

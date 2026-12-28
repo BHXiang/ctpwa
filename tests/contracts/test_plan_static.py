@@ -355,7 +355,8 @@ def test_b3_device_manager_plan_precheck_no_total_memory_fallback():
     """B3：plan 预检在查询失败/未知时显式 FAIL，绝不回退 total_memory。"""
     hdr = squash(_code(INCLUDE / "device" / "DeviceManager.cuh"))
     assert re.search(r"bool\s+free_memory_known\s*=\s*true;", hdr)
-    # 复审加固：SKIP 仅放行已知容量不足（capacity_known/skip_allowed + helper）。
+    # 复审加固：已知容量不足仍须 capacity_known/skip_allowed + helper 判定，
+    # 以区别于容量未知/查询失败（后者必须报错）。
     assert "bool capacity_known = true;" in hdr
     assert "bool skip_allowed = false;" in hdr
     assert "bool capacity_skip_allowed(const DeviceManager::CapacityResult& result);" in hdr
@@ -512,8 +513,11 @@ def test_batch_integrals_workspace_raii_and_peak_report_static():
     assert "query_device_memory" in src_sq
 
 
-def test_skip_mem_check_only_allows_known_insufficient_capacity_static():
-    """SKIP_MEM_CHECK 仅放行已知容量不足；query failure/未知不得被 env 绕过。"""
+def test_precheck_known_insufficient_is_advisory_static():
+    """已知容量不足默认提醒继续；容量未知/查询失败仍显式报错。
+
+    CTPWA_SKIP_MEM_CHECK 仅作旧脚本兼容保留；它不再是已知容量不足放行的必要条件。
+    """
     init = squash(_code(SRC / "app" / "Initialize.cu"))
     start = init.index("cap.overall == DeviceManager::CapacityStatus::FAIL")
     end = init.index("cap.overall == DeviceManager::CapacityStatus::WARN", start)
@@ -531,6 +535,9 @@ def test_skip_mem_check_only_allows_known_insufficient_capacity_static():
     # 非已知容量不足时显式抛错，并提示 SKIP 不能绕过 query failure/未知。
     assert "else if (!known_insufficient)" in fail_block
     assert "query" in fail_block.lower() and "cannot bypass" in fail_block.lower()
+    # 已知容量不足的默认分支（未设置 SKIP）改为提醒继续，不再硬退出。
+    assert "按提醒继续" in fail_block
+    assert "input data exceeds device memory" not in fail_block
 
     dm_h = squash(_code(INCLUDE / "device" / "DeviceManager.cuh"))
     assert "bool capacity_known = true;" in dm_h

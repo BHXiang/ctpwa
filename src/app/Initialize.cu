@@ -11,6 +11,8 @@
 //     构造 RuntimeEventLayout → RuntimeBuilder(program) → buildFitExecutionPlan →
 //     DeviceManager 预检（checkCapacity(plan)）→ makeFitRuntime(plan) → 按计划分配
 //     resident A / Gram（ExecutionPlanApply）→ 物化/构建 → AnalysisState::adoptCaches；
+//     预检中“已知容量不足”仅提示并继续（预算为保守上界，真不足会在分配处报错）；
+//     容量未知/查询失败/设备不可用或缺失仍显式报错；
 //   * 所有尺寸/分块/放置/预算来自 FitExecutionPlan（ExecutionPlan.cu 唯一派生）；
 //     analysis 不另算布局公式、不查空闲显存；MemoryLedger 记录实际分配并 verify；
 //   * Phase 2B TEMPORARY 的 FitAllocationAdapter / MemoryLayout 已删除。
@@ -372,6 +374,14 @@ void analysis::initialize(std::string config_file)
                 // 预检后打印设备列表（含每 GPU 预计占用）
                 device_mgr_.print();
                 if (cap.overall == DeviceManager::CapacityStatus::FAIL) {
+                    // 已知容量不足（free 查询成功且 need > free）：默认按提醒继续。
+                    // 预算是保守上界，实际可能装得下；若实际显存不足，后续分配会
+                    // 显式失败。容量未知/查询失败/设备不可用或缺失仍为致命错误。
+                    const bool skip_requested =
+                        std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr;
+                    const bool known_insufficient =
+                        cap.capacity_known && cap.skip_allowed &&
+                        capacity_skip_allowed(cap);
                     const int fd = cap.failing_device;
                     const ctpwa::GpuMemoryPlan* fd_plan =
                         (fd >= 0 && static_cast<std::size_t>(fd) < fit_plan_.per_gpu.size())
@@ -380,42 +390,38 @@ void analysis::initialize(std::string config_file)
                     const std::size_t fd_total =
                         fd_plan ? fd_plan->precheck_peak_bytes() : 0u;
                     const int fd_events = fd_plan ? fd_plan->n_resident : 0;
-                    std::cerr << "ERROR: 内存预检失败——GPU " << fd
+                    std::cerr << (known_insufficient ? "WARNING" : "ERROR")
+                              << ": 内存预检未通过——GPU " << fd
                               << " 无法承载数据: " << cap.failing_buffer
                               << " 预检峰值 " << fd_total / 1048576.0
                               << " MiB，可用 " << cap.available_bytes / 1048576.0
                               << " MiB（事件数 " << fd_events
                               << "）。请减少事件数或使用多 GPU。"
+                              << (known_insufficient
+                                      ? " 已知容量不足，按提醒继续运行；"
+                                        "若实际显存不足会在后续分配处报错。"
+                                      : " 容量状态未知/设备不可用，无法继续。")
                               << "（下列 region 为预算明细，预检取阶段并发峰值，"
                                  "不是明细总和）" << std::endl;
                     for (const auto& [name, bytes] : cap.breakdown) {
                         std::cerr << "    - " << name << ": "
                                   << bytes / 1048576.0 << " MiB" << std::endl;
                     }
-                    // B3 / 复审 3.4：CTPWA_SKIP_MEM_CHECK 只放行**已知容量不足**
-                    // （need > free 且 free 来自成功查询）；查询失败 / 容量未知 /
-                    // 设备不可用或缺失（capacity_known=false）时必须显式抛错，
-                    // SKIP 不得绕过 query failure。
-                    const bool skip_requested =
-                        std::getenv("CTPWA_SKIP_MEM_CHECK") != nullptr;
-                    // 唯一放行判据来自 DeviceManager::CapacityResult：显式要求
-                    // capacity_known && skip_allowed 且 helper 复核，env 单独不构成许可。
-                    const bool known_insufficient =
-                        cap.capacity_known && cap.skip_allowed &&
-                        capacity_skip_allowed(cap);
+                    // 兼容旧作业脚本：CTPWA_SKIP_MEM_CHECK 不再必要；仅当显式
+                    // 设置时提示其已冗余。放行范围仍限定于已知容量不足。
                     if (known_insufficient && skip_requested) {
-                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置，且预检失败为"
-                                     "已知容量不足；跳过预检（若实际显存不足会在 "
-                                     "cudaMalloc 处报错）。" << std::endl;
+                        std::cerr << "WARNING: CTPWA_SKIP_MEM_CHECK 已设置；已知容量"
+                                     "不足现在默认即按提醒继续（该开关仅为兼容保留）。"
+                                  << std::endl;
                     } else if (!known_insufficient) {
                         throw std::runtime_error(
                             "memory precheck failed for an unknown/unavailable capacity "
                             "condition (" + cap.failing_buffer +
-                            "): CTPWA_SKIP_MEM_CHECK only allows skipping a known "
-                            "insufficient-capacity failure and cannot bypass a failed/"
-                            "unknown device-memory query, unavailable or missing device");
+                            "): cannot bypass a failed/unknown device-memory query, "
+                            "unavailable or missing device");
                     } else {
-                        throw std::runtime_error("input data exceeds device memory");
+                        std::cerr << "WARNING: 已知容量不足，按提醒继续（若实际显存"
+                                     "不足会在 cudaMalloc 处报错）。" << std::endl;
                     }
                 } else if (cap.overall == DeviceManager::CapacityStatus::WARN) {
                     std::cerr << "WARNING: 内存占用超过可用显存的 80%，"

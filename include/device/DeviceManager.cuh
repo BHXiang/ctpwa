@@ -11,7 +11,10 @@
 //   devmgr.detect();                    // 初始化时枚举设备
 //   devmgr.print();                     // 打印设备列表
 //   auto result = devmgr.checkCapacity(events_per_gpu, n_amps, n_pol, ...);
-//   if (result.overall == DeviceManager::CapacityStatus::FAIL) { ... 中止 ... }
+//   if (result.overall == DeviceManager::CapacityStatus::FAIL) {
+//       // 已知容量不足：提醒并可继续（precheck_peak 是保守上界）；
+//       // 容量未知/查询失败/设备缺失：调用方必须显式失败。
+//   }
 
 #pragma once
 
@@ -143,13 +146,14 @@ public:
         double available_bytes = 0.0;    // FAIL 时该 GPU 的可用显存
         // FAIL 时该 GPU 的估算明细（便于定位到底是 A、SL 表还是临时 buffer）
         std::vector<std::pair<std::string, double>> breakdown;
-        // Phase 2C 复审加固（v2.1）：B3 / CTPWA_SKIP_MEM_CHECK 语义。
+        // Phase 2C 复审加固（v2.1）：B3 / 容量预检语义。
         //   * capacity_known=false：任何所需设备的容量未知（查询失败/free==0/
-        //     不可用/设备缺失/无设备）→ 即使设置 CTPWA_SKIP_MEM_CHECK 也不得跳过；
+        //     不可用/设备缺失/无设备）→ 调用方必须显式失败，不能用提醒/跳过
+        //     掩盖设备或查询异常；
         //   * skip_allowed=true：仅当容量**已知**且不足（overall==FAIL 且失败原因
-        //     为 need>free，free 来自成功查询且 >0）时允许 CTPWA_SKIP_MEM_CHECK
-        //     跳过预检；OK/WARN 时 skip_allowed=false（无需跳过，也不得把 skip
-        //     当作“继续执行”的许可去覆盖其它未知失败）。
+        //     为 need>free，free 来自成功查询且 >0）时成立；OK/WARN 时为 false。
+        //     调用方对已知容量不足默认打印提醒后继续（保留 CTPWA_SKIP_MEM_CHECK
+        //     仅为旧脚本兼容）。
         bool capacity_known = true;
         bool skip_allowed = false;
     };
@@ -198,7 +202,8 @@ DeviceManager::CapacityResult evaluate_plan_capacity(
     const std::vector<DeviceInfo>& devices,
     double warn_fraction = 0.8);
 
-// Phase 2C 复审加固（v2.1）：CTPWA_SKIP_MEM_CHECK 的唯一放行判据。
-//   true  仅当 result.overall==FAIL 且 result.skip_allowed（已知容量不足）；
+// Phase 2C 复审加固（v2.1）：已知容量不足的判定 helper。
+//   true  仅当 result.overall==FAIL 且 result.skip_allowed（容量已知且 need>free）；
 //   false 当 OK/WARN、查询失败/free==0/不可用/缺设备（capacity_known=false）。
+// 调用方用它把“已知容量不足（默认提醒继续）”与“设备/查询异常（必须报错）”分开。
 bool capacity_skip_allowed(const DeviceManager::CapacityResult& result);

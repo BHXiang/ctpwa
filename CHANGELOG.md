@@ -56,6 +56,22 @@
 - **去掉 Jacobian 内层的 O(n_free·n_partials⁴) 重复求和**（每个 (i,j) 重新累加
   ± 方向的相干总额），并删除 `MatrixErrors` 里未调用的 `runMatrices` 死代码。
 
+### Fixed（内存账本）
+
+- **高自旋 BWR 的 aux 预算与实际构造同源**：`ExecutionPlan` 不再用固定
+  `120000` doubles 估算 BWR AST aux，改为按 `L`/`Lmin`/`d`/`has_bf`/q0 质量依赖
+  调用 `buildModelAST` 精确计算 aux+aux2 并缓存。修复 J≥4（如 K4(2045)，
+  Lmin=4）时 `runtime_cache` 计划低估、`MemoryLedger::verify` 抛
+  `runtime_cache ... exceeds planned budget`：该配置 planned 由 6,728,784
+  修正为 7,605,264（与实际一致）。
+
+### Changed（内存预检）
+
+- **已知容量不足改为提醒继续**：`Initialize` 的显存预检仅在容量未知/查询失败/
+  设备不可用或缺失时抛错；`capacity_known && skip_allowed` 的已知容量不足打印
+  WARNING（预检峰值/可用显存/事件数/region 明细）后继续，真正不足由后续实际分配
+  显式报错。`CTPWA_SKIP_MEM_CHECK` 仅作旧脚本兼容保留，不再必要。
+
 ## [v0.3.31rc3] - 2026-12-25
 
 > 预览版（Release Candidate）：将 `refactor/rootio-v2` 合并入 main。主扩展与 rootio

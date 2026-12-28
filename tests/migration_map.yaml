@@ -1091,7 +1091,7 @@ old_files:
       test_batch_integrals_workspace_raii_and_peak_report_static:
       - tests/contracts/test_plan_static.py::test_batch_integrals_workspace_raii_and_peak_report_static
       test_skip_mem_check_only_allows_known_insufficient_capacity_static:
-      - tests/contracts/test_plan_static.py::test_skip_mem_check_only_allows_known_insufficient_capacity_static
+      - tests/contracts/test_plan_static.py::test_precheck_known_insufficient_is_advisory_static
       test_new_plan_fields_mirrored_in_fit_plan_dict_static:
       - tests/contracts/test_plan_static.py::test_new_plan_fields_mirrored_in_fit_plan_dict_static
       test_plan_new_fields_and_init_ledger_general:
@@ -1776,6 +1776,9 @@ new_invariants:
 - test: tests/scenarios/test_fit_fraction.py::test_fast_gram_matches_cublas_fallback
   source: matrix_error_refactor
   note: 矩阵误差改造：CUDA FastGram 融合核与 cuBLAS 回退误差矩阵 A/B 回归
+- test: tests/scenarios/test_plan_ledger.py::test_high_spin_bwr_aux_budget_uses_lmin
+  source: high_spin_aux_budget
+  note: 高自旋 BWR (Lmin>=4) 的 aux/aux2 预算与实际 buildModelAST 同源，runtime_cache 不再低估
 - test: tests/contracts/test_architecture.py::test_legacy_slamp_path_removed_and_fast_slamp_is_single_backend_agnostic_path
   source: fast_slamp_single_path
   note: SL 振幅单路径化：旧 computeSLAmpKernel/pwa_amp/CTPWA_FAST_SLAMP 删除，FastSLAmp 跨后端唯一实现

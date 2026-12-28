@@ -572,6 +572,33 @@ def test_plan_and_ledger_simple(clean_plan_env, fresh_analysis):
     assert rows[(gd, "gram_double")]["actual"] == 0
 
 
+def test_high_spin_bwr_aux_budget_uses_lmin(clean_plan_env, fresh_analysis, tmp_path):
+    """J=4 BWR 的 Lmin=4 AST aux 远超旧的固定 120k doubles 上界。
+
+    回归：ExecutionPlan 若用与自旋无关的固定 aux 上界，runtime_cache 预算会
+    小于实际分配，analysis 初始化即在 MemoryLedger::verify 抛错。
+    """
+    cfg = derive_config(
+        tmp_path,
+        "simple.yml",
+        name="high_spin_bwr.yml",
+        replacements=[
+            ("- [J: 1, P: -1]: [phi1680]",
+             "- [J: 4, P: +1]: [phi1680]"),
+            ("  phi1680:\n    J: 1\n    P: -1",
+             "  phi1680:\n    J: 4\n    P: +1"),
+            ("    free: [0, 1]\n", ""),
+        ],
+    )
+    ana = fresh_analysis(cfg)
+    plan = fit_plan(ana)
+    rows = _row_map(memory_ledger(ana))
+    rc = rows[(0, "runtime_cache")]
+    assert rc["actual"] <= rc["planned"]
+    # Lmin=4 的 aux+aux2 约 1.95 MB（旧 120k doubles 上界只有 0.96 MB）。
+    assert plan["perGpu"][0]["runtimeCacheBytes"] > 1_000_000
+
+
 def test_plan_with_trans_and_constraints_fix(clean_plan_env, fresh_analysis):
     """with_trans (early release off) and constraints_fix (partial fix ⇒ keep all)."""
     ana_t = fresh_analysis("with_trans")

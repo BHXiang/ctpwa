@@ -132,6 +132,7 @@
 
 #include <CudaCompat.h>   // 非 CUDA 构建的 float2/cuDoubleComplex + CTPWA_HAS_CUDA
 #include <Resonance.cuh>  // DeviceResonance / ResModelType（纯 host）
+#include <SymbolicDiff.cuh>  // buildModelAST / Q0MassDep（aux 预算与实际构造同源）
 #include <amplitude/SLAmpBudget.h>
 #include <runtime/AmpProgram.h>
 
@@ -141,6 +142,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -425,35 +427,95 @@ int compute_phsp_stream_batch_events(int n_polar, int n_amp)
     return batch_cap;
 }
 
-// ---- 模型 AST aux 上界（实测：BWR aux+aux2≈78k doubles、BW≈3.1k、ONE≈46、
-//      Flatte≈0.094M/0.51M/1.6M/3.5M doubles (P=3/5/7/9)、GS≈0.90M doubles）----
-// 返回该共振态在 d_all_channels 中 aux+aux2 的保守 doubles 上界。config 自带的
-// aux（Custom/Hist/Interp）另计入 res.getAuxData().size()（见 block 预算）。
-std::size_t model_aux_upper_doubles(const Resonance& res)
+// config 自带 aux（Custom/Hist/Interp）之外预留的保守 doubles 余量。
+constexpr std::size_t kConfigAuxReserveDoubles = 1024;
+
+// 内置模型的符号微分 aux 大小取决于 Lmin（BWR 宽度 Bf(Lmin) 展开）；高自旋
+// (J>=4) 时远大于旧的固定上界 120000。计划与实际 addBlock 必须以同一套参数
+// 构建 AST 才能对账：这里复刻 AmpCalc::addBlock 的 L/Lmin/d/has_bf/q0 质量
+// 依赖解析，并直接调用 buildModelAST 取 actual 大小。非内置模型（Hist/Custom/
+// Interp）仍沿用 config aux + 保守余量。
+std::size_t resonance_aux_doubles(const Resonance& res,
+                                  const AmpProgramChain& chain,
+                                  const std::vector<Particle>& particles,
+                                  bool lift)
 {
     const ResModelType t = res.getModelType();
-    const std::size_t P = std::max<std::size_t>(1, res.getOrderedParams().size());
-    const std::size_t nch = res.getChannels().size();
-    switch (t) {
-        case ResModelType::BWR:
-            // has_bf=true 实测 78,311；给 ~1.5× 上界
-            return 120000;
-        case ResModelType::BW:
-            return 10000;
-        case ResModelType::ONE:
-            return 1000;
-        case ResModelType::Flatte: {
-            // 6000*P^3：P=3→162k、5→750k、7→2.058M、9→4.374M（实测 94k/511k/1.6M/3.52M）
-            if (P > 1000) return std::numeric_limits<std::size_t>::max() / 16;
-            return 6000ULL * P * P * P + 2 * nch + 64;
+    const bool builtin = (t == ResModelType::BWR || t == ResModelType::BW ||
+                          t == ResModelType::ONE || t == ResModelType::Flatte ||
+                          t == ResModelType::GS);
+    const std::size_t pre = res.getAuxData().size();
+    if (!builtin || pre > 0)
+        return pre + (builtin ? 0 : kConfigAuxReserveDoubles);
+
+    const auto& opts = res.getOptions();
+    int L = (t == ResModelType::BWR) ? 1 : 2;
+    auto it = opts.find("L");
+    if (it != opts.end()) L = std::stoi(it->second);
+    double dd = 3.0;
+    it = opts.find("d");
+    if (it != opts.end()) dd = std::stod(it->second);
+    bool has_bf = true;
+    it = opts.find("has_bf");
+    if (it != opts.end())
+        has_bf = (it->second == "1" || it->second == "true");
+
+    const DecayNodeHost* own_node = nullptr;
+    for (const auto& node : chain.nodes) {
+        if (node.mother == res.getTag()) {
+            own_node = &node;
+            break;
         }
-        case ResModelType::GS:
-            // 实测 aux+aux2 = 898,126 doubles；给 ~1.7× 上界
-            return 1500000;
-        default:
-            // Hist / Custom / Interp：使用 config 自带 aux（另加实际值）
-            return 1024;
     }
+    int Lmin = -1;
+    if (own_node != nullptr) {
+        for (const SL& sl : own_node->amp.getSL())
+            if (Lmin < 0 || sl.L < Lmin) Lmin = sl.L;
+        if (Lmin < 0) Lmin = 0;
+    } else {
+        Lmin = L;
+    }
+
+    // 与 AmpCasDecay::getDaughterMassDep 同规则：固定质量 → FixedMass；
+    // 子粒子 = 目标共振态 → M0Param；其余 → EventMass。
+    Q0MassDep md1 = Q0MassDep::EventMass, md2 = Q0MassDep::EventMass;
+    double m1f = 0.0, m2f = 0.0;
+    if (own_node != nullptr) {
+        auto dep = [&](const std::string& name) {
+            double mass = -1.0;
+            for (const Particle& p : particles)
+                if (p.name == name) { mass = p.mass; break; }
+            if (mass > 0.0) return std::pair<Q0MassDep, double>{
+                Q0MassDep::FixedMass, mass};
+            if (name == res.getTag()) return std::pair<Q0MassDep, double>{
+                Q0MassDep::M0Param, 0.0};
+            return std::pair<Q0MassDep, double>{Q0MassDep::EventMass, 0.0};
+        };
+        auto p1 = dep(own_node->daug1);
+        auto p2 = dep(own_node->daug2);
+        md1 = p1.first; m1f = p1.second;
+        md2 = p2.first; m2f = p2.second;
+    }
+
+    std::vector<double> cf;
+    for (const auto& ch : res.getChannels()) {
+        cf.push_back(ch.first);
+        cf.push_back(ch.second);
+    }
+    const int P = static_cast<int>(res.getOrderedParams().size());
+    const int nch = static_cast<int>(res.getChannels().size());
+    std::size_t doubles = 0;
+    {
+        const auto aux = buildModelAST(t, L, Lmin, dd, P, nch, cf,
+                                       md1, m1f, md2, m2f, has_bf, false);
+        doubles += aux.size();
+    }
+    if (lift) {
+        const auto aux2 = buildModelAST(t, L, Lmin, dd, P, nch, cf,
+                                        md1, m1f, md2, m2f, has_bf, true);
+        doubles += aux2.size();
+    }
+    return doubles;
 }
 
 // ---- 计划构建内部结构 ----
@@ -612,6 +674,9 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
 
     // ---- early SL keep（等价 FitAllocationAdapter::planCasKeep 的保守 superset）----
     std::vector<bool> block_keep(static_cast<std::size_t>(n_blocks), false);
+    // 高自旋 BWR 的 AST 构造较贵；同一 chain 内同一共振态在多个组合 block 中
+    // 只计算一次 aux 大小（名字/中间态 tag 唯一确定其模型选项与 Lmin）。
+    std::map<std::string, std::size_t> aux_doubles_cache;
     for (int bi = 0; bi < n_blocks; ++bi) {
         for (const ResonanceBinding& rb : blocks[static_cast<std::size_t>(bi)].plan.resonances) {
             if (!rb.free_params.empty()) {
@@ -710,10 +775,21 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
         std::size_t params_doubles = 0;
         std::size_t channel_doubles = 0;
         std::size_t aux_doubles = 0;
+        const AmpProgramChain& chain = program.chains()[
+            static_cast<std::size_t>(ci)];
         for (const Resonance& r : blk.resonances) {
             params_doubles += r.getOrderedParams().size();
             channel_doubles += 2 * r.getChannels().size();
-            aux_doubles += r.getAuxData().size() + model_aux_upper_doubles(r);
+            const std::string aux_key = std::to_string(ci) + "\n" +
+                                        r.getName() + "\n" + r.getTag();
+            auto aux_it = aux_doubles_cache.find(aux_key);
+            if (aux_it == aux_doubles_cache.end()) {
+                aux_it = aux_doubles_cache.emplace(
+                    aux_key,
+                    resonance_aux_doubles(r, chain, program.particles(),
+                                          policy.lift)).first;
+            }
+            aux_doubles += aux_it->second;
             if (r.getModelType() == ResModelType::BWR &&
                 r.getOrderedParams().size() == 2) {
                 b.has_bwr = true;
