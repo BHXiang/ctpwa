@@ -26,6 +26,7 @@
 #include <DeviceManager.cuh>
 #include <Info.cuh>
 #include <runtime/AmpProgram.h>
+#include <amplitude/SLAmpBudget.h>
 #include <runtime/ExecutionPlan.h>
 #include <runtime/MemoryLedger.h>
 
@@ -405,54 +406,6 @@ std::size_t expected_cas_aux_bytes(const ctpwa::AmpProgram& prog, int n_ev)
     return aux;
 }
 
-std::size_t expected_scratch_per_sl(const ctpwa::AmpProgramChain& chain)
-{
-    std::vector<std::string> labels;
-    std::vector<std::size_t> shapes;
-    std::size_t scratch = 0;
-    for (std::size_t ni = 0; ni < chain.nodes.size(); ++ni) {
-        const auto& node = chain.nodes[ni];
-        const auto& jv = node.amp.getJValues();
-        const int dj = std::max(1, jv[0]);
-        const int dj1 = std::max(1, jv[1]);
-        const int dj2 = std::max(1, jv[2]);
-        const std::size_t amp_size =
-            static_cast<std::size_t>(dj) * dj1 * dj2;
-        const int max_dim = std::max(dj1, dj2);
-        const std::size_t transient =
-            2 * amp_size + static_cast<std::size_t>(dj1) * dj1 +
-            static_cast<std::size_t>(dj2) * dj2 +
-            2 * static_cast<std::size_t>(max_dim) * max_dim;
-        scratch += amp_size + transient;
-        if (ni == 0) {
-            labels = {node.mother, node.daug1, node.daug2};
-            shapes = {static_cast<std::size_t>(dj),
-                      static_cast<std::size_t>(dj1),
-                      static_cast<std::size_t>(dj2)};
-            continue;
-        }
-        std::size_t contract_index = labels.size();
-        for (std::size_t j = 0; j < labels.size(); ++j)
-            if (labels[j] == node.mother) {
-                contract_index = j;
-                break;
-            }
-        if (contract_index == labels.size()) return scratch;
-        std::size_t out_shape = 1;
-        for (std::size_t j = 0; j < shapes.size(); ++j)
-            if (j != contract_index) out_shape *= shapes[j];
-        out_shape *= static_cast<std::size_t>(dj1) * dj2;
-        scratch += out_shape;
-        labels.erase(labels.begin() + static_cast<std::ptrdiff_t>(contract_index));
-        shapes.erase(shapes.begin() + static_cast<std::ptrdiff_t>(contract_index));
-        labels.push_back(node.daug1);
-        shapes.push_back(static_cast<std::size_t>(dj1));
-        labels.push_back(node.daug2);
-        shapes.push_back(static_cast<std::size_t>(dj2));
-    }
-    return scratch;
-}
-
 std::size_t expected_sl_scratch_bytes(const ctpwa::AmpProgram& prog, int n_ev,
                                       std::uint64_t sl_batch_bytes)
 {
@@ -460,18 +413,20 @@ std::size_t expected_sl_scratch_bytes(const ctpwa::AmpProgram& prog, int n_ev,
     const std::size_t cap = static_cast<std::size_t>(sl_batch_bytes);
     std::size_t peak = 0;
     for (const auto& c : prog.chains()) {
-        const std::size_t sps = expected_scratch_per_sl(c);
+        const ctpwa::FastSLAmpBudget b =
+            ctpwa::fast_slamp_budget_for_chain(c);
+        if (b.scratch_per_sl == 0) continue;
         int bs = 1000000;
-        if (sps > 0) {
-            const std::size_t per_batch = static_cast<std::size_t>(bs) * sps * 16u;
-            if (per_batch > cap)
-                bs = static_cast<int>(
-                    std::max<std::size_t>(1, cap / (sps * 16u)));
+        const std::size_t per_batch =
+            static_cast<std::size_t>(bs) * b.scratch_per_sl * 16u;
+        if (per_batch > cap) {
+            bs = static_cast<int>(
+                std::max<std::size_t>(1, cap / (b.scratch_per_sl * 16u)));
         }
         const int nb = std::min(n_ev, bs);
         const std::size_t bytes =
-            static_cast<std::size_t>(nb) * sps * 16u +
-            3u * static_cast<std::size_t>(c.nodes.size()) * 4u;
+            static_cast<std::size_t>(nb) * b.scratch_per_sl * 16u +
+            b.table_bytes;
         peak = std::max(peak, bytes);
     }
     return peak;

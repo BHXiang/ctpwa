@@ -1770,6 +1770,15 @@ old_files:
     notes: 5 CPU 故障注入→functional/test_write_robustness.py；3 双卡恢复→hardware/multigpu/test_write_restore.py。
     backend: multigpu+hardware
 new_invariants:
+- test: tests/scenarios/test_fit_fraction.py::test_error_path_reuses_truth_center_scan
+  source: matrix_error_refactor
+  note: 矩阵误差改造：truth 中心积分复用误差扫描同一趟；解析耦合 + θ 交叉 Gram 回归
+- test: tests/scenarios/test_fit_fraction.py::test_fast_gram_matches_cublas_fallback
+  source: matrix_error_refactor
+  note: 矩阵误差改造：CUDA FastGram 融合核与 cuBLAS 回退误差矩阵 A/B 回归
+- test: tests/contracts/test_architecture.py::test_legacy_slamp_path_removed_and_fast_slamp_is_single_backend_agnostic_path
+  source: fast_slamp_single_path
+  note: SL 振幅单路径化：旧 computeSLAmpKernel/pwa_amp/CTPWA_FAST_SLAMP 删除，FastSLAmp 跨后端唯一实现
 - test: tests/contracts/test_kernel_resources.py::test_baseline_limits_are_conservative_and_within_hardware_caps
   source: contracts_extension
   note: doc §6.2.2 kernel 资源扩展（REG/SMEM/MAX_THREADS/导出上限 guard）

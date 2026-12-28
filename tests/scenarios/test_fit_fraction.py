@@ -28,7 +28,12 @@ import torch
 import ctpwa
 
 from support.asserts import assert_close
-from support.configs import absolutize_data_paths, read_config, write_config
+from support.configs import (
+    absolutize_data_paths,
+    derive_config,
+    read_config,
+    write_config,
+)
 from support.params import coupling_from_params, make_params
 from support.paths import CONFIGS_DIR, DATA_DIR, EXAMPLE_DIR
 from support.root_io import (
@@ -404,31 +409,30 @@ def _full_hessian(ana, dev, seed=0):
 
     旧版把 θ 块留成单位阵且耦合-θ 块为 0，此时边际协方差 == 条件协方差，
     条件协方差的 bug 测不出来。这里用联合 SPD 随机块做回归。
+    返回 (H, free_all)，free_all = 耦合自由方向 + 全部 θ 方向。
     """
     n, nθ = ana.getNVector(), ana.getNFreeTheta()
-    free = [j for j in range(2 * n) if j not in (0, n)]
-    free_all = free + [2 * n + k for k in range(nθ)]
+    free_c = [j for j in range(2 * n) if j not in (0, n)]
+    free_all = free_c + [2 * n + k for k in range(nθ)]
     H = np.eye(2 * n + nθ)
     H[np.ix_(free_all, free_all)] = _spd_hessian(len(free_all), seed)
-    return torch.tensor(H, dtype=torch.float64).to(dev), free
+    return torch.tensor(H, dtype=torch.float64).to(dev), free_all
 
 
-def _reference(ana, p, free, dev):
-    """独立参考实现：同 ε、同归一化、同 cov（联合 Hessian 的边际耦合块）。"""
+def _reference(ana, p, free_all, dev):
+    """独立参考实现：耦合 + θ 全列中心差分，同一套归一化口径。"""
     n, nθ = ana.getNVector(), ana.getNFreeTheta()
     pc = p.detach().cpu().numpy()
 
     def mats(pu):
-        if nθ:
-            ana.reCalcAmp(pu[2 * n:].contiguous())
-        cpl = coupling_from_params(ana, pu, device=dev)
-        return (_norm(fit_fraction_matrix(ana, cpl, sample="phsp").numpy()),
-                _norm(fit_fraction_matrix(ana, cpl, sample="truth").numpy()))
+        # 必须传完整 unified params：cpl 接口会用配置初值覆盖 θ，θ 导数会全 0。
+        return (_norm(fit_fraction_matrix(ana, pu, sample="phsp").numpy()),
+                _norm(fit_fraction_matrix(ana, pu, sample="truth").numpy()))
 
     Jr, Jg = [], []
-    for gidx in free:
+    for gidx in free_all:
         is_theta = gidx >= 2 * n
-        eps = (1e-4 * max(abs(float(pc[gidx])), 1e-3) if is_theta
+        eps = (1e-5 * max(abs(float(pc[gidx])), 1e-3) if is_theta
                else 5e-6 * max(abs(float(pc[gidx])), 1.0))
         pp, pm = p.clone(), p.clone()
         pp[gidx] += eps
@@ -437,30 +441,43 @@ def _reference(ana, p, free, dev):
         Rm, Gm = mats(pm)
         Jr.append((Rp - Rm) / (2 * eps))
         Jg.append((Gp - Gm) / (2 * eps))
-    return np.array(Jr), np.array(Jg), free
+    return np.array(Jr), np.array(Jg), free_all
 
 
-def _marginal_coupling_cov(ana, H, free):
-    """Cov_pp = [inv(H_joint)] 的耦合块（不是 inv(H_pp) 条件协方差）。"""
-    n, nθ = ana.getNVector(), ana.getNFreeTheta()
-    free_all = list(free) + [2 * n + k for k in range(nθ)]
+def _free_cov(ana, H, free_all):
+    """全部自由方向（耦合 + θ）的联合协方差 inv(H[free_all, free_all])。"""
     Hf = H.detach().cpu().numpy()[np.ix_(free_all, free_all)]
-    return np.linalg.inv(Hf)[:len(free), :len(free)]
+    return np.linalg.inv(Hf)
 
 
-def test_error_matrices_match_independent_fd(fresh_analysis, dev):
-    """误差矩阵与"独立实现"一致（Python ±ε 差分 + 联合 Hessian 边际协方差）。"""
-    ana = fresh_analysis("eff2")
+def test_error_matrices_match_independent_fd(tmp_path, fresh_analysis, dev):
+    """误差矩阵与独立实现一致（coupling + θ 全列 FD + 联合 Hessian 全协方差）。
+
+    参考 FD 用 precision:double 配置计算（hybrid 的 float2 振幅会让 θ 小步长
+    中心差分的舍入噪声放大到 1e-4 量级）；再验证 hybrid 实际误差与同一 double
+    参考在 float2 舍入量级内一致，覆盖混合精度 θ 交叉核路径。
+    """
+    cfg_d = derive_config(tmp_path, "eff2", prepend="precision: double\n",
+                          name="eff2_double.yml")
+    ana = fresh_analysis(str(cfg_d))
     p = make_params(ana, dev, seed=61)
     H, free = _full_hessian(ana, dev)
     err_rec, err_gen = matrix_errors(ana, p, H)
     assert err_rec.shape == err_gen.shape == (ana.getNVector(), ana.getNVector())
 
-    cov = _marginal_coupling_cov(ana, H, free)
+    cov = _free_cov(ana, H, free)
     Jr, Jg, _ = _reference(ana, p, free, dev)
     sig = lambda J: np.sqrt(np.einsum("k...,kl,l...->...", J, cov, J))
     np.testing.assert_allclose(err_rec.numpy(), sig(Jr), rtol=1e-6, atol=1e-12)
     np.testing.assert_allclose(err_gen.numpy(), sig(Jg), rtol=1e-6, atol=1e-12)
+
+    # hybrid（float2 A）的 θ 交叉核与 double 参考在 float2 舍入量级内一致。
+    cfg_h = derive_config(tmp_path, "eff2", prepend="precision: hybrid\n",
+                          name="eff2_hybrid.yml")
+    ana_h = fresh_analysis(str(cfg_h))
+    er_h, eg_h = matrix_errors(ana_h, p, H)
+    np.testing.assert_allclose(er_h.numpy(), err_rec.numpy(), rtol=2e-4, atol=1e-6)
+    np.testing.assert_allclose(eg_h.numpy(), err_gen.numpy(), rtol=2e-4, atol=1e-6)
 
 
 def test_error_scales_with_covariance(fresh_analysis, dev):
@@ -521,6 +538,53 @@ def test_error_matrix_with_multi_ls_partials(tmp_path, fresh_analysis, dev):
     mats = read_root_matrices(out)
     err = mats["rec_err"]
     assert err.shape == (len(nsl), len(nsl)), (err.shape, nsl)
+
+
+def test_error_path_reuses_truth_center_scan(tmp_path, fresh_analysis, dev,
+                                             monkeypatch):
+    """带误差与不写误差的中心矩阵必须一致（truth 中心来自误差扫描的同一趟）。
+
+    回归：writeResult 需要误差时，phsp_truth 的中心积分由 MatrixErrors 的
+    Jacobian 扫描带出，不再让 MatrixIntegrator 单独扫一遍；它产出的
+    interference_gen/integrals 必须与“不写误差”的旧路径逐项一致。
+    """
+    uproot = pytest.importorskip("uproot")
+    ana = fresh_analysis("eff2")
+    p = make_params(ana, dev, seed=23)
+    H, _ = _full_hessian(ana, dev, seed=5)
+
+    out_err = tmp_path / "with_err.root"
+    ana.writeResult(p, str(out_err), 0, [], H)
+    monkeypatch.setenv("CTPWA_WR_NO_ERR", "1")
+    out_center = tmp_path / "center_only.root"
+    ana.writeResult(p, str(out_center), 0, [], H)
+
+    A = read_root_matrices(out_err)
+    B = read_root_matrices(out_center)
+    assert "interference_gen_err" in A["_keys"]
+    for key in ("rec", "gen"):
+        np.testing.assert_allclose(A[key], B[key], rtol=1e-10, atol=1e-12)
+    for key in ("N_rec", "W_rec", "N_gen", "W_gen"):
+        assert float(A["integrals"][key]) == pytest.approx(
+            float(B["integrals"][key]), rel=1e-12, abs=1e-12)
+
+
+@pytest.mark.cuda_required
+def test_fast_gram_matches_cublas_fallback(tmp_path, fresh_analysis, dev,
+                                           monkeypatch):
+    """CUDA FastGram（nA=6 rowtile 路径）与 cuBLAS 回退的误差矩阵一致。"""
+    cfg = derive_config(tmp_path, "eff4", prepend="precision: double\n",
+                        name="eff4_double.yml")
+    ana = fresh_analysis(str(cfg))
+    p = make_params(ana, dev, seed=61)
+    H, _ = _full_hessian(ana, dev, seed=3)
+    monkeypatch.setenv("CTPWA_FAST_GRAM", "0")
+    er0, eg0 = matrix_errors(ana, p, H)
+    assert er0.numel() > 0 and eg0.numel() > 0
+    monkeypatch.delenv("CTPWA_FAST_GRAM", raising=False)
+    er1, eg1 = matrix_errors(ana, p, H)
+    np.testing.assert_allclose(er1.numpy(), er0.numpy(), rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(eg1.numpy(), eg0.numpy(), rtol=1e-12, atol=1e-14)
 
 
 # ============================================================
@@ -598,7 +662,9 @@ def test_error_by_toy_monte_carlo(fresh_analysis, dev):
     """把协方差缩到线性区，用 toy 抽参数：经验 std 应等于线性化 σ。"""
     ana = fresh_analysis("eff2")
     n, nθ = ana.getNVector(), ana.getNFreeTheta()
-    free = [j for j in range(2 * n) if j not in (0, n)]   # θ 暂不传播
+    # toy 只抖耦合；把 θ 协方差设到极小（等价固定 θ），只验证耦合误差的 toy 一致性。
+    # θ 交叉导数的正确性由 test_error_matrices_match_independent_fd 覆盖。
+    free = [j for j in range(2 * n) if j not in (0, n)]
     nf = len(free)
     rng = np.random.default_rng(0)
     A = rng.normal(size=(nf, nf))
@@ -616,6 +682,8 @@ def test_error_by_toy_monte_carlo(fresh_analysis, dev):
     cov = base * np.outer(scale, scale)
     H = np.eye(2 * n + nθ)
     H[np.ix_(free, free)] = np.linalg.inv(cov)
+    if nθ:
+        H[2 * n:, 2 * n:] = 1e12 * np.eye(nθ)
     H_t = torch.tensor(H, dtype=torch.float64).to(dev)
 
     err_rec, err_gen = matrix_errors(ana, p0, H_t)

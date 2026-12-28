@@ -15,6 +15,7 @@
 #include <array>
 #include "ComplexType.h"
 #include <cstddef>
+#include <complex>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -310,10 +311,10 @@ public:
     std::vector<std::size_t> slTableAuxPeakBytesPerGpu() const;
     // 每卡主表+辅助表持有总量峰值（不含 computeSLAmps 内临时 kernel scratch）。
     std::vector<std::size_t> devicePeakBytesPerGpu() const;
-    // 每卡 computeSLAmps 内临时 kernel scratch 峰值（d_amp_buffer：单批
-    // n_events*scratch_per_sl*16B；d_dimj/d_dimj1/d_dimj2：3*nNodes*4B）。
-    // 该峰值不进入 slTablePeakBytesPerGpu()，也不由旧 MemoryLayout 公式预算；
-    // 单独报告供诊断/可选入账（CTPWA_SL_BATCH_MB 控制单批上限）。
+    // 每卡 computeSLAmps 内 FastSLAmp 临时峰值：单批
+    // n_events*(3*maxAmp+transT)*16B + per-call 表（Wigner-D/CG/球谐），
+    // 与 SLAmpBudget.h / ExecutionPlan 的 sl_scratch_peak 预算同源。
+    // 该峰值不进入 slTablePeakBytesPerGpu()；CTPWA_SL_BATCH_MB 控制单批上限。
     std::vector<std::size_t> slScratchPeakBytesPerGpu() const;
 
     // Getter函数
@@ -655,6 +656,28 @@ public:
         const std::vector<int>& t_offset = {},
         const std::vector<ctComplex*>& d_v_per_gpu = {});
 
+    // θ 交叉导数矩阵（矩阵误差传播用）：用当前 A / d_dF / SL 表，在 host 累加
+    //   theta_dI[g][p][q] = dI_pq/dθ_g（原始积分口径，与 Gram B 同 scale）。
+    // 仅消费已存在的 d_dF（reComputeAmps(..., need_derivatives=true)）；不分配
+    // 任何持久表。A 表按 [event][polar][amp] 布局；事件范围
+    // [event_begin, event_begin + n_events_sample)，A 事件起点由 amp_ev0_offset
+    // 指定（第 event_begin 个事件的 A 行在 d_A 中的元素偏移）。
+    // weights 可空（=1），按样本事件 local 下标索引。out_dI 长度须为
+    // n_global_theta * npartials²，调用方清零；本方法只累加。
+    void accumulateThetaDerivativeMatricesOnGpu(
+        int gpu,
+        const ctComplex* d_A,
+        int event_begin,
+        int n_events_sample,
+        int amp_ev0_offset,
+        int n_amp_total,
+        int n_polar,
+        const double* d_weights,
+        const std::vector<int>& n_slvectors,
+        const std::vector<std::complex<double>>& v_host,
+        int n_global_theta,
+        std::vector<double>& out_dI);
+
     // 计算共振态参数 Hessian 增量贡献 ∂²L/∂θ∂θ
     // L = Σ_e w_e · log I_e (per-event 加权 log-likelihood)
     // d_hess: 累加到 [P×P]，在 GPU 0，列存储
@@ -771,15 +794,6 @@ private:
 };
 
 // 核函数声明
-__global__ void computeSLAmpKernel(
-    thrust::complex<double>* d_amp, thrust::complex<double>* d_amp_buffer,
-    const DeviceMomenta* d_momenta, const DecayNode* d_decayNodes,
-    const int* d_dj, const int* d_dj1, const int* d_dj2,
-    const SL* d_slCombination, int num_sl, int num_events, int num_polar,
-    int decayChain_size, int buffer_size_per_event, int num_batchs,
-    int start_event,
-    const int* d_polarization_map, int num_polar_total);
-
 __global__ void addSLAmpsKernel(
     thrust::complex<double>* d_amp,
     const thrust::complex<double>* d_add,

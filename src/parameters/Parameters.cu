@@ -331,6 +331,90 @@ void Parameters::applyCouplingMatrix(const double* d_params, ctComplex* d_v_out)
     cudaDeviceSynchronize();
 }
 
+namespace {
+
+using cd = std::complex<double>;
+
+// 与 multiplicativeCouplingKernel 完全同序的 host 乘法：
+//   v[a] = ratio[a] * p[chain[a]] * Π p[step[a][k]]
+// 其中 p 的自由索引布局为 [chain 0..nch-1, step 0..nsp-1]（step 已加 nch）。
+inline cd couplingValueForAmp(const CouplingMatrixResult& cm, int nch,
+                              const double* p, int a)
+{
+    const int c = cm.amp_chain[a];
+    cd v(cm.amp_chain_ratio[a] * p[c], cm.amp_chain_ratio[a] * p[cm.n_free + c]);
+    for (int st : cm.amp_step_params[a]) {
+        const int s = nch + st;
+        const cd ps(p[s], p[cm.n_free + s]);
+        v *= ps;
+    }
+    return v;
+}
+
+}  // namespace
+
+std::vector<std::complex<double>>
+Parameters::couplingValuesHost(const double* params_host) const
+{
+    if (!has_coupling_matrix_ || params_host == nullptr) return {};
+    const auto& cm = coupling_matrix_;
+    if (cm.n_free != n_free_vector_ || cm.n_amps <= 0) return {};
+    std::vector<cd> out(static_cast<std::size_t>(cm.n_amps));
+    const int nch = cm.n_free - cm.n_step_free;
+    for (int a = 0; a < cm.n_amps; ++a) {
+        const int c = cm.amp_chain[a];
+        if (c < 0 || c >= nch) continue;
+        out[static_cast<std::size_t>(a)] = couplingValueForAmp(cm, nch, params_host, a);
+    }
+    return out;
+}
+
+std::vector<std::complex<double>>
+Parameters::couplingDerivativeHost(const double* params_host,
+                                   int64_t direction) const
+{
+    if (!has_coupling_matrix_ || params_host == nullptr) return {};
+    const auto& cm = coupling_matrix_;
+    if (cm.n_free != n_free_vector_ || cm.n_amps <= 0) return {};
+    if (direction < 0 || direction >= 2 * static_cast<int64_t>(n_free_vector_))
+        return {};
+    const int nch = cm.n_free - cm.n_step_free;
+    const bool is_imag = direction >= n_free_vector_;
+    const int j = static_cast<int>(direction % n_free_vector_);
+    std::vector<cd> out(static_cast<std::size_t>(cm.n_amps), cd(0.0, 0.0));
+
+    for (int a = 0; a < cm.n_amps; ++a) {
+        const int c = cm.amp_chain[a];
+        if (j < nch) {
+            // 链参数：∂v/∂p_j = ratio · Π steps（仅属于该链的振幅）
+            if (c != j) continue;
+            cd v(cm.amp_chain_ratio[a], 0.0);
+            for (int st : cm.amp_step_params[a]) {
+                const int s = nch + st;
+                v *= cd(params_host[s], params_host[cm.n_free + s]);
+            }
+            out[static_cast<std::size_t>(a)] = is_imag ? cd(-v.imag(), v.real()) : v;
+            continue;
+        }
+        // 步参数：∂v/∂p_step = ratio · p_chain · Π(其它 steps)
+        const int target = j - nch;
+        bool present = false;
+        for (int st : cm.amp_step_params[a])
+            if (st == target) { present = true; break; }
+        if (!present) continue;
+        if (c < 0 || c >= nch) continue;
+        const double ratio = cm.amp_chain_ratio[a];
+        cd v(ratio * params_host[c], ratio * params_host[cm.n_free + c]);
+        for (int st : cm.amp_step_params[a]) {
+            if (st == target) continue;
+            const int s = nch + st;
+            v *= cd(params_host[s], params_host[cm.n_free + s]);
+        }
+        out[static_cast<std::size_t>(a)] = is_imag ? cd(-v.imag(), v.real()) : v;
+    }
+    return out;
+}
+
 void Parameters::transformCouplingGradient(
     const ctComplex* d_grad_v, const ctComplex* d_v,
     const double* d_params, double* d_grad_p) const

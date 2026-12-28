@@ -98,6 +98,15 @@ public:
     void extendCouplingParams(const double* d_in, double* d_out, int ncf, int nt) const;
     // v_ext = coupling(p), d_v: [n_amps] complex
     void applyCouplingMatrix(const double* d_params, ctComplex* d_v_out) const;
+    // Host 版：统一参数（CPU double，布局 [Re p, Im p, θ]）→ 扩展耦合向量 v。
+    // 与 applyCouplingMatrix 同一耦合矩阵/同序乘法；不可用时返回空 vector。
+    std::vector<std::complex<double>> couplingValuesHost(const double* params_host) const;
+    // Host 版解析耦合导数：∂v/∂p_g（g 为统一参数方向 [0,2*n_free)）。
+    // 复参数按解析（holomorphic）导数处理：Re 方向 = ∂v/∂p，Im 方向 = i·∂v/∂p。
+    // 不依赖中心差分；p_j=0 时也按乘积去因子计算，不做除零保护。
+    // 未启用 coupling_matrix_ 时返回空 vector。
+    std::vector<std::complex<double>> couplingDerivativeHost(const double* params_host,
+                                                             int64_t direction) const;
     // ∂L/∂v → ∂L/∂p  (d_grad_v: ctComplex [n_amps], d_v: ctComplex [n_amps])
     void transformCouplingGradient(const ctComplex* d_grad_v, const ctComplex* d_v,
                                    const double* d_params, double* d_grad_p) const;

@@ -44,6 +44,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // 把每卡 phsp 权重拷到 host（按全局 phsp 事件顺序拼接；无权重卡按 1.0）。
@@ -378,11 +379,15 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
                               getNVector(), state_.nTheta());
 
             // 两张干涉矩阵：重建侧收缩 snapshot 的常驻 B̄；产生侧走显式 θ 批扫描。
+            // 需要参数误差时，phsp_truth 的中心积分由 computeMatrixErrors 的
+            // 同一趟扫描带出（它本来就要扫 phsp_truth 做 Jacobian）；此时不要再
+            // 让 MatrixIntegrator 单独扫一遍。不需要误差/没有 truth 时保持旧路径。
+            const bool errors_scan_truth = want_errors && has_truth;
             ctpwa::MatrixIntegratorCtx mi_ctx;
             mi_ctx.npartials = npartials;
             mi_ctx.want_raw = want_raw;
             mi_ctx.has_phsp = has_phsp;
-            mi_ctx.has_phsp_truth = has_truth;
+            mi_ctx.has_phsp_truth = has_truth && !errors_scan_truth;
             ctpwa::MatrixIntegratorOps mi_ops;
             mi_ops.phsp_matrix = [this](const torch::Tensor& v, double* W, double* N) {
                 return phspMatrixFromGram(v, W, N);
@@ -399,7 +404,20 @@ void analysis::writeResult(torch::Tensor params, const std::string& filename,
 
             // 参数误差矩阵（只含拟合参数；显式 H；MatrixErrors 内部用局部 θ 镜像）。
             if (want_errors && !mi.P_diag.empty()) {
-                err_tensors = computeMatrixErrors(params, effective_hessian);
+                ctpwa::MatrixErrorTruthCenter truth_center;
+                err_tensors = computeMatrixErrors(params, effective_hessian,
+                    errors_scan_truth ? &truth_center : nullptr);
+                if (errors_scan_truth) {
+                    // phsp_truth 中心积分：与误差 Jacobian 同一趟扫描，省掉
+                    // MatrixIntegrator 的重复全样本扫描（振幅重算）。
+                    TORCH_CHECK(truth_center.valid,
+                        "writeResult: phsp_truth 中心积分缺失（MatrixErrors 未扫描）");
+                    mi.T_diag = std::move(truth_center.diag);
+                    mi.T_off = std::move(truth_center.off);
+                    mi.N_gen = truth_center.N;
+                    mi.W_gen = truth_center.W;
+                    mi.have_truth = true;
+                }
             }
 
             // ---- 把干涉矩阵 / integrals / 误差矩阵收进 host FitResult ----

@@ -81,6 +81,7 @@
 
 #include <unordered_set>
 #include <vector>
+#include <complex>
 
 #include <AmpGen.cuh>
 #include <DeviceManager.cuh>
@@ -504,18 +505,21 @@ public:
     //   Cov = H[free, free]^{-1}，H 为统一 Hessian（与 getHessian 同源；不传则内部算）。
     //   耦合方向用 ±ε 差分（ε = 5e-6·max(|p|,1)），θ 用 ±ε（ε = 1e-4·max(|θ|,1e-3)）。
     //
-    // 成本 = 2·n_free 趟积分（每趟 phsp + phsp_truth 各一次全样本扫描）。θ 全固定时
-    // 只有 2n-2 趟；比 getFitFractions 的扰动多，因为这里要整张矩阵。
+    // 成本 = phsp 侧 0 趟（常驻 B̄ 收缩）+ phsp_truth 侧 1 趟全样本扫描（同一批
+    // 振幅复用给中心和所有耦合方向 ±ε）；θ 方向暂不传播。writeResult 需要
+    // interference_gen 时可把同一个中心积分顺手带出（truth_center 非空），
+    // 从而省掉 MatrixIntegrator 对 phsp_truth 的那一趟重复扫描。
     //
     // 返回 {err_rec, err_gen}: 两个 [npartials, npartials] float64（未归一化误差为 0 的
     // 情况返回空张量）。缺 phsp_truth 时 err_gen 返回空。
     // =====================================================================
-    // 内部用：两张矩阵的参数误差（耦合方向解析；θ 见下方 TODO）。
-    // Phase 2B：进入前先 ensure A/Gram 到 params θ；MatrixErrors 的 set/get_theta
-    // 回调改为**局部 θ 镜像**（不写 state）；batch_integrals 走 runtime batch eval +
-    // 局部 offsets；结束后 state 保持 params θ（不回退旧 θ）。
+    // 内部用：两张矩阵的参数误差（耦合解析导数 + θ 交叉 Gram；全自由方向联合协方差）。
+    // Phase 2B：进入前先 ensure A/Gram 到 params θ；batch_integrals 走 runtime batch
+    // eval + 局部 offsets；θ 交叉导数在扫描/runtime 已有 d_dF 表上累加；结束后 state
+    // 保持 params θ（不回退旧 θ）。
     std::vector<torch::Tensor> computeMatrixErrors(
-        torch::Tensor params, torch::Tensor hessian_in);
+        torch::Tensor params, torch::Tensor hessian_in,
+        ctpwa::MatrixErrorTruthCenter* truth_center = nullptr);
 
     // =====================================================================
     // 效率: ε_i = (Σ_{phsp} w|A_i|² / Σ_{phsp} w)
@@ -1032,5 +1036,15 @@ private:
         double* out_p_scattering,
         double* out_m_partial,
         double* out_m_scattering,
-        int npartials);
+        int npartials,
+        // 可选：Gram 模式（矩阵误差用）。非空时只累加 B = Σw A A^H（host,
+        // n_amplitudes²），跳过 BF 收缩；仅 double 精度 .so、且 n_amp² 放得进
+        // ws_matrix 时由调用方启用。
+        std::vector<double>* gram_re = nullptr,
+        std::vector<double>* gram_im = nullptr,
+        // 可选：θ 交叉导数矩阵（矩阵误差用）。非空时同一趟扫描内调用
+        // runtime 的 dA/dθ 交叉核，累加 theta_dI（host [ntheta][np²] 原始 dI）；
+        // coupling_v 为 host 扩展耦合向量 v（长度 n_amplitudes），用于分波投影。
+        std::vector<double>* theta_dI = nullptr,
+        const std::vector<std::complex<double>>* coupling_v = nullptr);
 };

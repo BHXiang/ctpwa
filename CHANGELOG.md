@@ -6,6 +6,56 @@
 
 ## [Unreleased]
 
+### Changed（性能）
+
+- **矩阵误差传播改为解析公式 + θ 交叉 Gram（完整联合协方差）**：
+  - 耦合方向 Jacobian 不再对每个方向做 `p±ε` 中心差分；由 `Parameters` 的耦合矩阵
+    在 host 构造解析 `∂v/∂p_g`，用 Gram 二次型导数
+    `dI = c·Re(dv^H B v + v^H B dv)`、`dW = gramTotal(dI)` 计算，rec 用常驻 `B̄`、
+    gen 用同趟 `B`（0 趟额外扫描）；原生 float `.so`/无回调时保留旧差分回退。
+  - 新增 θ 交叉导数（`AmpCalc::accumulateThetaDerivativeMatricesOnGpu`）：在
+    `BatchIntegrals` 同一趟扫描及 resident 已有 `d_dF` 表上投影出
+    `dI_θ[p,q] = 2c·Re(conj(dψ_p)ψ_q)`；不再用易受舍入噪声影响的 θ 中心差分，
+    也不再额外扫 `phsp_truth`/`phsp`。batch 路径仍按批读取并逐批释放临时缓冲。
+  - 误差传播改用全部自由方向（耦合自由方向 + θ）的联合 Hessian 协方差
+    `Cov = [inv(H_joint)]` 及对应完整 `J`；θ 列缺失时退化为旧的耦合边际协方差口径。
+    回归：`eff2` / `eff4` / `with_trans_eff` / 5 体 `bench5` 与独立中心差分一致
+    （~1e-10 到 1e-5 相对，取决于 FD 截断），现有误差矩阵测试已更新为全列参考。
+- **矩阵误差 Gram 融合核（CUDA，`include/fit/FastGram.cuh`）**：把
+  `tmp/math_innovation/agents/gram_bench` 的确定性 `fused_opt_det`（rowtile /
+  lanesplit + per-block partial + 固定顺序 reduce）接入 `BatchIntegrals` 的
+  Gram 模式；nA ≤ 31 时直接读 float2/double2 批振幅并融合 √w 缩放，跳过
+  float2→double 临时上转表（many12/bench5 省 110–522 MB 级临时显存）并把
+  partial 复用 `ws_matrix` 尾部。CPU/native float/形状超出/负权重/空间不足自动
+  回退 cuBLAS；`CTPWA_FAST_GRAM=0` 可强制回退做 A/B。实测 `bench5` 200k
+  误差块额外 0.650 s → 0.553 s（总 wall 16.19→16.08 s），融合 Gram 与 cuBLAS
+  A/B 误差矩阵差 ~1e-15，多 batch 也一致。
+- **SL 振幅核单路径化（FastSLAmp 成为 CUDA/CPU 唯一实现）**：删除旧
+  `computeSLAmpKernel` / `pwa_amp` / `cmf_element` 实现与 `CTPWA_FAST_SLAMP`
+  开关；`include/amplitude/FastSLAmp.cuh` 用 `CTPWA_KERNEL`/`CTPWA_TID`/
+  `CTPWA_LAUNCH*` 跨后端编译，CPU 与 CUDA 走同一套算法，保持 batch 流式、
+  每批 scratch 批末释放、表仅在当前调用内存活。公式层 `SLFormulas.cuh` 共享
+  CG / 球谐归一化 / Wigner-D 项枚举（`DFunc` 与 FastSLAmp 表共用），超大 L
+  走逐元素 Y_lm 慢路径、dim>8 走共享 `MassiveTrans` fallback；不再保留第二套
+  SL 计算路径。内存账本把 `sl_scratch_peak` 更新为 FastSLAmp scratch +
+  per-call 表，预算公式由 `SLAmpBudget.h` 在 `ExecutionPlan` 与
+  `computeSLAmpsImpl` 之间共享（C++ FitExecutionPlan 测试同步更新）。
+  实测 many12 200k 单次 SL 核 57.3 ms → 5.89 ms（9.74×），单事件 scratch
+  71→55 complex（227→176 MB），重复运行逐位确定；与改造前 CUDA 基线在
+  9 个配置（double）上 NLL/梯度/Hessian 差 ~1e-16–1e-14；CPU 全量并行套件
+  1144 passed / 0 failed。
+- **`writeResult` 的矩阵误差不再重复扫描 `phsp_truth`**：需要写
+  `interference_rec_err` / `interference_gen_err` 时，产生侧中心积分由
+  `computeMatrixErrors` 的同一趟扫描带出（`MatrixErrorTruthCenter`），
+  `MatrixIntegrator` 不再单独扫一遍（5 体 19 SL / 200k 事例实测 33.7 s → 15.5 s）。
+- **`computeMatrixErrors` 的产生侧改用一趟 Gram**：`phsp_truth` 一趟只累加
+  `B = Σw A A^H`（复用批扫描的 `ws_matrix`），中心与耦合/θ 导数改在 host 或
+  同趟扫描中收缩，替代原来的 1 + 2·n_free 趟 BF 收缩（12 分波 / 200k 事例
+  4.21 s → 1.43 s；`eff2` 2.96 s → 1.47 s）。原生 float .so 或 B 放不进
+  `ws_matrix` 时自动退回旧的 BF 路径。
+- **去掉 Jacobian 内层的 O(n_free·n_partials⁴) 重复求和**（每个 (i,j) 重新累加
+  ± 方向的相干总额），并删除 `MatrixErrors` 里未调用的 `runMatrices` 死代码。
+
 ## [v0.3.31rc3] - 2026-12-25
 
 > 预览版（Release Candidate）：将 `refactor/rootio-v2` 合并入 main。主扩展与 rootio

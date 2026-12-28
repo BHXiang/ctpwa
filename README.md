@@ -257,7 +257,7 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 |---|---|
 | `interference_rec` | 重建侧（带效率 MC）干涉矩阵 ÷ `W_rec`：`diag = Σw\|A_i\|²/W_rec`，`off = Σw·2Re(A_iA_j*)/W_rec` |
 | `interference_gen` | 产生侧（`phsp_truth`，无效率 MC）干涉矩阵 ÷ `W_gen`，同一套定义 |
-| `interference_rec_err` / `interference_gen_err` | 同形状的**参数误差**矩阵（线性化传播 `sqrt(J·H⁻¹·Jᵀ)`，不含 MC 统计） |
+| `interference_rec_err` / `interference_gen_err` | 同形状的**参数误差**矩阵（线性化传播 `sqrt(J·H⁻¹·Jᵀ)`，含耦合与 θ 的全部自由方向，不含 MC 统计） |
 | `integrals` | 树：`N_rec`/`N_gen`（Σw）、`W_rec`/`W_gen`（相干总额 `trace+Σ_{i<j}`）、`npartials` |
 
 两张表都已归一（`trace + Σ_{i<j} = 1`，元素 O(1)）；权重口径与拟合 NLL 一致
@@ -277,8 +277,20 @@ ana.writeResult(params.detach(), "weight_best.root", 0)
 完整矩阵、闭合检验、ε̄/ε_i，`--bf-total` 还能直接算 BF_i）。
 
 误差矩阵由 `writeResult(params, file, flag, waves, hessian=H)` 的 `hessian` 传播（不传则内部
-算一次 `getHessian`）；成本 = `2·n_free` 趟积分（`n_free` = 自由耦合去掉参考方向 + θ）。
+算一次 `getHessian`）：`J` 的列 = 自由耦合方向（去掉参考方向） + 全部 θ，协方差取
+联合 Hessian 自由块的全逆。耦合导数用 Gram 二次型解析计算（不再逐方向 ±ε 差分），
+θ 导数用 `dA/dθ` 交叉 Gram（`BatchIntegrals` 的同一趟 `phsp_truth` 扫描 + resident
+已有 `∂A/∂θ` 表），因此成本约等于 `phsp_truth` 一趟扫描，而不是 `2·n_free` 趟；
+CUDA 上 Gram 累加走 `FastGram` 融合核（确定性 partial reduce；nA≤31 时省掉
+float2→double 临时上转表），原生 float `.so` / 容量不足 / 形状超出时保留旧
+BF/差分/cuBLAS 回退。
 `CTPWA_WR_NO_INTEGRALS=1` 跳过矩阵与 `integrals`，`CTPWA_WR_NO_ERR=1` 只跳过误差矩阵。
+
+SL 振幅（每个事例的角动量/运动学因子）只保留 `FastSLAmp` 一条实现，CUDA 与 CPU
+共用同一核：把节点运动学/几何量按事例 hoist、预计算 Wigner-D/CG/球谐表、对恒等
+变换走捷径并做直接单轴缩并；每批 scratch 在批末释放，表仅在 `computeSLAmps`
+调用期间存活。旧的 `computeSLAmpKernel`/`pwa_amp` 与 `CTPWA_FAST_SLAMP` 开关已删除，
+避免两套 SL 计算路径在公式变化时失配。
 
 ## 公共 Python 接口
 

@@ -1451,3 +1451,30 @@ def test_phase_2c_hardening_boundary_contracts():
         "Runtime.cu 仍直接调用 cas->getAmps（应改用 computeBlockAmplitudes）"
     )
     assert rt.count("computeBlockAmplitudes(") >= 2
+
+
+def test_legacy_slamp_path_removed_and_fast_slamp_is_single_backend_agnostic_path():
+    """SL 振幅只保留 FastSLAmp 一条实现（CUDA/CPU 共用），旧核/开关不得回潮。"""
+    ampgen = _code(SRC_DIR / "amplitude" / "AmpGen.cu")
+    assert "computeSLAmpKernelFast" in ampgen
+    assert not re.search(r"\bcomputeSLAmpKernel\s*\(", ampgen), (
+        "旧 computeSLAmpKernel 仍出现在 AmpGen.cu"
+    )
+    assert "CTPWA_FAST_SLAMP" not in ampgen, "CTPWA_FAST_SLAMP 开关应已删除"
+    assert "d_amp_buffer" not in ampgen, "旧 computeSLAmps scratch 路径仍存在"
+
+    amp_h = _code(INCLUDE_DIR / "amplitude" / "AmpGen.cuh")
+    assert not re.search(r"\bcomputeSLAmpKernel\s*\(", amp_h), (
+        "AmpGen.cuh 仍声明旧 computeSLAmpKernel"
+    )
+
+    fast_h = _code(INCLUDE_DIR / "amplitude" / "FastSLAmp.cuh")
+    assert "computeSLAmpKernelFast" in fast_h
+    assert "CTPWA_HAS_CUDA" not in fast_h, (
+        "FastSLAmp.cuh 不得再整体用 CTPWA_HAS_CUDA 包住（需 CUDA/CPU 共用）"
+    )
+    assert "CTPWA_KERNEL" in fast_h and "CTPWA_TID()" in fast_h
+
+    amp_cu = _code(SRC_DIR / "amplitude" / "Amplitude.cu")
+    assert "pwa_amp" not in amp_cu, "旧 pwa_amp 公式实现应已删除"
+    assert "cmf_element" not in amp_cu, "旧 cmf_element 公式实现应已删除"

@@ -10,6 +10,9 @@
 
 #include <torch/extension.h>
 
+#include <cstdint>
+#include <vector>
+
 namespace ctpwa {
 
 // 从统一 Hessian 取"耦合自由方向"的边际协方差。
@@ -20,5 +23,12 @@ namespace ctpwa {
 // 返回 [nf, nf] 协方差；失败或无自由方向时返回空张量。
 torch::Tensor couplingCovariance(const torch::Tensor& H, int n,
                                  int& nf_out, bool& ok);
+
+// 矩阵误差传播用的完整自由参数协方差：
+//   free_all = 耦合自由方向（排除参考 Re v0 / Im v0）+ 全部 θ 方向 [2n, 2n+ntheta)
+// 返回 [ncol, ncol] = inv(H[free_all, free_all])（对称化 + 联合正定检查同
+// couplingCovariance）。ncol = (2n-2) + ntheta。失败返回空并 ok=false。
+torch::Tensor matrixErrorCovariance(const torch::Tensor& H, int n, int ntheta,
+                                    std::vector<int64_t>& free_all, bool& ok);
 
 }  // namespace ctpwa

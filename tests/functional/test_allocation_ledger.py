@@ -100,11 +100,14 @@ FF_PEAK_SLACK = 0
 # precomputeJacobian 的 6 个 Jacobian 小缓冲），因此不是 0、也不是旧 getAmps
 # 的 5 次/block/批，而是可复现的有界值：
 #   * getHessian:              实测 allocs=(67,67)，live=(6,96B)（6 Jacobian 缓冲）；
-#   * getFitFractions (eff2):  实测 allocs=(55,55)，live=(11,5,280,160B)
+#   * getFitFractions (eff2):  实测 allocs=(56,56)，live=(11,5,280,160B)
 #                              ——旧实现实测 63 次（getAmps 每 block×5×批）；上界 58<63；
 #   * getIntensity(20000):     实测 allocs=(36,34)，live=(13,6,320,160B)。
 EFF2_HESSIAN_ALLOC_MAX = 80    # 实测 67/67
-EFF2_FF_ALLOC_MAX = 58         # 实测 55/55；旧 63 → 上界 58（+3）且 <63
+# FastSLAmp 单路径：per-call 表打包成 int/double/ttab 共 3 个 DevBuffer（旧
+# d_dimj 3 个）+ 批 scratch 2 个（旧 d_amp_buffer 1 个）→ 实测 56/56；仍远低于
+# 旧 getAmps 每 block 泄漏口径（63）。
+EFF2_FF_ALLOC_MAX = 58         # 实测 56/56
 EFF2_BATCH_API_ALLOC_MAX = 48  # 实测 36/34（N=20000 分 2 块）
 
 

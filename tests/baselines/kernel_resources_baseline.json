@@ -261,12 +261,12 @@
         "max_threads_max": 1024
       }
     },
-    "computeSLAmpKernel": {
-      "pattern": "computeSLAmpKernel",
+    "computeSLAmpKernelFast": {
+      "pattern": "computeSLAmpKernelFast",
       "launch_block_size": 256,
       "measured": {
         "count": 1,
-        "max_stack": 1088,
+        "max_stack": 1872,
         "max_reg": 254,
         "max_shared": 0,
         "max_threads": null

@@ -202,7 +202,7 @@ struct RegionBudget {
 //   resident_a_bytes        常驻 A 表（amp_offsets[g].back() * amp_elem_bytes，exact）
 //   sl_table_peak_bytes     静态 SL 表峰值（n_resident*n_polar*sl_peak_count*16）
 //   sl_table_aux_bytes      cas 辅助缓冲上界（σ 动量数组/decayNodes/slComb/polMap 等）
-//   sl_scratch_peak_bytes   computeSLAmps 瞬时 d_amp_buffer 峰值上界（与 nEv 同阶）
+//   sl_scratch_peak_bytes   FastSLAmp 单批 scratch + per-call 表峰值上界
 //   runtime_cache_bytes     AmpCalc 持久缓存上界（dF/prop6/kin/static/d_T/metadata/aux；
 //                           多卡 primary 含 d_grad_per_gpu_ reduce scratch）
 //   nll_workspace_bytes     NLL 持久+scratch workspace 上界（含 primary 专属缓冲 +

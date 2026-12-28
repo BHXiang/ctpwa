@@ -44,9 +44,11 @@
 //                           d_mom_structs/d_mom_tab/d_sign_tab/d_decayNodes/
 //                           d_slCombination/d_polarization_map）上界；cas 释放后
 //                           仅保留 σ=0 动量，本预算取全量上界（安全）。
-//       sl_scratch_peak   = max_cas( min(nEv, SL 批上限) * scratch_per_sl * 16 +
-//                           3*nNodes*4 )（computeSLAmps 瞬时 d_amp_buffer/
-//                           d_dimj 峰值；CTPWA_SL_BATCH_MB 控制单批上限）。
+//       sl_scratch_peak   = max_cas( min(nEv, SL 批上限) * fast_slamp_scratch_per_sl
+//                           * 16 + fast_slamp_table_bytes )（FastSLAmp 单核瞬时
+//                           per-batch scratch + 每次调用的 Wigner-D/CG/球谐表；
+//                           CTPWA_SL_BATCH_MB 控制单批 scratch 上限；预算公式与
+//                           include/amplitude/SLAmpBudget.h 共享）。
 //       runtime_cache     = Σ_blocks [d_resonances + d_all_params + d_all_channels
 //                           （channels + AST aux 上界）] + **offset caches**
 //                           （d_ev_off_cache_/d_amp_off_cache_ 始终计入：getAmps/
@@ -130,6 +132,7 @@
 
 #include <CudaCompat.h>   // 非 CUDA 构建的 float2/cuDoubleComplex + CTPWA_HAS_CUDA
 #include <Resonance.cuh>  // DeviceResonance / ResModelType（纯 host）
+#include <amplitude/SLAmpBudget.h>
 #include <runtime/AmpProgram.h>
 
 #include <algorithm>
@@ -461,7 +464,7 @@ struct ChainBudgetInfo {
     int n_nodes = 0;
     int n_particles = 0;            // 该 chain 的 cas 索引空间粒子数（节点 ∪ 末态）
     std::size_t sl_slots = 0;       // Σ len(sl_combinations)
-    std::size_t scratch_per_sl = 0; // computeSLAmps 每 SL 每事件 scratch 元素数
+    ctpwa::FastSLAmpBudget fast_sl; // 唯一 FastSLAmp 路径的 scratch/table 预算
 };
 
 struct BlockBudgetInfo {
@@ -499,59 +502,6 @@ struct FitStaticModel {
     std::size_t uh_sum_nsl_npr_nsigma = 0;
     std::size_t uh_sum_nres = 0;
 };
-
-std::size_t compute_scratch_per_sl(const AmpProgramChain& chain)
-{
-    std::vector<std::string> labels;
-    std::vector<std::size_t> shapes;
-    std::size_t scratch = 0;
-    for (std::size_t ni = 0; ni < chain.nodes.size(); ++ni) {
-        const DecayNodeHost& node = chain.nodes[ni];
-        const auto& jv = node.amp.getJValues();
-        const int dj = std::max(1, jv[0]);
-        const int dj1 = std::max(1, jv[1]);
-        const int dj2 = std::max(1, jv[2]);
-        const std::size_t amp_size =
-            static_cast<std::size_t>(dj) * dj1 * dj2;
-        const int max_dim = std::max(dj1, dj2);
-        const std::size_t transient =
-            2 * amp_size + static_cast<std::size_t>(dj1) * dj1 +
-            static_cast<std::size_t>(dj2) * dj2 +
-            2 * static_cast<std::size_t>(max_dim) * max_dim;
-        scratch += amp_size + transient;
-        if (ni == 0) {
-            labels = {node.mother, node.daug1, node.daug2};
-            shapes = {static_cast<std::size_t>(dj),
-                      static_cast<std::size_t>(dj1),
-                      static_cast<std::size_t>(dj2)};
-            continue;
-        }
-        std::size_t contract_index = labels.size();
-        for (std::size_t j = 0; j < labels.size(); ++j) {
-            if (labels[j] == node.mother) {
-                contract_index = j;
-                break;
-            }
-        }
-        if (contract_index == labels.size())
-            throw std::runtime_error(
-                "buildFitExecutionPlan: chain '" + chain.chain_name +
-                "' node " + std::to_string(ni) + " mother '" + node.mother +
-                "' not found in previous node labels (cannot size SL scratch)");
-        std::size_t out = 1;
-        for (std::size_t j = 0; j < shapes.size(); ++j)
-            if (j != contract_index) out *= shapes[j];
-        out *= static_cast<std::size_t>(dj1) * dj2;
-        scratch += out;
-        labels.erase(labels.begin() + static_cast<std::ptrdiff_t>(contract_index));
-        shapes.erase(shapes.begin() + static_cast<std::ptrdiff_t>(contract_index));
-        labels.push_back(node.daug1);
-        shapes.push_back(static_cast<std::size_t>(dj1));
-        labels.push_back(node.daug2);
-        shapes.push_back(static_cast<std::size_t>(dj2));
-    }
-    return scratch;
-}
 
 FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_elem,
                                     const ExecutionPolicy& policy)
@@ -599,7 +549,13 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
                     " sl_combinations entry length != node count");
             cb.sl_slots += combo.size();
         }
-        cb.scratch_per_sl = compute_scratch_per_sl(chain);
+        cb.fast_sl = ctpwa::fast_slamp_budget_for_chain(chain);
+        if (cb.n_slcombs > 0 && cb.fast_sl.scratch_per_sl == 0) {
+            throw std::runtime_error(
+                "buildFitExecutionPlan: chain program " + std::to_string(ci) +
+                " ('" + chain.chain_name +
+                "') has invalid FastSLAmp budget (empty SL table or node graph)");
+        }
         out.full_sl_rows +=
             static_cast<std::size_t>(cb.n_slcombs) * static_cast<std::size_t>(cb.n_sigma);
         std::set<std::string> chain_particles = final_particles;
@@ -867,7 +823,10 @@ std::size_t cas_aux_for_gpu(const FitStaticModel& model, int n_ev,
     return aux;
 }
 
-// computeSLAmps 瞬时 scratch 峰值上界（每卡；max over chains）。
+// FastSLAmp 瞬时 scratch + per-call 表峰值上界（每卡；max over chains）。
+// 公式与 computeSLAmpsImpl / SLAmpBudget.h 逐项一致：
+//   n_events_batch = min(nEv, cap / (fast_scratch_per_sl * 16))
+//   peak = n_events_batch * fast_scratch_per_sl * 16 + fast_table_bytes
 // sl_batch_bytes 来自冻结的 ExecutionPolicy（CTPWA_SL_BATCH_MB 在计划期一次读取；
 // 不再在此二次 getenv）。cas 构造后将收到同一 setSlBatchBytes 值。
 std::size_t sl_scratch_peak_for_gpu(const FitStaticModel& model, int n_ev,
@@ -878,19 +837,20 @@ std::size_t sl_scratch_peak_for_gpu(const FitStaticModel& model, int n_ev,
     const std::size_t cap = static_cast<std::size_t>(sl_batch_bytes);
     std::size_t peak = 0;
     for (const ChainBudgetInfo& c : model.chains) {
+        if (c.fast_sl.scratch_per_sl == 0) continue;  // no SL table / empty chain
         int bs = batch_size;
-        if (c.scratch_per_sl > 0) {
-            const std::size_t per_batch =
-                static_cast<std::size_t>(bs) * c.scratch_per_sl * kSlElemBytes;
-            if (per_batch > cap) {
-                const std::size_t denom = c.scratch_per_sl * kSlElemBytes;
-                bs = static_cast<int>(std::max<std::size_t>(1, cap / denom));
-            }
+        const std::size_t per_batch =
+            static_cast<std::size_t>(bs) * c.fast_sl.scratch_per_sl *
+            kSlElemBytes;
+        if (per_batch > cap) {
+            const std::size_t denom = c.fast_sl.scratch_per_sl * kSlElemBytes;
+            bs = static_cast<int>(std::max<std::size_t>(1, cap / denom));
         }
         const int nb = std::min(n_ev, bs);
         const std::size_t bytes =
-            static_cast<std::size_t>(nb) * c.scratch_per_sl * kSlElemBytes +
-            3 * static_cast<std::size_t>(c.n_nodes) * sizeof(int);
+            static_cast<std::size_t>(nb) * c.fast_sl.scratch_per_sl *
+                kSlElemBytes +
+            c.fast_sl.table_bytes;
         peak = std::max(peak, bytes);
     }
     return peak;

@@ -21,6 +21,7 @@
 #include <Amplitude.cuh>   // LorentzVector
 #include <ComplexType.h>   // ctComplex
 
+#include <complex>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -152,6 +153,30 @@ public:
     void evaluateBatchAmplitudes(const ResidentMomentaBatchView& batch,
                                  const double* theta_dev,
                                  const std::vector<ctComplex*>& out_amplitudes);
+    // 矩阵误差：θ 交叉导数矩阵（原始 dI，[n_theta][npartials²]）累加到 host out_dI。
+    // 必须在最近一次 evaluateBatchAmplitudes 的 batch 状态仍有效时调用（同一批 A）。
+    // A 表按 [event][polar][amp] 布局，weights 按样本事件 local 下标；仅 double .so
+    // 的矩阵误差路径使用。buffer 生命周期由调用方保证。
+    void accumulateBatchThetaDI(
+        const std::vector<ctComplex*>& amps_per_gpu,
+        const std::vector<int>& n_events_per_gpu,
+        int active_gpus,
+        const std::vector<double*>& weights_per_gpu,
+        const std::vector<std::vector<int>>& events_offsets,
+        const std::vector<std::vector<int>>& amp_offsets,
+        const std::vector<int>& n_slvectors,
+        const std::vector<std::complex<double>>& v_host,
+        std::vector<double>& out_dI);
+    // 矩阵误差：fit/resident 上下文 phsp 段的 θ 交叉导数（不重扫样本，直接消费
+    // ensureAmplitudes/recomputeResidentTheta 已生成的 A 与 d_dF 表）。
+    void accumulateResidentPhspThetaDI(
+        const std::vector<ctComplex*>& amps_per_gpu,
+        const std::vector<double*>& phsp_weights_per_gpu,
+        const std::vector<std::vector<int>>& events_offsets,
+        const std::vector<std::vector<int>>& amp_offsets,
+        const std::vector<int>& n_slvectors,
+        const std::vector<std::complex<double>>& v_host,
+        std::vector<double>& out_dI);
 
     bool fitMode() const;
     int fitNGpus() const;

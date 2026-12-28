@@ -8,9 +8,11 @@
 #include "DevBuffer.h"
 #include "MixedPrecision.h"
 #include "TruthIntegrals.h"
+#include <FastGram.cuh>
 
 #include <rootio/RootIO.h>
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -107,6 +109,7 @@ double computeFileBatchIntegrals(
 
         // 逐事件权重（可选）: <file_key>_weights
         std::vector<double> h_weights;
+        bool has_negative_weights = false;
         double weight_sum = static_cast<double>(total_events);
         const std::string weights_key = file_key + "_weights";
         if (data_files.count(weights_key) > 0) {
@@ -138,6 +141,7 @@ double computeFileBatchIntegrals(
             if (n_neg > 0)
                 std::cerr << "Warning: [" << weights_key << "] 含 " << n_neg
                           << " 个负权重（计入 Σw = " << weight_sum << "）" << std::endl;
+            has_negative_weights = (n_neg > 0);
         }
 
         // 真值积分的 θ：本路径重建振幅用的是配置粒子对象（m0/Γ0 = 配置初值），
@@ -184,6 +188,40 @@ double computeFileBatchIntegrals(
         memprobe("enter", -1);
         const size_t ws_cplx = (size_t)batch_size * (size_t)std::max(1, ctx.n_polar);
         const size_t ws_mat  = (size_t)std::max(1, ctx.n_amplitudes) * ws_cplx;
+        // Gram 模式（矩阵误差）：本趟只算 A 与 B = Σw A A^H，丢弃 A 后由调用方在
+        // host 上用 B 收缩出中心/所有扰动方向的矩阵；ws_matrix 复用为 B 的输出
+        // （gram 模式下 computeTruthIntegrals 不再使用它）。
+        const bool gram_mode = ctx.gram_re != nullptr && ctx.gram_im != nullptr;
+        const size_t gram_n2 =
+            (size_t)ctx.n_amplitudes * (size_t)ctx.n_amplitudes;
+        if (gram_mode) {
+            const size_t n2 = gram_n2;
+            TORCH_CHECK(!ctIsFloatComplex,
+                "BatchIntegrals: Gram 模式仅支持 double 精度 .so");
+            TORCH_CHECK(ctx.gram_re->size() == n2 && ctx.gram_im->size() == n2,
+                "BatchIntegrals: gram 输出长度 ", ctx.gram_re->size(), "/",
+                ctx.gram_im->size(), " != n_amp² = ", n2);
+            TORCH_CHECK(ws_mat >= n2,
+                "BatchIntegrals: Gram 输出放不进 ws_matrix (ws_mat=", ws_mat,
+                ", n_amp²=", n2, "); 调用方应检查 batch_scan_events*n_polar >= n_amp");
+        }
+        // 融合 Gram 核（CUDA、double .so、nA<=31、partial 复用 ws_matrix 尾部）。
+        // partial 需要的空间 nA(nA+1)/2 个 Cplx 与 ws_matrix 元素同宽；放不下则
+        // 回退原有 upcast+cuBLAS 路径。负权重保持旧路径（旧路径会产生 NaN，
+        // 新核会静默置零，语义不同）。
+        bool fast_gram_path = false;
+#if defined(CTPWA_HAS_CUDA)
+        // CTPWA_FAST_GRAM=0 仅用于 A/B 调试（默认启用；见 CTPWA_VERBOSE 同类诊断开关）。
+        const char* fg_env = std::getenv("CTPWA_FAST_GRAM");
+        const bool fast_gram_enabled = !(fg_env != nullptr && fg_env[0] == '0');
+        if (gram_mode && fast_gram_enabled &&
+            fastgram::fast_gram_supported(ctx.n_amplitudes) &&
+            !has_negative_weights) {
+            const size_t pairs =
+                (size_t)ctx.n_amplitudes * (size_t)(ctx.n_amplitudes + 1) / 2;
+            fast_gram_path = ws_mat >= gram_n2 + pairs;
+        }
+#endif
         // Phase 2C 复审加固：workspace 由 DevBuffer 统一 RAII 持有（构造即分配、
         // 析构即释放）；分配到一半失败（OOM）/后续 kernel 抛异常时，已分配的缓冲
         // 由 vector 析构自动回收，不再依赖手写 ws_guard。数值/尺寸不变。
@@ -196,7 +234,8 @@ double computeFileBatchIntegrals(
         std::vector<ctComplex*> ws_matrix(ctx.n_gpus, nullptr);
         std::vector<ctComplex*> ws_upcast(ctx.n_gpus, nullptr);
         std::vector<double*> ws_weights(ctx.n_gpus, nullptr);   // 仅加权时分配
-        const bool need_upcast = ctx.float_amps && !ctIsFloatComplex;
+        const bool need_upcast =
+            ctx.float_amps && !ctIsFloatComplex && !fast_gram_path;
         const bool need_weights = !h_weights.empty();
         // 当前批的 A 表；异常（kernel 报错等）时也要释放。
         MultiGpuStorage<ctComplex> d_batch_amps;
@@ -296,6 +335,89 @@ double computeFileBatchIntegrals(
             (*ctx.events_offsets) = t_ev_off; (*ctx.amp_offsets) = t_amp_off;
             d_batch_amps = ctx.calculate_amplitudes(Vp4_tpg, active_gpus, d_theta);
             memprobe("after-amps", start);
+            // θ 交叉导数必须在任何权重缩放/上转之前读原始 A；回调按 batch
+            // 本地 offsets 累加到 host theta_dI；只读 d_batch_amps，不改 A。
+            if (ctx.theta_dI != nullptr && ctx.theta_cross) {
+                ctx.theta_cross(d_batch_amps, batch_ev_per_gpu, active_gpus,
+                                ws_weights);
+            }
+
+            if (gram_mode) {
+                const size_t n2 =
+                    (size_t)ctx.n_amplitudes * (size_t)ctx.n_amplitudes;
+                for (int g = 0; g < active_gpus; ++g) {
+                    const int nev = batch_ev_per_gpu[g];
+                    if (nev <= 0) continue;
+                    ctpwa::ensure_device(g);
+                    const int nElem = nev * ctx.n_polar * ctx.n_amplitudes;
+                    const double* d_w = (ws_weights[g] != nullptr) ? ws_weights[g] : nullptr;
+                    if (fast_gram_path) {
+#if defined(CTPWA_HAS_CUDA)
+                        const size_t scratch_elems = ws_mat - n2;
+                        const bool ok = fastgram::fast_gram_launch(
+                            g, d_batch_amps.data()[g], ctx.float_amps, d_w,
+                            (long long)nev * (long long)ctx.n_polar,
+                            ctx.n_polar, ctx.n_amplitudes, 1.0,
+                            ws_matrix[g], ws_matrix[g] + n2, scratch_elems);
+                        TORCH_CHECK(ok,
+                            "BatchIntegrals: fused Gram launch failed (nA=",
+                            ctx.n_amplitudes, ", K=", nev * ctx.n_polar, ")");
+#else
+                        TORCH_CHECK(false,
+                            "BatchIntegrals: fused Gram path unavailable on CPU build");
+#endif
+                    } else {
+                        const ctComplex* A = nullptr;
+                        if (ctx.float_amps) {
+                            // 混合精度：float2 批振幅先上转到 ws_upcast[g]（double），
+                            // 再按 √w 就地缩放。ws_matrix[g] 留给 Gram 输出。
+                            ctComplex* dbl = upcastAmpSegToDouble(
+                                d_batch_amps.data()[g], (size_t)nElem, ws_upcast[g]);
+                            if (d_w != nullptr) {
+                                const int grid = (nElem + 255) / 256;
+                                CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0,
+                                    dbl, d_w, nev, ctx.n_polar, ctx.n_amplitudes, 1.0, 0);
+                            }
+                            A = dbl;
+                        } else {
+                            // double .so 且非混合精度：ctComplex 就是 cuDoubleComplex。
+                            // 批振幅表之后不再使用（Gram 模式跳过 BF 收缩），可就地缩放。
+                            ctComplex* src = d_batch_amps.data()[g];
+                            if (d_w != nullptr) {
+                                const int grid = (nElem + 255) / 256;
+                                CTPWA_LAUNCH(scalePhspAmpsKernel, grid, 256, 0,
+                                    src, d_w, nev, ctx.n_polar, ctx.n_amplitudes, 1.0, 0);
+                            }
+                            A = src;
+                        }
+                        cublasHandle_t handle = nullptr;
+                        TORCH_CHECK(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS,
+                            "BatchIntegrals: Gram cublasCreate 失败");
+                        ctComplex alpha = ctMake(1.0, 0.0);
+                        ctComplex beta = ctMake(0.0, 0.0);
+                        const cublasStatus_t st = CUBLAS_CGEMM(handle,
+                            CUBLAS_OP_N, CUBLAS_OP_C, ctx.n_amplitudes, ctx.n_amplitudes,
+                            nev * ctx.n_polar, &alpha, A, ctx.n_amplitudes, A,
+                            ctx.n_amplitudes, &beta, ws_matrix[g],
+                            ctx.n_amplitudes);
+                        (void)cublasDestroy(handle);
+                        TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS,
+                            "BatchIntegrals: Gram CGEMM 失败 (status=", (int)st, ")");
+                    }
+                    std::vector<ctComplex> hg(n2);
+                    TORCH_CHECK(cudaMemcpy(hg.data(), ws_matrix[g],
+                            n2 * sizeof(ctComplex), cudaMemcpyDeviceToHost) ==
+                            cudaSuccess,
+                        "BatchIntegrals: Gram cudaMemcpy 失败");
+                    for (size_t k = 0; k < n2; ++k) {
+                        (*ctx.gram_re)[k] += (double)hg[k].x;
+                        (*ctx.gram_im)[k] += (double)hg[k].y;
+                    }
+                }
+                d_batch_amps.clear();
+                memprobe("after-gram", start);
+                continue;
+            }
 
             // Center (+ square)
             computeTruthIntegrals(ev_center, d_batch_amps.data(), batch_ev_per_gpu,

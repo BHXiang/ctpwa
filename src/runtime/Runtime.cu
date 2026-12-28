@@ -2054,6 +2054,88 @@ void AmplitudeRuntime::Impl::evaluate_batch_amplitudes(
     }
 }
 
+// 矩阵误差：θ 交叉导数矩阵。batch 版本消费最近一次 evaluateBatchAmplitudes 在
+// scan_ctx 留下的 A/∂A/∂θ 表；resident 版本消费 fit_ctx 的 phsp 段（不重扫样本）。
+void AmplitudeRuntime::accumulateBatchThetaDI(
+    const std::vector<ctComplex*>& amps_per_gpu,
+    const std::vector<int>& n_events_per_gpu,
+    int active_gpus,
+    const std::vector<double*>& weights_per_gpu,
+    const std::vector<std::vector<int>>& events_offsets,
+    const std::vector<std::vector<int>>& amp_offsets,
+    const std::vector<int>& n_slvectors,
+    const std::vector<std::complex<double>>& v_host,
+    std::vector<double>& out_dI)
+{
+    if (!impl_ || !impl_->scan_ctx)
+        throw std::runtime_error(
+            "AmplitudeRuntime::accumulateBatchThetaDI: no batch scan context");
+    const int n_theta = impl_->program->nTheta();
+    if (n_theta <= 0) return;
+    const int n_amp = impl_->program->nAmplitudes();
+    const int n_polar = impl_->program->nPolarizations();
+    const int ng = std::min(active_gpus,
+                            (int)std::min(amps_per_gpu.size(), n_events_per_gpu.size()));
+    for (int g = 0; g < ng; ++g) {
+        if (amps_per_gpu[g] == nullptr || n_events_per_gpu[g] <= 0) continue;
+        if (g >= (int)events_offsets.size() || g >= (int)amp_offsets.size()) continue;
+        if (events_offsets[g].size() < 2 || amp_offsets[g].empty()) continue;
+        const int ev_begin = events_offsets[g][0];
+        if (ev_begin != 0) continue;  // 当前 batch/resident 的 phsp 段从 0 开始
+        const int n_ev = std::min(n_events_per_gpu[g],
+                                  events_offsets[g][1] - ev_begin);
+        if (n_ev <= 0) continue;
+        const double* w = (g < (int)weights_per_gpu.size())
+                              ? weights_per_gpu[g] : nullptr;
+        const int amp_ev0 = amp_offsets[g][0];
+        ctpwa::ensure_device(g);
+        impl_->scan_ctx->amp_calc.accumulateThetaDerivativeMatricesOnGpu(
+            g, amps_per_gpu[g], ev_begin, n_ev, amp_ev0, n_amp, n_polar, w,
+            n_slvectors, v_host, n_theta, out_dI);
+    }
+    ctpwa::ensure_device(impl_->scan_ctx->theta_dev);
+}
+
+void AmplitudeRuntime::accumulateResidentPhspThetaDI(
+    const std::vector<ctComplex*>& amps_per_gpu,
+    const std::vector<double*>& phsp_weights_per_gpu,
+    const std::vector<std::vector<int>>& events_offsets,
+    const std::vector<std::vector<int>>& amp_offsets,
+    const std::vector<int>& n_slvectors,
+    const std::vector<std::complex<double>>& v_host,
+    std::vector<double>& out_dI)
+{
+    if (!impl_ || !impl_->fit_mode || !impl_->fit_ctx)
+        throw std::runtime_error(
+            "AmplitudeRuntime::accumulateResidentPhspThetaDI: requires fit runtime");
+    const int n_theta = impl_->program->nTheta();
+    if (n_theta <= 0) return;
+    const int n_amp = impl_->program->nAmplitudes();
+    const int n_polar = impl_->program->nPolarizations();
+    const int ng = std::min(impl_->fit_n_gpus, (int)amps_per_gpu.size());
+    for (int g = 0; g < ng; ++g) {
+        if (amps_per_gpu[g] == nullptr) continue;
+        if (g >= (int)events_offsets.size() || g >= (int)amp_offsets.size()) continue;
+        if (events_offsets[g].size() < 2 || amp_offsets[g].size() < 2) continue;
+        const int ev_begin = events_offsets[g][0];
+        if (ev_begin != 0) continue;
+        const int nP = events_offsets[g][1] - ev_begin;
+        if (nP <= 0) continue;
+        const size_t amp_elems =
+            (size_t)(amp_offsets[g][1] - amp_offsets[g][0]);
+        // streaming phsp_freed：残差 A 表不含 phsp 段（或长度不匹配）→ 不伪造 θ 项。
+        if (amp_elems < (size_t)nP * (size_t)n_amp * (size_t)n_polar) continue;
+        const double* w = (g < (int)phsp_weights_per_gpu.size())
+                              ? phsp_weights_per_gpu[g] : nullptr;
+        const int amp_ev0 = amp_offsets[g][0];
+        ctpwa::ensure_device(g);
+        impl_->fit_ctx->amp_calc.accumulateThetaDerivativeMatricesOnGpu(
+            g, amps_per_gpu[g], ev_begin, nP, amp_ev0, n_amp, n_polar, w,
+            n_slvectors, v_host, n_theta, out_dI);
+    }
+    ctpwa::ensure_device(impl_->fit_primary_dev);
+}
+
 std::vector<AmplitudeDerivativeBlock>
 AmplitudeRuntime::Impl::derivative_blocks() const
 {

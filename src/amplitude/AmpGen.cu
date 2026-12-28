@@ -1,4 +1,6 @@
 #include <AmpGen.cuh>
+#include <FastSLAmp.cuh>
+#include <SLAmpBudget.h>
 #include "Backend.h"  // CTPWA_KERNEL / CTPWA_LAUNCH(_P) / 双后端
 #include "DeviceGuard.h"  // ctpwa::ensure_device / DeviceGuard
 #include <PermTopology.h>   // ctpwa::buildPermTopology（P3 抽出的纯 host 算法）
@@ -17,9 +19,11 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <complex>
 #include <cstddef>
 #include <iostream>
 #include <map>
+#include <type_traits>
 
 // ============================================================
 // nPolar 分派（CTPWA_POL_MODE 调试覆盖）:
@@ -1068,21 +1072,15 @@ void AmpCasDecay::computeSLAmpsImpl(
                        (size_t)nSigma * sizeof(DeviceMomenta), cudaMemcpyHostToDevice);
         }
 
-        // 准备设备端的衰变链信息
-        int* d_dimj, * d_dimj1, * d_dimj2;
-        cudaMalloc(&d_dimj, desc_.nodes().size() * sizeof(int));
-        cudaMalloc(&d_dimj1, desc_.nodes().size() * sizeof(int));
-        cudaMalloc(&d_dimj2, desc_.nodes().size() * sizeof(int));
-        cudaMemcpy(d_dimj, host_dj.data(), desc_.nodes().size() * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_dimj1, host_dj1.data(), desc_.nodes().size() * sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_dimj2, host_dj2.data(), desc_.nodes().size() * sizeof(int), cudaMemcpyHostToDevice);
-
-        // 将衰变节点复制到设备
+        // 准备设备端的衰变链信息（FastSLAmp 是唯一 SL 振幅核；旧 computeSLAmpKernel
+        // 路径与 CTPWA_FAST_SLAMP 开关已移除，CUDA/CPU 共用同一实现）。
         d_decayNodes_[i].allocate(static_cast<int>(i), desc_.nodes().size());
-        cudaMemcpy(d_decayNodes_[i].data(), host_decayNodes.data(), desc_.nodes().size() * sizeof(DecayNode), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_decayNodes_[i].data(), host_decayNodes.data(),
+                   desc_.nodes().size() * sizeof(DecayNode), cudaMemcpyHostToDevice);
 
-        // 准备设备端的SL组合
+        // 准备设备端的 SL 组合（combo-major / node-minor 扁平布局，FastPlan 契约）。
         std::vector<SL> host_slCombinations;
+        host_slCombinations.reserve(desc_.nSLCombs() * desc_.nodes().size());
         for (size_t slIdx = 0; slIdx < slCombinations.size(); ++slIdx)
         {
             for (const auto& sl : slCombinations[slIdx])
@@ -1091,9 +1089,9 @@ void AmpCasDecay::computeSLAmpsImpl(
             }
         }
 
-        // 传递SL组合到设备
         d_slCombination_[i].allocate(static_cast<int>(i), host_slCombinations.size());
-        cudaMemcpy(d_slCombination_[i].data(), host_slCombinations.data(), host_slCombinations.size() * sizeof(SL), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_slCombination_[i].data(), host_slCombinations.data(),
+                   host_slCombinations.size() * sizeof(SL), cudaMemcpyHostToDevice);
 
         // 上传极化 mask 到设备
         if (!h_polarization_map_.empty()) {
@@ -1102,148 +1100,186 @@ void AmpCasDecay::computeSLAmpsImpl(
                 h_polarization_map_.size() * sizeof(int), cudaMemcpyHostToDevice);
         }
 
-        // 精确模拟 computeSLAmpKernel 设备端 buffer_used 记账，得到每 sl scratch 用量。
-        // 每节点: node_amp(dj*dj1*dj2) + pwa_amp 暂存(2*total + trans1 + trans2 + massive_shared)；
-        // 每节点(ni>0): 缩并输出 Π(outputShape)，outputShape = 现形状去掉母粒子维 + [dj1, dj2]。
-        // buffer_used 在 kernel 内每 sl 重置，故每事件只需一份每 sl 用量（不乘 desc_.nSLCombs()）。
-        std::vector<int> h_labels;
-        std::vector<int> h_shapes;
-        size_t scratch_per_sl = 0;
-        for (size_t ni = 0; ni < desc_.nodes().size(); ++ni)
-        {
-            const DecayNode& node = host_decayNodes[ni];
-            int dim_j = host_dj[ni];
-            int dim_j1 = host_dj1[ni];
-            int dim_j2 = host_dj2[ni];
+        // 无事件或空 SL 表：不建表、不分配 SL scratch；保持与计划一致的 0 峰值。
+        if (nEvents_[i] == 0 || desc_.nSLCombs() == 0 || host_slCombinations.empty())
+            continue;
 
-            size_t amp_size = (size_t)dim_j * dim_j1 * dim_j2;
-            int max_dim = max(dim_j1, dim_j2);
-            size_t transient = 2 * amp_size + (size_t)dim_j1 * dim_j1 +
-                (size_t)dim_j2 * dim_j2 + 2 * (size_t)max_dim * max_dim;
-            scratch_per_sl += amp_size + transient;
+        // ---- FastSLAmp 计划 + 预算（与 ExecutionPlan 共享 SLAmpBudget.h）----
+        FastPlan fast_plan = build_fast_plan((int)desc_.nSLCombs(), host_decayNodes,
+            host_dj, host_dj1, host_dj2, host_slCombinations);
+        if (fast_plan.nSL <= 0 || fast_plan.maxAmp <= 0 || fast_plan.transT <= 0)
+            throw std::runtime_error("FastSLAmp: invalid plan");
 
-            if (ni == 0)
-            {
-                h_labels = { node.mother_idx, node.daug1_idx, node.daug2_idx };
-                h_shapes = { dim_j, dim_j1, dim_j2 };
-                continue;
-            }
-
-            int contractIndex = -1;
-            for (int j = 0; j < (int)h_labels.size(); ++j)
-            {
-                if (h_labels[j] == node.mother_idx) { contractIndex = j; break; }
-            }
-            if (contractIndex < 0)
-            {
-                std::cerr << "Error: Mother particle not found in labels" << std::endl;
-                break;
-            }
-
-            size_t out = 1;
-            for (int j = 0; j < (int)h_shapes.size(); ++j)
-                if (j != contractIndex) out *= h_shapes[j];
-            out *= (size_t)dim_j1 * dim_j2;
-            scratch_per_sl += out;
-
-            h_labels.erase(h_labels.begin() + contractIndex);
-            h_shapes.erase(h_shapes.begin() + contractIndex);
-            h_labels.push_back(node.daug1_idx);
-            h_shapes.push_back(dim_j1);
-            h_labels.push_back(node.daug2_idx);
-            h_shapes.push_back(dim_j2);
+        std::vector<int> budget_sl_L;
+        budget_sl_L.reserve(host_slCombinations.size());
+        for (const auto& sl : host_slCombinations) budget_sl_L.push_back(sl.L);
+        std::vector<std::string> budget_mother, budget_daug1, budget_daug2;
+        budget_mother.reserve(host_decayNodes.size());
+        budget_daug1.reserve(host_decayNodes.size());
+        budget_daug2.reserve(host_decayNodes.size());
+        for (const auto& nd : desc_.nodes()) {
+            budget_mother.push_back(nd.mother);
+            budget_daug1.push_back(nd.daug1);
+            budget_daug2.push_back(nd.daug2);
+        }
+        const ctpwa::FastSLAmpBudget fast_budget =
+            ctpwa::fast_slamp_budget_from_arrays(
+                host_dj, host_dj1, host_dj2,
+                budget_mother, budget_daug1, budget_daug2, budget_sl_L);
+        const std::size_t fast_scratch_per_ev = fast_budget.scratch_per_sl;
+        if (fast_scratch_per_ev == 0 ||
+            fast_scratch_per_ev !=
+                static_cast<std::size_t>(3 * fast_plan.maxAmp + fast_plan.transT)) {
+            throw std::runtime_error("FastSLAmp: budget/plan scratch mismatch");
+        }
+        const std::size_t ttab_elems =
+            (std::size_t)(FT_MAXD + 1) * FT_MAXD * FT_MAXD * FT_MAXTERMS;
+        const std::size_t table_bytes =
+            (fast_plan.dims.size() + fast_plan.desc.size() +
+             fast_plan.cgOff.size() + fast_plan.sphOff.size()) * sizeof(int) +
+            (2 * static_cast<std::size_t>(fast_plan.slCgStride) +
+             static_cast<std::size_t>(fast_plan.slSphStride)) * sizeof(double) +
+            ttab_elems * sizeof(FTEntry);
+        if (table_bytes != fast_budget.table_bytes) {
+            throw std::runtime_error("FastSLAmp: budget/plan table mismatch");
         }
 
-        // 批次大小按 scratch 显存上界（每批默认 ≤ 2GB，可用 CTPWA_SL_BATCH_MB 调低
-        // 以压低构造期峰值——大样本/长链下 scratch_per_sl 可观，单批可达 GB 级），
-        // 默认 100 万事件/批。Phase 2C 复审加固：上限来自冻结策略
-        // （sl_batch_bytes_，构造期 env 快照或 RuntimeContext 用 plan.policy 覆盖），
-        // 执行路径不再 getenv。
+        // 批次大小按 FastSLAmp 每事件 scratch 上界（默认 ≤ 1M 事件/批；可用
+        // CTPWA_SL_BATCH_MB 调低）。计划层 sl_scratch_peak_for_gpu 使用同一公式。
         int batch_size = 1000000;
         {
-            size_t per_batch = (size_t)batch_size * scratch_per_sl *
-                sizeof(thrust::complex<double>);
-            const size_t cap = sl_batch_bytes_;
-            if (per_batch > cap)
-                batch_size = max(1, (int)(cap /
-                    (scratch_per_sl * sizeof(thrust::complex<double>))));
+            const std::size_t elem_bytes = sizeof(thrust::complex<double>);
+            const std::size_t per_batch =
+                static_cast<std::size_t>(batch_size) * fast_scratch_per_ev * elem_bytes;
+            const std::size_t cap = sl_batch_bytes_;
+            if (per_batch > cap && fast_scratch_per_ev > 0) {
+                batch_size = std::max(1, static_cast<int>(
+                    cap / (fast_scratch_per_ev * elem_bytes)));
+            }
         }
-        int blockSize = 256;
-        int numBlocks = (nEvents_[i] + blockSize - 1) / blockSize;
+        const int blockSize = 256;
 
-        // Phase 2C：记录 computeSLAmps 内临时 kernel scratch 峰值（d_amp_buffer
-        // 单批 n_events*scratch_per_sl*16B + 3*nNodes*4B 维度表）。该峰值不进
-        // slTablePeakBytesPerGpu()（主表口径），单独报告供 sl_scratch_peak 对账。
+        // ---- 驻留表（per-call，调用结束释放；内存计入 sl_scratch_peak）----
+        // int 表与 double 表各打成一个连续缓冲（减少设备分配次数；指针偏移与
+        // FastPlan/SLAmpBudget 的 table_bytes 口径一致）。
+        ctpwa::DevBuffer<int> fast_ints;
+        ctpwa::DevBuffer<double> fast_doubles;
+        ctpwa::DevBuffer<FTEntry> fast_ttab;
+        auto alloc_dev = [&](auto& buf, std::size_t n) {
+            buf.allocate(static_cast<int>(i), n);
+            if (!buf.data())
+                throw std::runtime_error("FastSLAmp 设备缓冲分配失败");
+        };
+        auto copy_to = [&](auto* dst, const auto& v) {
+            if (v.empty()) return;
+            const cudaError_t e = cudaMemcpy(dst, v.data(),
+                v.size() * sizeof(v[0]), cudaMemcpyHostToDevice);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("FastSLAmp H2D 失败: ") +
+                                         cudaGetErrorString(e));
+        };
+        const std::size_t n_dims = fast_plan.dims.size();
+        const std::size_t n_desc = fast_plan.desc.size();
+        const std::size_t n_cgoff = fast_plan.cgOff.size();
+        const std::size_t n_sphoff = fast_plan.sphOff.size();
+        const std::size_t n_ints = n_dims + n_desc + n_cgoff + n_sphoff;
+        const std::size_t n_doubles =
+            2u * static_cast<std::size_t>(fast_plan.slCgStride) +
+            static_cast<std::size_t>(fast_plan.slSphStride);
+        alloc_dev(fast_ints, n_ints);
+        alloc_dev(fast_doubles, n_doubles);
+        alloc_dev(fast_ttab, ttab_elems);
+        int* fast_dims = fast_ints.data();
+        int* fast_desc = fast_dims + n_dims;
+        int* fast_cgoff = fast_desc + n_desc;
+        int* fast_sphoff = fast_cgoff + n_cgoff;
+        double* fast_cg1 = fast_doubles.data();
+        double* fast_cg2 = fast_cg1 + fast_plan.slCgStride;
+        double* fast_sph = fast_cg2 + fast_plan.slCgStride;
+        copy_to(fast_dims, fast_plan.dims);
+        copy_to(fast_desc, fast_plan.desc);
+        copy_to(fast_cgoff, fast_plan.cgOff);
+        copy_to(fast_sphoff, fast_plan.sphOff);
+
+        // 事件无关表：Wigner-D 项表 + CG/球谐归一化。CUDA/CPU 共用同一 kernel。
+        const int total_tt = (FT_MAXD + 1) * FT_MAXD * FT_MAXD;
+        CTPWA_LAUNCH(k_prep_trans_table, (total_tt + 63) / 64, 64, 0,
+            fast_ttab.data(), FT_MAXD + 1);
+        const int total_tab = fast_plan.nSL * fast_plan.nNodes;
+        CTPWA_LAUNCH(k_prep_fast_tables, (total_tab + 63) / 64, 64, 0,
+            d_slCombination_[i].data(), fast_dims,
+            fast_plan.nNodes, fast_plan.nSL,
+            fast_cgoff, fast_sphoff,
+            fast_cg1, fast_cg2, fast_sph);
+        cudaDeviceSynchronize();
         {
-            const std::size_t dimj_bytes = 3 * desc_.nodes().size() * sizeof(int);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("FastSLAmp 预计算失败: ") +
+                                         cudaGetErrorString(e));
+        }
+
+        // Phase 2C：记录 computeSLAmps 内临时 kernel scratch 峰值（FastSLAmp
+        // 单批 n_events*fast_scratch_per_ev*16B + 表；与 ExecutionPlan 公式一致）。
+        {
             std::size_t batch_bytes = 0;
             for (int start = 0; start < nEvents_[i]; start += batch_size) {
                 const int n_events =
-                    (start + batch_size <= nEvents_[i]) ? batch_size
-                                                        : static_cast<int>(nEvents_[i]) - start;
+                    (start + batch_size <= nEvents_[i])
+                        ? batch_size
+                        : static_cast<int>(nEvents_[i]) - start;
                 batch_bytes = std::max(
                     batch_bytes,
-                    static_cast<std::size_t>(n_events) * scratch_per_sl *
+                    static_cast<std::size_t>(n_events) * fast_scratch_per_ev *
                         sizeof(thrust::complex<double>));
             }
             if (sl_scratch_peak_bytes_.size() <= i)
                 sl_scratch_peak_bytes_.resize(static_cast<std::size_t>(i) + 1, 0);
             sl_scratch_peak_bytes_[i] =
-                std::max(sl_scratch_peak_bytes_[i], batch_bytes + dimj_bytes);
+                std::max(sl_scratch_peak_bytes_[i], batch_bytes + table_bytes);
         }
 
-        // 逐 σ 计算 SL 振幅（σ=0 恒等；σ≥1 用重建动量）
+        // 逐 σ 计算 SL 振幅（σ=0 恒等；σ≥1 用重建动量）；每批 scratch 在批末释放。
         for (int s = 0; s < nSigma; ++s)
         {
-            thrust::complex<double>* target = d_slamp_tab_[i].data() + (size_t)s * slamp_row;
+            thrust::complex<double>* target =
+                d_slamp_tab_[i].data() + (size_t)s * slamp_row;
             const DeviceMomenta* dm = d_mom_sigma_[s][i];
             for (int start = 0; start < nEvents_[i]; start += batch_size)
             {
-                int n_events = 0;
-                if (start + batch_size <= nEvents_[i])
-                {
-                    n_events = batch_size;
-                }
-                else
-                {
-                    n_events = nEvents_[i] - start;
-                }
-
-                thrust::complex<double>* d_amp_buffer;
-                cudaMalloc(&d_amp_buffer, n_events * scratch_per_sl * sizeof(thrust::complex<double>));
-                CTPWA_LAUNCH(computeSLAmpKernel, numBlocks, blockSize, 0, 
-                    target, d_amp_buffer, dm, d_decayNodes_[i].data(), d_dimj, d_dimj1,
-                    d_dimj2, d_slCombination_[i].data(), desc_.nSLCombs(), nEvents_[i], nPolarizations_,
-                    desc_.nodes().size(), (int)scratch_per_sl, n_events, start,
-                    d_polarization_map_.empty() ? nullptr : d_polarization_map_[i].data(),
-                    nPolarizations_total_);
-
+                const int n_events =
+                    (start + batch_size <= nEvents_[i])
+                        ? batch_size
+                        : static_cast<int>(nEvents_[i]) - start;
+                ctpwa::DevBuffer<thrust::complex<double>> fscratch(
+                    static_cast<int>(i),
+                    (std::size_t)n_events * 3u * (std::size_t)fast_plan.maxAmp);
+                ctpwa::DevBuffer<thrust::complex<double>> ftrans(
+                    static_cast<int>(i),
+                    (std::size_t)n_events * (std::size_t)fast_plan.transT);
+                if (!fscratch.data() || !ftrans.data())
+                    throw std::runtime_error("FastSLAmp 每批 scratch 分配失败");
+                const int grid = (n_events + blockSize - 1) / blockSize;
+                CTPWA_LAUNCH_P((&computeSLAmpKernelFast<0>), grid, blockSize, 0,
+                    target, fscratch.data(), ftrans.data(), dm,
+                    d_decayNodes_[i].data(), fast_dims,
+                    d_slCombination_[i].data(), fast_plan.nSL, n_events,
+                    nPolarizations_, (int)desc_.nodes().size(),
+                    fast_desc, fast_cgoff, fast_sphoff,
+                    fast_cg1, fast_cg2, fast_sph,
+                    fast_ttab.data(), fast_plan.maxAmp, fast_plan.transT,
+                    (size_t)0, (size_t)0,
+                    d_polarization_map_.empty() ? nullptr
+                                                : d_polarization_map_[i].data(),
+                    nPolarizations_total_, (int)nEvents_[i], start);
                 cudaDeviceSynchronize();
-
-                // 检查CUDA错误
-                cudaError_t err = cudaGetLastError();
+                const cudaError_t err = cudaGetLastError();
                 if (err != cudaSuccess)
-                {
-                    std::cerr << "CUDA error in computeSLAmp: "
-                        << cudaGetErrorString(err)
-                        << " (gpu=" << i << " sigma=" << s
-                        << " nEvents=" << nEvents_[i]
-                        << " nSL=" << desc_.nSLCombs()
-                        << " nPol=" << nPolarizations_
-                        << " nPolTotal=" << nPolarizations_total_
-                        << " batch=" << n_events
-                        << " scratch=" << scratch_per_sl
-                        << " numBlocks=" << numBlocks << ")" << std::endl;
-                }
-
-                cudaFree(d_amp_buffer);
+                    throw std::runtime_error(
+                        std::string("CUDA error in computeSLAmpFast: ") +
+                        cudaGetErrorString(err));
             }
         }
-
-        // 清理临时设备内存
-        cudaFree(d_dimj);
-        cudaFree(d_dimj1);
-        cudaFree(d_dimj2);
 
         // 注意: 这里**不能**释放本次分配的 momenta 缓冲——d_momenta_/d_mom_sigma_ 是
         // 成员，后续路径（reComputeAmps 等）仍会引用；实测在函数末尾 cudaFree 会让
@@ -1252,317 +1288,6 @@ void AmpCasDecay::computeSLAmpsImpl(
     }
     // Phase 2C：本批表分配完成后更新 cas 持有量峰值（主表/辅助表分别记录）。
     updateMemoryPeaks();
-}
-
-// 实现步长计算函数（逻辑不变，步长为int）
-__host__ __device__ void compute_strides(const int* shape, int rank,
-    int* strides)
-{
-    if (rank == 0)
-        return;
-    strides[rank - 1] = 1; // 最后一个维度步长恒为1
-    for (int i = rank - 2; i >= 0; i--)
-    {
-        strides[i] = strides[i + 1] * shape[i + 1];
-    }
-}
-
-// 通用复数张量缩并函数（将float替换为Complex）
-template <int MAX_RANK = 8>
-__device__ static void
-contract(const thrust::complex<double>* A, const int* shape_A, int rank_A,
-    const thrust::complex<double>* B, const int* shape_B, int rank_B,
-    thrust::complex<double>* C, const int* shape_C, int rank_C,
-    const int* contract_dims_A, const int* contract_dims_B,
-    int num_contract_dims)
-{
-
-    // 计算步长（步长类型仍为int）
-    int strides_A[MAX_RANK], strides_B[MAX_RANK], strides_C[MAX_RANK];
-    compute_strides(shape_A, rank_A, strides_A);
-    compute_strides(shape_B, rank_B, strides_B);
-    compute_strides(shape_C, rank_C, strides_C);
-
-    // 计算输出总大小
-    int total_C = 1;
-    for (int i = 0; i < rank_C; i++)
-        total_C *= shape_C[i];
-
-    // 遍历所有输出元素（累加初始值为复数0）
-    for (int idx_c = 0; idx_c < total_C; idx_c++)
-    {
-        thrust::complex<double> sum(0.0, 0.0); // 复数累加器，实部虚部初始为0
-
-        // 线性索引转多维索引（逻辑不变）
-        int indices_C[MAX_RANK];
-        int temp = idx_c;
-        for (int i = rank_C - 1; i >= 0; i--)
-        {
-            indices_C[i] = temp % shape_C[i];
-            temp /= shape_C[i];
-        }
-
-        // 计算缩并维度总大小（逻辑不变）
-        int contract_size = 1;
-        for (int i = 0; i < num_contract_dims; i++)
-        {
-            contract_size *= shape_A[contract_dims_A[i]];
-        }
-
-        // 遍历缩并维度（复数乘法+加法）
-        for (int contract_idx = 0; contract_idx < contract_size; contract_idx++)
-        {
-            int indices_A[MAX_RANK] = { 0 };
-            int indices_B[MAX_RANK] = { 0 };
-
-            // 设置非缩并维度（逻辑不变）
-            int c_pos = 0;
-            for (int i = 0; i < rank_A; i++)
-            {
-                bool is_contract = false;
-                for (int j = 0; j < num_contract_dims; j++)
-                {
-                    if (i == contract_dims_A[j])
-                    {
-                        is_contract = true;
-                        break;
-                    }
-                }
-                if (!is_contract)
-                    indices_A[i] = indices_C[c_pos++];
-            }
-
-            for (int i = 0; i < rank_B; i++)
-            {
-                bool is_contract = false;
-                for (int j = 0; j < num_contract_dims; j++)
-                {
-                    if (i == contract_dims_B[j])
-                    {
-                        is_contract = true;
-                        break;
-                    }
-                }
-                if (!is_contract)
-                    indices_B[i] = indices_C[c_pos++];
-            }
-
-            // 设置缩并维度（逻辑不变）
-            int temp_idx = contract_idx;
-            for (int i = num_contract_dims - 1; i >= 0; i--)
-            {
-                int dim = contract_dims_A[i];
-                int size = shape_A[dim];
-                indices_A[dim] = temp_idx % size;
-                indices_B[contract_dims_B[i]] = temp_idx % size;
-                temp_idx /= size;
-            }
-
-            // 计算线性索引并执行复数累加（A*B为复数乘法，sum+=为复数加法）
-            int idx_a = 0, idx_b = 0;
-            for (int i = 0; i < rank_A; i++)
-                idx_a += indices_A[i] * strides_A[i];
-            for (int i = 0; i < rank_B; i++)
-                idx_b += indices_B[i] * strides_B[i];
-
-            sum += A[idx_a] * B[idx_b]; // 复数核心运算：乘法+加法
-        }
-
-        // 计算C的线性索引并赋值（复数赋值）
-        int idx_c_linear = 0;
-        for (int i = 0; i < rank_C; i++)
-        {
-            idx_c_linear += indices_C[i] * strides_C[i];
-        }
-        C[idx_c_linear] = sum;
-    }
-}
-
-CTPWA_KERNEL void computeSLAmpKernel(
-    thrust::complex<double>* d_amp, thrust::complex<double>* d_amp_buffer,
-    const DeviceMomenta* d_momenta, const DecayNode* d_decayNodes,
-    const int* d_dimj, const int* d_dimj1, const int* d_dimj2,
-    const SL* d_slCombination, int num_sl, int num_events, int num_polar,
-    int decayChain_size, int buffer_size_per_event, int num_batchs,
-    int start_events,
-    const int* d_polarization_map, int num_polar_total)
-{
-    const int eventIdx = CTPWA_TID();
-
-    if (eventIdx >= num_batchs)
-    {
-        return;
-    }
-
-    // 为当前事件分配缓冲区
-    thrust::complex<double>* event_buffer =
-        &d_amp_buffer[eventIdx * buffer_size_per_event];
-
-    for (int slIdx = 0; slIdx < num_sl; ++slIdx)
-    {
-        // 重置 buffer：scratch 每 sl 独立复用（上一 sl 的数据在 slamp 写完后不再需要），
-        // 故 buffer_used 必须在 sl 循环内重置，否则跨 sl 累积越界写下一事件
-        int buffer_used = 0;
-
-        // 存储当前振幅的标签（粒子index）
-        int ampLabels[20]; // 假设最多20个粒子标签
-        int ampLabelCount = 0;
-
-        // 存储当前总振幅的数据、形状和秩
-        thrust::complex<double>* currentAmp = nullptr;
-        // thrust::complex<double> *currentAmp =
-        // &event_buffer[buffer_size_per_event];
-        int currentAmpShape[10]; // 假设最大秩为10
-        int currentAmpRank = 0;
-
-        // 按照节点顺序计算振幅
-        for (int nodeIdx = 0; nodeIdx < decayChain_size; ++nodeIdx)
-        {
-            const DecayNode& node = d_decayNodes[nodeIdx];
-            const SL& sl = d_slCombination[nodeIdx + slIdx * decayChain_size];
-
-            int dim_j = d_dimj[nodeIdx];
-            int dim_j1 = d_dimj1[nodeIdx];
-            int dim_j2 = d_dimj2[nodeIdx];
-
-            // 直接从设备内存获取四动量（σ 拓扑传入已重建的 d_momenta）
-            LorentzVector pDaug1 = d_momenta->getMomentum(start_events + eventIdx, node.daug1_idx);
-            LorentzVector pDaug2 = d_momenta->getMomentum(start_events + eventIdx, node.daug2_idx);
-
-            // node振幅
-            size_t amp_size = dim_j * dim_j1 * dim_j2;
-            thrust::complex<double>* node_amp = &event_buffer[buffer_used];
-            buffer_used += amp_size;
-
-            // 计算振幅（协变张量约定）
-            pwa_amp(node_amp, pDaug1, dim_j1, pDaug2, dim_j2, dim_j, sl.S, sl.L,
-                    &event_buffer[buffer_used]);
-
-            int total_amp_size = dim_j * dim_j1 * dim_j2;
-            int trans1_size = dim_j1 * dim_j1;
-            int trans2_size = dim_j2 * dim_j2;
-            int max_dim = max(dim_j1, dim_j2);
-            int massive_shared_size = 2 * max_dim * max_dim;
-
-            buffer_used += 2 * total_amp_size + trans1_size + trans2_size +
-                massive_shared_size;
-
-            int nodeAmpShape[3] = { dim_j, dim_j1, dim_j2 };
-            int nodeAmpRank = 3;
-
-            if (nodeIdx == 0)
-            {
-                // 第一个节点，直接作为总振幅
-                currentAmp = node_amp;
-                currentAmpRank = 3;
-                currentAmpShape[0] = dim_j;
-                currentAmpShape[1] = dim_j1;
-                currentAmpShape[2] = dim_j2;
-
-                // 设置标签 [mother, daug1, daug2]
-                ampLabels[0] = node.mother_idx;
-                ampLabels[1] = node.daug1_idx;
-                ampLabels[2] = node.daug2_idx;
-                ampLabelCount = 3;
-
-                continue;
-            }
-
-            // 寻找缩并位置（在现有标签中查找母粒子）
-            int contractIndex = -1;
-            for (int j = 0; j < ampLabelCount; ++j)
-            {
-                if (ampLabels[j] == node.mother_idx)
-                {
-                    contractIndex = j;
-                    break;
-                }
-            }
-
-            if (contractIndex == -1)
-            {
-                // 错误处理：应该总是能找到母粒子
-                printf("Error: Mother particle %d not found in labels\n",
-                    node.mother_idx);
-                return;
-            }
-
-            // 执行张量缩并
-            // 总振幅形状: [shape0, shape1, ..., shape_{contractIndex}, ...,
-            // shape_{currentAmpRank-1}] 节点振幅形状: [dj, dj1, dj2] 缩并:
-            // 总振幅的第contractIndex维与节点振幅的第0维
-
-            // 计算输出形状
-            int outputRank =
-                currentAmpRank + nodeAmpRank - 2; // 去掉两个缩并维度
-            int outputShape[10];
-            int outputSize = 1;
-
-            // 构建输出形状
-            int pos = 0;
-            for (int i = 0; i < currentAmpRank; ++i)
-            {
-                if (i != contractIndex)
-                {
-                    outputShape[pos++] = currentAmpShape[i];
-                    outputSize *= currentAmpShape[i];
-                }
-            }
-            for (int i = 1; i < nodeAmpRank;
-                ++i) // 跳过节点振幅的第0维（被缩并）
-            {
-                outputShape[pos++] = nodeAmpShape[i];
-                outputSize *= nodeAmpShape[i];
-            }
-
-            // 分配输出空间
-            // thrust::complex<double> *outputAmp = &d_amp_buffer[buffer_used];
-            thrust::complex<double>* outputAmp = &event_buffer[buffer_used];
-            buffer_used += outputSize;
-
-            // 设置缩并维度
-            int contractDimsA[1] = { contractIndex };
-            int contractDimsB[1] = { 0 };
-
-            // 执行缩并
-            contract<10>(currentAmp, currentAmpShape, currentAmpRank, node_amp,
-                nodeAmpShape, nodeAmpRank, outputAmp, outputShape,
-                outputRank, contractDimsA, contractDimsB, 1);
-
-            // 更新总振幅
-            currentAmp = outputAmp;
-            currentAmpRank = outputRank;
-            for (int i = 0; i < outputRank; ++i)
-            {
-                currentAmpShape[i] = outputShape[i];
-            }
-
-            // 更新标签：删除被缩并的母粒子，添加新的子粒子
-            for (int j = contractIndex; j < ampLabelCount - 1; ++j)
-            {
-                ampLabels[j] = ampLabels[j + 1];
-            }
-            ampLabels[ampLabelCount - 1] = node.daug1_idx;
-            ampLabels[ampLabelCount] = node.daug2_idx;
-            ampLabelCount += 1; // -1 + 2 = +1
-
-        }
-
-        // 按极化 mask 选取张量索引写入（Strategy B: kernel 内筛选）
-        if (d_polarization_map != nullptr) {
-            for (int i = 0; i < num_polar; ++i) {
-                int tensor_idx = d_polarization_map[i];
-                int idx = slIdx * num_events * num_polar + (start_events + eventIdx) * num_polar + i;
-                d_amp[idx] = currentAmp[tensor_idx];
-            }
-        }
-        else {
-            for (int i = 0; i < num_polar; ++i) {
-                int idx = slIdx * num_events * num_polar + (start_events + eventIdx) * num_polar + i;
-                d_amp[idx] = currentAmp[i];
-            }
-        }
-    }
 }
 
 void AmpCasDecay::getAmps(std::vector<ctComplex*>& d_amplitudes,
@@ -5018,6 +4743,249 @@ CTPWA_KERNEL void resonanceGradientKernelRuntime(
             atomicAdd(&d_grad[d_global_idx[j]], acc[j]);
     }
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// θ 交叉导数矩阵（矩阵误差传播）：用已有 A / d_dF / SL 表累加
+//   dI_pq/dθ_g = 2·c_pq·Re( conj(dψ_p) ψ_q )，ψ_p = Σ_{i∈p} v_i A_i
+// 其中 dψ_p = Σ_{i∈p} v_i dA_i，dA_i = Σ_σ sign·SLamp_i·dF_i。
+// 投影到分波后只需 [n_theta][npartials²]，不物化 n_theta·n_amp² 大矩阵。
+// 注意：dA 只依赖 d_dF（F 的导数），而 ψ 用实际 A（已含 F）；与
+// resonanceGradientKernelRuntime 的 dA=T·dF 口径一致。
+// ---------------------------------------------------------------------------
+template <typename AT, typename DFT>
+CTPWA_KERNEL void thetaCrossDIKernel(
+    const AT* d_A, const DFT* d_dF,
+    const thrust::complex<double>* d_slamp,
+    const double* d_v,                 // [2*n_amp_total] interleaved Re/Im
+    const int* d_wave_of_amp,          // [n_amp_total]
+    const int* d_wave_offsets,         // [np+1]
+    const int* d_global_theta,         // [nFree] local θ → 全局 θ 槽
+    const double* d_sign_tab,
+    const double* d_weights,           // [n_events_sample] or null
+    int event_begin, int n_events_sample, int n_events_total,
+    int amp_ev0_offset, int n_amp_total, int n_polar, int np,
+    int site, int nSL, int nSigma, int nFree,
+    int theta_start, int theta_count,
+    int n_global_theta,
+    double* d_out_dI)                  // [n_global_theta][np*np], accumulate
+{
+    const long long total =
+        (long long)n_events_sample * (long long)theta_count * (long long)np;
+    const long long wid = (long long)CTPWA_TID();
+    if (wid >= total) return;
+    const int ev_local = (int)(wid % n_events_sample);
+    const long long tmp = wid / n_events_sample;
+    const int tloc = (int)(tmp % theta_count);
+    const int p = (int)(tmp / theta_count);
+    const int jloc = theta_start + tloc;
+    if (jloc < 0 || jloc >= nFree) return;
+    const int g = d_global_theta[jloc];
+    if (g < 0 || g >= n_global_theta) return;
+    bool has_p = false;
+    for (int i = 0; i < nSL; ++i)
+        if (d_wave_of_amp[site + i] == p) { has_p = true; break; }
+    if (!has_p) return;
+    const int ev = event_begin + ev_local;
+    if (ev < 0 || ev >= n_events_total) return;
+    const double wgt = d_weights ? d_weights[ev_local] : 1.0;
+    if (wgt == 0.0) return;
+
+    const AT* A_ev = d_A + (size_t)amp_ev0_offset
+                   + (size_t)ev_local * (size_t)n_amp_total * (size_t)n_polar;
+    const size_t slamp_row = (size_t)nSL * (size_t)n_polar * (size_t)n_events_total;
+    const size_t dF_sigma_stride =
+        (size_t)n_events_total * (size_t)nSL * (size_t)nFree;
+
+    for (int q = 0; q < np; ++q) {
+        double acc_q = 0.0;
+        for (int pol = 0; pol < n_polar; ++pol) {
+            // dψ_p（当前偏极化/事件）
+            double dpsi_re = 0.0, dpsi_im = 0.0;
+            for (int s = 0; s < nSigma; ++s) {
+                const double sg = (s == 0 || !d_sign_tab) ? 1.0 : d_sign_tab[s];
+                const DFT* dF_s = d_dF + (size_t)s * dF_sigma_stride;
+                const thrust::complex<double>* slam =
+                    d_slamp + (size_t)s * slamp_row;
+                for (int i = 0; i < nSL; ++i) {
+                    const int col = site + i;
+                    if (d_wave_of_amp[col] != p) continue;
+                    const DFT dFv = dF_s[((size_t)ev * nSL + i) * nFree + jloc];
+                    const double dF_re = (double)dFv.x;
+                    const double dF_im = (double)dFv.y;
+                    const auto sl = slam[(size_t)i * n_polar * n_events_total +
+                                         (size_t)ev * n_polar + pol];
+                    const double sl_re = sl.real();
+                    const double sl_im = sl.imag();
+                    const double dA_re = sg * (sl_re * dF_re - sl_im * dF_im);
+                    const double dA_im = sg * (sl_re * dF_im + sl_im * dF_re);
+                    const double v_re = d_v[2 * (size_t)col];
+                    const double v_im = d_v[2 * (size_t)col + 1];
+                    dpsi_re += v_re * dA_re - v_im * dA_im;
+                    dpsi_im += v_re * dA_im + v_im * dA_re;
+                }
+            }
+            // ψ_q（当前偏极化/事件）：实际 A 已含 F 与置换符号
+            double psi_re = 0.0, psi_im = 0.0;
+            for (int c = d_wave_offsets[q]; c < d_wave_offsets[q + 1]; ++c) {
+                const AT av = A_ev[(size_t)pol * n_amp_total + c];
+                const double a_re = (double)av.x;
+                const double a_im = (double)av.y;
+                const double v_re = d_v[2 * (size_t)c];
+                const double v_im = d_v[2 * (size_t)c + 1];
+                psi_re += v_re * a_re - v_im * a_im;
+                psi_im += v_re * a_im + v_im * a_re;
+            }
+            acc_q += dpsi_re * psi_re + dpsi_im * psi_im;
+        }
+        const double c_fac = (p == q) ? 1.0 : 2.0;
+        atomicAdd(&d_out_dI[((size_t)g * np + p) * np + q],
+                  wgt * 2.0 * c_fac * acc_q);
+    }
+}
+
+void AmpCalc::accumulateThetaDerivativeMatricesOnGpu(
+    int gpu,
+    const ctComplex* d_A,
+    int event_begin,
+    int n_events_sample,
+    int amp_ev0_offset,
+    int n_amp_total,
+    int n_polar,
+    const double* d_weights,
+    const std::vector<int>& n_slvectors,
+    const std::vector<std::complex<double>>& v_host,
+    int n_global_theta,
+    std::vector<double>& out_dI)
+{
+    if (blocks_.empty() || n_global_theta <= 0 || n_events_sample <= 0 ||
+        n_amp_total <= 0 || n_polar <= 0)
+        return;
+    const int np = (int)n_slvectors.size();
+    if (np <= 0 || (int)v_host.size() != n_amp_total) {
+        throw std::runtime_error(
+            "AmpCalc::accumulateThetaDerivativeMatricesOnGpu: invalid shape");
+    }
+    const size_t nI = (size_t)n_global_theta * (size_t)np * (size_t)np;
+    if (out_dI.size() < nI) out_dI.resize(nI, 0.0);
+
+    std::vector<int> h_wave_of_amp;
+    h_wave_of_amp.reserve(n_amp_total);
+    std::vector<int> h_wave_offsets(np + 1, 0);
+    for (int p = 0; p < np; ++p) {
+        h_wave_offsets[p] = (int)h_wave_of_amp.size();
+        for (int k = 0; k < n_slvectors[p]; ++k)
+            h_wave_of_amp.push_back(p);
+    }
+    h_wave_offsets[np] = (int)h_wave_of_amp.size();
+    if ((int)h_wave_of_amp.size() != n_amp_total) {
+        throw std::runtime_error(
+            "AmpCalc::accumulateThetaDerivativeMatricesOnGpu: n_slvectors sum != n_amp");
+    }
+
+    ctpwa::ensure_device(gpu);
+    ctpwa::DevBuffer<double> d_v(gpu, (size_t)2 * n_amp_total);
+    ctpwa::DevBuffer<int> d_wave(gpu, (size_t)n_amp_total);
+    ctpwa::DevBuffer<int> d_woff(gpu, (size_t)np + 1);
+    ctpwa::DevBuffer<double> d_out(gpu, nI);
+    if (!d_v || !d_wave || !d_woff || !d_out)
+        throw std::runtime_error(
+            "AmpCalc::accumulateThetaDerivativeMatricesOnGpu: device alloc failed");
+    std::vector<double> h_v((size_t)2 * n_amp_total);
+    for (int a = 0; a < n_amp_total; ++a) {
+        h_v[2 * (size_t)a] = v_host[(size_t)a].real();
+        h_v[2 * (size_t)a + 1] = v_host[(size_t)a].imag();
+    }
+    cudaMemcpy(d_v.data(), h_v.data(), h_v.size() * sizeof(double),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wave.data(), h_wave_of_amp.data(),
+               h_wave_of_amp.size() * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_woff.data(), h_wave_offsets.data(),
+               h_wave_offsets.size() * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemset(d_out.data(), 0, nI * sizeof(double));
+
+    int max_nfree = 0;
+    for (const auto& b : blocks_) max_nfree = std::max(max_nfree, b.nFree);
+    ctpwa::DevBuffer<int> d_gt(gpu, (size_t)std::max(1, max_nfree));
+    if (!d_gt)
+        throw std::runtime_error(
+            "AmpCalc::accumulateThetaDerivativeMatricesOnGpu: mapping alloc failed");
+
+    auto launch_block = [&](const ResBlock& block,
+                            const std::vector<int>& mapping) {
+        if (block.nFree <= 0 || (int)mapping.size() < block.nFree ||
+            block.d_dF.empty() || gpu >= (int)block.d_dF.size() ||
+            !block.d_dF[gpu].data())
+            return;
+        auto& cas = cas_list_[block.cas_idx];
+        const int nEv = (int)cas->getNEventsVec()[gpu];
+        if (nEv <= 0) return;
+        const int ev_begin = event_begin;
+        int n_ev = std::min(n_events_sample, nEv - ev_begin);
+        if (n_ev <= 0) return;
+        const thrust::complex<double>* d_slam = cas->getSLAmpsTab(gpu);
+        if (d_slam == nullptr) return;
+        const double* d_sign = cas->getSignsTab(gpu);
+        const int nSL = (int)cas->getNSLCombs();
+        const int nSigma = cas->getNSigma();
+        const int site = block.site;
+        const int nFree = block.nFree;
+        if (site < 0 || site + nSL > n_amp_total) return;
+        if ((long long)n_ev * (long long)np > 2147483647LL) return;
+        const int max_chunk = (int)std::min<long long>(
+            nFree,
+            std::max<long long>(1LL, 2147483647LL /
+                std::max<long long>(1LL, (long long)n_ev * (long long)np)));
+        cudaMemcpy(d_gt.data(), mapping.data(),
+                   (size_t)nFree * sizeof(int), cudaMemcpyHostToDevice);
+        for (int t0 = 0; t0 < nFree; t0 += max_chunk) {
+            const int tc = std::min(nFree - t0, max_chunk);
+            const long long total =
+                (long long)n_ev * (long long)tc * (long long)np;
+            const int grid = (int)((total + 255) / 256);
+            auto dispatch = [&](auto* a_tag, auto* df_tag) {
+                using AT = std::remove_pointer_t<decltype(a_tag)>;
+                using DFT = std::remove_pointer_t<decltype(df_tag)>;
+                CTPWA_LAUNCH_P((&thetaCrossDIKernel<AT, DFT>), grid, 256, 0,
+                    reinterpret_cast<const AT*>(d_A),
+                    reinterpret_cast<const DFT*>(block.d_dF[gpu].data()),
+                    d_slam, d_v.data(), d_wave.data(), d_woff.data(),
+                    d_gt.data(), d_sign, d_weights,
+                    ev_begin, n_ev, nEv, amp_ev0_offset, n_amp_total,
+                    n_polar, np, site, nSL, nSigma, nFree,
+                    t0, tc, n_global_theta, d_out.data());
+            };
+            // 运行期精度档位：A 按 float_out_ 存，dF 按 dF_float_ 存。
+            if (float_out_) {
+                if (dF_float_) dispatch((float2*)nullptr, (float2*)nullptr);
+                else dispatch((float2*)nullptr, (ctComplex*)nullptr);
+            } else {
+                if (dF_float_) dispatch((ctComplex*)nullptr, (float2*)nullptr);
+                else dispatch((ctComplex*)nullptr, (ctComplex*)nullptr);
+            }
+        }
+    };
+
+    // 主块（跳过 conjugate 成员块；它们用 owner 的全局槽映射单独处理）
+    std::set<int> cj_set;
+    for (const auto& kv : conjugate_broadcast_) cj_set.insert(kv.first.first);
+    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+        auto& b = blocks_[bi];
+        if (b.nFree == 0 || cj_set.count((int)bi)) continue;
+        launch_block(b, b.free_global_idx);
+    }
+    for (const auto& kv : conjugate_broadcast_) {
+        auto& cj = blocks_[kv.first.first];
+        auto& ow = blocks_[kv.second.first];
+        if (ow.nFree == 0 || cj.nFree <= 0) continue;
+        launch_block(cj, ow.free_global_idx);
+    }
+
+    cudaDeviceSynchronize();
+    std::vector<double> tmp(nI, 0.0);
+    cudaMemcpy(tmp.data(), d_out.data(), nI * sizeof(double),
+               cudaMemcpyDeviceToHost);
+    for (size_t k = 0; k < nI; ++k) out_dI[k] += tmp[k];
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,8 @@
 #include <FitSnapshot.h>
 #include <ToyMC.h>
 
+#include <algorithm>
+#include <complex>
 #include <cstring>
 #include <vector>
 
@@ -374,7 +376,11 @@ double analysis::computeFileBatchIntegralsAtTheta(
     double* out_p_scattering,
     double* out_m_partial,
     double* out_m_scattering,
-    int npartials)
+    int npartials,
+    std::vector<double>* gram_re,
+    std::vector<double>* gram_im,
+    std::vector<double>* theta_dI,
+    const std::vector<std::complex<double>>* coupling_v)
 {
         TORCH_CHECK(runtime_ != nullptr, "computeFileBatchIntegrals: runtime unavailable");
         const auto& layout = event_data_.amplitudeLayout();
@@ -457,6 +463,23 @@ double analysis::computeFileBatchIntegralsAtTheta(
                 // 写成本批局部偏移（active_gpus 行）；回调读同一份局部副本。
                 return evaluateBatchStorage(Vp4, local_ev_off, local_amp_off, theta_ptr);
             };
+        ctx.gram_re = gram_re;
+        ctx.gram_im = gram_im;
+        if (theta_dI != nullptr && coupling_v != nullptr && !theta_host.empty()) {
+            ctx.theta_dI = theta_dI;
+            ctx.theta_cross =
+                [this, &local_ev_off, &local_amp_off, &layout, coupling_v, theta_dI](
+                    const ctpwa::MultiGpuStorage<ctComplex>& amps,
+                    const std::vector<int>& nev,
+                    int active_gpus,
+                    const std::vector<double*>& weights) {
+                    std::vector<ctComplex*> a_ptrs = amps.data();
+                    runtime_->accumulateBatchThetaDI(
+                        a_ptrs, nev, active_gpus, weights,
+                        local_ev_off, local_amp_off, layout.nSLvectors,
+                        *coupling_v, *theta_dI);
+                };
+        }
         return ctpwa::computeFileBatchIntegrals(
             ctx, file_key, ev_center, ev_perturbed_p, ev_perturbed_m,
             out_partial, out_scattering, out_square,
@@ -705,7 +728,8 @@ torch::Tensor analysis::computeCouplingHessian(torch::Tensor vector)
 // ============================================================================
 
 std::vector<torch::Tensor> analysis::computeMatrixErrors(
-    torch::Tensor params, torch::Tensor hessian_in)
+    torch::Tensor params, torch::Tensor hessian_in,
+    ctpwa::MatrixErrorTruthCenter* truth_center)
 {
         TORCH_CHECK(fit_state_.initialized && state_.initialized(),
             "computeMatrixErrors: analysis not initialized");
@@ -750,6 +774,24 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
         ctx.n_vector = [this]() { return getNVector(); };
         ctx.free_params_to_amplitudes =
             [this](const torch::Tensor& cpl) { return freeParamsToAmplitudes(cpl); };
+        if (!ctIsFloatComplex) {
+            // 解析耦合导数：Parameters 的耦合矩阵按同一乘法序在 host 构造 ∂v/∂p_g；
+            // MatrixErrors 用 Gram 二次型公式直接得到 dI/dW/dF，不再做 ±ε 差分。
+            ctx.coupling_derivative = [this](const torch::Tensor& p, int64_t g) {
+                auto pc = p.detach().to(torch::kCPU).contiguous();
+                TORCH_CHECK(pc.scalar_type() == torch::kFloat64,
+                    "MatrixErrors coupling_derivative: params must be float64");
+                auto dv = params_.couplingDerivativeHost(pc.data_ptr<double>(), g);
+                auto out = torch::empty({static_cast<int64_t>(dv.size())},
+                    torch::TensorOptions().dtype(torch::kComplexDouble)
+                                          .device(torch::kCPU));
+                if (!dv.empty()) {
+                    auto* dst = reinterpret_cast<std::complex<double>*>(out.data_ptr());
+                    std::copy(dv.begin(), dv.end(), dst);
+                }
+                return out;
+            };
+        }
         ctx.hessian = [this](const torch::Tensor& p) { return getHessian(p); };
         ctx.set_theta = [&mirror_theta](const torch::Tensor& t) {
             if (!t.defined() || t.numel() == 0) { mirror_theta.clear(); return; }
@@ -763,6 +805,19 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
             return torch::tensor(mirror_theta,
                 torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU));
         };
+        // θ 交叉导数需要 host 耦合向量 v 做分波投影；仅 double .so 可用。
+        auto host_coupling = [&](const torch::Tensor& ev) {
+            std::vector<std::complex<double>> out;
+            if (ctIsFloatComplex) return out;
+            auto vc = ev.detach().to(torch::kCPU).contiguous();
+            if (vc.scalar_type() != torch::kComplexDouble) return out;
+            const int64_t nv = vc.numel();
+            const double* raw = reinterpret_cast<const double*>(vc.data_ptr());
+            out.resize((size_t)nv);
+            for (int64_t i = 0; i < nv; ++i)
+                out[(size_t)i] = std::complex<double>(raw[2 * i], raw[2 * i + 1]);
+            return out;
+        };
         ctx.batch_integrals = [this, &mirror_theta](
             const std::string& sample, const torch::Tensor& ev,
             double* diag, double* off, int npart) {
@@ -771,17 +826,77 @@ std::vector<torch::Tensor> analysis::computeMatrixErrors(
                 std::vector<torch::Tensor>{}, diag, off, nullptr,
                 nullptr, nullptr, nullptr, nullptr, npart);
         };
-        ctx.batch_integrals_full = [this, &mirror_theta](
+        ctx.batch_integrals_full = [this, &mirror_theta, &host_coupling](
             const std::string& sample, const torch::Tensor& ev,
             const std::vector<torch::Tensor>& ev_p,
             const std::vector<torch::Tensor>& ev_m,
             double* diag, double* off, double* sq,
-            double* pp, double* ps, double* mp, double* ms, int npart) {
+            double* pp, double* ps, double* mp, double* ms, int npart,
+            std::vector<double>* theta_dI) {
+            std::vector<std::complex<double>> vh;
+            const std::vector<std::complex<double>>* vptr = nullptr;
+            if (theta_dI != nullptr) {
+                vh = host_coupling(ev);
+                if (!vh.empty()) vptr = &vh;
+            }
             return computeFileBatchIntegralsAtTheta(
                 sample, mirror_theta, ev, ev_p, ev_m,
-                diag, off, sq, pp, ps, mp, ms, npart);
+                diag, off, sq, pp, ps, mp, ms, npart,
+                nullptr, nullptr, theta_dI, vptr);
         };
-        std::vector<torch::Tensor> out = ctpwa::computeMatrixErrors(ctx, params, hessian_in);
+        // Gram 模式：double .so 且 B（n_amp²）能复用 ws_matrix 时启用。phsp_truth
+        // 一趟扫描只累加 B=Σw A A^H，中心与所有耦合方向 ±ε 的矩阵随后在 host
+        // 用 B 收缩（O(n_free·n_amp²)），省掉 2·n_free 趟全样本 BF 收缩。
+        {
+            const int batch_scan = fit_plan_.batch_scan_events > 0
+                                       ? fit_plan_.batch_scan_events
+                                       : 100000;
+            const std::size_t gram_elems =
+                static_cast<std::size_t>(layout.n_amplitudes) *
+                static_cast<std::size_t>(layout.n_amplitudes);
+            const std::size_t ws_mat_elems =
+                static_cast<std::size_t>(std::max(1, layout.n_amplitudes)) *
+                static_cast<std::size_t>(batch_scan) *
+                static_cast<std::size_t>(std::max(1, layout.n_polar));
+            if (!ctIsFloatComplex && ws_mat_elems >= gram_elems) {
+                ctx.batch_gram = [this, &mirror_theta, &host_coupling](
+                    const std::string& sample, const torch::Tensor& ev,
+                    std::vector<double>& gre, std::vector<double>& gim,
+                    std::vector<double>* theta_dI) {
+                    std::vector<std::complex<double>> vh;
+                    const std::vector<std::complex<double>>* vptr = nullptr;
+                    if (theta_dI != nullptr) {
+                        vh = host_coupling(ev);
+                        if (!vh.empty()) vptr = &vh;
+                    }
+                    return computeFileBatchIntegralsAtTheta(
+                        sample, mirror_theta, ev, std::vector<torch::Tensor>{},
+                        std::vector<torch::Tensor>{},
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        (int)event_data_.amplitudeLayout().nSLvectors.size(),
+                        &gre, &gim, theta_dI, vptr);
+                };
+            }
+        }
+        // 重建侧 θ 交叉导数：直接消费 fit/resident 当前的 A 与 d_dF 表。
+        ctx.resident_theta_dI = [this, &layout](const torch::Tensor& params,
+                                                const std::vector<std::complex<double>>& v_host) {
+            std::vector<double> out;
+            if (state_.nTheta() <= 0 || !state_.amplitudesValid() ||
+                !state_.derivativesValid())
+                return out;
+            const auto& amps = state_.amplitudes();
+            std::vector<ctComplex*> amp_ptrs = amps.d_all_amplitudes.data();
+            std::vector<double*> phsp_w = event_data_.phspWeights();
+            out.assign((size_t)state_.nTheta() * layout.nSLvectors.size() *
+                           layout.nSLvectors.size(), 0.0);
+            runtime_->accumulateResidentPhspThetaDI(
+                amp_ptrs, phsp_w, event_data_.eventsOffsets(),
+                event_data_.ampOffsets(), layout.nSLvectors, v_host, out);
+            return out;
+        };
+        std::vector<torch::Tensor> out =
+            ctpwa::computeMatrixErrors(ctx, params, hessian_in, truth_center);
         // Phase 2C：矩阵误差扫描会刷新 A/Gram/Hessian 与 batch A；刷新账本并 verify。
         refreshMemoryLedger();
         return out;

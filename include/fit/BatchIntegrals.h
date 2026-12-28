@@ -48,6 +48,24 @@ struct BatchIntegralCtx {
     //     ledger region scan_workspace；
     //   * 不参与任何分配/分块决策（chunk 仍只来自 batch_size）。
     std::vector<std::size_t>* workspace_peak_bytes = nullptr;
+    // 可选：Gram 模式（矩阵误差用）。两个 host 缓冲长度必须 == n_amplitudes²
+    // 且预零；非空时只做“批振幅 + B = Σw A A^H”累加，跳过 computeTruthIntegrals
+    // 的 BF 收缩（中心/扰动矩阵改由调用方在 host 上用 B 做小矩阵收缩）。
+    // 仅 double 精度 .so 支持，且要求 n_amp² 放得进 ws_matrix（调用方先判断）。
+    // 置位时 computeFileBatchIntegrals 不写 out_*（调用方传 nullptr）。
+    // CUDA 下 nA<=31 且 ws_matrix 尾部能放下 partial 时优先用 FastGram 融合核
+    // （无需 float2→double 上转表；partial 复用 ws_matrix，不增加持久分配）；
+    // 否则回退原有 cuBLAS ZGEMM 路径（CTPWA_FAST_GRAM=0 可强制回退做 A/B）。
+    std::vector<double>* gram_re = nullptr;
+    std::vector<double>* gram_im = nullptr;
+    // 可选：θ 交叉导数矩阵（矩阵误差用）。非空时每个 batch 在振幅求值后、任何
+    // 权重缩放/Gram/BF 收缩前调用 theta_cross；回调把本批的原始 dI_θ 累加到
+    // theta_dI（host, [n_theta][npartials²]，调用方预零）。当前仅 double .so
+    // 的矩阵误差路径提供。
+    std::vector<double>* theta_dI = nullptr;
+    std::function<void(const MultiGpuStorage<ctComplex>&,
+                       const std::vector<int>&, int,
+                       const std::vector<double*>&)> theta_cross;
     // ---- 算法回调 ----
     std::function<std::vector<double>()> current_theta_host;
     // 用显式 θ 覆盖算振幅（Vp4 → 每 GPU 的振幅缓冲）
