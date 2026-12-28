@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [v0.3.31rc4] - 2026-12-29
+
+> 预览版（Release Candidate）：在 rc3 基础上并入模型-运行期重构后的矩阵误差解析化、
+> 融合 Gram 与单路径 SL 振幅优化，修复高自旋 BWR 的 aux 显存预算，并将已知容量不足
+> 的预检改为提醒继续；同时从 main 移除 `doc/`、`MODULARIZATION.md` 与
+> `RELEASE_*.md` 等开发/历史发布文档（保留在开发分支与历史 tag）。
+
 ### Changed（性能）
 
 - **矩阵误差传播改为解析公式 + θ 交叉 Gram（完整联合协方差）**：
@@ -71,6 +78,12 @@
   设备不可用或缺失时抛错；`capacity_known && skip_allowed` 的已知容量不足打印
   WARNING（预检峰值/可用显存/事件数/region 明细）后继续，真正不足由后续实际分配
   显式报错。`CTPWA_SKIP_MEM_CHECK` 仅作旧脚本兼容保留，不再必要。
+
+### Changed（文档）
+
+- **main 不再携带开发/历史发布文档**：删除 `doc/`、`MODULARIZATION.md` 与
+  `RELEASE_*.md`（保留在开发分支与历史发布 tag）；README、`tests/README.md` 中指向
+  这些文档的链接改为指向 `CHANGELOG.md`/`tests/README.md`，`.gitignore` 忽略上述路径。
 
 ## [v0.3.31rc3] - 2026-12-25
 
