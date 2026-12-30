@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [v0.3.31rc5] - 2026-12-30
+
+> 预览版（Release Candidate）：在 rc4 基础上修复自由 GS 共振参数触发的
+> `updateResonanceParamsKernel` 越界（CPU 段错误 / GPU 异步 illegal memory access），
+> 修复"既是自有槽 owner、又是 conjugate 广播成员"的 block 的本地 θ 导数布局
+> （own ∪ var_equal ghost ∪ 广播 owner 槽），同步梯度 / θ 交叉矩阵 / Hessian /
+> 参数误差与内存计划，清理 Interp 值路径栈越界，并新增 mixed-broadcast 回归。
+
 ### Fixed（崩溃 / 内存安全）
 
 - **`updateResonanceParamsKernel` 越界读/写（GS 自由参数崩溃根因）**：
