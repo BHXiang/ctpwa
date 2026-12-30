@@ -134,6 +134,7 @@
 #include <Resonance.cuh>  // DeviceResonance / ResModelType（纯 host）
 #include <SymbolicDiff.cuh>  // buildModelAST / Q0MassDep（aux 预算与实际构造同源）
 #include <amplitude/SLAmpBudget.h>
+#include <config/ThetaLayout.h>
 #include <runtime/AmpProgram.h>
 
 #include <algorithm>
@@ -531,8 +532,8 @@ struct ChainBudgetInfo {
 
 struct BlockBudgetInfo {
     int chain_program_index = -1;
-    int n_free = 0;
-    int n_local = 0;
+    int n_free = 0;   // 本地导数布局条目数（own ∪ ghost ∪ 广播 owner 槽）
+    int n_local = 0;  // 参数更新 map 条目数（own ∪ ghost）
     int n_res = 0;
     int n_sl = 0;
     int n_sigma = 1;
@@ -635,42 +636,44 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
     for (const std::string& name : program.finalStateOrder()) all_particles.insert(name);
     out.n_particles = static_cast<int>(all_particles.size());
 
-    // ---- block 级 free/local/conjugate 映射（与 AmpCalc::addBlock + applyVarEqual
-    //      + reComputeAmps 逐项一致；见 Runtime.cu derivative_blocks 的同构实现）----
-    std::vector<int> own_slots(static_cast<std::size_t>(n_blocks), 0);
-    std::vector<int> ghosts(static_cast<std::size_t>(n_blocks), 0);
+    // ---- block 级 free/local/conjugate 映射：统一由 buildBlockThetaLayouts 派生
+    //      （与 AmpCalc::rebuildBlockThetaLayouts / Runtime::derivative_blocks 同源；
+    //      既是 owner 又是广播成员的 block 取"自己的槽 ∪ 广播 owner 槽"并集）----
+    std::vector<ctpwa::ThetaLayoutSlot> layout_slots;
+    layout_slots.reserve(plan.theta.slots.size());
     for (const ThetaSlot& s : plan.theta.slots) {
         if (s.block_index < 0 || s.block_index >= n_blocks)
             throw std::runtime_error(
                 "buildFitExecutionPlan: ParameterPlan theta slot references invalid block " +
                 std::to_string(s.block_index));
-        own_slots[static_cast<std::size_t>(s.block_index)]++;
+        layout_slots.push_back({s.block_index, s.resonance_index, s.param_index});
     }
+    std::vector<ctpwa::ThetaLayoutGhost> layout_ghosts;
+    layout_ghosts.reserve(plan.theta.var_equal_ghosts.size());
     for (const ThetaGhost& g : plan.theta.var_equal_ghosts) {
         if (g.member_block < 0 || g.member_block >= n_blocks)
             throw std::runtime_error(
                 "buildFitExecutionPlan: var_equal ghost references invalid block " +
                 std::to_string(g.member_block));
-        ghosts[static_cast<std::size_t>(g.member_block)]++;
+        layout_ghosts.push_back(
+            {g.member_block, g.member_resonance, g.member_param, g.owner_slot});
     }
-    std::vector<int> conj_owner(static_cast<std::size_t>(n_blocks), -1);
-    std::vector<const ThetaConjugateBroadcast*> ordered_conj;
-    ordered_conj.reserve(plan.theta.conjugate_broadcasts.size());
-    for (const auto& c : plan.theta.conjugate_broadcasts) ordered_conj.push_back(&c);
-    std::sort(ordered_conj.begin(), ordered_conj.end(),
-              [](const ThetaConjugateBroadcast* a,
-                 const ThetaConjugateBroadcast* b) {
-                  if (a->member_block != b->member_block)
-                      return a->member_block < b->member_block;
-                  return a->member_resonance < b->member_resonance;
-              });
-    for (const ThetaConjugateBroadcast* c : ordered_conj) {
-        if (c->member_block < 0 || c->member_block >= n_blocks ||
-            c->owner_block < 0 || c->owner_block >= n_blocks)
+    std::vector<ctpwa::ThetaLayoutBroadcast> layout_broadcasts;
+    layout_broadcasts.reserve(plan.theta.conjugate_broadcasts.size());
+    for (const ThetaConjugateBroadcast& c : plan.theta.conjugate_broadcasts) {
+        if (c.member_block < 0 || c.member_block >= n_blocks ||
+            c.owner_block < 0 || c.owner_block >= n_blocks)
             throw std::runtime_error(
                 "buildFitExecutionPlan: conjugate broadcast references invalid block");
-        conj_owner[static_cast<std::size_t>(c->member_block)] = c->owner_block;
+        layout_broadcasts.push_back(
+            {c.member_block, c.member_resonance, c.owner_block, c.owner_resonance});
     }
+    std::vector<int> block_n_res(static_cast<std::size_t>(n_blocks), 0);
+    for (int bi = 0; bi < n_blocks; ++bi)
+        block_n_res[static_cast<std::size_t>(bi)] =
+            static_cast<int>(blocks[static_cast<std::size_t>(bi)].resonances.size());
+    const auto block_layouts = ctpwa::buildBlockThetaLayouts(
+        n_blocks, block_n_res, layout_slots, layout_ghosts, layout_broadcasts);
 
     // ---- early SL keep（等价 FitAllocationAdapter::planCasKeep 的保守 superset）----
     std::vector<bool> block_keep(static_cast<std::size_t>(n_blocks), false);
@@ -744,15 +747,8 @@ FitStaticModel analyze_static_model(const AmpProgram& program, std::size_t dF_el
         b.n_sigma = cb.n_sigma;
         b.n_nodes = cb.n_nodes;
         b.n_res = static_cast<int>(blk.resonances.size());
-        b.n_local = own_slots[static_cast<std::size_t>(bi)] +
-                    ghosts[static_cast<std::size_t>(bi)];
-        const int ow = conj_owner[static_cast<std::size_t>(bi)];
-        if (ow >= 0) {
-            b.n_free = own_slots[static_cast<std::size_t>(ow)] +
-                       ghosts[static_cast<std::size_t>(ow)];
-        } else {
-            b.n_free = b.n_local;
-        }
+        b.n_local = block_layouts[static_cast<std::size_t>(bi)].n_update;
+        b.n_free = block_layouts[static_cast<std::size_t>(bi)].n_free;
         if (b.n_free < 0 || b.n_sl < 0)
             throw std::runtime_error(
                 "buildFitExecutionPlan: block " + std::to_string(bi) +

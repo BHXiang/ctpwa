@@ -14,6 +14,7 @@
 #include <KernelDump.h>    // CTPWA_DUMP_BLOCK：kernel 输入快照（独立 nvcc 测试用）
 #include <ComputeNLL.cuh>
 #include <Parameters.cuh>
+#include <config/ThetaLayout.h>  // 每 block θ 导数本地布局（own ∪ ghost ∪ 广播）
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 #include <cuda_runtime.h>
@@ -1725,8 +1726,9 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
     // Nfree-based d_dF 布局（R==1 与 R>1 统一，与分配/消费端一致）：
     // Nfree = 本 block 自由参数条目数 = B.nFree —— 消费端
     // (resonanceGradientKernelRuntime) 的 Nlocal 就是 block.nFree，两者必须相同。
-    // 对 conjugate (trans) 块，res_dF_count 为 0 但 nFree = owner 的条目数
-    // （reComputeAmps 复制）；var_equal ghost 也计入 res_dF_count/nFree。
+    // 所有 block 的本地布局都是并集（自己的槽 + var_equal ghost + 广播 owner 槽），
+    // 由构造期 rebuildBlockThetaLayouts 派生；广播成员的 res_dF_count/count 镜像
+    // owner 在同一共振态上的条目数。
     int Nfree = B.nFree;
     if (Nfree < 1) Nfree = 1;
     if (Nfree > 64) Nfree = 64;
@@ -1836,7 +1838,8 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             dFr[1] = p8[4] * Bv;
                             dFi[1] = p8[5] * Bv;
                         } else if (target_res.type == ResModelType::Interp) {
-                            for (int j = 0; j < 256; ++j) d2Fr[j] = d2Fi[j] = 0.0;
+                            // (原 256 元素清零会越界写 d2Fr[1]/d2Fi[1]——R==1 值路径
+                            //  不产出二阶导，d2Fr/d2Fi 只传给 want_2nd=false 的调用，无需清零)
                             interpEval(aux + target_res.aux_offset, mm,
                                        Fr, Fi, dFr, dFi, P);
                         } else if (target_res.bwr_flag && target_res.param_count == 2) {
@@ -2768,26 +2771,71 @@ static std::vector<int> expandFreeIndices(
     return result;
 }
 
-// host 侧 θ → (res_idx, param_idx) 绑定表（与 reComputeAmps 上传的三张表同源）
+// 重建每个 block 的本地自由参数布局（own slots ∪ var_equal ghost ∪ 广播 owner 槽）。
+// 顺序/口径由 ctpwa::buildBlockThetaLayouts 统一派生；addBlock / applyVarEqual 末尾调用。
+void AmpCalc::rebuildBlockThetaLayouts()
+{
+    std::vector<ctpwa::ThetaLayoutSlot> slots;
+    slots.reserve(slots_.size());
+    for (const auto& s : slots_)
+        slots.push_back({s.block_idx, s.res_idx, s.param_idx});
+    std::vector<ctpwa::ThetaLayoutGhost> ghosts;
+    ghosts.reserve(var_equal_ghosts_.size());
+    for (const auto& g : var_equal_ghosts_)
+        ghosts.push_back(
+            {g.member_block, g.member_res, g.member_param, g.owner_global});
+    std::vector<ctpwa::ThetaLayoutBroadcast> broadcasts;
+    broadcasts.reserve(conjugate_broadcast_.size());
+    for (const auto& [cj_key, owner_key] : conjugate_broadcast_)
+        broadcasts.push_back(
+            {cj_key.first, cj_key.second, owner_key.first, owner_key.second});
+
+    std::vector<int> block_n_res;
+    block_n_res.reserve(blocks_.size());
+    for (const auto& b : blocks_) block_n_res.push_back(b.resonance_count);
+
+    const auto layouts = ctpwa::buildBlockThetaLayouts(
+        static_cast<int>(blocks_.size()), block_n_res, slots, ghosts, broadcasts);
+    for (std::size_t bi = 0; bi < blocks_.size(); ++bi) {
+        auto& b = blocks_[bi];
+        const auto& L = layouts[bi];
+        b.nFree = L.n_free;
+        b.free_global_idx = L.free_global_idx;
+        b.free_param_idx = L.free_param_idx;
+        b.res_dF_offset_ = L.res_dF_offset;
+        b.res_dF_count_ = L.res_dF_count;
+    }
+}
+
+// host 侧 θ → (res_idx, param_idx, 全局槽) 绑定表；顺序即本地 d_dF 布局顺序
+// （按共振态分组；广播成员的条目已由 rebuildBlockThetaLayouts 并入并集）。
 std::vector<std::array<int, 3>> AmpCalc::paramBindings(int block_idx) const
 {
     std::vector<std::array<int, 3>> out;
-    for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
-        if (slots_[s].block_idx == block_idx)
-            out.push_back({slots_[s].res_idx, slots_[s].param_idx, s});
-    }
-    for (const auto& g : var_equal_ghosts_) {
-        if (g.member_block == block_idx)
-            out.push_back({g.member_res, g.member_param, g.owner_global});
-    }
-    for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-        if (cj_key.first != block_idx) continue;
-        // kernel 侧是"整段参数拷贝"（owner 的全部参数 → 伙伴同一段）：
-        // 自由参数按 owner 的槽映射；固定参数两边本来就是同一个配置值。
-        for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
-            if (slots_[s].block_idx == owner_key.first)
-                out.push_back({cj_key.second, slots_[s].param_idx, s});
+    if (block_idx < 0 || block_idx >= static_cast<int>(blocks_.size())) return out;
+    const auto& b = blocks_[block_idx];
+    const int R = b.resonance_count;
+    // 本地 j → 共振态下标（按 res_dF_offset/count 展开；布局顺序不一定是共振态
+    // 下标顺序：自身槽在广播槽之前）。
+    std::vector<int> res_of_j(static_cast<std::size_t>(std::max(0, b.nFree)), -1);
+    for (int r = 0; r < R; ++r) {
+        const int off = (r < static_cast<int>(b.res_dF_offset_.size()))
+                            ? b.res_dF_offset_[r] : 0;
+        const int cnt = (r < static_cast<int>(b.res_dF_count_.size()))
+                            ? b.res_dF_count_[r] : 0;
+        for (int j = 0; j < cnt; ++j) {
+            const int idx = off + j;
+            if (idx >= 0 && idx < static_cast<int>(res_of_j.size()))
+                res_of_j[static_cast<std::size_t>(idx)] = r;
         }
+    }
+    for (int j = 0; j < b.nFree; ++j) {
+        if (j >= static_cast<int>(b.free_global_idx.size()) ||
+            j >= static_cast<int>(b.free_param_idx.size()))
+            continue;
+        out.push_back({res_of_j[static_cast<std::size_t>(j)],
+                       b.free_param_idx[static_cast<std::size_t>(j)],
+                       b.free_global_idx[static_cast<std::size_t>(j)]});
     }
     return out;
 }
@@ -3000,10 +3048,9 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
         {
             auto owner_it = resonance_owners_.find(resonances[i].getName());
             // 无自由参数的共振（如 ONE 模型的 chic0 出现在所有链，free 未配置）
-            // 不做广播：广播会把 owner 的 nFree 传染给本块（reComputeAmps 的
-            // conjugate_broadcast_ 循环把 cj.nFree = ow.nFree），导致无参数块
-            // 被误判为 AD block 而重算 —— 振幅被字节码路径覆盖，θ=标称时
-            // NLL 也偏离固定模式（实测 -950 vs -1427）。
+            // 不做广播：广播会让本块本地布局镜像 owner 的槽（并集布局下 nFree
+            // 随 owner 非零），导致无参数块被误判为 AD block 而重算 —— 振幅被
+            // 字节码路径覆盖，θ=标称时 NLL 也偏离固定模式（实测 -950 vs -1427）。
             if (owner_it != resonance_owners_.end()
                 && !free_indices[i].empty()) {
                 conjugate_broadcast_[{block_idx, (int)i}] = owner_it->second;
@@ -3048,43 +3095,24 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
         }
     }
 
-    // 记录该块的自由参数信息（AD kernel 用）
-    blocks_.back().free_global_idx.clear();
-    blocks_.back().free_param_idx.clear();
-    blocks_.back().nFree = 0;
-    for (int s = 0; s < (int)slots_.size(); ++s) {
-        if (slots_[s].block_idx == block_idx) {
-            blocks_.back().free_global_idx.push_back(s);
-            blocks_.back().free_param_idx.push_back(slots_[s].param_idx);
-            blocks_.back().nFree++;
-        }
-    }
-
-    // 计算 per-resonance d_dF offset/count（符号微分 kernel 用）
-    int R = static_cast<int>(resonances.size());
-    auto& off = blocks_.back().res_dF_offset_;
-    auto& cnt = blocks_.back().res_dF_count_;
-    off.assign(R, 0);
-    cnt.assign(R, 0);
-    for (int s = 0; s < (int)slots_.size(); ++s) {
-        if (slots_[s].block_idx == block_idx) {
-            int r = slots_[s].res_idx;
-            if (r >= 0 && r < R) cnt[r]++;
-        }
-    }
-    int cur = 0;
-    for (int r = 0; r < R; ++r) {
-        off[r] = cur;
-        cur += cnt[r];
-    }
+    // 重建所有 block 的本地 θ 导数布局（AD kernel 用）：
+    // 本块自己的槽 + var_equal ghost + conjugate broadcast 的 owner 槽并集。
+    rebuildBlockThetaLayouts();
 
     if (getenv("CTPWA_GRAD_DEBUG")) {
         const auto& bb = blocks_.back();
+        const int R = bb.resonance_count;
         fprintf(stderr, "[ctpwa][blk %d] site=%d R=%d nFree=%d res_off=[",
                 block_idx, bb.site, R, bb.nFree);
-        for (int r = 0; r < R; ++r) fprintf(stderr, "%d%s", off[r], r + 1 < R ? "," : "");
+        for (int r = 0; r < R; ++r) {
+            const int off = (r < (int)bb.res_dF_offset_.size()) ? bb.res_dF_offset_[r] : 0;
+            fprintf(stderr, "%d%s", off, r + 1 < R ? "," : "");
+        }
         fprintf(stderr, "] cnt=[");
-        for (int r = 0; r < R; ++r) fprintf(stderr, "%d%s", cnt[r], r + 1 < R ? "," : "");
+        for (int r = 0; r < R; ++r) {
+            const int cnt = (r < (int)bb.res_dF_count_.size()) ? bb.res_dF_count_[r] : 0;
+            fprintf(stderr, "%d%s", cnt, r + 1 < R ? "," : "");
+        }
         fprintf(stderr, "] global_idx=[");
         for (size_t j = 0; j < bb.free_global_idx.size(); ++j)
             fprintf(stderr, "%d%s", bb.free_global_idx[j],
@@ -3102,102 +3130,67 @@ void AmpCalc::addBlock(std::shared_ptr<AmpCasDecay> cas,
 
 void AmpCalc::applyVarEqual(const std::vector<std::vector<std::string>>& groups)
 {
-    if (groups.empty() || slots_.empty()) return;
+    if (!groups.empty() && !slots_.empty()) {
+        // name → slot 下标
+        std::map<std::string, int> name_to_slot;
+        for (size_t s = 0; s < slots_.size(); ++s)
+            name_to_slot[slots_[s].name] = static_cast<int>(s);
 
-    // name → slot 下标
-    std::map<std::string, int> name_to_slot;
-    for (size_t s = 0; s < slots_.size(); ++s)
-        name_to_slot[slots_[s].name] = static_cast<int>(s);
+        std::set<int> to_remove;   // 成员 slot 下标（降序移除）
+        // (ghost, owner 移除前下标) — owner 槽下标在移除后重映射
+        struct PendingGhost { VarEqualGhost g; int owner_pre; };
+        std::vector<PendingGhost> pending;
 
-    std::set<int> to_remove;   // 成员 slot 下标（降序移除）
-    // (ghost, owner 移除前下标) — owner 槽下标在移除后重映射
-    struct PendingGhost { VarEqualGhost g; int owner_pre; };
-    std::vector<PendingGhost> pending;
-
-    for (const auto& group : groups) {
-        if (group.size() < 2) continue;
-        // owner = 组内第一个有槽的名字
-        int owner_slot = -1;
-        for (const auto& nm : group) {
-            auto it = name_to_slot.find(nm);
-            if (it != name_to_slot.end()) { owner_slot = it->second; break; }
-        }
-        if (owner_slot < 0) {
-            std::cerr << "Warning: var_equal 组中没有可用参数槽 (fix_var/trans 折叠后): [";
-            for (size_t i = 0; i < group.size(); ++i) {
-                if (i) std::cerr << ", ";
-                std::cerr << group[i];
+        for (const auto& group : groups) {
+            if (group.size() < 2) continue;
+            // owner = 组内第一个有槽的名字
+            int owner_slot = -1;
+            for (const auto& nm : group) {
+                auto it = name_to_slot.find(nm);
+                if (it != name_to_slot.end()) { owner_slot = it->second; break; }
             }
-            std::cerr << "]" << std::endl;
-            continue;
+            if (owner_slot < 0) {
+                std::cerr << "Warning: var_equal 组中没有可用参数槽 (fix_var/trans 折叠后): [";
+                for (size_t i = 0; i < group.size(); ++i) {
+                    if (i) std::cerr << ", ";
+                    std::cerr << group[i];
+                }
+                std::cerr << "]" << std::endl;
+                continue;
+            }
+            if (to_remove.count(owner_slot)) {
+                std::cerr << "Warning: var_equal 组的 owner 已被其他组合并，跳过: "
+                          << slots_[owner_slot].name << std::endl;
+                continue;
+            }
+            for (const auto& nm : group) {
+                auto it = name_to_slot.find(nm);
+                if (it == name_to_slot.end() || it->second == owner_slot) continue;
+                int ms = it->second;
+                const auto& ms_ = slots_[ms];
+                pending.push_back(
+                    {{ms_.block_idx, ms_.res_idx, ms_.param_idx, -1}, owner_slot});
+                to_remove.insert(ms);
+            }
         }
-        if (to_remove.count(owner_slot)) {
-            std::cerr << "Warning: var_equal 组的 owner 已被其他组合并，跳过: "
-                      << slots_[owner_slot].name << std::endl;
-            continue;
-        }
-        for (const auto& nm : group) {
-            auto it = name_to_slot.find(nm);
-            if (it == name_to_slot.end() || it->second == owner_slot) continue;
-            int ms = it->second;
-            const auto& ms_ = slots_[ms];
-            pending.push_back(
-                {{ms_.block_idx, ms_.res_idx, ms_.param_idx, -1}, owner_slot});
-            to_remove.insert(ms);
+        if (!to_remove.empty()) {
+            // 移除成员槽（降序，避免下标漂移）
+            for (auto it = to_remove.rbegin(); it != to_remove.rend(); ++it)
+                slots_.erase(slots_.begin() + *it);
+
+            // owner 全局槽下标重映射：被移除且下标 < owner 的槽使 owner 下标左移
+            for (auto& p : pending) {
+                int owner_after = p.owner_pre;
+                for (int m : to_remove)
+                    if (m < owner_after) --owner_after;
+                p.g.owner_global = owner_after;
+                var_equal_ghosts_.push_back(p.g);
+            }
         }
     }
-    if (to_remove.empty()) return;
-
-    // 移除成员槽（降序，避免下标漂移）
-    for (auto it = to_remove.rbegin(); it != to_remove.rend(); ++it)
-        slots_.erase(slots_.begin() + *it);
-
-    // owner 全局槽下标重映射：被移除且下标 < owner 的槽使 owner 下标左移
-    for (auto& p : pending) {
-        int owner_after = p.owner_pre;
-        for (int m : to_remove)
-            if (m < owner_after) --owner_after;
-        p.g.owner_global = owner_after;
-        var_equal_ghosts_.push_back(p.g);
-    }
-
-    // 重建各 block 的自由参数信息（slot 下标已变；ghost 追加到 block 列表尾部）
-    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-        auto& b = blocks_[bi];
-        b.free_global_idx.clear();
-        b.free_param_idx.clear();
-        b.nFree = 0;
-        for (int s = 0; s < (int)slots_.size(); ++s) {
-            if (slots_[s].block_idx == (int)bi) {
-                b.free_global_idx.push_back(s);
-                b.free_param_idx.push_back(slots_[s].param_idx);
-                b.nFree++;
-            }
-        }
-        // var_equal ghost：值写入 + 梯度/Hessian 累加归属 owner 全局槽
-        for (const auto& g : var_equal_ghosts_) {
-            if (g.member_block == (int)bi) {
-                b.free_global_idx.push_back(g.owner_global);
-                b.free_param_idx.push_back(g.member_param);
-                b.nFree++;
-            }
-        }
-        int R = b.resonance_count;
-        b.res_dF_offset_.assign(R, 0);
-        b.res_dF_count_.assign(R, 0);
-        for (int s = 0; s < (int)slots_.size(); ++s) {
-            if (slots_[s].block_idx == (int)bi) {
-                int r = slots_[s].res_idx;
-                if (r >= 0 && r < R) b.res_dF_count_[r]++;
-            }
-        }
-        for (const auto& g : var_equal_ghosts_) {
-            if (g.member_block == (int)bi && g.member_res >= 0 && g.member_res < R)
-                b.res_dF_count_[g.member_res]++;
-        }
-        int cur = 0;
-        for (int r = 0; r < R; ++r) { b.res_dF_offset_[r] = cur; cur += b.res_dF_count_[r]; }
-    }
+    // 即使没有 var_equal（或没有实际合并），也要按当前 slots/ghosts/broadcast
+    // 重建所有 block 的本地布局：广播成员的条目必须并入并集。
+    rebuildBlockThetaLayouts();
 }
 
 // 静态 SL 缩减：构造期 A 全部物化后调用。仅保留"含自由参数（含 trans/var_equal
@@ -3246,6 +3239,20 @@ std::vector<AmpCalc::FreeBlockDesc> AmpCalc::describeFreeBlocks(int gpu) const
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {
         const ResBlock& block = blocks_[bi];
         if (block.nFree <= 0) continue;
+        // 诊断口径保持"拥有本 block 槽（或 var_equal ghost）的 block"：纯
+        // conjugate 广播成员的 nFree 现在也 >0（并集布局），但它们没有自己的
+        // slot_names；getFreeBlockInfo 的契约（Σslot_names == n_free_theta、每块
+        // 非空）要求不计入。梯度/Hessian 的并集布局不受此过滤影响。
+        bool has_local = false;
+        for (const auto& s : slots_) {
+            if (s.block_idx == static_cast<int>(bi)) { has_local = true; break; }
+        }
+        if (!has_local) {
+            for (const auto& g : var_equal_ghosts_) {
+                if (g.member_block == static_cast<int>(bi)) { has_local = true; break; }
+            }
+        }
+        if (!has_local) continue;
         auto& cas = cas_list_[block.cas_idx];
         FreeBlockDesc d;
         d.cas_idx = block.cas_idx;
@@ -3737,24 +3744,13 @@ void AmpCalc::updateResonanceParametersOnly(const double* d_params, int n_gpu,
         // 启动 updateResonanceParams（每个 GPU 只需更新一次全局 slot 映射——见下方统一 kernel）
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
             auto& block = blocks_[bi];
-            // 可安全读取的条目数 = 已上传 map 的字节数 / sizeof(int)。
-            // 不能用 free_global_idx.size()：对既是本地槽拥有者又是 conjugate 广播成员的
-            // 块，上面的广播循环会把 free_global_idx 整体换成 owner 的槽表（长度不同），
-            // 导致 n_local 超过 map 长度 → kernel 越界读 d_res_idx_/d_param_idx_/d_global_offset_。
-            const int map_len = (gpu < (int)block.d_res_idx_bytes_.size()
+            // 更新 map 的长度 = 已上传的 d_res_idx_/d_param_idx_/d_global_offset_
+            // 条目数（本块自己的槽 + var_equal ghost）。本地 d_dF 布局
+            // （free_global_idx）现在是"自己的槽 ∪ 广播 owner 槽"的并集，长度可以
+            // 大于 map（含广播成员条目），不能再用它当 kernel 的 n_local。
+            const int n_local = (gpu < (int)block.d_res_idx_bytes_.size()
                                  && block.d_res_idx_bytes_[gpu] > 0)
                 ? static_cast<int>(block.d_res_idx_bytes_[gpu] / sizeof(int)) : 0;
-            int n_local = static_cast<int>(block.free_global_idx.size());
-            if (map_len > 0 && n_local > map_len) {
-                static bool once_warn = false;
-                if (!once_warn) {
-                    fprintf(stderr, "[ctpwa] slotmap mismatch: block=%zu map_len=%d free_global_idx=%d"
-                                    " (clamped; conjugate broadcast overwrote own slots)\n",
-                            bi, map_len, n_local);
-                    once_warn = true;
-                }
-                n_local = map_len;
-            }
             if (n_local <= 0 || !block.d_res_idx_[gpu]) continue;
             int grid = (n_local + blockSize - 1) / blockSize;
             CTPWA_LAUNCH(updateResonanceParamsKernel, grid, blockSize, 0, 
@@ -3786,22 +3782,10 @@ void AmpCalc::updateResonanceParametersOnly(const double* d_params, int n_gpu,
         // var_equal 值广播由 updateResonanceParamsKernel 的 ghost 条目完成
         // （ghost 的 d_global_offset 指向 owner 槽，写入即 θ[owner]）
 
-        // 为 conjugate 块填充自由参数信息（从 owner 复制；参数值已广播）
-        for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-            auto& cj = blocks_[cj_key.first];
-            auto& ow = blocks_[owner_key.first];
-            cj.nFree = ow.nFree;
-            cj.free_global_idx = ow.free_global_idx;
-            cj.free_param_idx = ow.free_param_idx;
-            // 被广播共振的 d_dF 局部区间必须用 owner 的（cj 块自身 count=0，
-            // 否则该共振的 dF 在 cj 块内不累加 → θ 梯度/二阶导缺半块贡献）
-            int ci = cj_key.second, oi = owner_key.second;
-            if (ci >= 0 && ci < (int)cj.res_dF_count_.size()
-                && oi >= 0 && oi < (int)ow.res_dF_count_.size()) {
-                cj.res_dF_offset_[ci] = ow.res_dF_offset_[oi];
-                cj.res_dF_count_[ci] = ow.res_dF_count_[oi];
-            }
-        }
+        // 注意：conjugate/trans 块的自由参数布局（nFree / free_global_idx /
+        // free_param_idx / res_dF_*）在构造期由 rebuildBlockThetaLayouts() 统一
+        // 派生为"自己的槽 ∪ 广播 owner 槽"的并集，这里不再用 owner 的整块槽表
+        // 覆盖（那会丢失本块自己的自由参数，并让广播成员的导数写进 owner 槽位）。
 
     }
     ctpwa::ensure_device(primary_dev);
@@ -4931,11 +4915,11 @@ void AmpCalc::accumulateThetaDerivativeMatricesOnGpu(
         throw std::runtime_error(
             "AmpCalc::accumulateThetaDerivativeMatricesOnGpu: mapping alloc failed");
 
-    auto launch_block = [&](const ResBlock& block,
-                            const std::vector<int>& mapping) {
-        if (block.nFree <= 0 || (int)mapping.size() < block.nFree ||
+    auto launch_block = [&](const ResBlock& block) {
+        if (block.nFree <= 0 ||
             block.d_dF.empty() || gpu >= (int)block.d_dF.size() ||
-            !block.d_dF[gpu].data())
+            !block.d_dF[gpu].data() ||
+            (int)block.free_global_idx.size() < block.nFree)
             return;
         auto& cas = cas_list_[block.cas_idx];
         const int nEv = (int)cas->getNEventsVec()[gpu];
@@ -4956,7 +4940,7 @@ void AmpCalc::accumulateThetaDerivativeMatricesOnGpu(
             nFree,
             std::max<long long>(1LL, 2147483647LL /
                 std::max<long long>(1LL, (long long)n_ev * (long long)np)));
-        cudaMemcpy(d_gt.data(), mapping.data(),
+        cudaMemcpy(d_gt.data(), block.free_global_idx.data(),
                    (size_t)nFree * sizeof(int), cudaMemcpyHostToDevice);
         for (int t0 = 0; t0 < nFree; t0 += max_chunk) {
             const int tc = std::min(nFree - t0, max_chunk);
@@ -4986,19 +4970,10 @@ void AmpCalc::accumulateThetaDerivativeMatricesOnGpu(
         }
     };
 
-    // 主块（跳过 conjugate 成员块；它们用 owner 的全局槽映射单独处理）
-    std::set<int> cj_set;
-    for (const auto& kv : conjugate_broadcast_) cj_set.insert(kv.first.first);
-    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-        auto& b = blocks_[bi];
-        if (b.nFree == 0 || cj_set.count((int)bi)) continue;
-        launch_block(b, b.free_global_idx);
-    }
-    for (const auto& kv : conjugate_broadcast_) {
-        auto& cj = blocks_[kv.first.first];
-        auto& ow = blocks_[kv.second.first];
-        if (ow.nFree == 0 || cj.nFree <= 0) continue;
-        launch_block(cj, ow.free_global_idx);
+    // 所有 nFree>0 的 block 都用自身的并集布局（自己的槽 + ghost + 广播 owner 槽）。
+    for (const auto& b : blocks_) {
+        if (b.nFree == 0) continue;
+        launch_block(b);
     }
 
     cudaDeviceSynchronize();
@@ -5121,8 +5096,9 @@ void AmpCalc::computeResonanceGradient(
         cudaMemset(d_grad_per_gpu_[gpu], 0, n_free * sizeof(double));
     }
 
-    // 启动梯度 kernel 的公共 lambda（每 block 一份）
-    auto launch_block = [&](const ResBlock& block, const std::vector<int>& global_idx) {
+    // 启动梯度 kernel 的公共 lambda（每 block 一份；所有块的 free_global_idx 都是
+    // 构造期派生的并集布局：自己的槽 + var_equal ghost + 广播 owner 槽）
+    auto launch_block = [&](ResBlock& block) {
         if (block.nFree == 0) return;
         auto& cas = cas_list_[block.cas_idx];
         int Nlocal = block.nFree;
@@ -5138,15 +5114,11 @@ void AmpCalc::computeResonanceGradient(
             int n_events_total = static_cast<int>(cas->getNEventsVec()[gpu]);
             const ctComplex* d_v_gpu = has_dv ? d_v_per_gpu[gpu] : nullptr;
 
-            // free_global_idx 固定 → 持久化懒分配（conjugate 复用 owner 的指针）
+            // free_global_idx 固定（构造期并集布局）→ 持久化懒分配
             if (!block.d_global_idx_.size()) {
-                // 从 owner 复制（reComputeAmps 已填充 host 侧 free_global_idx）
-                if (block.free_global_idx.empty() && !global_idx.empty()) {
-                    const_cast<ResBlock&>(block).free_global_idx = global_idx;
-                }
-                const_cast<ResBlock&>(block).d_global_idx_.assign(n_gpu_cap, nullptr);
+                block.d_global_idx_.assign(n_gpu_cap, nullptr);
             } else if (block.d_global_idx_.size() < (std::size_t)n_gpu_cap) {
-                const_cast<ResBlock&>(block).d_global_idx_.resize(n_gpu_cap, nullptr);
+                block.d_global_idx_.resize(n_gpu_cap, nullptr);
             }
             int* d_global_idx = block.d_global_idx_[gpu];
             if (!d_global_idx) {
@@ -5154,11 +5126,12 @@ void AmpCalc::computeResonanceGradient(
                 cudaMalloc(&d_global_idx, gi_bytes);
                 cudaMemcpy(d_global_idx, block.free_global_idx.data(),
                            Nlocal * sizeof(int), cudaMemcpyHostToDevice);
-                const_cast<ResBlock&>(block).d_global_idx_[gpu] = d_global_idx;
-                auto& bvec = const_cast<ResBlock&>(block).d_global_idx_bytes_;
+                block.d_global_idx_[gpu] = d_global_idx;
+                auto& bvec = block.d_global_idx_bytes_;
                 if (bvec.size() < (std::size_t)n_gpu_cap) bvec.resize(n_gpu_cap, 0);
                 bvec[gpu] = gi_bytes;
             }
+            if (!block.d_dF[gpu].data()) continue;
 
             int nSigma = cas->getNSigma();
             const double* d_sign_tab = cas->getSignsTab(gpu);
@@ -5183,26 +5156,12 @@ void AmpCalc::computeResonanceGradient(
         }
     };
 
-    // 主块：自由参数信息在 block.free_global_idx（addBlock 记录）。
-    // conjugate 块跳过——它们在下面的 conjugate_broadcast_ 循环中处理
-    // （否则贡献会被算两次：主循环 + conjugate 循环）
-    std::set<int> cj_block_set;
-    for (const auto& [cj_key, ow_key] : conjugate_broadcast_)
-        cj_block_set.insert(cj_key.first);
-    for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-        auto& block = blocks_[bi];
+    // 每个 nFree>0 的 block 各启动一次：free_global_idx 已包含该块自己的槽、
+    // var_equal ghost 与广播成员映射到的 owner 槽，不再需要按 owner 单独补扫，
+    // 也不会丢掉"既是 owner 又是广播成员"的块自己的自由参数。
+    for (auto& block : blocks_) {
         if (block.nFree == 0) continue;
-        if (cj_block_set.count((int)bi)) continue;
-        launch_block(block, block.free_global_idx);
-    }
-
-    // conjugate 块：用 cj_block 的 d_dF（参数已广播）+ owner 的全局索引
-    for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-        auto& cj_block = blocks_[cj_key.first];
-        auto& ow_block = blocks_[owner_key.first];
-        if (ow_block.nFree == 0) continue;
-        if (!cj_block.d_dF[0]) continue;  // 该块从未 AD 计算（无事件）
-        launch_block(cj_block, ow_block.free_global_idx);
+        launch_block(block);
     }
 
     // 将各 GPU 结果累加到 d_grad_res（在 primary_dev 上）。reduce_sum_to 内部
@@ -5411,18 +5370,6 @@ void AmpCalc::computeUnifiedHessian(
             int nPol = static_cast<int>(cas->getNPolarizations());
             int dsz = cas->getDecayChainSize();
 
-            // 检查是否为 conjugate 块（trans 约束与 owner 块共享参数；
-            // slot 位于 owner；res_dF 区间以 owner 的为准）
-            bool is_conjugate = false;
-            int ow_bi = -1;
-            for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-                if (cj_key.first == (int)bi) {
-                    is_conjugate = true;
-                    ow_bi = owner_key.first;
-                    break;
-                }
-            }
-
             // Custom 模型（参数数运行时）→ 标量 Hessian kernel，无模板上限
             bool is_custom_block = !h_templates_[bi].empty() &&
                 h_templates_[bi][0].type == ResModelType::Custom;
@@ -5432,22 +5379,19 @@ void AmpCalc::computeUnifiedHessian(
                 if (t.aux_size <= 0) { has_sym_aux = false; break; }
             }
 
-            // 自由参数数：标量路径 = Σ_r res_dF_count_[r]（多共振态；conjugate
-            // 块用 owner 的区间，与 d_param_map/global_idx 布局一致）；模板路径
-            // 沿用 res 0 语义
+            // 自由参数数：标量路径 = Σ_r res_dF_count_[r]（并集布局：本块自己的槽、
+            // var_equal ghost、广播 owner 槽）；模板路径沿用 res 0 语义
             int Npr = 0;
             if (is_custom_block || has_sym_aux) {
-                const auto& cnt_src = (is_conjugate && ow_bi >= 0)
-                    ? blocks_[ow_bi].res_dF_count_ : blk.res_dF_count_;
+                const auto& cnt_src = blk.res_dF_count_;
                 for (int r = 0; r < Nres && r < (int)cnt_src.size(); ++r)
                     Npr += (int)cnt_src[r];
                 if (Npr > kCustomMaxHessianParams)
                     throw std::runtime_error("Hessian path supports at most 16 free params (Custom F/dF cap is 32)");
                 if (Npr == 0) {
-                    // 无自由参数（conjugate 块的 Npr 已覆盖为 owner 的值，
-                    // 仍为 0 说明 owner 也无参数）→ 全量事件扫描纯浪费
-                    // （唯一输出 phsp I 与块无关，同 d_S 任何块算都相同，
-                    // 移交给后续 first_free_block）。stage 2-4 用 bt.d_g==nullptr 跳过。
+                    // 无自由参数 → 全量事件扫描纯浪费（唯一输出 phsp I 与块无关，
+                    // 同 d_S 任何块算都相同，移交给后续 first_free_block）。stage 2-4
+                    // 用 bt.d_g==nullptr 跳过。
                     continue;
                 }
                 // 仍需要 temp buffer（stage 2 交叉项）— 下方统一分配
@@ -5457,49 +5401,31 @@ void AmpCalc::computeUnifiedHessian(
             }
 
             int NT = (is_custom_block || has_sym_aux) ? Npr : Npr * Nres;
+            if ((is_custom_block || has_sym_aux) &&
+                static_cast<int>(blk.free_global_idx.size()) != NT) {
+                throw std::runtime_error(
+                    "computeUnifiedHessian: block " + std::to_string(bi) +
+                    " free_global_idx(" +
+                    std::to_string(blk.free_global_idx.size()) + ") != NT(" +
+                    std::to_string(NT) + ")");
+            }
 
             // 每共振态自由位置区间（Hessian 内核 + global_idx 切片共用）
             std::vector<int> res_off_h(Nres, 0), res_cnt_h(Nres, 0);
             if (is_custom_block || has_sym_aux) {
-                const auto& off_src = (is_conjugate && ow_bi >= 0)
-                    ? blocks_[ow_bi].res_dF_offset_ : blk.res_dF_offset_;
-                const auto& cnt_src = (is_conjugate && ow_bi >= 0)
-                    ? blocks_[ow_bi].res_dF_count_ : blk.res_dF_count_;
+                const auto& off_src = blk.res_dF_offset_;
+                const auto& cnt_src = blk.res_dF_count_;
                 for (int r = 0; r < Nres && r < 8; ++r) {
                     res_off_h[r] = (r < (int)off_src.size()) ? (int)off_src[r] : 0;
                     res_cnt_h[r] = (r < (int)cnt_src.size()) ? (int)cnt_src[r] : 0;
                 }
             }
 
-            // 构建全局索引映射（conjugate 块映射到 owner 的 slot 索引）
+            // 全局索引映射：直接取构造期并集布局（顺序与 res_off/cnt 对齐；
+            // 自己的槽、var_equal ghost、广播 owner 槽都已包含）。
             std::vector<int> global_idx(NT, -1);
-            for (int r = 0; r < Nres; ++r) {
-                int target_bi = is_conjugate ? ow_bi : (int)bi;
-                int target_ri = r;
-                if (is_conjugate) {
-                    for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-                        if (cj_key.first == (int)bi && cj_key.second == r) {
-                            target_ri = owner_key.second;
-                            break;
-                        }
-                    }
-                }
-                int off = (is_custom_block || has_sym_aux) ? res_off_h[r] : r * Npr;
-                int count = 0;
-                for (int s = 0; s < n_free; ++s) {
-                    if (slots_[s].block_idx == target_bi && slots_[s].res_idx == target_ri) {
-                        if (off + count < NT) { global_idx[off + count] = s; ++count; }
-                    }
-                }
-                // var_equal ghost 成员 → owner 全局槽（二阶导数归属 owner）
-                for (const auto& g : var_equal_ghosts_) {
-                    if (g.member_block == target_bi && g.member_res == target_ri
-                        && off + count < NT) {
-                        global_idx[off + count] = g.owner_global;
-                        ++count;
-                    }
-                }
-            }
+            for (int j = 0; j < NT && j < (int)blk.free_global_idx.size(); ++j)
+                global_idx[j] = blk.free_global_idx[j];
 
             // Allocate temp buffers for this block
             auto& bt = temps_per_gpu[gpu][bi];
@@ -5531,15 +5457,15 @@ void AmpCalc::computeUnifiedHessian(
             int grid = (nch + kBlockSize - 1) / kBlockSize;
 
             const ctComplex* d_v_blk = d_v + blk.site;
-            // Conjugate 块：phsp 积分已由 owner 计算，跳过 d_pI_g。
-            // phsp 梯度/Hessian（d_pg_g, d_phA_g）通过 owner slot 累加。
-            double* d_pI_ptr = (first_free_block && !is_conjugate) ? d_pI_g : nullptr;
+            // phsp 积分 I 与块无关：每个事件窗口只由第一个 Npr>0 的块累加一次
+            // （first_free_block）。并集布局后不再有"conjugate 块跳过"的特殊口径。
+            double* d_pI_ptr = first_free_block ? d_pI_g : nullptr;
 
             auto t_blk0 = std::chrono::high_resolution_clock::now();
 
             if (is_custom_block || has_sym_aux) {
-                // d_param_map 懒上传（getHessian 可能先于 reComputeAmps 调用；
-                // conjugate 块用 owner 的 free_param_idx）。
+                // d_param_map 懒上传（getHessian 可能先于 reComputeAmps 调用）；
+                // 所有块统一用自身的并集 free_param_idx。
                 // 注意: size 检查必须先于 [gpu] 索引——nFree==0 的块（耦合与
                 // 共振态参数全部固定）从未在 reComputeAmps 中分配过 d_param_map_，
                 // 此时 vector 为空，直接索引触发 std::vector 断言（fit.py 崩溃根因）
@@ -5549,14 +5475,18 @@ void AmpCalc::computeUnifiedHessian(
                     blk.d_param_map_.resize(n_gpu_cap, nullptr);
                 const int* d_pmap = blk.d_param_map_[gpu];
                 if (!d_pmap && Npr > 0) {
-                    const std::vector<int>& pm_host = is_conjugate
-                        ? blocks_[ow_bi].free_param_idx : blk.free_param_idx;
-                    int pm_n = std::min(Npr, (int)pm_host.size());
+                    const std::vector<int>& pm_host = blk.free_param_idx;
+                    if ((int)pm_host.size() < Npr)
+                        throw std::runtime_error(
+                            "computeUnifiedHessian: block " + std::to_string(bi) +
+                            " free_param_idx(" + std::to_string(pm_host.size()) +
+                            ") < Npr(" + std::to_string(Npr) + ")");
                     const std::size_t pm_bytes =
                         static_cast<std::size_t>(Npr) * sizeof(int);
                     cudaMalloc(&blk.d_param_map_[gpu], pm_bytes);
                     cudaMemcpy(blk.d_param_map_[gpu], pm_host.data(),
-                               pm_n * sizeof(int), cudaMemcpyHostToDevice);
+                               static_cast<std::size_t>(Npr) * sizeof(int),
+                               cudaMemcpyHostToDevice);
                     if (blk.d_param_map_bytes_.size() < (std::size_t)n_gpu_cap)
                         blk.d_param_map_bytes_.resize(n_gpu_cap, 0);
                     blk.d_param_map_bytes_[gpu] = pm_bytes;
@@ -5613,13 +5543,13 @@ void AmpCalc::computeUnifiedHessian(
                     if (e != cudaSuccess)
                         fprintf(stderr, "[ctpwa] hessian kernel error: %s\n", cudaGetErrorString(e));
                 }
-                if (!is_conjugate) first_free_block = false;
+                first_free_block = false;
                 if (hprof) {
                     auto t_blk1 = std::chrono::high_resolution_clock::now();
-                    printf("[PROF] UH gpu=%d blk=%zu Npr=%d Nres=%d nSL=%d sg=%d pol=%d custom=%d symaux=%d jit=%d conj=%d: %.2f ms\n",
+                    printf("[PROF] UH gpu=%d blk=%zu Npr=%d Nres=%d nSL=%d sg=%d pol=%d custom=%d symaux=%d jit=%d: %.2f ms\n",
                         gpu, bi, Npr, Nres, nSL, nSigma, nPol,
                         (int)is_custom_block, (int)has_sym_aux,
-                        (int)blk.jit.enabled, (int)is_conjugate,
+                        (int)blk.jit.enabled,
                         std::chrono::duration<double, std::milli>(t_blk1 - t_blk0).count());
                     fflush(stdout);
                 }
@@ -5688,18 +5618,10 @@ void AmpCalc::computeUnifiedHessian(
                 auto& blk = blocks_[bi];
                 // 用当前 block 自己的 cas，而非 cas0（多链时不同链 SL 数不同）
                 int nSL = static_cast<int>(cas_list_[blk.cas_idx]->getNSLCombs());
-                // Npr 与 Stage 1 一致（多共振态 = Σ res_dF_count；conjugate 用
-                // owner 区间）——旧逻辑只数 res_idx==0 导致 d_dF 步长错位，
-                // 同共振态 vθ 混合项 term2 读到跨共振态偏移（=0）而缺失
-                bool is_conjugate = false;
-                int ow_bi = -1;
-                for (const auto& [cj_key, owner_key] : conjugate_broadcast_) {
-                    if (cj_key.first == (int)bi) {
-                        is_conjugate = true;
-                        ow_bi = owner_key.first;
-                        break;
-                    }
-                }
+                // Npr 与 Stage 1 一致（多共振态 = Σ res_dF_count；并集布局包含
+                // 本块自己的槽、var_equal ghost、广播 owner 槽）——旧逻辑只数
+                // res_idx==0 导致 d_dF 步长错位，同共振态 vθ 混合项 term2 读到
+                // 跨共振态偏移（=0）而缺失
                 bool is_custom_block = !h_templates_[bi].empty() &&
                     h_templates_[bi][0].type == ResModelType::Custom;
                 bool has_sym_aux = !h_templates_[bi].empty();
@@ -5708,8 +5630,7 @@ void AmpCalc::computeUnifiedHessian(
                 }
                 int Npr = 0;
                 if (is_custom_block || has_sym_aux) {
-                    const auto& cnt_src = (is_conjugate && ow_bi >= 0)
-                        ? blocks_[ow_bi].res_dF_count_ : blk.res_dF_count_;
+                    const auto& cnt_src = blk.res_dF_count_;
                     for (int r = 0; r < blk.resonance_count
                          && r < (int)cnt_src.size(); ++r) Npr += (int)cnt_src[r];
                 } else {

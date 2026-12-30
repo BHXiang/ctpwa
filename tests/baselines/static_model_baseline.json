@@ -19540,6 +19540,7 @@
     "ident4_swap": "identical-particle label-swap regression config; covered by identical-particle tests (same static model as ident4)",
     "ident4_phsp_swap": "identical-particle phsp label-swap regression config; covered by identical-particle tests",
     "legend_modes": "legends-rule allocation regression config; covered by legend tests; legends are recorded for included configs",
+    "mixed_broadcast": "conjugate-broadcast union-layout regression config; covered by scenarios/test_mixed_broadcast.py",
     "nested_free": "nested free-parameter stress config (init ~4 s on CPU); covered by nested-resonance tests",
     "plot_obs": "plot/observable config; covered by plot-observable tests; not part of the static model",
     "pol2187": "high-polarization stress config (nPolar=2187, large memory/time); covered by precision/polarization tests",

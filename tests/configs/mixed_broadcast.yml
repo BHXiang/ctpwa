@@ -1,0 +1,91 @@
+# 回归配置：一个 block 既拥有自己的自由参数，又是另一个共振态的 conjugate 广播成员。
+#
+# 拓扑 (4 体数据 psip → gamma Kp Km eta, 复用 test_4body_*.dat):
+#   decay1: psip → gamma + R_X ; R_X → Kp + R_Y ; R_Y → Km + eta
+#           R_X(2+) list=[X2], R_Y(2+) list=[Y2]（Y2 固定）
+#   decay2: psip → gamma + R_X ; R_X → Km + R_Z ; R_Z → Kp + eta
+#           R_X(2+) list=[X2]（同名共振 → block 1 广播 block 0 的 X2 参数），
+#           R_Z(1-) list=[Z1]（Z1 mass/width 自由 → block 1 自己的槽）
+# 于是 block 1 同时具有：广播槽 X2(m,w) = theta[0,1] 与自己的槽 Z1(m,w) = theta[2,3]。
+# 旧实现把 block 1 的本地布局整体换成 owner 的 [0,1]，Z1 的导数被写进 X2 槽；
+# 修复后本地布局为并集 [0,1,2,3]。NLL 值不变，θ 梯度/Hessian 归属变正确。
+Particles:
+  psip:
+    J: 1
+    P: -1
+    mass: 3.0686
+    tex: ['\psi']
+  gamma:
+    J: 1
+    P: -1
+    mass: 0.0
+    tex: ['\gamma']
+  eta:
+    J: 0
+    P: -1
+    mass: 0.5478
+    tex: ['\eta']
+  Kp:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{+}']
+  Km:
+    J: 0
+    P: -1
+    mass: 0.4937
+    tex: ['K^{-}']
+
+Data:
+  order: [gamma, Kp, Km, eta]
+  data: [dat, "./data/test_4body_data.dat"]
+  phsp: [dat, "./data/test_4body_phsp.dat"]
+  bkg:  [dat, "./data/test_4body_sideband.dat"]
+
+DecayChains:
+  decay1:
+    psip:
+      - [gamma, R_X]
+    R_X:
+      - [Kp, R_Y]
+    R_Y:
+      - [Km, eta]
+    intermediates:
+      R_X:
+        - [J: 2, P: 1]: [X2]
+      R_Y:
+        - [J: 2, P: 1]: [Y2]
+  decay2:
+    psip:
+      - [gamma, R_X]
+    R_X:
+      - [Km, R_Z]
+    R_Z:
+      - [Kp, eta]
+    intermediates:
+      R_X:
+        - [J: 2, P: 1]: [X2]
+      R_Z:
+        - [J: 1, P: -1]: [Z1]
+
+Resonances:
+  X2:
+    J: 2
+    P: 1
+    model: BWR
+    parameters: [2.4, 0.15]
+    free: [0, 1]
+    tex: ["X_{2}"]
+  Y2:
+    J: 2
+    P: 1
+    model: BWR
+    parameters: [1.5, 0.1]
+    tex: ["Y_{2}"]
+  Z1:
+    J: 1
+    P: -1
+    model: BWR
+    parameters: [1.5, 0.2]
+    free: [0, 1]
+    tex: ["Z_{1}"]

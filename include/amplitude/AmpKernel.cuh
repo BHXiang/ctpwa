@@ -69,8 +69,9 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
     // Nfree-based d_dF 布局（R==1 与 R>1 统一，与分配/消费端一致）：
     // Nfree = 本 block 自由参数条目数 = B.nFree —— 消费端
     // (resonanceGradientKernelRuntime) 的 Nlocal 就是 block.nFree，两者必须相同。
-    // 对 conjugate (trans) 块，res_dF_count 为 0 但 nFree = owner 的条目数
-    // （reComputeAmps 复制）；var_equal ghost 也计入 res_dF_count/nFree。
+    // 所有 block 的本地布局都是"本块自己的槽 ∪ var_equal ghost ∪ 广播 owner 槽"
+    // 的并集（构造期 rebuildBlockThetaLayouts 派生）；广播成员的 res_dF_count
+    // 镜像 owner 在同一共振态上的条目数。
     int Nfree = B.nFree;
     if (Nfree < 1) Nfree = 1;
     if (Nfree > 64) Nfree = 64;
@@ -180,7 +181,8 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                             dFr[1] = p8[4] * Bv;
                             dFi[1] = p8[5] * Bv;
                         } else if (target_res.type == ResModelType::Interp) {
-                            for (int j = 0; j < 256; ++j) d2Fr[j] = d2Fi[j] = 0.0;
+                            // (原 256 元素清零会越界写 d2Fr[1]/d2Fi[1]——R==1 值路径
+                            //  不产出二阶导，d2Fr/d2Fi 只传给 want_2nd=false 的调用，无需清零)
                             interpEval(aux + target_res.aux_offset, mm,
                                        Fr, Fi, dFr, dFi, P);
                         } else if (target_res.bwr_flag && target_res.param_count == 2) {

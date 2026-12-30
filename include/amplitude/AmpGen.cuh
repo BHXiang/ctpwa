@@ -378,7 +378,7 @@ struct ADBlockDesc {
     const DeviceMomenta* d_mom_tab;  // [nSigma] DeviceMomenta 数组（σ 拓扑的重建动量）
     const double* d_sign_tab;    // [nSigma]（sign[0]=+1）
     int resonance_count;
-    int nFree;                   // 本 block 自由参数条目数（= 消费端 Nlocal；conjugate 块=owner）
+    int nFree;                   // 本 block 自由参数条目数（= 消费端 Nlocal；own∪ghost∪广播）
     int res_dF_offset[8];        // per-resonance: base offset in d_dF_tab local free index
     int res_dF_count[8];         // per-resonance: number of free params (0 if fixed)
     int decayChain_size;
@@ -434,7 +434,7 @@ public:
         std::vector<int> res_dF_offset_;               // per-resonance: d_dF_tab local free index offset
         std::vector<int> res_dF_count_;                // per-resonance: number of free params
         int site;                                     // gls_index，对应 d_all_amplitudes 的列偏移
-        int nFree = 0;                                // 该块自由参数数（conjugate 块=owner 的）
+        int nFree = 0;                                // 该块自由参数数（own∪ghost∪广播并集）
         std::vector<int> free_global_idx;             // d_dF[j] → slots_[j] 全局索引（host）
         std::vector<int> free_param_idx;              // d_dF[j] → 参数下标（host，d_param_map）
         // ---- 持久化映射缓冲（懒分配；内容在 addBlock 后固定，避免每次调用 cudaMalloc/cudaFree）----
@@ -711,11 +711,10 @@ public:
     int nFreeResParams() const { return static_cast<int>(slots_.size()); }
     bool empty() const { return blocks_.empty(); }
     const std::vector<ParamSlot>& slots() const { return slots_; }
-    // host 侧：block bi 的 (res_idx, param_idx, 全局θ下标) 绑定表。
-    // 与 reComputeAmps 上传给 updateResonanceParamsKernel 的三张表同源：
-    //   1) 本块自由参数槽；2) var_equal ghost（指向 owner 槽）；
-    //   3) conjugate broadcast（跨链/同名共享：把 owner 的自由参数写给伙伴共振态）。
-    // 用途：从配���粒子对象重建振幅时（calculateAmplitudes），必须按同一张表
+    // host 侧：block bi 的 (res_idx, param_idx, 全局θ下标) 绑定表，顺序即本地
+    // d_dF 布局（按共振态分组；本块自己的槽 / var_equal ghost / 广播 owner 槽
+    // 的并集，见 rebuildBlockThetaLayouts）。
+    // 用途：从配置粒子对象重建振幅时（calculateAmplitudes），必须按同一张表
     // 覆盖 θ，否则伙伴共振态会留在配置初值（实测多链配置差 1e-2~1e-1）。
     std::vector<std::array<int, 3>> paramBindings(int block_idx) const;
     const std::vector<std::shared_ptr<AmpCasDecay>>& casList() const { return cas_list_; }
@@ -730,6 +729,11 @@ public:
 private:
     // Phase 2C：更新持久缓存峰值（分配/释放路径调用；不访问设备）。
     void updatePersistentCachePeaks();
+    // 重建每个 block 的本地自由参数布局：按共振态分组，条目 = 本块自己的槽 /
+    // var_equal ghost / conjugate broadcast 的 owner 槽。既是 owner 又是广播成员
+    // 的 block 得到两者并集（旧实现按 owner 整体覆盖会丢掉本块自己的槽）。
+    // addBlock / applyVarEqual 末尾调用；不访问设备。
+    void rebuildBlockThetaLayouts();
     // 复审阻断②（task-36）：把 event_offsets/amp_offsets 上传/复用到持久
     // d_ev_off_cache_/d_amp_off_cache_（active n_gpu 行；按 cap 只增不缩；
     // 内容不变复用；分配/内容变化时更新 bytes 与 cached_* 副本）。

@@ -2084,4 +2084,7 @@ new_invariants:
 - file: tests/rootio/test_helper.py
   source: rootio_v2_runtime_helper
   note: 最小 C++ helper 测试（runtime-helper 所有；fd/UDS 端点、HELLO、帧/日志/孤儿回收、stub/real rootio roundtrip）。
+- file: tests/scenarios/test_mixed_broadcast.py
+  source: conjugate_broadcast_union_layout
+  note: 既拥有本地槽又是 conjugate 广播成员的 block：本地导数布局取并集，θ 梯度/Hessian 归属与 runtime derivative_blocks 回归。
 unmapped_new: []

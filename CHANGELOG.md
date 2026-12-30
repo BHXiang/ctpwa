@@ -6,14 +6,6 @@
 
 ## [Unreleased]
 
-<<<<<<< HEAD
-## [v0.3.31rc4] - 2026-12-29
-
-> 预览版（Release Candidate）：在 rc3 基础上并入模型-运行期重构后的矩阵误差解析化、
-> 融合 Gram 与单路径 SL 振幅优化，修复高自旋 BWR 的 aux 显存预算，并将已知容量不足
-> 的预检改为提醒继续；同时从 main 移除 `doc/`、`MODULARIZATION.md` 与
-> `RELEASE_*.md` 等开发/历史发布文档（保留在开发分支与历史 tag）。
-=======
 ### Fixed（崩溃 / 内存安全）
 
 - **`updateResonanceParamsKernel` 越界读/写（GS 自由参数崩溃根因）**：
@@ -24,18 +16,47 @@
     （CPU 段错误 / GPU `CUDA error: an illegal memory access was encountered`，
     错误会黏在 context 上导致后续所有 `cudaMalloc` 连续报错）。
   - 修复：启动 kernel 的 `n_local` 改为已上传 map 的实际条目数
-    （`d_res_idx_bytes_[gpu] / sizeof(int)`），小于槽表长度时截断并打印一次
-    `slotmap mismatch` 警告；kernel 增加 `r >= 0` 下界检查。
+    （`d_res_idx_bytes_[gpu] / sizeof(int)`），不再用并集布局的 `free_global_idx`
+    长度（会越界读 map）；kernel 增加 `r >= 0` 下界检查。
   - 复现：`iter-260/268/269/270` 是 `rho770: {model: GS, free: [0,1]}` 触发，
     同配置改 `BWR` 或 GS 固定参数即不崩；tiny TTree 样本（2000 data / 20000 phsp，CPU）
     即可复现，修复后 `nll` 与修复前同值。
 - **Interp 值路径栈溢出**：`d2Fr_tmp[1]`/`d2Fi_tmp[1]` 却执行
   `for (int jj = 0; jj < 256; ++jj) d2Fr_tmp[jj] = d2Fi_tmp[jj] = 0.0;`
-  （`src/amplitude/AmpGen.cu` 与 `include/amplitude/AmpKernel.cuh` 各一处）→ 越界写栈。
-  Interp 值路径无二阶导，d2 指针只传给 `want_2nd=false`/`compute_2nd=false` 的调用，
-  删除两处清零循环。
+  （`src/amplitude/AmpGen.cu` 与 `include/amplitude/AmpKernel.cuh` 各两处：R==1
+  与 R>1 值路径）→ 越界写栈。Interp 值路径无二阶导，d2 指针只传给
+  `want_2nd=false`/`compute_2nd=false` 的调用，删除四处清零循环。
 
->>>>>>> 2419a03 (fix(amplitude): guard updateResonanceParams map length + drop Interp stack overflow)
+### Fixed（θ 导数归属）
+
+- **"既是自己的槽 owner、又是 conjugate 广播成员"的 block 取布局并集**：
+  `conjugate_broadcast_` 旧逻辑把成员 block 的 `nFree`/`free_global_idx`/
+  `free_param_idx` 整体换成 owner 的槽表，且只回填被广播共振的
+  `res_dF_offset_`/`res_dF_count_`。若该 block 同时拥有别的自由共振态（例如
+  `Y_0p_B` / `X_1p_A` 与广播的 `rho770` 同块），自己的槽会从导数布局中消失：
+  NLL 值本身不变，但 θ 梯度 / θ 交叉矩阵 / Hessian / 参数误差把广播成员的导数
+  写进 owner 的槽位、自己的槽拿不到导数。
+  - 新增 `config/ThetaLayout.h`（`buildBlockThetaLayouts`）：按
+    "本块自己的槽 ∪ var_equal ghost ∪ 广播 owner 槽"、按共振态分组派生每块
+    `nFree`/`free_global_idx`/`free_param_idx`/`res_dF_offset_`/`res_dF_count_`。
+    `AmpCalc` 在 `addBlock`/`applyVarEqual` 末尾重建；`ExecutionPlan` 的块预算与
+    `AmplitudeRuntime::derivative_blocks()` 复用同一函数（单一来源）。
+  - `computeResonanceGradient`、`accumulateThetaDerivativeMatricesOnGpu` 不再按
+    owner 单独补扫 / 跳过成员块；`computeUnifiedHessian` 的
+    `is_conjugate ? owner_* : blk.*` 分支全部改为消费 `blk` 的并集布局
+    （Npr、`res_dF_*`、`global_idx`、`d_param_map`），`d_pI`/`first_free_block`
+    改为对所有 Npr>0 的块统一按窗口首块累加一次。
+  - `getFreeBlockInfo` 诊断口径保持只列出拥有本块槽/ghost 的 block（纯广播成员
+    的 `nFree>0` 但 `slot_names` 为空，不计入），不改变既有 perf/baseline。
+  - 回归：`tests/scenarios/test_mixed_broadcast.py`（derivative_blocks 并集布局、
+    θ 梯度 vs FD、Hessian vs FD）。NLL 值不变；CPU 后端已验证。
+
+## [v0.3.31rc4] - 2026-12-29
+
+> 预览版（Release Candidate）：在 rc3 基础上并入模型-运行期重构后的矩阵误差解析化、
+> 融合 Gram 与单路径 SL 振幅优化，修复高自旋 BWR 的 aux 显存预算，并将已知容量不足
+> 的预检改为提醒继续；同时从 main 移除 `doc/`、`MODULARIZATION.md` 与
+> `RELEASE_*.md` 等开发/历史发布文档（保留在开发分支与历史 tag）。
 
 ### Changed（性能）
 

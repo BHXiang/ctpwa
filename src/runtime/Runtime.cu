@@ -36,6 +36,7 @@
 #include <Info.cuh>
 #include <MixedPrecision.h>
 #include <ParameterPlan.cuh>
+#include <config/ThetaLayout.h>
 #include <Parameters.cuh>
 
 #include <cuda_runtime.h>
@@ -313,8 +314,8 @@ void validate_context_theta_slots(const AmpProgram& program, const AmpCalc& amp_
 
 // 与 AmpCalc::releaseStaticCasData 的 keep 规则等价（按 plan 派生）：
 //   * 自身有 free theta 槽（或 var_equal ghost）的 block 所在 cas 保留；
-//   * conjugate/trans partner 块在其 owner 块有 free nFree 时保留（reComputeAmps 会
-//     把该块 nFree/free_global_idx 置为 owner 的并重算，需要 SL 表）。
+//   * conjugate/trans partner 块在其 owner 块有 free nFree 时保留（并集布局把
+//     owner 槽并入该块本地导数布局，需要 SL 表）。
 // 仅用于 earlyStaticSLReleaseEnabled 时逐 chain×JP 手动释放当前非 keep cas
 // （fit context 的 blocks 在构造期已全部注册，不能直接按 JP 调
 // releaseStaticCasData，否则会把尚未物化的后续 JP 固定 cas 提前标记释放）。
@@ -2141,29 +2142,26 @@ AmplitudeRuntime::Impl::derivative_blocks() const
 {
     // 布局按 program/plan 派生（不读 device 数值；数值留在 AmpCalc 的 d_dF workspace）：
     //   * block 下标 = AmpProgram::blocks() / AmpCalc block 顺序；
-    //   * free_global_indices 对应 d_dF 局部自由参数下标 → 全局 theta 槽（与
-    //     AmpCalc 的 ResBlock::free_global_idx 一致）：
-    //       - 自身槽：plan.theta.slots 中 block_index==bi 的槽（升序）；
-    //       - var_equal ghost：member_block==bi 的 ghost 映射到 owner_slot（追加在
-    //         自身槽之后，与 applyVarEqual 的 block 重建顺序一致）；
-    //       - trans/conjugate 块：reComputeAmps 把该 block 的自由参数列表覆盖为 owner
-    //         块列表（owner 槽 + owner 的 var_equal ghost），故取 owner 块列表；
-    //         同一 block 有多个 conjugate 条目时取 map 顺序（member_res 升序）最后一个。
+    //   * free_global_indices 对应 d_dF 局部自由参数下标 → 全局 theta 槽，与
+    //     AmpCalc::ResBlock::free_global_idx 同源（同一个 buildBlockThetaLayouts）：
+    //       本块自己的槽 / var_equal ghost / 广播 owner 槽按共振态分组，形成并集。
     const auto& plan = program->parameterPlan();
     const auto& theta = plan.theta;
     const auto& blocks = program->blocks();
     const int n_blocks = static_cast<int>(blocks.size());
 
-    std::vector<std::vector<int>> own_slots(static_cast<std::size_t>(n_blocks));
+    std::vector<ctpwa::ThetaLayoutSlot> layout_slots;
+    layout_slots.reserve(theta.slots.size());
     for (int s = 0; s < static_cast<int>(theta.slots.size()); ++s) {
-        const int bi = theta.slots[static_cast<std::size_t>(s)].block_index;
-        if (bi < 0 || bi >= n_blocks)
+        const ThetaSlot& sl = theta.slots[static_cast<std::size_t>(s)];
+        if (sl.block_index < 0 || sl.block_index >= n_blocks)
             throw std::runtime_error(
                 "AmplitudeRuntime: ParameterPlan theta slot " + std::to_string(s) +
-                " references invalid block " + std::to_string(bi));
-        own_slots[static_cast<std::size_t>(bi)].push_back(s);
+                " references invalid block " + std::to_string(sl.block_index));
+        layout_slots.push_back({sl.block_index, sl.resonance_index, sl.param_index});
     }
-    std::vector<std::vector<int>> ghosts(static_cast<std::size_t>(n_blocks));
+    std::vector<ctpwa::ThetaLayoutGhost> layout_ghosts;
+    layout_ghosts.reserve(theta.var_equal_ghosts.size());
     for (const ThetaGhost& g : theta.var_equal_ghosts) {
         if (g.member_block < 0 || g.member_block >= n_blocks)
             throw std::runtime_error(
@@ -2173,43 +2171,25 @@ AmplitudeRuntime::Impl::derivative_blocks() const
             throw std::runtime_error(
                 "AmplitudeRuntime: ParameterPlan var_equal ghost has invalid owner_slot " +
                 std::to_string(g.owner_slot));
-        ghosts[static_cast<std::size_t>(g.member_block)].push_back(g.owner_slot);
+        layout_ghosts.push_back(
+            {g.member_block, g.member_resonance, g.member_param, g.owner_slot});
     }
-
-    // member_block → owner_block（按 (member_block, member_resonance) 升序取最后一个，
-    // 与 reComputeAmps 遍历 std::map<pair<int,int>, ...> 的顺序一致）。
-    std::vector<int> conj_owner(static_cast<std::size_t>(n_blocks), -1);
-    std::vector<const ThetaConjugateBroadcast*> ordered;
-    ordered.reserve(theta.conjugate_broadcasts.size());
-    for (const auto& c : theta.conjugate_broadcasts) ordered.push_back(&c);
-    std::sort(ordered.begin(), ordered.end(),
-              [](const ThetaConjugateBroadcast* a, const ThetaConjugateBroadcast* b) {
-                  if (a->member_block != b->member_block)
-                      return a->member_block < b->member_block;
-                  return a->member_resonance < b->member_resonance;
-              });
-    for (const ThetaConjugateBroadcast* c : ordered) {
-        if (c->member_block < 0 || c->member_block >= n_blocks ||
-            c->owner_block < 0 || c->owner_block >= n_blocks)
+    std::vector<ctpwa::ThetaLayoutBroadcast> layout_broadcasts;
+    layout_broadcasts.reserve(theta.conjugate_broadcasts.size());
+    for (const ThetaConjugateBroadcast& c : theta.conjugate_broadcasts) {
+        if (c.member_block < 0 || c.member_block >= n_blocks ||
+            c.owner_block < 0 || c.owner_block >= n_blocks)
             throw std::runtime_error(
                 "AmplitudeRuntime: ParameterPlan conjugate broadcast references invalid block");
-        conj_owner[static_cast<std::size_t>(c->member_block)] = c->owner_block;
+        layout_broadcasts.push_back(
+            {c.member_block, c.member_resonance, c.owner_block, c.owner_resonance});
     }
-
-    auto build_list = [&](int bi) {
-        std::vector<int> list;
-        if (conj_owner[static_cast<std::size_t>(bi)] >= 0) {
-            const int ow = conj_owner[static_cast<std::size_t>(bi)];
-            list = own_slots[static_cast<std::size_t>(ow)];
-            list.insert(list.end(), ghosts[static_cast<std::size_t>(ow)].begin(),
-                        ghosts[static_cast<std::size_t>(ow)].end());
-        } else {
-            list = own_slots[static_cast<std::size_t>(bi)];
-            list.insert(list.end(), ghosts[static_cast<std::size_t>(bi)].begin(),
-                        ghosts[static_cast<std::size_t>(bi)].end());
-        }
-        return list;
-    };
+    std::vector<int> block_n_res(static_cast<std::size_t>(n_blocks), 0);
+    for (int bi = 0; bi < n_blocks; ++bi)
+        block_n_res[static_cast<std::size_t>(bi)] =
+            static_cast<int>(blocks[static_cast<std::size_t>(bi)].resonances.size());
+    const auto layouts = ctpwa::buildBlockThetaLayouts(
+        n_blocks, block_n_res, layout_slots, layout_ghosts, layout_broadcasts);
 
     std::vector<AmplitudeDerivativeBlock> out;
     out.reserve(static_cast<std::size_t>(n_blocks));
@@ -2219,7 +2199,7 @@ AmplitudeRuntime::Impl::derivative_blocks() const
         d.block_index = bi;
         d.site = blk.site;
         d.n_sl = blk.n_slcombs;
-        d.free_global_indices = build_list(bi);
+        d.free_global_indices = layouts[static_cast<std::size_t>(bi)].free_global_idx;
         d.n_free = static_cast<int>(d.free_global_indices.size());
         out.push_back(std::move(d));
     }
