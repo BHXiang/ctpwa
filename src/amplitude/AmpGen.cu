@@ -2057,7 +2057,8 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                         prop_q0i = p8[7];
                         used_prop6 = true;
                     } else if (res.type == ResModelType::Interp) {
-                        for (int jj = 0; jj < 256; ++jj) d2Fr_tmp[jj] = d2Fi_tmp[jj] = 0.0;
+                        // (原 256 元素清零会越界写 d2Fr_tmp[1]/d2Fi_tmp[1]——Interp 值路径
+                        //  不产出二阶导，d2Fr_tmp/d2Fi_tmp 只传给 want_2nd=false 的调用，无需清零)
                         interpEval(aux + res.aux_offset, mm, Fr, Fi, dFr, dFi, P_r);
                     } else if (res.bwr_flag && res.param_count == 2) {
                         // BWR 解析快路径（同 R==1 分支）
@@ -2576,7 +2577,9 @@ CTPWA_KERNEL void updateResonanceParamsKernel(
     if (i >= n_local_free) return;
     int r = d_res_idx[i];
     int p = d_param_idx[i];
-    if (r < resonance_count) {
+    // r 必须同时满足下界：越界读出的映射可能为负，负下标会读到别的共振态，
+    // 用垃圾 param_offset 写 d_all_params → 越界写（CPU 段错误 / GPU illegal memory access）。
+    if (r >= 0 && r < resonance_count) {
         int offset = d_resonances[r].param_offset;
         d_all_params[offset + p] = d_free_params[d_global_offset[i]];
     }
@@ -3734,8 +3737,25 @@ void AmpCalc::updateResonanceParametersOnly(const double* d_params, int n_gpu,
         // 启动 updateResonanceParams（每个 GPU 只需更新一次全局 slot 映射——见下方统一 kernel）
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
             auto& block = blocks_[bi];
+            // 可安全读取的条目数 = 已上传 map 的字节数 / sizeof(int)。
+            // 不能用 free_global_idx.size()：对既是本地槽拥有者又是 conjugate 广播成员的
+            // 块，上面的广播循环会把 free_global_idx 整体换成 owner 的槽表（长度不同），
+            // 导致 n_local 超过 map 长度 → kernel 越界读 d_res_idx_/d_param_idx_/d_global_offset_。
+            const int map_len = (gpu < (int)block.d_res_idx_bytes_.size()
+                                 && block.d_res_idx_bytes_[gpu] > 0)
+                ? static_cast<int>(block.d_res_idx_bytes_[gpu] / sizeof(int)) : 0;
             int n_local = static_cast<int>(block.free_global_idx.size());
-            if (n_local == 0 || !block.d_res_idx_[gpu]) continue;
+            if (map_len > 0 && n_local > map_len) {
+                static bool once_warn = false;
+                if (!once_warn) {
+                    fprintf(stderr, "[ctpwa] slotmap mismatch: block=%zu map_len=%d free_global_idx=%d"
+                                    " (clamped; conjugate broadcast overwrote own slots)\n",
+                            bi, map_len, n_local);
+                    once_warn = true;
+                }
+                n_local = map_len;
+            }
+            if (n_local <= 0 || !block.d_res_idx_[gpu]) continue;
             int grid = (n_local + blockSize - 1) / blockSize;
             CTPWA_LAUNCH(updateResonanceParamsKernel, grid, blockSize, 0, 
                 block.d_all_params[gpu], block.d_resonances[gpu],

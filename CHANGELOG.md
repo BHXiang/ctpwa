@@ -6,12 +6,36 @@
 
 ## [Unreleased]
 
+<<<<<<< HEAD
 ## [v0.3.31rc4] - 2026-12-29
 
 > 预览版（Release Candidate）：在 rc3 基础上并入模型-运行期重构后的矩阵误差解析化、
 > 融合 Gram 与单路径 SL 振幅优化，修复高自旋 BWR 的 aux 显存预算，并将已知容量不足
 > 的预检改为提醒继续；同时从 main 移除 `doc/`、`MODULARIZATION.md` 与
 > `RELEASE_*.md` 等开发/历史发布文档（保留在开发分支与历史 tag）。
+=======
+### Fixed（崩溃 / 内存安全）
+
+- **`updateResonanceParamsKernel` 越界读/写（GS 自由参数崩溃根因）**：
+  - `conjugate_broadcast_` 广播会把既有本地槽、又是广播成员的 block 的
+    `free_global_idx`/`nFree` 整体换成 owner 的槽表，而 `updateResonanceParamsKernel`
+    的 map（`d_res_idx_`/`d_param_idx_`/`d_global_offset_`）是按本块 `slots_` 上传的，
+    长度更短 → kernel 越界读 map，得到垃圾 `r/p/global` 后越界写 `d_all_params`
+    （CPU 段错误 / GPU `CUDA error: an illegal memory access was encountered`，
+    错误会黏在 context 上导致后续所有 `cudaMalloc` 连续报错）。
+  - 修复：启动 kernel 的 `n_local` 改为已上传 map 的实际条目数
+    （`d_res_idx_bytes_[gpu] / sizeof(int)`），小于槽表长度时截断并打印一次
+    `slotmap mismatch` 警告；kernel 增加 `r >= 0` 下界检查。
+  - 复现：`iter-260/268/269/270` 是 `rho770: {model: GS, free: [0,1]}` 触发，
+    同配置改 `BWR` 或 GS 固定参数即不崩；tiny TTree 样本（2000 data / 20000 phsp，CPU）
+    即可复现，修复后 `nll` 与修复前同值。
+- **Interp 值路径栈溢出**：`d2Fr_tmp[1]`/`d2Fi_tmp[1]` 却执行
+  `for (int jj = 0; jj < 256; ++jj) d2Fr_tmp[jj] = d2Fi_tmp[jj] = 0.0;`
+  （`src/amplitude/AmpGen.cu` 与 `include/amplitude/AmpKernel.cuh` 各一处）→ 越界写栈。
+  Interp 值路径无二阶导，d2 指针只传给 `want_2nd=false`/`compute_2nd=false` 的调用，
+  删除两处清零循环。
+
+>>>>>>> 2419a03 (fix(amplitude): guard updateResonanceParams map length + drop Interp stack overflow)
 
 ### Changed（性能）
 

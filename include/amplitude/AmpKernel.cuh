@@ -401,7 +401,8 @@ CTPWA_KERNEL void computeCustomAmpsKernelT(
                         prop_q0i = p8[7];
                         used_prop6 = true;
                     } else if (res.type == ResModelType::Interp) {
-                        for (int jj = 0; jj < 256; ++jj) d2Fr_tmp[jj] = d2Fi_tmp[jj] = 0.0;
+                        // (原 256 元素清零会越界写 d2Fr_tmp[1]/d2Fi_tmp[1]——Interp 值路径
+                        //  不产出二阶导，d2Fr_tmp/d2Fi_tmp 只传给 want_2nd=false 的调用，无需清零)
                         interpEval(aux + res.aux_offset, mm, Fr, Fi, dFr, dFi, P_r);
                     } else if (res.bwr_flag && res.param_count == 2) {
                         // BWR 解析快路径（同 R==1 分支）
